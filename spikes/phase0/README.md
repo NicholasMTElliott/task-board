@@ -6,7 +6,7 @@ Each spike folder has a `run.ps1` and writes `results.md`.
 | # | Spike | Status | Proof |
 |---|---|---|---|
 | 0.1 | `claude -p` on subscription, hardened container | ✅ JSON result, no API key in env, via proxy; Console $0 / no API activity | [claude/results.md](claude/results.md) |
-| 0.2 | Docker Sandboxes (`sbx`) on Win 11 Home | ⏳ needs owner admin check | — |
+| 0.2 | Docker Sandboxes (`sbx`) on Win 11 Home | ✖ dropped (D10) | — |
 | 0.3 | Codex writable per-worker `auth.json` | ✅ run + fresh container on same volume, no re-login; refresh write-back re-check ~2026-12-15 | [codex/results.md](codex/results.md) |
 | 0.4 | Egress proxy allowlist | ✅ proxy layer (7/7); agent runs pass: Claude → api.anthropic.com only; Codex → chatgpt.com, auth.openai.com | [egress/results.md](egress/results.md) |
 | 0.5 | Qwen4-35B-A3B via `docker-opencode` / `docker-claude-qwen` | ✅ both 5/5 valid + right outcome (small sample; not decisive) | [qwen/results.md](qwen/results.md) |

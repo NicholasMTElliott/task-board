@@ -13,3 +13,4 @@ One line per owner decision. Newest last. Plan: [Roadmap.md](Roadmap.md).
 | D7 | 2026-12-07 | Defaults: keep accepted step commits on merge (`--no-ff`); on quota exhaustion wait and announce, substitution needs owner OK; import only open local-board tickets. |
 | D8 | 2026-12-07 | All harnesses stay supported and switchable by config: Claude, Codex, Qwen; Google at medium priority. Subscriptions over API keys where possible. |
 | D9 | 2026-12-07 | Agents run only in hardened Docker containers. Host access only through deterministic, pinned broker scripts — never an LLM with a host shell. |
+| D10 | 2026-12-07 | Drop Docker Sandboxes (`sbx`). Hardened plain Docker + egress allowlist is enough; subscription tokens go in via an env file kept outside the repo. Avoids enabling Windows Hypervisor Platform. |

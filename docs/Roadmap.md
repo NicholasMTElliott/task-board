@@ -186,7 +186,7 @@ Each phase ends with proof you can watch or read in under a minute.
 | # | Step | Proof |
 |---|---|---|
 | 0.1 | `claude -p` in a hardened container: `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN`, no `ANTHROPIC_API_KEY` | Plan usage page moves; API console shows $0 |
-| 0.2 | Docker Sandboxes (`sbx`) on Windows 11 Home with a host-held Claude login | Pass/fail, plus the command and its output |
+| ~~0.2~~ | ~~Docker Sandboxes (`sbx`)~~ — dropped (D10) | — |
 | 0.3 | Codex with a writable per-worker `auth.json` | `auth.json` hash changes after a refresh; a fresh container runs without re-login |
 | 0.4 | Egress proxy | Claude and Codex each complete a run through it, and a log shows an exfiltration attempt denied |
 | 0.5 | Qwen4-35B-A3B through `docker-opencode` and `docker-claude-qwen` | Schema-pass rate per adapter |
@@ -275,5 +275,4 @@ Each phase ends with proof you can watch or read in under a minute.
 ## 7. Open items
 
 - Pick the local Qwen adapter after the Phase 0.5 data.
-- Docker Sandboxes vs a hardened plain container on Windows, after 0.2.
 - Exact specialist-review shortlist (~8), chosen from usage data.
