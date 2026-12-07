@@ -95,9 +95,27 @@ const attrRe = /(\w+):("([^"]*)"|\S+)/g;
 /** One history chunk per comment. Agent comments are labelled from their aiboard-log marker. */
 export function toChunk(c: Comment): Chunk {
   const when = new Date(c.createdAt);
-  const m = c.body.match(markerRe);
   // Plain text only (agent output is untrusted); drop markdown bold markers that would read as noise.
   const text = c.body.replace(/<!--[\s\S]*?-->/g, "").replaceAll("**", "").trim();
+  const chunk = chunkOf(c, text, when);
+  return chunk.isAgent ? { ...chunk, text: stripBoilerplate(text) } : chunk;
+}
+
+// Agent comments open with routing lines the owner never needs ("implementer in Implementing
+// (Logan Fuller on HOST):", "Step: implement", "## Agent Complete", "---"). Drop them so each
+// entry starts with what the agent actually said; markdown heading marks become plain text.
+const boilerplate = [/^\S+ in .+ \(.+ on .+\):$/, /^Step: \S+$/, /^#*\s*Agent Complete$/i, /^-{3,}$/];
+
+function stripBoilerplate(text: string): string {
+  const lines = text.split("\n");
+  let i = 0;
+  while (i < lines.length && (lines[i].trim() === "" || boilerplate.some((re) => re.test(lines[i].trim())))) i++;
+  const rest = lines.slice(i).map((l) => l.replace(/^#{1,6}\s+/, ""));
+  return rest.join("\n").trim() || text;
+}
+
+function chunkOf(c: Comment, text: string, when: Date): Chunk {
+  const m = c.body.match(markerRe);
   if (!m) return { title: "Comment", kind: "human", text, author: c.author, when, isAgent: false };
 
   const attrs: Record<string, string> = {};
