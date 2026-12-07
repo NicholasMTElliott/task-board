@@ -1,0 +1,18 @@
+# Phase 0.4 spike: egress allowlist proxy.
+# Agents join `agents` (internal: no route out). Only the proxy also joins `egress`.
+name: aiboard-egress-spike
+
+networks:
+  agents:
+    internal: true
+  egress: {}
+
+services:
+  egress-proxy:
+    image: ubuntu/squid:latest
+    container_name: aiboard-egress-proxy
+    networks: [agents, egress]
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./allowlist.txt:/etc/squid/allowlist.txt:ro
+    restart: unless-stopped

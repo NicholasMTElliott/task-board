@@ -1,0 +1,5 @@
+.anthropic.com
+.claude.ai
+.claude.com
+.openai.com
+.chatgpt.com
