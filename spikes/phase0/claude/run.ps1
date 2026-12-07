@@ -69,13 +69,14 @@ $concRows | Format-Table -AutoSize
 $pass01 = ($single.ExitCode -eq 0 -and -not $single.IsError -and $single.Result -match 'OK single' -and $envCheck -eq '0')
 $pass07 = (@($concRows | Where-Object { $_.ExitCode -eq 0 -and -not $_.IsError }).Count -eq 2)
 
+$concDetail = ($concRows | ForEach-Object { '{0}: exit {1} `{2}`' -f $_.Run, $_.ExitCode, $_.Result }) -join '; '
 $md = @(
   "# 0.1 / 0.7 Claude subscription in hardened container — results", "",
   "Run: $(Get-Date -Format 'yyyy-MM-dd HH:mm') · image ``$Image`` · model ``$Model`` · via egress proxy", "",
   "| Check | Result | Detail |", "|---|---|---|",
   "| ANTHROPIC_API_KEY in container env | $(if ($envCheck -eq '0') {'**PASS** absent'} else {'**FAIL** present'}) | count=$envCheck |",
   "| 0.1 single ``claude -p`` | **$(if ($pass01) {'PASS'} else {'FAIL'})** | exit $($single.ExitCode), $($single.Seconds)s, result ``$($single.Result)``, apiKeySource ``$($single.ApiKeySource)`` $($single.Raw) |",
-  "| 0.7 two concurrent runs | **$(if ($pass07) {'PASS'} else {'FAIL'})** | $(($concRows | ForEach-Object { "$($_.Run): exit $($_.ExitCode) ``$($_.Result)``" }) -join '; ') |",
+  "| 0.7 two concurrent runs | **$(if ($pass07) {'PASS'} else {'FAIL'})** | $concDetail |",
   "", "Owner check (manual): plan usage page moved; Anthropic API console shows no spend."
 )
 $md | Set-Content -Encoding utf8 (Join-Path $PSScriptRoot "results.md")
