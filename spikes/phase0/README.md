@@ -5,7 +5,7 @@ Each spike folder has a `run.ps1` and writes `results.md`.
 
 | # | Spike | Status | Proof |
 |---|---|---|---|
-| 0.1 | `claude -p` on subscription, hardened container | ✅ JSON result, no API key in env, via proxy; owner billing check pending | [claude/results.md](claude/results.md) |
+| 0.1 | `claude -p` on subscription, hardened container | ✅ JSON result, no API key in env, via proxy; Console $0 / no API activity | [claude/results.md](claude/results.md) |
 | 0.2 | Docker Sandboxes (`sbx`) on Win 11 Home | ⏳ needs owner admin check | — |
 | 0.3 | Codex writable per-worker `auth.json` | ⏳ script ready; needs owner device-code login | [codex/results.md](codex/results.md) |
 | 0.4 | Egress proxy allowlist | ✅ proxy layer (7/7); Claude runs tunnel only to api.anthropic.com; Codex pending 0.3 | [egress/results.md](egress/results.md) |
