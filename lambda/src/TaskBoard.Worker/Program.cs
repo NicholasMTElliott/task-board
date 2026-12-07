@@ -10,6 +10,9 @@ using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
+using TaskBoard.Worker.Processing.Steps;
+using TaskBoard.Board.Steps;
+using TaskBoard.Board.Artifacts;
 using TaskBoard.Worker.Validation;
 
 // ── 0. Help check (before any host building) ────────────────────────────────
@@ -656,6 +659,20 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
     builder.Services.AddSingleton<IPingQueueClient, PgmqPingQueueClient>();
     builder.Services.AddSingleton<ICardClaimService, CardClaimService>();
     builder.Services.AddSingleton<QueueDrivenRunner>();
+
+    // Phase 2 steps/attempts/evidence live next to the DB board.
+    if (string.Equals(boardProvider, "db", StringComparison.OrdinalIgnoreCase))
+    {
+        builder.Services.AddSingleton<PgStepStore>();
+        builder.Services.AddSingleton(new FileArtifactStore(
+            builder.Configuration[FileArtifactStore.SectionKey] is { Length: > 0 } artifactRoot
+                ? artifactRoot
+                : Path.Combine(AppContext.BaseDirectory, "artifacts")));
+        var stepLoopOptions = builder.Configuration.GetSection(StepLoopOptions.SectionName).Get<StepLoopOptions>() ?? new StepLoopOptions();
+        builder.Services.AddSingleton(stepLoopOptions);
+        builder.Services.AddSingleton<StepCheckRunner>();
+        builder.Services.AddSingleton<StepLoopRunner>();
+    }
 }
 else
 {
@@ -952,6 +969,13 @@ if (mode == "agent")
         {
             var mergeRunner = scope.ServiceProvider.GetRequiredService<MergeRunner>();
             result = await mergeRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
+        }
+        else if (cardState is not null
+            && string.Equals(cardState.GateType, GateTypes.StepLoop, StringComparison.OrdinalIgnoreCase))
+        {
+            var stepLoopRunner = scope.ServiceProvider.GetService<StepLoopRunner>()
+                ?? throw new InvalidOperationException("step_loop states need BoardProvider=db with Database:ConnectionString.");
+            result = await stepLoopRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
         }
         else if (cardState is not null
             && string.Equals(cardState.GateType, GateTypes.ChildrenComplete, StringComparison.OrdinalIgnoreCase))

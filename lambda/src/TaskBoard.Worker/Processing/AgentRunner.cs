@@ -32,7 +32,8 @@ public sealed partial class AgentRunner(
     // Rerun redesign Problem 2: per-kind comment routing. Optional so older
     // tests can construct AgentRunner directly; fallback still emits the same
     // aiboard-log marker shape with append semantics.
-    ICommentRouter? commentRouter = null)
+    ICommentRouter? commentRouter = null,
+    TaskBoard.Board.Steps.PgStepStore? stepStore = null)
 {
     private static readonly Regex PlaceholderRegex = PlaceholderPattern();
 
@@ -976,6 +977,22 @@ public sealed partial class AgentRunner(
                     }
                 }
 
+                // 6d-ii-a. Contract steps (Phase 2): the agent wrote .aiboard/contract.json; store it
+                //          as the card's proposed steps. A missing or invalid contract fails the step.
+                if (step.ProducesContract && !cacheHit && lastResult.Outcome == AgentOutcome.COMPLETE)
+                {
+                    var contractError = await ProposeContractAsync(worktreePath, cardId, cancellationToken);
+                    if (contractError is not null)
+                    {
+                        logger.LogWarning("Contract step '{Step}' on card {CardId} failed: {Error}", step.Name, cardId, contractError);
+                        lastResult = lastResult with
+                        {
+                            Outcome = AgentOutcome.ERROR,
+                            Detail = $"Contract rejected by the orchestrator: {contractError}\n\n{lastResult.Detail}",
+                        };
+                    }
+                }
+
                 // 6d-ii-b. If update processing produced estimates (e.g., generate_tasks step),
                 //          capture the total for use in the COMPLETE transition's setField action.
                 if (updateResult.TotalEstimate.HasValue)
@@ -1435,6 +1452,18 @@ public sealed partial class AgentRunner(
         CliInfrastructureException => FailureReason.INFRASTRUCTURE,
         _ => FailureReason.AGENT_ERROR,
     };
+
+    /// <summary>Reads the agent's contract and stores it as proposed steps. Returns an error message, or null on success.</summary>
+    private async Task<string?> ProposeContractAsync(string worktreePath, string cardId, CancellationToken cancellationToken)
+    {
+        if (stepStore is null) return "Contract steps need the DB board (BoardProvider=db with a database).";
+        if (!long.TryParse(cardId, out var id)) return $"Card id '{cardId}' is not numeric.";
+        var (specs, error) = Steps.StepFiles.ReadContract(worktreePath);
+        if (specs is null) return error;
+        await stepStore.ProposeContractAsync(id, specs, cancellationToken);
+        logger.LogInformation("Proposed a {Count}-step contract for card {CardId}", specs.Count, cardId);
+        return null;
+    }
 
     private async Task<(string BranchName, bool IsExisting)> ResolveBranchNameAsync(
         string repoPath, string cardId, string title, CancellationToken cancellationToken)

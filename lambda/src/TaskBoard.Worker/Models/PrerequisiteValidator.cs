@@ -165,6 +165,7 @@ public static class PrerequisiteValidator
         "aiboard-cdx-", // DockerCodex
         "aiboard-cq-",  // DockerClaudeQwen
         "aiboard-oc-",  // DockerOpenCode
+        "aiboard-chk-", // StepCheckRunner (Phase 2 step checks)
     ];
 
     /// <summary>

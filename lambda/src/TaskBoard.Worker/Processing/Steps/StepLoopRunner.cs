@@ -1,0 +1,347 @@
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using TaskBoard.Board.Artifacts;
+using TaskBoard.Board.Steps;
+using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Models;
+
+namespace TaskBoard.Worker.Processing.Steps;
+
+/// <summary>
+/// Runs one attempt of a task's current step per pickup (gate type <c>step_loop</c>).
+///
+/// Flow: find the first step that is not accepted → run the agent on just that step → commit
+/// "Step {label}: {title}" → keep the attempt reachable under refs/aiboard/attempts/… → store the
+/// diff and the agent's evidence → re-run the step's check in a clean, offline container →
+/// present. In checkpoints mode an unflagged step whose check passed (and with no BLOCKER) is
+/// accepted automatically and the card goes back to the step-loop column for the next step;
+/// otherwise the card moves to the review column (the state's NEEDS_INFO target) for the owner.
+/// When every step is accepted the state's COMPLETE transition runs.
+///
+/// A rejected attempt (CYCLE) re-queues the step: the next attempt starts from the step's
+/// original base commit, with the owner's note in the prompt.
+/// </summary>
+public sealed partial class StepLoopRunner(
+    ITaskBoardClient boardClient,
+    IAgentExecutorResolver executorResolver,
+    TaskFileManager taskFileManager,
+    GitWorkspaceManager git,
+    WorkflowConfig workflowConfig,
+    PgStepStore steps,
+    FileArtifactStore artifacts,
+    StepCheckRunner checks,
+    ILogger<StepLoopRunner> logger,
+    ICrossReferenceResolver? crossRefs = null)
+{
+    public const string AutoAcceptedBy = "aiboard (auto)";
+    private const long MaxPatchBytes = 5L * 1024 * 1024;
+
+    public async Task<AgentRunResult> ExecuteAsync(string cardId, string boardId, string workspacePath, CancellationToken ct)
+    {
+        var card = await boardClient.GetCardAsync(cardId, ct);
+        var (stateKey, state) = ResolveStepLoopState(card);
+        if (state is null)
+            return new AgentRunResult(AgentOutcome.ERROR, $"Card {cardId} is not in a step_loop state.");
+        if (state.Steps is not { Count: > 0 } || !workflowConfig.Roles.TryGetValue(state.Steps[0].Role, out var role))
+            return new AgentRunResult(AgentOutcome.ERROR, $"State {state.Name} needs one step with a known role.");
+        if (!long.TryParse(cardId, out var id))
+            return new AgentRunResult(AgentOutcome.ERROR, "Step loops need a numeric card id (DB board).");
+
+        var stepDef = state.Steps[0];
+        var loopColumn = workflowConfig.GetEffectiveColumn(stateKey!);
+
+        var current = await steps.GetCurrentStepAsync(id, ct);
+        if (current is null)
+        {
+            var all = await steps.GetStepsAsync(id, includeStale: false, ct);
+            if (all.Count == 0)
+                return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
+                    "This task has no steps. Approve a contract first.", ct);
+            await CommentAsync(cardId, "done", $"All {all.Count} steps accepted.", ct);
+            await TransitionAsync(cardId, state, TransitionKeys.Complete, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }
+
+        if (current.Status is StepStatus.Presented or StepStatus.Failed)
+        {
+            // Waiting on the owner (accept, or reject with a note). Put it back in front of them.
+            await TransitionAsync(cardId, state, TransitionKeys.NeedsInfo, ct);
+            return new AgentRunResult(AgentOutcome.NEEDS_INFO, $"Step {current.Label} is waiting for the owner.");
+        }
+
+        var lastAttempt = current.Attempts.LastOrDefault();
+        if (lastAttempt is { Status: StepStatus.Running or StepStatus.Verifying })
+        {
+            logger.LogWarning("Step {Label} on card {CardId} had an unfinished attempt; re-queuing", current.Label, cardId);
+            await steps.RequeueAsync(lastAttempt.Id, "The worker stopped during this attempt. Retried automatically.", ct);
+            current = await steps.GetCurrentStepAsync(id, ct) ?? current;
+        }
+
+        await TransitionAsync(cardId, state, TransitionKeys.InProgress, ct);
+
+        var branch = await git.FindBranchByPrefixAsync(workspacePath, cardId, ct)
+            ?? (SlugHelper.Sanitize(card.Title) is { Length: > 0 } slug ? $"aiboard/{cardId}-{slug}" : $"aiboard/{cardId}");
+        var worktree = await git.CreateWorktreeAsync(workspacePath, branch, ct);
+
+        // CYCLE: every attempt of a step starts from the same base commit.
+        var stepBase = current.Attempts.OrderBy(a => a.N).Select(a => a.BaseSha).FirstOrDefault(s => s is not null);
+        if (stepBase is not null)
+        {
+            await GitWorkspaceManager.RunGitAsync(worktree, ["reset", "--hard", stepBase], ct);
+            await GitWorkspaceManager.RunGitAsync(worktree, ["clean", "-fd"], ct);
+        }
+        var baseSha = stepBase ?? await git.GetCurrentShaAsync(worktree, ct);
+
+        var n = (current.Attempts.Count == 0 ? 0 : current.Attempts.Max(a => a.N)) + 1;
+        var ownerNote = current.Attempts.OrderBy(a => a.N).LastOrDefault(a => a.Status == StepStatus.Rejected)?.RejectNote;
+        var attemptId = await steps.StartAttemptAsync(current.Id, baseSha, ct);
+        logger.LogInformation("Card {CardId}: step {Label} attempt {N} started (base {Base})", cardId, current.Label, n, baseSha);
+
+        AgentResult result;
+        try
+        {
+            await PrepareWorkspaceAsync(worktree, card, current, n, ownerNote, id, ct);
+            var prompt = await AgentRunner.ResolveStepTaskPromptAsync(
+                stepDef, worktree, card, workflowConfig.ConfigDirectory, ct, PromptContext(current, n, ownerNote));
+            var systemPrompt = await AgentRunner.ResolveSystemPromptFileAsync(
+                role, stepDef.Role, worktree, workflowConfig.ConfigDirectory, ct);
+            var commentsFile = TaskFileManager.GetCommentsFilePath(worktree, card.Id, card.Title);
+
+            result = await executorResolver.Resolve(role.Provider).ExecuteAsync(new AgentExecutionContext(
+                cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
+                File.Exists(commentsFile) ? commentsFile : null), ct);
+        }
+        catch (RateLimitException)
+        {
+            await steps.RequeueAsync(attemptId, "Rate limited. Will retry when quota returns.", CancellationToken.None);
+            await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            await steps.RequeueAsync(attemptId, "Stopped before finishing. Will retry.", CancellationToken.None);
+            try { await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None); }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not restore card {CardId} to {Column}", cardId, loopColumn); }
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Step {Label} attempt {N} failed on card {CardId}", current.Label, n, cardId);
+            await steps.FailAttemptAsync(attemptId, "The agent run failed: " + ex.Message, ct);
+            return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
+                $"Step {current.Label} attempt {n} failed: {ex.Message}", ct);
+        }
+
+        if (result.Outcome != AgentOutcome.COMPLETE)
+        {
+            var text = result.Outcome == AgentOutcome.NEEDS_INFO
+                ? "The agent has questions:\n" + string.Join("\n", (result.Questions ?? []).Select(q => "- " + q.Question))
+                : "The agent reported an error: " + (result.Detail ?? "(no detail)");
+            await steps.FailAttemptAsync(attemptId, Truncate(text, 500), ct);
+            // Owner answers by rejecting the failed attempt with a note; that queues attempt n+1.
+            return await HaltAsync(cardId, state,
+                result.Outcome == AgentOutcome.NEEDS_INFO ? TransitionKeys.NeedsInfo : TransitionKeys.Error,
+                result.Outcome, $"Step {current.Label}, attempt {n}. {text}", ct);
+        }
+
+        // ── record the attempt ───────────────────────────────────────────
+        var (verdict, callouts) = StepFiles.ReadStepResult(worktree);
+        verdict ??= FirstLine(result.Detail) ?? "Done.";
+        var allCallouts = callouts.ToList();
+
+        var (items, problems) = StepFiles.ReadManifest(worktree, current.DoneCriteria.Count);
+        allCallouts.AddRange(problems.Select(p => new Callout("CAUTION", p)));
+
+        await git.CommitAsync(worktree, $"Step {current.Label}: {current.Title}", ct);
+        var commitSha = await git.GetCurrentShaAsync(worktree, ct);
+        var committed = commitSha is not null && commitSha != baseSha;
+        string? attemptRef = null;
+        int? files = 0, added = 0, removed = 0;
+        if (committed)
+        {
+            attemptRef = $"refs/aiboard/attempts/{cardId}/{current.Label}/{n}";
+            await GitWorkspaceManager.RunGitAsync(worktree, ["update-ref", attemptRef, commitSha!], ct);
+            await PushAsync(worktree, branch, attemptRef, ct);
+            (files, added, removed) = await NumstatAsync(worktree, baseSha!, commitSha!, ct);
+        }
+        else
+        {
+            allCallouts.Add(new Callout("NOTE", "This step changed no files."));
+        }
+
+        await steps.RecordAttemptResultAsync(attemptId, committed ? commitSha : null, attemptRef, verdict, result.Detail,
+            allCallouts, files, added, removed, ct);
+
+        if (committed) await StoreDiffAsync(attemptId, worktree, baseSha!, commitSha!, ct);
+        foreach (var item in items)
+        {
+            var (sha, bytes) = await artifacts.PutFileAsync(item.FullPath, ct);
+            await steps.AddEvidenceAsync(attemptId, item.Kind, item.Caption, item.CriterionIndex, sha, item.ContentType, bytes, ct);
+        }
+
+        var check = await checks.RunAsync(workspacePath, commitSha ?? "HEAD", current.CheckCommand,
+            DockerSafe($"{cardId}-{current.Label}-{n}"), ct);
+        await steps.RecordCheckAsync(attemptId, check.Status, check.ExitCode, check.Output, ct);
+        if (check.Output.Length > 0)
+        {
+            var (sha, bytes) = await artifacts.PutAsync(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(check.Output)), ct);
+            await steps.AddEvidenceAsync(attemptId, "log", $"Server check: {current.CheckCommand} → {check.Status.ToUpperInvariant()}",
+                null, sha, "text/plain", bytes, ct);
+        }
+
+        await steps.PresentAsync(attemptId, ct);
+
+        var mode = await steps.GetApprovalModeAsync(id, ct);
+        var autoAccept = mode == ApprovalModes.Checkpoints
+            && !current.NeedsOwner
+            && check.Status == "pass"
+            && !allCallouts.Any(c => c.Level == "BLOCKER");
+
+        var checkText = check.Status switch
+        {
+            "pass" => "Check PASS",
+            "fail" => "Check FAIL",
+            "error" => "Check could not run",
+            _ => "No check",
+        };
+
+        if (autoAccept && await steps.AcceptAsync(attemptId, AutoAcceptedBy, auto: true, ct))
+        {
+            await CommentAsync(cardId, current.Label, $"Step {current.Label} accepted automatically ({checkText}). {verdict}", ct);
+            await boardClient.MoveCardToColumnAsync(cardId, loopColumn, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }
+
+        await CommentAsync(cardId, current.Label, $"Step {current.Label} is ready for your review ({checkText}). {verdict}", ct);
+        await TransitionAsync(cardId, state, TransitionKeys.NeedsInfo, ct);
+        return new AgentRunResult(AgentOutcome.NEEDS_INFO, $"Step {current.Label} presented for review.");
+    }
+
+    private (string? Key, WorkflowState? State) ResolveStepLoopState(BoardCard card)
+    {
+        var state = workflowConfig.ResolveState(card);
+        if (state?.GateType != GateTypes.StepLoop) return (null, null);
+        var key = workflowConfig.States.First(kv => ReferenceEquals(kv.Value, state)).Key;
+        return (key, state);
+    }
+
+    private async Task PrepareWorkspaceAsync(string worktree, BoardCard card, StepView step, int n, string? ownerNote, long id, CancellationToken ct)
+    {
+        var aiboard = Path.Combine(worktree, ".aiboard");
+        Directory.CreateDirectory(aiboard);
+        // Keep agent scratch files out of the step commit even if the repo doesn't ignore .aiboard/.
+        await File.WriteAllTextAsync(Path.Combine(aiboard, ".gitignore"), "*\n", ct);
+
+        var evidence = Path.Combine(worktree, StepFiles.EvidenceDir);
+        if (Directory.Exists(evidence)) Directory.Delete(evidence, recursive: true);
+        Directory.CreateDirectory(evidence);
+        File.Delete(Path.Combine(worktree, StepFiles.StepResultPath));
+
+        var all = await steps.GetStepsAsync(id, includeStale: false, ct);
+        var spec = new
+        {
+            card = card.Id,
+            label = step.Label,
+            title = step.Title,
+            doneCriteria = step.DoneCriteria,
+            check = step.CheckCommand,
+            proof = step.Proof,
+            attempt = n,
+            ownerNote,
+            accepted = all.Where(s => s.Status == StepStatus.Accepted).Select(s => new { s.Label, s.Title }),
+            after = all.Where(s => s.Seq > step.Seq).Select(s => new { s.Label, s.Title }),
+        };
+        await File.WriteAllTextAsync(Path.Combine(worktree, StepFiles.StepSpecPath),
+            JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), ct);
+
+        await taskFileManager.WriteAllTaskFilesAsync(worktree, [card], workflowConfig, cancellationToken: ct);
+        var comments = await boardClient.GetCardCommentsAsync(card.Id, ct);
+        if (comments.Count > 0)
+            await taskFileManager.WriteCommentsFileAsync(worktree, card.Id, card.Title, comments, ct);
+    }
+
+    private static Dictionary<string, string> PromptContext(StepView step, int n, string? ownerNote) => new()
+    {
+        ["StepLabel"] = step.Label,
+        ["StepTitle"] = step.Title,
+        ["DoneCriteria"] = string.Join("\n", step.DoneCriteria.Select((c, i) => $"{i}. {c}")),
+        ["CheckCommand"] = step.CheckCommand ?? "(none)",
+        ["Proof"] = step.Proof,
+        ["Attempt"] = n.ToString(),
+        ["OwnerNote"] = ownerNote ?? "(none — first attempt or retry)",
+    };
+
+    private async Task PushAsync(string worktree, string branch, string attemptRef, CancellationToken ct)
+    {
+        var (_, remotes, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["remote"], ct);
+        if (!remotes.Split('\n').Any(r => r.Trim() == "origin")) return;
+        try
+        {
+            // The branch is rewound on CYCLE, so a plain push would be rejected.
+            await GitWorkspaceManager.RunGitAsync(worktree, ["push", "--force-with-lease", "-u", "origin", branch], ct, 120);
+            await GitWorkspaceManager.RunGitAsync(worktree, ["push", "origin", $"{attemptRef}:{attemptRef}"], ct, 120);
+        }
+        catch (GitOperationException ex)
+        {
+            logger.LogWarning(ex, "Push failed for {Branch}; the attempt is committed locally", branch);
+        }
+    }
+
+    private static async Task<(int Files, int Added, int Removed)> NumstatAsync(string worktree, string from, string to, CancellationToken ct)
+    {
+        var (_, stdout, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["diff", "--numstat", from, to], ct);
+        int files = 0, added = 0, removed = 0;
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = line.Split('\t');
+            if (parts.Length < 3) continue;
+            files++;
+            if (int.TryParse(parts[0], out var a)) added += a; // "-" for binary files
+            if (int.TryParse(parts[1], out var r)) removed += r;
+        }
+        return (files, added, removed);
+    }
+
+    private async Task StoreDiffAsync(long attemptId, string worktree, string from, string to, CancellationToken ct)
+    {
+        var (_, patch, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["diff", "--stat", "--patch", from, to], ct);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(patch);
+        if (bytes.LongLength > MaxPatchBytes)
+            bytes = System.Text.Encoding.UTF8.GetBytes(patch[..(int)(MaxPatchBytes / 2)] + "\n… diff truncated …\n");
+        var (sha, size) = await artifacts.PutAsync(new MemoryStream(bytes), ct);
+        await steps.AddEvidenceAsync(attemptId, "diff", "Code changes in this step", null, sha, "text/x-diff", size, ct);
+    }
+
+    private async Task<AgentRunResult> HaltAsync(string cardId, WorkflowState state, string key, AgentOutcome outcome, string text, CancellationToken ct)
+    {
+        await CommentAsync(cardId, "halt", text, ct);
+        await TransitionAsync(cardId, state, key, ct);
+        return new AgentRunResult(outcome, text);
+    }
+
+    private async Task TransitionAsync(string cardId, WorkflowState state, string key, CancellationToken ct)
+    {
+        if (!state.Transitions.TryGetValue(key, out var target))
+        {
+            logger.LogWarning("State {State} has no {Key} transition", state.Name, key);
+            return;
+        }
+        await TransitionExecutor.ExecuteAsync(cardId, target, boardClient, logger, ct, crossRefResolver: crossRefs, workflowConfig: workflowConfig);
+    }
+
+    private async Task CommentAsync(string cardId, string step, string text, CancellationToken ct)
+    {
+        try { await boardClient.AppendAgentCommentAsync(cardId, $"<!-- aiboard-log kind:step_loop step:{step} -->\n{text}", ct); }
+        catch (Exception ex) { logger.LogWarning(ex, "Could not post step comment on card {CardId}", cardId); }
+    }
+
+    private static string? FirstLine(string? s) =>
+        s?.Split('\n').Select(l => l.Trim().TrimStart('#', ' ')).FirstOrDefault(l => l.Length > 0) is { } l ? Truncate(l, 500) : null;
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+
+    [GeneratedRegex("[^a-zA-Z0-9_.-]")]
+    private static partial Regex UnsafeName();
+
+    private static string DockerSafe(string s) => UnsafeName().Replace(s, "-");
+}

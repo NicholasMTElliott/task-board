@@ -266,6 +266,20 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await SetStepStatusForAttemptAsync(attemptId, StepStatus.Failed, ct);
     }
 
+    /// <summary>
+    /// Fails an attempt for a reason that is not the work's fault (rate limit, worker stopped mid-run)
+    /// and queues the step again so the next pickup starts a fresh attempt without owner input.
+    /// </summary>
+    public async Task RequeueAsync(long attemptId, string reason, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW() WHERE attempt_id = $1");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(reason);
+        await cmd.ExecuteNonQueryAsync(ct);
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+    }
+
     // ── owner decisions (API) ────────────────────────────────────────────
 
     /// <summary>Accepts a presented attempt. Returns false if it was not presented (stale click, double submit).</summary>

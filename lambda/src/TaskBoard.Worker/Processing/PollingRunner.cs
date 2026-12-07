@@ -12,7 +12,8 @@ public sealed class PollingRunner(
     IAgentExecutorResolver executorResolver,
     ILogger<PollingRunner> logger,
     ShutdownCoordinator? shutdownCoordinator = null,
-    DependencyGuard? dependencyGuard = null)
+    DependencyGuard? dependencyGuard = null,
+    Steps.StepLoopRunner? stepLoopRunner = null)
 {
     // Adaptive polling constants
     private const int MaxConsecutiveIdleCycles = 10;   // idle stretch before hitting max delay
@@ -120,6 +121,10 @@ public sealed class PollingRunner(
                             selected.Id, boardId, workspacePath, cancellationToken),
                         GateTypes.ChildrenComplete => await completionRunner.ExecuteAsync(
                             selected.Id, boardId, workspacePath, cancellationToken),
+                        GateTypes.StepLoop when stepLoopRunner is not null => await stepLoopRunner.ExecuteAsync(
+                            selected.Id, boardId, workspacePath, cancellationToken),
+                        GateTypes.StepLoop => new AgentRunResult(AgentOutcome.ERROR,
+                            "step_loop states need the DB board with a database (StepLoopRunner not registered)"),
                         _ => await agentRunner.ExecuteAsync(
                             selected.Id, boardId, workspacePath, cancellationToken),
                     };
