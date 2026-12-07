@@ -4,10 +4,11 @@
   --surface: #ffffff;
   --ink: #1b2430;
   --muted: #5b6675;
-  --rule: #d3d9e0;
+  --rule: #d3d9e0;     /* decorative dividers only */
+  --control: #778396;  /* input/button borders: 3:1 on paper and white */
   --you: #2445d6;      /* needs a decision from you */
   --you-wash: #e6ebfd;
-  --agent: #0e7c7b;    /* an agent is working */
+  --agent: #0b6b6a;    /* an agent is working (5.4:1 on its wash) */
   --agent-wash: #ddf1ef;
   --stop: #b42318;     /* blocked / error */
   --stop-wash: #fbe7e5;
@@ -47,7 +48,7 @@ pre { margin: 0; }
   padding: 1rem 0; border-bottom: 2px solid var(--ink); margin-bottom: 1.75rem;
 }
 .wordmark { font-weight: 700; font-size: var(--step-1); text-decoration: none; letter-spacing: -0.01em; }
-.project-pick select { font: inherit; font-weight: 700; padding: 0.3rem 0.5rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.project-pick select { font: inherit; font-weight: 700; padding: 0.3rem 0.5rem; border: 1px solid var(--control); border-radius: 6px; background: var(--surface); }
 .need-count { text-decoration: none; color: var(--muted); }
 .need-count.has { color: #fff; background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
 .user { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
@@ -67,7 +68,7 @@ button.primary { background: var(--you); border-color: var(--you); color: #fff; 
 button:disabled { opacity: 0.5; cursor: default; }
 input, textarea, select { font: inherit; color: inherit; }
 input[type="text"], input:not([type]), textarea {
-  width: 100%; padding: 0.5rem 0.6rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface);
+  width: 100%; padding: 0.5rem 0.6rem; border: 1px solid var(--control); border-radius: 6px; background: var(--surface);
 }
 label { display: block; font-weight: 700; margin-bottom: 0.75rem; }
 label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
@@ -104,21 +105,24 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .decision-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.9rem; }
 .decision {
   display: grid; gap: 0.35rem; padding: 1.1rem 1.25rem 1.2rem; text-decoration: none;
-  background: var(--surface); border: 2px solid var(--you); border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--control); border-radius: 10px;
 }
+.decision.next { border: 3px solid var(--you); padding: 1.25rem 1.4rem 1.35rem; }
+.decision.next .decision-title { font-size: var(--step-2); }
 .decision:hover { background: var(--you-wash); }
+.decision .tag { justify-self: start; }
+.tag-stop { background: var(--stop); color: #fff; }
 .decision-title { font-weight: 700; font-size: var(--step-1); }
 .decision-ask { font-size: var(--step-0); }
 .decision-where { color: var(--muted); font-size: var(--step--1); }
 
 .run-list { list-style: none; margin: 0.5rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
 .row {
-  display: grid; grid-template-columns: 10.5rem 1fr auto; gap: 0.75rem; align-items: baseline;
+  display: grid; gap: 0.2rem;
   padding: 0.6rem 0.25rem; border-bottom: 1px solid var(--rule); text-decoration: none;
 }
 .row:hover .row-title { text-decoration: underline; }
-.row .tag { justify-self: start; white-space: normal; }
-@media (max-width: 30rem) { .row { grid-template-columns: 1fr auto; } .row .tag { grid-column: 1 / -1; } }
+.row-meta { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
 .row-kind { color: var(--muted); font-size: var(--step--1); }
 .lane-done summary { cursor: pointer; color: var(--muted); font-weight: 700; }
 
@@ -144,11 +148,18 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .ticket section.decide { margin-top: 1.5rem; }
 .evidence { border-left: 3px solid var(--agent); padding: 0.1rem 0 0.1rem 0.9rem; margin-bottom: 1.1rem; }
 .evidence-title { font-weight: 700; margin: 0 0 0.3rem; color: var(--agent); }
+.verdict { font-size: var(--step-1); margin: 0 0 0.35rem; }
+.receipt { background: var(--agent-wash); color: var(--agent); font-weight: 700; padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1rem; }
+.outcome { font-size: var(--step-1); font-weight: 700; color: var(--done); margin: 1rem 0 0; }
+button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; text-decoration: underline; font-weight: 400; }
+.callout.blocker { background: var(--stop-wash); color: var(--stop); margin: 0 0 1rem; }
+.history-wrap { margin-top: 2rem; }
+.history-wrap > summary { cursor: pointer; font-weight: 700; font-size: var(--step-1); }
 .ask { font-size: var(--step-2); font-weight: 700; line-height: 1.25; margin: 0 0 1rem; max-width: 30ch; }
 .note textarea { font-weight: 400; }
 .move-to { display: inline-flex; gap: 0.4rem; align-items: center; }
 .move-to label { margin: 0; }
-.move-to select { padding: 0.5rem; border-radius: 6px; border: 1px solid var(--rule); background: var(--surface); }
+.move-to select { padding: 0.5rem; border-radius: 6px; border: 1px solid var(--control); background: var(--surface); }
 
 .callout { padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1.5rem; }
 .callout.caution { background: var(--stop-wash); color: var(--stop); font-weight: 700; }

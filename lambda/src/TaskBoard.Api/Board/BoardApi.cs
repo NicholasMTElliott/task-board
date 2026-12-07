@@ -133,6 +133,8 @@ public static partial class BoardApi
             }
         });
 
+        MapSteps(api);
+
         cards.MapPost("/{id}/comments", async (string project, string id, CommentBody req, NpgsqlDataSource db,
             ClaimsPrincipal user, CancellationToken ct) =>
         {

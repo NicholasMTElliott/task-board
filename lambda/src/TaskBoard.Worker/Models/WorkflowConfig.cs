@@ -183,7 +183,7 @@ public sealed record WorkflowConfig(
     public IReadOnlyList<string> GetPollingExcludedColumnNames()
     {
         var runnableColumns = States
-            .Where(kvp => kvp.Value.GateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete)
+            .Where(kvp => kvp.Value.GateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete or GateTypes.StepLoop)
             .Select(kvp => GetEffectiveColumn(kvp.Key))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -403,7 +403,12 @@ public sealed record WorkflowStep(
     /// winning candidate's section, not its own). Main steps and optional
     /// reviewers default true.
     /// </summary>
-    bool? WritesDescriptionSection = null)
+    bool? WritesDescriptionSection = null,
+    /// <summary>
+    /// Phase 2: the agent writes <c>.aiboard/contract.json</c> (the task's step plan); on COMPLETE the
+    /// orchestrator stores it as proposed steps (<c>ContractProcessor</c>) for owner approval.
+    /// </summary>
+    bool ProducesContract = false)
 {
     /// <summary>
     /// Returns the canonical slots list for this step:

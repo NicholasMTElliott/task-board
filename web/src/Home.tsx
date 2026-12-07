@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, rankForOwner, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
 export function Home({ project, columns, cards, onChanged }: Props) {
   const by = (lane: Lane) => cards.filter((c) => laneOf(c.column, columns) === lane);
-  const you = by("you");
+  const you = rankForOwner(by("you"));
   const working = by("agents");
   const queued = by("queued");
   const backlog = by("backlog");
@@ -21,9 +21,10 @@ export function Home({ project, columns, cards, onChanged }: Props) {
           <p className="empty">Nothing to review. Agents will put work here when it needs a decision.</p>
         ) : (
           <ol className="decision-list">
-            {you.map((c) => (
+            {you.map((c, i) => (
               <li key={c.id}>
-                <a className="decision" href={`#/p/${project}/c/${c.id}`}>
+                <a className={i === 0 ? "decision next" : "decision"} href={`#/p/${project}/c/${c.id}`}>
+                  {c.column === "Error" && <span className="tag tag-stop">Run failed</span>}
                   <span className="decision-title">
                     <span className="ref">#{c.id}</span> {c.title}
                   </span>
@@ -75,11 +76,13 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
   return (
     <li>
       <a className="row" href={`#/p/${project}/c/${card.id}`}>
-        <span className={`tag tag-${lane}`}>{lane === "agents" || lane === "other" ? card.column : laneText[lane]}</span>
         <span className="row-title">
           <span className="ref">#{card.id}</span> {card.title}
         </span>
-        <span className="row-kind">{kindOf(card)}</span>
+        <span className="row-meta">
+          <span className={`tag tag-${lane}`}>{lane === "agents" || lane === "other" ? card.column : laneText[lane]}</span>
+          <span className="row-kind">{kindOf(card)}</span>
+        </span>
       </a>
     </li>
   );

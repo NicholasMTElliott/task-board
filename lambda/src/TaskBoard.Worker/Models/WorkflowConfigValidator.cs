@@ -52,7 +52,7 @@ public static class WorkflowConfigValidator
     }
     private static readonly HashSet<string> KnownGateTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        GateTypes.AgentRun, GateTypes.SystemMerge, GateTypes.ChildrenComplete,
+        GateTypes.AgentRun, GateTypes.SystemMerge, GateTypes.ChildrenComplete, GateTypes.StepLoop,
         GateTypes.InProgress, GateTypes.ManualGate, GateTypes.ManualEntry,
         GateTypes.Holding, GateTypes.Terminal,
     };
@@ -807,7 +807,7 @@ public static class WorkflowConfigValidator
     private static void ValidatePollingConfig(WorkflowConfig config, List<string> errors)
     {
         var runnableStates = config.States
-            .Where(kvp => kvp.Value.GateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete)
+            .Where(kvp => kvp.Value.GateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete or GateTypes.StepLoop)
             .ToList();
 
         foreach (var (stateId, state) in runnableStates)

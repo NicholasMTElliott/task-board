@@ -23,6 +23,7 @@ export function App() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [columns, setColumns] = useState<Column[]>([]);
   const [cards, setCards] = useState<CardSummary[]>([]);
+  const [cardsFor, setCardsFor] = useState<string | null>(null); // project the cards belong to (null = not loaded)
   const [user, setUser] = useState("");
   const [error, setError] = useState("");
 
@@ -46,7 +47,7 @@ export function App() {
 
   const refresh = useCallback(() => {
     if (!project) return;
-    api.cards(project).then(setCards).catch((e) => setError(e.message));
+    api.cards(project).then((cs) => { setCards(cs); setCardsFor(project); }).catch((e) => setError(e.message));
   }, [project]);
 
   // Poll while the page is visible so agent progress shows up without a reload.
@@ -72,7 +73,7 @@ export function App() {
             </select>
           </label>
         )}
-        {project && (
+        {project && cardsFor === project && (
           <a className={needYou ? "need-count has" : "need-count"} href={`#/p/${project}`}>
             {needYou === 0 ? "Nothing needs you" : needYou === 1 ? "1 needs you" : `${needYou} need you`}
           </a>
@@ -89,7 +90,8 @@ export function App() {
       <main>
         {projects === null && !error && <p className="quiet">Loading…</p>}
         {projects?.length === 0 && <FirstProject onCreated={(p) => { setProjects([p]); go(p.id); }} />}
-        {project && !route.card && (
+        {project && !route.card && cardsFor !== project && !error && <p className="quiet">Loading…</p>}
+        {project && !route.card && cardsFor === project && (
           <Home project={project} columns={columns} cards={cards} onChanged={refresh} />
         )}
         {project && route.card && (

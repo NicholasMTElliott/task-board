@@ -43,7 +43,7 @@ export function askFor(card: CardSummary): string {
   if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design and start building?";
   if (c === "Tested") return "Approve and merge?";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
-  if (c === "Error") return "The run failed. Read the last entry, then retry or park it.";
+  if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
   if (c === "Backlog") return "Ready for an agent to design?";
   return "";
 }
@@ -130,4 +130,42 @@ function stripBoilerplate(text: string): string {
   while (i < lines.length && (lines[i].trim() === "" || boilerplate.some((re) => re.test(lines[i].trim())))) i++;
   const rest = lines.slice(i).map((l) => l.replace(/^#{1,6}\s+/, ""));
   return rest.join("\n").trim() || text;
+}
+
+/** Splits agent text into a one-line verdict and the rest. Skips "Outcome: X" status lines. */
+export function splitVerdict(text: string): { verdict: string; rest: string } {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean).filter((l) => !/^outcome:\s*\w+$/i.test(l));
+  if (lines.length === 0) return { verdict: "", rest: "" };
+  return { verdict: lines[0], rest: lines.slice(1).join("\n") };
+}
+
+/** Bottom line for finished cards, e.g. "Merged to mainline." */
+export function outcomeLine(card: CardSummary, chunks: Chunk[], lane: Lane): string {
+  if (lane !== "done") return "";
+  const merge = [...chunks].reverse().find((c) => /merge complete|merged into/i.test(c.text));
+  return merge ? "Done. Merged to mainline." : `Done (${card.column}).`;
+}
+
+/** What the owner sees after a move, so they never have to infer whether it worked. */
+export function receiptFor(to: string, posted: boolean): string {
+  const sent = posted ? "Answer sent. " : "";
+  if (to.startsWith("Ready for ")) {
+    const stage = to.slice("Ready for ".length).toLowerCase();
+    return `${sent}Queued for ${stage}. Next update when the agent finishes ${stage}.`;
+  }
+  if (to === "Approved") return `${sent}Approved. Merge queued; the card moves to Done when it lands.`;
+  if (to === "Backlog") return `${sent}Parked in backlog.`;
+  return `${sent}Moved to ${to}.`;
+}
+
+/** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
+export function rankForOwner(cards: CardSummary[]): CardSummary[] {
+  const urgency = (c: CardSummary) =>
+    c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : 2;
+  const prio = (c: CardSummary) => {
+    const v = Object.entries(c.fields).find(([k]) => k.toLowerCase() === "priority")?.[1] ?? "";
+    const m = /^P(\d)$/i.exec(v);
+    return m ? Number(m[1]) : 9;
+  };
+  return [...cards].sort((a, b) => urgency(a) - urgency(b) || prio(a) - prio(b) || Number(a.id) - Number(b.id));
 }

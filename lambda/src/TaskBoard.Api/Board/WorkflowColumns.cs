@@ -13,7 +13,18 @@ public sealed class WorkflowColumns
 {
     public IReadOnlyList<WorkflowColumn> Columns { get; }
 
-    public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns) => Columns = columns;
+    /// <summary>Column of the <c>step_loop</c> state (where the worker runs the next step), if any.</summary>
+    public string? StepLoopColumn { get; }
+
+    /// <summary>Column of the agent_run state whose step has <c>producesContract: true</c>, if any.</summary>
+    public string? ContractColumn { get; }
+
+    public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns, string? stepLoopColumn = null, string? contractColumn = null)
+    {
+        Columns = columns;
+        StepLoopColumn = stepLoopColumn;
+        ContractColumn = contractColumn;
+    }
 
     public bool Contains(string? column) =>
         column is not null && Columns.Any(c => string.Equals(c.Name, column, StringComparison.Ordinal));
@@ -29,17 +40,22 @@ public sealed class WorkflowColumns
 
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
         var columns = new List<WorkflowColumn>();
+        string? stepLoop = null, contract = null;
         foreach (var state in doc.RootElement.GetProperty("states").EnumerateObject())
         {
             var s = state.Value;
             var name = s.TryGetProperty("column", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()! : state.Name;
-            if (columns.Any(x => x.Name == name)) continue;
             var gate = s.TryGetProperty("gateType", out var g) ? g.GetString() ?? "" : "";
+            if (gate == "step_loop") stepLoop ??= name;
+            if (s.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array &&
+                steps.EnumerateArray().Any(st => st.TryGetProperty("producesContract", out var pc) && pc.ValueKind == JsonValueKind.True))
+                contract ??= name;
+            if (columns.Any(x => x.Name == name)) continue;
             var order = s.TryGetProperty("pipelineOrder", out var o) && o.TryGetInt32(out var oi) ? oi : 0;
             columns.Add(new WorkflowColumn(name, gate, order));
         }
         if (columns.Count == 0) throw new InvalidOperationException($"Workflow '{path}' defines no states.");
         logger.LogInformation("Loaded {Count} board columns from {Path}", columns.Count, path);
-        return new WorkflowColumns(columns);
+        return new WorkflowColumns(columns, stepLoop, contract);
     }
 }

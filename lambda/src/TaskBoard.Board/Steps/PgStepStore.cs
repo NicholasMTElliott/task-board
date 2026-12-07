@@ -1,0 +1,371 @@
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace TaskBoard.Board.Steps;
+
+/// <summary>
+/// Step / attempt / evidence persistence (V28). Callers must have checked that the card belongs to
+/// their project (e.g. via <c>DbTaskBoardClient.GetCardAsync</c>) before using a card id here;
+/// attempt-id entry points return <see cref="AttemptOwner"/> so callers can check the project.
+/// </summary>
+public sealed class PgStepStore(NpgsqlDataSource db)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    // ── reads ─────────────────────────────────────────────────────────────
+
+    public async Task<IReadOnlyList<StepView>> GetStepsAsync(long cardId, bool includeStale, CancellationToken ct)
+    {
+        var steps = new List<(long Id, int Seq, string Label, string Title, string Criteria, string? Check, string Proof,
+            bool NeedsOwner, string Kind, string Status, bool Stale)>();
+        await using (var cmd = db.CreateCommand(
+            """
+            SELECT step_id, seq, label, title, done_criteria::text, check_command, proof, needs_owner, kind, status, stale
+            FROM task_step WHERE card_id = $1 AND ($2 OR NOT stale) ORDER BY seq
+            """))
+        {
+            cmd.Parameters.AddWithValue(cardId);
+            cmd.Parameters.AddWithValue(includeStale);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+                steps.Add((r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetString(4),
+                    r.IsDBNull(5) ? null : r.GetString(5), r.GetString(6), r.GetBoolean(7), r.GetString(8), r.GetString(9), r.GetBoolean(10)));
+        }
+        if (steps.Count == 0) return [];
+
+        var ids = steps.Select(s => s.Id).ToArray();
+        var evidence = new Dictionary<long, List<EvidenceView>>();
+        await using (var cmd = db.CreateCommand(
+            """
+            SELECT e.attempt_id, e.evidence_id, e.seq, e.kind, e.caption, e.criterion_index, e.artifact_sha256, e.content_type, e.bytes
+            FROM step_evidence e JOIN step_attempt a ON a.attempt_id = e.attempt_id
+            WHERE a.step_id = ANY($1) ORDER BY e.attempt_id, e.seq
+            """))
+        {
+            cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                if (!evidence.TryGetValue(r.GetInt64(0), out var list)) evidence[r.GetInt64(0)] = list = [];
+                list.Add(new EvidenceView(r.GetInt64(1), r.GetInt32(2), r.GetString(3), r.GetString(4),
+                    r.IsDBNull(5) ? null : r.GetInt32(5), r.GetString(6), r.GetString(7), r.GetInt64(8)));
+            }
+        }
+
+        var attempts = new Dictionary<long, List<AttemptView>>();
+        await using (var cmd = db.CreateCommand(
+            """
+            SELECT step_id, attempt_id, n, status, owner_note, base_sha, commit_sha, verdict, detail, callouts::text,
+                   check_status, check_exit_code, check_output, files_changed, lines_added, lines_removed,
+                   decided_by, decided_at_utc, reject_note, auto_accepted, started_at_utc, finished_at_utc
+            FROM step_attempt WHERE step_id = ANY($1) ORDER BY step_id, n
+            """))
+        {
+            cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                var stepId = r.GetInt64(0);
+                var attemptId = r.GetInt64(1);
+                if (!attempts.TryGetValue(stepId, out var list)) attempts[stepId] = list = [];
+                list.Add(new AttemptView(
+                    attemptId, r.GetInt32(2), r.GetString(3), Str(r, 4), Str(r, 5), Str(r, 6), Str(r, 7), Str(r, 8),
+                    JsonSerializer.Deserialize<List<Callout>>(r.GetString(9), Json) ?? [],
+                    Str(r, 10), Int(r, 11), Str(r, 12), Int(r, 13), Int(r, 14), Int(r, 15),
+                    Str(r, 16), Time(r, 17), Str(r, 18), r.GetBoolean(19), Time(r, 20)!.Value, Time(r, 21),
+                    evidence.GetValueOrDefault(attemptId) ?? []));
+            }
+        }
+
+        return steps.Select(s => new StepView(s.Id, s.Seq, s.Label, s.Title,
+            JsonSerializer.Deserialize<List<string>>(s.Criteria) ?? [], s.Check, s.Proof, s.NeedsOwner, s.Kind, s.Status, s.Stale,
+            attempts.GetValueOrDefault(s.Id) ?? [])).ToList();
+    }
+
+    public async Task<AttemptOwner?> GetAttemptOwnerAsync(long attemptId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT a.attempt_id, s.step_id, c.card_id, c.project_id, a.status
+            FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
+            WHERE a.attempt_id = $1
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        return await r.ReadAsync(ct)
+            ? new AttemptOwner(r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetString(3), r.GetString(4))
+            : null;
+    }
+
+    /// <summary>Content type of an artifact if some evidence row in <paramref name="projectId"/> references it.</summary>
+    public async Task<string?> GetArtifactContentTypeAsync(string projectId, string sha256, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT e.content_type FROM step_evidence e
+            JOIN step_attempt a ON a.attempt_id = e.attempt_id JOIN task_step s ON s.step_id = a.step_id
+            JOIN board_card c ON c.card_id = s.card_id
+            WHERE e.artifact_sha256 = $1 AND c.project_id = $2 LIMIT 1
+            """);
+        cmd.Parameters.AddWithValue(sha256);
+        cmd.Parameters.AddWithValue(projectId);
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    public async Task<string> GetApprovalModeAsync(long cardId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand("SELECT approval_mode FROM board_card WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(cardId);
+        return await cmd.ExecuteScalarAsync(ct) as string ?? ApprovalModes.Checkpoints;
+    }
+
+    public async Task<string?> GetContractStatusAsync(long cardId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand("SELECT contract_status FROM board_card WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(cardId);
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    // ── contract & steps ─────────────────────────────────────────────────
+
+    /// <summary>Replaces the card's not-yet-started planned steps with a new contract; status → proposed.</summary>
+    public async Task ProposeContractAsync(long cardId, IReadOnlyList<StepSpec> steps, CancellationToken ct)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await Exec(conn, tx, ct, "DELETE FROM task_step WHERE card_id = $1 AND kind = 'planned' AND NOT EXISTS (SELECT 1 FROM step_attempt a WHERE a.step_id = task_step.step_id)", cardId);
+        var start = await NextSeqAsync(conn, tx, cardId, ct);
+        var planned = await CountAsync(conn, tx, cardId, "planned", ct);
+        for (var i = 0; i < steps.Count; i++)
+            await InsertStepAsync(conn, tx, cardId, start + i, (planned + i + 1).ToString(), "planned", steps[i], ct);
+        await Exec(conn, tx, ct, "UPDATE board_card SET contract_status = 'proposed' WHERE card_id = $1", cardId);
+        await tx.CommitAsync(ct);
+    }
+
+    public async Task SetContractStatusAsync(long cardId, string status, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand("UPDATE board_card SET contract_status = $2 WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.AddWithValue(status);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task SetApprovalModeAsync(long cardId, string mode, CancellationToken ct)
+    {
+        if (!ApprovalModes.IsValid(mode)) throw new ArgumentException($"Unknown approval mode '{mode}'.", nameof(mode));
+        await using var cmd = db.CreateCommand("UPDATE board_card SET approval_mode = $2 WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.AddWithValue(mode);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>REWORK: appends a "Fix F-n" step after all existing steps. Returns its label.</summary>
+    public async Task<string> AppendFixStepAsync(long cardId, StepSpec step, CancellationToken ct)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        var label = $"F-{await CountAsync(conn, tx, cardId, "fix", ct) + 1}";
+        await InsertStepAsync(conn, tx, cardId, await NextSeqAsync(conn, tx, cardId, ct), label, "fix", step, ct);
+        await tx.CommitAsync(ct);
+        return label;
+    }
+
+    /// <summary>First step (by seq) that isn't accepted, or null when every live step is accepted.</summary>
+    public async Task<StepView?> GetCurrentStepAsync(long cardId, CancellationToken ct) =>
+        (await GetStepsAsync(cardId, includeStale: false, ct)).FirstOrDefault(s => s.Status != StepStatus.Accepted);
+
+    // ── attempt lifecycle (worker) ───────────────────────────────────────
+
+    /// <summary>Starts attempt n+1 of a queued step. Carries the last rejection note as the owner's change request.</summary>
+    public async Task<long> StartAttemptAsync(long stepId, string? baseSha, CancellationToken ct)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            """
+            WITH prev AS (SELECT COALESCE(MAX(n), 0) AS n,
+                                 (SELECT reject_note FROM step_attempt WHERE step_id = $1 ORDER BY n DESC LIMIT 1) AS note
+                          FROM step_attempt WHERE step_id = $1)
+            INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha)
+            SELECT $1, prev.n + 1, 'running', prev.note, $2 FROM prev
+            RETURNING attempt_id
+            """, conn, tx);
+        cmd.Parameters.AddWithValue(stepId);
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)baseSha ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        var id = (long)(await cmd.ExecuteScalarAsync(ct))!;
+        await Exec(conn, tx, ct, "UPDATE task_step SET status = 'running' WHERE step_id = $1", stepId);
+        await tx.CommitAsync(ct);
+        return id;
+    }
+
+    public async Task RecordAttemptResultAsync(long attemptId, string? commitSha, string? attemptRef, string verdict, string? detail,
+        IReadOnlyList<Callout> callouts, int? filesChanged, int? added, int? removed, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE step_attempt SET status = 'verifying', commit_sha = $2, attempt_ref = $3, verdict = $4, detail = $5,
+                callouts = $6::jsonb, files_changed = $7, lines_added = $8, lines_removed = $9
+            WHERE attempt_id = $1
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.Add(Text(commitSha));
+        cmd.Parameters.Add(Text(attemptRef));
+        cmd.Parameters.AddWithValue(verdict);
+        cmd.Parameters.Add(Text(detail));
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(callouts, Json));
+        cmd.Parameters.Add(Int(filesChanged));
+        cmd.Parameters.Add(Int(added));
+        cmd.Parameters.Add(Int(removed));
+        await cmd.ExecuteNonQueryAsync(ct);
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Verifying, ct);
+    }
+
+    public async Task RecordCheckAsync(long attemptId, string checkStatus, int? exitCode, string? output, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE step_attempt SET check_status = $2, check_exit_code = $3, check_output = $4, checked_at_utc = NOW() WHERE attempt_id = $1");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(checkStatus);
+        cmd.Parameters.Add(Int(exitCode));
+        cmd.Parameters.Add(Text(output));
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task AddEvidenceAsync(long attemptId, string kind, string caption, int? criterionIndex,
+        string sha256, string contentType, long bytes, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            INSERT INTO step_evidence (attempt_id, seq, kind, caption, criterion_index, artifact_sha256, content_type, bytes)
+            SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, $5, $6, $7 FROM step_evidence WHERE attempt_id = $1
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(kind);
+        cmd.Parameters.AddWithValue(caption);
+        cmd.Parameters.Add(Int(criterionIndex));
+        cmd.Parameters.AddWithValue(sha256);
+        cmd.Parameters.AddWithValue(contentType);
+        cmd.Parameters.AddWithValue(bytes);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task PresentAsync(long attemptId, CancellationToken ct)
+    {
+        await SetAttemptStatusAsync(attemptId, StepStatus.Presented, finished: true, ct);
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Presented, ct);
+    }
+
+    public async Task FailAttemptAsync(long attemptId, string reason, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW() WHERE attempt_id = $1");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(reason);
+        await cmd.ExecuteNonQueryAsync(ct);
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Failed, ct);
+    }
+
+    // ── owner decisions (API) ────────────────────────────────────────────
+
+    /// <summary>Accepts a presented attempt. Returns false if it was not presented (stale click, double submit).</summary>
+    public async Task<bool> AcceptAsync(long attemptId, string decidedBy, bool auto, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE step_attempt SET status = 'accepted', decided_by = $2, decided_at_utc = NOW(), auto_accepted = $3
+            WHERE attempt_id = $1 AND status = 'presented'
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(decidedBy);
+        cmd.Parameters.AddWithValue(auto);
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Accepted, ct);
+        return true;
+    }
+
+    /// <summary>CYCLE: rejects a presented (or failed) attempt with a note; the step is queued for a new attempt.</summary>
+    public async Task<bool> RejectAsync(long attemptId, string decidedBy, string note, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE step_attempt SET status = 'rejected', decided_by = $2, decided_at_utc = NOW(), reject_note = $3
+            WHERE attempt_id = $1 AND status IN ('presented', 'failed')
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(decidedBy);
+        cmd.Parameters.AddWithValue(note);
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
+        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+        return true;
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    private async Task SetAttemptStatusAsync(long attemptId, string status, bool finished, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            $"UPDATE step_attempt SET status = $2{(finished ? ", finished_at_utc = NOW()" : "")} WHERE attempt_id = $1");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(status);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task SetStepStatusForAttemptAsync(long attemptId, string status, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE task_step SET status = $2 WHERE step_id = (SELECT step_id FROM step_attempt WHERE attempt_id = $1)");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(status);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task InsertStepAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, int seq, string label,
+        string kind, StepSpec s, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand(
+            """
+            INSERT INTO task_step (card_id, seq, label, title, done_criteria, check_command, proof, needs_owner, kind)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)
+            """, conn, tx);
+        cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.AddWithValue(seq);
+        cmd.Parameters.AddWithValue(label);
+        cmd.Parameters.AddWithValue(s.Title);
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(s.DoneCriteria));
+        cmd.Parameters.Add(Text(s.CheckCommand));
+        cmd.Parameters.AddWithValue(s.Proof);
+        cmd.Parameters.AddWithValue(s.NeedsOwner);
+        cmd.Parameters.AddWithValue(kind);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task<int> NextSeqAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT COALESCE(MAX(seq), 0) + 1 FROM task_step WHERE card_id = $1", conn, tx);
+        cmd.Parameters.AddWithValue(cardId);
+        return (int)(await cmd.ExecuteScalarAsync(ct))!;
+    }
+
+    private static async Task<int> CountAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, string kind, CancellationToken ct)
+    {
+        await using var cmd = new NpgsqlCommand("SELECT COUNT(*)::int FROM task_step WHERE card_id = $1 AND kind = $2", conn, tx);
+        cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.AddWithValue(kind);
+        return (int)(await cmd.ExecuteScalarAsync(ct))!;
+    }
+
+    private static async Task Exec(NpgsqlConnection conn, NpgsqlTransaction tx, CancellationToken ct, string sql, long id)
+    {
+        await using var cmd = new NpgsqlCommand(sql, conn, tx);
+        cmd.Parameters.AddWithValue(id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static NpgsqlParameter Text(string? v) => new() { Value = (object?)v ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text };
+    private static NpgsqlParameter Int(int? v) => new() { Value = (object?)v ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Integer };
+    private static string? Str(NpgsqlDataReader r, int i) => r.IsDBNull(i) ? null : r.GetString(i);
+    private static int? Int(NpgsqlDataReader r, int i) => r.IsDBNull(i) ? null : r.GetInt32(i);
+    private static DateTimeOffset? Time(NpgsqlDataReader r, int i) =>
+        r.IsDBNull(i) ? null : new DateTimeOffset(DateTime.SpecifyKind(r.GetDateTime(i), DateTimeKind.Utc));
+}

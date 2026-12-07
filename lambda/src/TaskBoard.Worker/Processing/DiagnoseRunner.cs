@@ -440,7 +440,7 @@ public sealed class DiagnoseRunner
     }
 
     private static bool IsActionable(string? gateType) =>
-        gateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete;
+        gateType is GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete or GateTypes.StepLoop;
 
     private static IReadOnlyList<string> ExtractMoveTargets(WorkflowState state)
     {

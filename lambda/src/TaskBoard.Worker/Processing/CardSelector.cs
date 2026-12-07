@@ -63,7 +63,7 @@ public static class CardSelector
             var state = workflowConfig.ResolveState(card);
             if (state is null)
                 continue;
-            if (state.GateType is not (GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete))
+            if (state.GateType is not (GateTypes.AgentRun or GateTypes.SystemMerge or GateTypes.ChildrenComplete or GateTypes.StepLoop))
                 continue;
             // Note: ResolveState already evaluated state.Filters; no separate PassesAll call needed.
 

@@ -39,3 +39,4 @@ worker/.env.*
 # Built web UI (web/ → npm run build)
 lambda/src/TaskBoard.Api/wwwroot/
 .playwright-mcp/
+lambda/src/TaskBoard.Api/artifacts/
