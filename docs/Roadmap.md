@@ -1,0 +1,279 @@
+# Roadmap: from board plugin to agent workbench
+
+> **Bottom line.** task-board becomes a self-hosted web board plus a pool of sandboxed agent workers. You open a project and see two lists: **what waits on you** and **what agents are doing**. Every agent step lands as one commit with visual proof.
+
+```
+Phase  ▶0 · 1 · 2 · 3 · 4 · 5 · 6        (now: 0 — spikes)
+```
+
+Decisions behind this plan: [Decisions.md](Decisions.md).
+
+**Words used here**
+- **Harness**: the agent CLI that does the work (Claude Code, Codex, a local Qwen model).
+- **Server-checked**: the server re-ran the check itself; the agent's own claim does not count.
+
+---
+
+## 1. Why change
+
+| Today | Problem | Target |
+|---|---|---|
+| GitHub Projects / Trello is the board | Clunky, drifts from config, no room for evidence | Our own web board (React + C# API) |
+| One process polls one board | No capability matching, no recovery after a crash | Workers lease jobs; the server keeps state |
+| Evidence is markdown comments | No images, video, or diff view | Evidence cards: picture, clip, short text, diff |
+| One commit per state | Hard to see what each step did | One commit per step |
+| Containers use host network and copied credentials | Large blast radius if an agent is prompt-injected | Hardened containers, egress proxy, only that harness's own login inside |
+
+Lessons carried in from other projects:
+- **local-board**: evidence stamps, loop-back invalidation, backlog as an approval gate, cross-vendor design review.
+- **whitehole**: plan, sprint, and step structure; owner calls; blind A/B sheets; frame-rate gates.
+- **weatherdelta**: S/M/L tiers; only High and Medium findings block; deploy and live checks; fan-out reviews.
+
+---
+
+## 2. How work flows
+
+```
+Epic ──[Decompose → stories]──▶ Story ──[Decompose → tasks]──▶ Task ──▶ Steps
+                                 runs in parallel                runs in series
+```
+
+**Task stages**
+
+```
+Backlog ─(you approve)─▶ Ready ▶ Design ▶ Design review ▶ Contract ▶ Implement (steps)
+   ▶ Code review ▶ Specialist reviews (if requested) ▶ Docs ▶ Merge approval ▶ Merged
+   ▶ Mainline check ▶ Done            (deploy + live check stage added in Phase 5)
+```
+
+- **Backlog → Ready** is always yours. Agents never promote work on their own.
+- **Contract**: before coding, the agent proposes 3–8 steps. Each step lists its done-criteria, the check it will run, and the proof it will show. On M and L tiers, you approve the contract. The contract marks which steps need you.
+- **Design review** runs on a different vendor's model where configured. It stops after 2 rounds and then offers you options.
+- **Specialist reviews** (security, UI, and similar) come from a short list. A cheap model picks one only when it matches the change.
+- **Merge** keeps the accepted step commits (`--no-ff`, no squash).
+
+**Step loop**
+
+```
+Queued ▶ Running ▶ Verifying ▶ Presented ─(accept)─▶ next step
+                                   │
+                                   └─(you reject + note)─▶ CYCLE: new attempt
+Code review finds a blocker ─▶ REWORK: new "Fix F-n" steps appended
+```
+
+- **Verifying**: the server re-runs the step's checks in a clean container at the step's commit. The agent's own report does not count as proof.
+- **CYCLE**: the rejected attempt is kept for history and is not merged.
+- **REWORK**: never rewrites history. Re-review covers only the fix diff.
+- **Stale evidence**: moving back to an earlier stage marks all later evidence stale. Stale evidence is hidden, not deleted.
+
+**Approval mode (set per task)**
+
+| Mode | You approve | Default |
+|---|---|---|
+| **Checkpoints** | Flagged steps (visual or design choice) plus the end of the task. Other steps auto-accept and stay viewable. | ✔ |
+| **Every step** | Every step. Use it where you want precise control. | |
+
+**Tiers.** Project config holds the rules ("standing rules"), e.g. "any change under `db/migrations/` is L". You don't approve tiers ticket by ticket.
+
+| Tier | Trigger examples | Depth |
+|---|---|---|
+| S | Small (≤ ~50 lines) and in one area | Short contract, focused checks |
+| M | Default | Design review, independent code review |
+| L | Auth, schema, protocol, deploy, top priority | Design split into slices, deeper review, story-level check of how tasks fit together |
+
+**Other work types**
+- **Sprint**: a visual plan of steps, like the whitehole sprints.
+- **Ad-hoc**: two clicks to create, so work does not route around the board.
+
+---
+
+## 3. What you see
+
+**Home (per project)**
+
+```
+┌ whitehole ▾ ──────────── Plan 7 of 13 ──── 2 need you ┐
+│ WAITING ON ME              │ AGENTS WORKING          │
+│ ▣ T-123 Step 3/5 [clip]    │ ● T-131 Step 2/4 ~6 min │
+│ ▣ S-40 Decompose proposal  │ ● T-140 Design   ~3 min │
+│ ⚠ Codex quota out, resets 14:00   [Wait] [Use Opus]  │
+└──────────────────────────────────────────────────────┘
+```
+
+**Step card**
+
+```
+[NEEDS YOU] T-123 · Step 3/5 · Add login rate limit
+Verdict: Locks after 5 bad tries. Need: approve 15-min lock?
+[▶ clip-01: 5th try shows lockout banner]  [shot-02: audit row]
+AC1 shall lock at 5 failures   PASS (server-checked)
+AC2 shall log lockout          PASS (server-checked)
+Diff: 3 files +42/−7 [view]
+CAUTION: Reorders auth middleware.
+[A Approve]  [B Change…]  [C Stop]
+```
+
+**UI rules**
+- One decision per card. Evidence appears above the question, never asking blind.
+- Card text is ≤ 60 words. The full transcript sits behind **Details**.
+- Running items always show step n/N and an ETA.
+- No unexplained labels. Color always comes with text.
+- Focus mode shows one card at a time.
+- Phone push goes out only when a decision is needed, work is blocked, a model substitution needs approval, or a GPU sits idle with work queued. Completed work goes into a digest.
+- Your review queue throttles new story starts. It warns; it never hard-blocks.
+
+**Other screens**
+- Ticket timeline.
+- Decision inbox and log.
+- Epic and Story pages with **Decompose** buttons.
+- Workers (capabilities, quota health).
+- Metrics (wait time, rework, cost).
+
+**Evidence house style.** These rules adapt selected parts of NASA KSC-DF-107 Rev F:
+1. Verdict first, then what you need, in at most 2 lines.
+2. Criteria use *shall* when they can be verified, and each one links to proof.
+3. Evidence appears in the order you meet it, cropped, with a caption saying what it proves.
+4. Callouts come in the order BLOCKER > CAUTION > NOTE, one sentence each, next to their subject.
+5. One term per concept. Commands, paths, and UI labels are quoted exactly.
+
+---
+
+## 4. How it runs
+
+```
+React UI ──HTTPS──▶ C# API + scheduler ── Postgres + artifact store
+                          ▲  (leases)
+          ┌───────────────┼────────────────┐
+     Worker: PC       Worker: laptop     Worker: …
+     Docker agents    GPU host broker
+```
+
+- **Server**: owns all state transitions, approvals, and the audit trail. LLMs only propose; code decides. Git writes happen outside the container, on the server's instruction.
+- **Workers**:
+  - Poll the server and claim jobs that match their capabilities (OS, RAM, GPU model, VRAM, harness, free local-model slots).
+  - Heartbeat while working. A lost worker's job is requeued. Stale results are rejected.
+- **Containers**:
+  - Non-root, all capabilities dropped, read-only root filesystem.
+  - Internal network behind an egress allowlist proxy.
+  - Only the worktree is writable. Never the host network, the Docker socket, or GPUs for coding agents.
+- **Host broker**:
+  - Agents ask for typed actions such as `godot.capture`. The server validates each request.
+  - A pinned script runs on a clean export of the commit and returns artifacts.
+  - Game captures and frame-rate runs happen only on a **dedicated, secret-free machine**.
+- **Remote access**:
+  - Cloudflare Tunnel plus Access, the same pattern as the whitehole tools.
+  - The API also checks the `Cf-Access-Jwt-Assertion` header on every request.
+
+**Harnesses (all stay supported; each can be switched by config)**
+
+| Harness | Auth | Notes |
+|---|---|---|
+| Claude Code | Subscription login (`claude -p` still bills the plan as of 2026-12) | Concurrent-run cap you set (default 2); extra jobs queue visibly. Switch per harness: `subscription \| apiKey \| off` |
+| Codex CLI | ChatGPT login, one writable `auth.json` per worker | Runs serialized per login so token refreshes persist |
+| Qwen (local llama.cpp) | None | No internet. Two adapters today (`docker-opencode`, `docker-claude-qwen`); Phase 0 data picks which stays |
+| Google (`agy`) | Consumer login | Medium priority. Built only if container sign-in works |
+
+**Quota out**: the job waits and the reset time is shown. A substitution is always announced and needs your OK.
+
+---
+
+## 5. Phases
+
+Each phase ends with proof you can watch or read in under a minute.
+
+### Phase 0: Spikes (prove auth and sandbox)
+
+| # | Step | Proof |
+|---|---|---|
+| 0.1 | `claude -p` in a hardened container: `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN`, no `ANTHROPIC_API_KEY` | Plan usage page moves; API console shows $0 |
+| 0.2 | Docker Sandboxes (`sbx`) on Windows 11 Home with a host-held Claude login | Pass/fail, plus the command and its output |
+| 0.3 | Codex with a writable per-worker `auth.json` | `auth.json` hash changes after a refresh; a fresh container runs without re-login |
+| 0.4 | Egress proxy | Claude and Codex each complete a run through it, and a log shows an exfiltration attempt denied |
+| 0.5 | Qwen4-35B-A3B through `docker-opencode` and `docker-claude-qwen` | Schema-pass rate per adapter |
+| 0.6 | `agy -p` headless, in a container | Pass/fail (allowed to slip) |
+| 0.7 | Two concurrent `claude -p` runs on one login (basis for D4) | Both complete; no auth or rate errors |
+
+**Exit**: one pass/fail table per harness.
+
+### Phase 1: Own board, same pipeline
+
+- Postgres schema for Project, Epic, Story, Task.
+- DB implementations of `ITaskBoardClient`, `ICardDependencyClient`, and `ICrossReferenceResolver`.
+- New `BOARD_PROVIDER=db`, where the tenant is the project. `gh` startup checks are skipped.
+- C# API plus a React + TypeScript UI with Home, a ticket view, and approve/move.
+- Cloudflare Tunnel + Access. The API rejects any request without a valid Access JWT.
+
+**Exit**:
+- A clip of a ticket created in the UI, then designed, implemented, and merged, with no `gh` calls.
+- An unauthenticated request returns 401.
+
+### Phase 2: Steps with evidence
+
+- Step, Attempt, and Evidence entities.
+- Contract stage.
+- One commit per step; the harness re-runs checks.
+- Step card, CYCLE and REWORK, approval modes A and B.
+
+**Exit**:
+- A clip of step 2 rejected with a note, then attempt 2, then approved.
+- One auto-accepted step showing a server-checked PASS.
+- `git log` shows one commit per accepted step.
+
+### Phase 3: Safe by default
+
+- Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first).
+- Remove the `--unsafe` host executors, the Docker socket mount, and host networking.
+
+**Exit**: a red-team card showing an injected prompt trying exfiltration, the Docker socket, and a host path, with all three denied.
+
+### Phase 4: Worker pool
+
+- Leases and heartbeats, capability matching, a second worker (the min-spec laptop).
+- GPU as an exclusive resource.
+- GPU broker capabilities (`godot.capture`, frame-rate run) on the laptop. The laptop holds no logins and runs no coding agents.
+- Tiers, standing rules, substitution policy, notifications, review-queue backpressure.
+
+**Exit**:
+- Kill a worker mid-step and the job resumes.
+- A whitehole frame-rate run on the laptop through the broker.
+- A "quota out → Wait" card.
+
+### Phase 5: Close the loops
+
+- Decompose buttons.
+- Story seam review; full suite on merged mainline.
+- Deploy and live-verify stage.
+- Sprint and ad-hoc intake.
+- Metrics screen.
+- Import of open local-board tickets.
+
+**Exit**:
+- A weatherdelta story taken through deploy proof.
+- A whitehole sprint with a blind A/B sheet.
+
+### Phase 6: Extras
+
+- Google adapter, if 0.6 passed.
+- Mutation-style "would this test fail?" checks.
+- A known-good/known-bad set to validate the judging models.
+
+---
+
+## 6. Keep, change, drop
+
+| Keep | Change | Drop |
+|---|---|---|
+| Executor interfaces + the 4 Docker executors | Polling → leased worker jobs | GitHub Projects + Trello clients, `scaffold-board`, the board-shape probe in `validation`, GitHub-specific `init` templates |
+| `ResourcePool` (basis for exclusive GPU) | Becomes DB-backed resources claimed with the job | |
+| Orchestrator-owned git, read-only `.git` | Commit per step | PGMQ / Lambda / Cloudflare-Worker queue path |
+| Rate-limit detection, failure classes, inactivity timeout | Credentials and network (see §4) | `--unsafe` host executors, Docker socket, host network |
+| Role fallback chains | Add the substitution policy (wait / ask / substitute) | `effort: max` defaults |
+| Rerun cache, metrics, estimation, dependency guard | Rekey the cache on contract + commit | Candidates and 34 specialist prompts as defaults (code kept, off) |
+
+---
+
+## 7. Open items
+
+- Pick the local Qwen adapter after the Phase 0.5 data.
+- Docker Sandboxes vs a hardened plain container on Windows, after 0.2.
+- Exact specialist-review shortlist (~8), chosen from usage data.

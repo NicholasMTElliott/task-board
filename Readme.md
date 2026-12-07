@@ -8,6 +8,32 @@ The board is the human-facing surface.
 The orchestrator is the automation brain.
 Agents execute work in isolated git worktrees.
 
+> **Changing direction (2026-12).** This project is moving to its own web board and a pool of sandboxed agent workers. See [docs/Roadmap.md](docs/Roadmap.md). The sections below describe the current implementation.
+
+---
+
+## Documentation Index
+
+| Doc | What it covers |
+|---|---|
+| [docs/Roadmap.md](docs/Roadmap.md) | Where the project is going: web board, step-level evidence, worker pool, phases with proof |
+| [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
+| [docs/Onboarding.md](docs/Onboarding.md) | Setup lifecycle: `init` → `validation` → `scaffold-board` → `polling`, plus `diagnose` |
+| [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
+| [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
+| [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
+| [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify |
+| [docs/CodexSandbox.md](docs/CodexSandbox.md) | Codex CLI sandbox setup |
+| [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) | OpenCode + local Qwen sandbox setup |
+| [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
+| [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
+| [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
+| [docs/Deployment.md](docs/Deployment.md) | Deployment notes |
+| [docs/PublishTrimmedSpike.md](docs/PublishTrimmedSpike.md) | Spike: trimmed/single-file publish results |
+| [docs/local-webhook-smoke.md](docs/local-webhook-smoke.md) | Legacy webhook path smoke test |
+| [docs/pgmq-neon-spike-results.md](docs/pgmq-neon-spike-results.md) | Legacy PGMQ-on-Neon spike results |
+| [docs/prototype-config.md](docs/prototype-config.md) | Early prototype configuration notes |
+
 ---
 
 ## Vision

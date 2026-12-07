@@ -1,0 +1,15 @@
+# Decisions
+
+One line per owner decision. Newest last. Plan: [Roadmap.md](Roadmap.md).
+
+| ID | Date | Decision |
+|---|---|---|
+| D1 | 2026-12-07 | Approval mode is set per task. Default **Checkpoints**: approve flagged steps + task end; other steps auto-accept but stay viewable. **Every step** = approve each step. |
+| D2 | 2026-12-07 | UI = React + TypeScript frontend, C# (ASP.NET Core) API. SignalR optional. |
+| D3 | 2026-12-07 | Agent-written game code (captures, frame-rate runs) runs only on a dedicated, secret-free worker machine. |
+| D4 | 2026-12-07 | Concurrent runs per subscription: owner-set cap, default 2. Extra jobs queue visibly. |
+| D5 | 2026-12-07 | Remote access via Cloudflare Tunnel + Access (whitehole pattern). API also validates the Access JWT. |
+| D6 | 2026-12-07 | Work happens in this repo on `mainline`, in small phases. |
+| D7 | 2026-12-07 | Defaults: keep accepted step commits on merge (`--no-ff`); on quota exhaustion wait and announce, substitution needs owner OK; import only open local-board tickets. |
+| D8 | 2026-12-07 | All harnesses stay supported and switchable by config: Claude, Codex, Qwen; Google at medium priority. Subscriptions over API keys where possible. |
+| D9 | 2026-12-07 | Agents run only in hardened Docker containers. Host access only through deterministic, pinned broker scripts — never an LLM with a host shell. |

@@ -3,6 +3,17 @@
 ## Purpose
 Turn a kanban board (GitHub Projects, Trello, or other providers) into an asynchronous, state-driven control plane where autonomous AI agents act as specialized SDLC roles (Senior Engineer, QA), automatically progressing tickets through a structured pipeline.
 
+## Direction (in progress, phases tracked in docs/Roadmap.md)
+Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + artifact store) + leased worker pool running agents in hardened Docker. Replaces GitHub Projects/Trello as board. Owner decisions: docs/Decisions.md.
+- Hierarchy Epic → Story (parallel) → Task (serial) → Step → Attempt. One commit per step; harness-verified evidence (image/video/md/diff) per step.
+- Approval mode per task: Checkpoints (flagged steps + task end; default) | Every step.
+- Backlog→Ready = owner approval only.
+- Tiers S/M/L by config rules. Claude concurrency cap owner-set, default 2.
+- Harnesses: Claude, Codex, Qwen required; Google medium. Subscription auth preferred; per-harness `subscription|apiKey|off`. Quota out → wait + announced substitution.
+- Agents: Docker only, egress allowlist, no host shell; host work via pinned broker scripts; GPU game captures only on dedicated secret-free worker.
+- Remote access: Cloudflare Tunnel + Access + API JWT check.
+- Current phase: 0 (auth/sandbox spikes). Everything below describes the existing implementation until replaced.
+
 ## v1 Success Target
 A single founder/operator can place a card in a "Ready for" column on their kanban board, run a CLI command, and the system will autonomously execute the appropriate agent, update the card, and move it to the next state — pausing at manual approval gates for human confirmation.
 
@@ -52,4 +63,4 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 | 15 | Approved | — | system_merge |
 | 16 | Merging | — | In-progress |
 | 17 | Done | — | Terminal |
-| 15 | Error | — | Holding |
+| 18 | Error | — | Holding |
