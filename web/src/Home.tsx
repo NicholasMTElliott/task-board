@@ -1,0 +1,141 @@
+import { useState } from "react";
+import { api, type CardSummary, type Column } from "./api";
+import { askFor, kindOf, laneOf, laneText, type Lane } from "./board";
+
+type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
+
+export function Home({ project, columns, cards, onChanged }: Props) {
+  const by = (lane: Lane) => cards.filter((c) => laneOf(c.column, columns) === lane);
+  const you = by("you");
+  const working = by("agents");
+  const queued = by("queued");
+  const backlog = by("backlog");
+  const done = by("done");
+  const waiting = by("other");
+
+  return (
+    <div className="home">
+      <section className="lane-you" aria-labelledby="you-h">
+        <h2 id="you-h">Waiting on you</h2>
+        {you.length === 0 ? (
+          <p className="empty">Nothing to review. Agents will put work here when it needs a decision.</p>
+        ) : (
+          <ol className="decision-list">
+            {you.map((c) => (
+              <li key={c.id}>
+                <a className="decision" href={`#/p/${project}/c/${c.id}`}>
+                  <span className="decision-title">
+                    <span className="ref">#{c.id}</span> {c.title}
+                  </span>
+                  <span className="decision-ask">{askFor(c)}</span>
+                  <span className="decision-where">{kindOf(c)} in {c.column}</span>
+                </a>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+
+      <section className="lane-agents" aria-labelledby="agents-h">
+        <h2 id="agents-h">In progress</h2>
+        {working.length === 0 && queued.length === 0 && waiting.length === 0 ? (
+          <p className="empty">Nothing is in progress. Send a backlog card to design to start an agent.</p>
+        ) : (
+          <ul className="run-list">
+            {working.map((c) => <Row key={c.id} project={project} card={c} lane="agents" />)}
+            {queued.map((c) => <Row key={c.id} project={project} card={c} lane="queued" />)}
+            {waiting.map((c) => <Row key={c.id} project={project} card={c} lane="other" />)}
+          </ul>
+        )}
+      </section>
+
+      <section className="lane-backlog" aria-labelledby="backlog-h">
+        <h2 id="backlog-h">Backlog</h2>
+        <NewCard project={project} onCreated={onChanged} />
+        {backlog.length > 0 && (
+          <ul className="run-list">
+            {backlog.map((c) => <Row key={c.id} project={project} card={c} lane="backlog" />)}
+          </ul>
+        )}
+      </section>
+
+      {done.length > 0 && (
+        <details className="lane-done">
+          <summary>Done ({done.length})</summary>
+          <ul className="run-list">
+            {done.map((c) => <Row key={c.id} project={project} card={c} lane="done" />)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function Row({ project, card, lane }: { project: string; card: CardSummary; lane: Lane }) {
+  return (
+    <li>
+      <a className="row" href={`#/p/${project}/c/${card.id}`}>
+        <span className={`tag tag-${lane}`}>{lane === "agents" || lane === "other" ? card.column : laneText[lane]}</span>
+        <span className="row-title">
+          <span className="ref">#{card.id}</span> {card.title}
+        </span>
+        <span className="row-kind">{kindOf(card)}</span>
+      </a>
+    </li>
+  );
+}
+
+function NewCard({ project, onCreated }: { project: string; onCreated: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [kind, setKind] = useState<"task" | "story" | "epic">("task");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!open) return <button onClick={() => setOpen(true)}>New card</button>;
+
+  return (
+    <form
+      className="new-card"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        setBusy(true);
+        try {
+          await api.createCard(project, { title, body, labels: [`type:${kind}`] });
+          setTitle("");
+          setBody("");
+          setOpen(false);
+          onCreated();
+        } catch (x) {
+          setErr((x as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <label>
+        Title
+        <input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus maxLength={200} />
+      </label>
+      <fieldset className="kind-pick">
+        <legend>Size</legend>
+        {(["task", "story", "epic"] as const).map((k) => (
+          <label key={k}>
+            <input type="radio" name="kind" checked={kind === k} onChange={() => setKind(k)} />
+            {k === "task" ? "Task: one small change" : k === "story" ? "Story: a feature, split into tasks" : "Epic: a goal, split into stories"}
+          </label>
+        ))}
+      </fieldset>
+      <label>
+        What should be true when it's done?
+        <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={5} />
+      </label>
+      {err && <p className="error">{err}</p>}
+      <div className="actions">
+        <button className="primary" disabled={busy}>Add to backlog</button>
+        <button type="button" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+    </form>
+  );
+}

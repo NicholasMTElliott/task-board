@@ -18,6 +18,7 @@ Agents execute work in isolated git worktrees.
 |---|---|
 | [docs/Roadmap.md](docs/Roadmap.md) | Where the project is going: web board, step-level evidence, worker pool, phases with proof |
 | [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
+| [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI; run locally and publish |
 | [docs/Onboarding.md](docs/Onboarding.md) | Setup lifecycle: `init` → `validation` → `scaffold-board` → `polling`, plus `diagnose` |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |

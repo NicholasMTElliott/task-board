@@ -18,6 +18,10 @@
     <PackageReference Include="Npgsql" Version="9.0.3" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\TaskBoard.Board\TaskBoard.Board.csproj" />
+  </ItemGroup>
+
   <!-- Restore implicit usings that were provided by Microsoft.NET.Sdk.Web -->
   <ItemGroup>
     <Using Include="Microsoft.Extensions.Configuration" />

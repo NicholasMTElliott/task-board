@@ -6,6 +6,8 @@
 | Layer | Technology | Notes |
 |-------|------------|-------|
 | Language | C# / .NET 10 | Orchestrator and worker |
+| Web API | ASP.NET Core minimal API (`TaskBoard.Api`) | Cloudflare Access JWT validation via `Microsoft.IdentityModel.JsonWebTokens` 8.0.1 |
+| Web UI | React 19 + TypeScript + Vite (`web/`) | Node 22+; build output into API `wwwroot` |
 | Agent executor (sandboxed Claude) | Claude CLI inside Docker | `DockerClaudeAgentExecutor`; provider key `docker-claude-cli`; image `aiboard-agent-sandbox:latest`; default Claude path |
 | Agent executor (sandboxed Codex) | OpenAI Codex CLI inside Docker | `DockerCodexAgentExecutor`; provider key `docker-codex`; image `aiboard-codex-sandbox:latest`; container is the security boundary so `Yolo=true` by default. Auth uses per-run staged `~/.codex` credential-file RO mounts plus `CODEX_INSTALLATION_ID`. See [docs/CodexSandbox.md](docs/CodexSandbox.md). |
 | Agent executor (local LLM, OpenCode) | OpenCode CLI inside Docker | `DockerOpenCodeAgentExecutor`; provider key `docker-opencode`; image `aiboard-opencode-sandbox:latest`; targets local llama.cpp on `llm-net`; supports `qwen3.6-35b-a3b` and `qwen3.6-35b-a3b-think`; schema path is prompt-engineered parser + retry + optional no-think structurer |

@@ -12,22 +12,41 @@ namespace TaskBoard.Worker.Tests.Clients;
 /// Uses the docker-compose Postgres (override via TASKBOARD_TEST_PG_CONNECTION).
 /// Skipped (returns early) when the DB is unreachable. Each test uses a fresh project slug.
 /// </summary>
-public class DbBoardClientTests
+public class DbBoardClientTests : IAsyncLifetime
 {
+    private readonly List<string> _projects = [];
+    private NpgsqlDataSource? _ds;
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    /// <summary>Deletes every project this test created (cards, comments, dependencies cascade).</summary>
+    public async Task DisposeAsync()
+    {
+        if (_ds is null) return;
+        foreach (var p in _projects)
+        {
+            await using var cmd = _ds.CreateCommand("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1");
+            cmd.Parameters.AddWithValue(p);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await _ds.DisposeAsync();
+    }
+
     private static string ConnectionString =>
         Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(DbTaskBoardClient Board, DbCardDependencyClient Deps, DbCrossReferenceResolver Refs, string Project);
 
-    private static async Task<Ctx?> TryCreateAsync(string? project = null, NpgsqlDataSource? shared = null)
+    private async Task<Ctx?> TryCreateAsync(string? project = null)
     {
         try
         {
-            var ds = shared ?? NpgsqlDataSource.Create(ConnectionString);
+            var ds = _ds ??= NpgsqlDataSource.Create(ConnectionString);
             await using (var cmd = ds.CreateCommand("SELECT 1 FROM board_card LIMIT 1"))
                 await cmd.ExecuteScalarAsync();
             project ??= "test-" + Guid.NewGuid().ToString("N")[..10];
+            _projects.Add(project);
             var opts = Options.Create(new DbBoardOptions { Project = project });
             return new Ctx(
                 new DbTaskBoardClient(ds, opts, NullLogger<DbTaskBoardClient>.Instance),

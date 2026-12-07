@@ -1,0 +1,116 @@
+// Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
+// moves to offer, and how to turn agent log comments into short, labelled history chunks.
+
+import type { CardSummary, Column, Comment } from "./api";
+
+export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
+
+export function laneOf(column: string, columns: Column[]): Lane {
+  const c = columns.find((x) => x.name === column);
+  if (!c) return "other";
+  switch (c.gateType) {
+    case "manual_gate":
+      return "you";
+    case "holding":
+      // "Waiting for Tasks" waits on child cards, not on the owner.
+      return column.startsWith("Waiting") ? "other" : "you";
+    case "in_progress":
+    case "system_merge":
+      return "agents";
+    case "agent_run":
+      return "queued";
+    case "manual_entry":
+      return "backlog";
+    case "terminal":
+      return "done";
+    default:
+      return "other";
+  }
+}
+
+export const laneText: Record<Lane, string> = {
+  you: "Needs you",
+  agents: "Agent working",
+  queued: "Queued for an agent",
+  backlog: "Backlog",
+  done: "Done",
+  other: "Waiting",
+};
+
+/** Plain-language question the owner answers for a card in their lane. */
+export function askFor(card: CardSummary): string {
+  const c = card.column;
+  if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design and start building?";
+  if (c === "Tested") return "Approve and merge?";
+  if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
+  if (c === "Error") return "The run failed. Read the last entry, then retry or park it.";
+  if (c === "Backlog") return "Ready for an agent to design?";
+  return "";
+}
+
+export type Action = { label: string; to: string; primary?: boolean };
+
+/** Suggested moves for a card. Every move is still checked by the API against the workflow. */
+export function actionsFor(card: CardSummary): Action[] {
+  switch (card.column) {
+    case "Backlog":
+      return [{ label: "Send to design", to: "Ready for Design", primary: true }];
+    case "Designed":
+      return [
+        isStory(card)
+          ? { label: "Approve, split into tasks", to: "Ready for Tasking", primary: true }
+          : { label: "Approve, start building", to: "Ready for Implementation", primary: true },
+        { label: "Redo design", to: "Ready for Design" },
+      ];
+    case "Design Questions":
+      return [{ label: "Send back to design", to: "Ready for Design", primary: true }];
+    case "Implementation Questions":
+      return [{ label: "Send back to build", to: "Ready for Implementation", primary: true }];
+    case "Tested":
+      return [
+        { label: "Approve and merge", to: "Approved", primary: true },
+        { label: "Send back to build", to: "Ready for Implementation" },
+      ];
+    case "Error":
+      return [{ label: "Park in backlog", to: "Backlog" }];
+    default:
+      return [];
+  }
+}
+
+export const isStory = (card: CardSummary) => card.labels.some((l) => l === "type:story");
+export const isEpic = (card: CardSummary) => card.labels.some((l) => l === "type:epic");
+
+export function kindOf(card: CardSummary): string {
+  if (isEpic(card)) return "Epic";
+  if (isStory(card)) return "Story";
+  return "Task";
+}
+
+export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
+
+const markerRe = /<!--\s*aiboard-log\s+([^>]*?)-->/;
+const attrRe = /(\w+):("([^"]*)"|\S+)/g;
+
+/** One history chunk per comment. Agent comments are labelled from their aiboard-log marker. */
+export function toChunk(c: Comment): Chunk {
+  const when = new Date(c.createdAt);
+  const m = c.body.match(markerRe);
+  // Plain text only (agent output is untrusted); drop markdown bold markers that would read as noise.
+  const text = c.body.replace(/<!--[\s\S]*?-->/g, "").replaceAll("**", "").trim();
+  if (!m) return { title: "Comment", kind: "human", text, author: c.author, when, isAgent: false };
+
+  const attrs: Record<string, string> = {};
+  for (const a of m[1].matchAll(attrRe)) attrs[a[1]] = a[3] ?? a[2];
+  const kind = attrs.kind ?? "log";
+  const step = (attrs.step ?? "").replaceAll("_", " ");
+  const titles: Record<string, string> = {
+    step: step ? `Step: ${step}` : "Step",
+    gate: "Gate check",
+    optional: step ? `Specialist review: ${step}` : "Specialist review",
+    run: "Run note",
+    cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
+    dependency_blocked: "Blocked by another card",
+  };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text, author: c.author, when, isAgent: true };
+}
