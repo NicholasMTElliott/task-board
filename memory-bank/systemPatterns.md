@@ -107,8 +107,10 @@ Provider-agnostic interface for all board operations:
 - `MoveCardToColumnAsync(cardId, columnId)` — state transitions
 - `UpsertAgentCommentAsync(cardId, body, marker)` — agent feedback with HTML marker for idempotent upsert
 
-Implementations: `GitHubProjectsClient` (via `gh` CLI), `TrelloClient` (HTTP), `StubTaskBoardClient` (testing).
-Selection via `BOARD_PROVIDER` env var: `github`, `trello`, or default `stub`.
+Implementations: `GitHubProjectsClient` (via `gh` CLI), `TrelloClient` (HTTP), `DbTaskBoardClient` (Postgres), `StubTaskBoardClient` (testing).
+Selection via `BOARD_PROVIDER` env var: `github`, `trello`, `db`, or default `stub`.
+
+**DB board (`BoardProvider=db`, Phase 1).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`), `board_comment`, `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, `StartupConfigValidator`). Tenant `db:{Project}`; polling `--board-id` = project slug. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId`. `CreateCardRequest.CardType` stored as a label (mirrors GitHub). Project row auto-created on first `CreateCardAsync`. No `gh`/board-shape probe.
 
 **GitHub body encoding invariant:** `GitHubProjectsClient` must not send issue/comment/PR body text through `gh --body ...` or stdin (`--input -`) on Windows. All body writes use UTF-8 no-BOM temp files (`--body-file` or `gh api --input <file>`). `ProcessRunner.ConfigureUtf8Io` sets redirected stdin/stdout/stderr encoding to UTF-8 and injects `PYTHONIOENCODING=utf-8`, `DOTNET_SYSTEM_CONSOLE_UTF8IO=1` for child tools. Rationale: Windows OEM code pages can transcode non-ASCII (`→`, `—`, `✓`, CJK) into mojibake when piped to `gh`, and repeated edits compound corruption.
 
@@ -512,7 +514,7 @@ Applies to `--mode polling` and `--mode queue` (not agent mode — single card, 
 | workflow.story-decomposition.example.json | Example config demonstrating end-to-end parent-story → child-task decomposition: `Ready for Tasking` (story-only, label-filtered) with `generate_tasks` step + `generationConfig`, `Waiting for Tasks` holding state, `updateParentSum` on design COMPLETE for estimate roll-up, `completeParentIfReady` on terminal Done for event-driven parent advance. Reference for remote-Claude workflow design — diff against existing `workflow.json` and merge the decomposition machinery. Ships at install root. |
 
 ## Workflow Configuration
-**File-based** — `workflow.github.json` or `workflow.v1.json`, selected via `WORKFLOW_CONFIG_PATH` env var.
+**File-based** — `workflow.github.json` or `workflow.v1.json`, selected via config key `WorkflowConfigPath` (env var or `--workflow-config`).
 
 Schema:
 ```json

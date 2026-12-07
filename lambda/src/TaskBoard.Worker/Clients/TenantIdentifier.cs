@@ -63,10 +63,18 @@ public static class TenantIdentifierFactory
         string boardProvider,
         GitHubProjectsOptions? githubOptions,
         TrelloClientOptions? trelloOptions,
-        string? stubTenantName)
+        string? stubTenantName,
+        DbBoardOptions? dbBoardOptions = null)
     {
         switch (boardProvider)
         {
+            case "db":
+            {
+                if (dbBoardOptions is null || string.IsNullOrWhiteSpace(dbBoardOptions.Project))
+                    throw Missing("BoardProvider=db", ["DbBoard:Project"]);
+                return new TenantIdentifier("db", dbBoardOptions.Project);
+            }
+
             case "github":
             {
                 var missing = new List<string>();

@@ -285,6 +285,14 @@ switch (boardProvider)
         builder.Services.AddSingleton<IBoardShapeProbe, GitHubProjectShapeProbe>();
         builder.Services.AddSingleton<IBoardShapeApplier, GitHubProjectShapeApplier>();
         break;
+    case "db":
+        // Self-hosted board in Postgres (V26). NpgsqlDataSource is registered in the Database section below;
+        // StartupConfigValidator requires Database:ConnectionString + DbBoard:Project for this provider.
+        builder.Services.Configure<DbBoardOptions>(builder.Configuration.GetSection(DbBoardOptions.SectionName));
+        builder.Services.AddSingleton<ITaskBoardClient, DbTaskBoardClient>();
+        builder.Services.AddSingleton<ICrossReferenceResolver, DbCrossReferenceResolver>();
+        builder.Services.AddSingleton<ICardDependencyClient, DbCardDependencyClient>();
+        break;
     default:
         builder.Services.AddSingleton<ITaskBoardClient, StubTaskBoardClient>();
         builder.Services.AddSingleton<ICrossReferenceResolver, StubCrossReferenceResolver>();
@@ -544,7 +552,11 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
         : null;
     var stubName = builder.Configuration["Stub:TenantName"];
 
-    var tenant = TenantIdentifierFactory.Create(boardProvider, ghOpts, trelloOpts, stubName);
+    var dbBoardOpts = boardProvider == "db"
+        ? builder.Configuration.GetSection(DbBoardOptions.SectionName).Get<DbBoardOptions>()
+        : null;
+
+    var tenant = TenantIdentifierFactory.Create(boardProvider, ghOpts, trelloOpts, stubName, dbBoardOpts);
     builder.Services.AddSingleton(tenant);
 }
 

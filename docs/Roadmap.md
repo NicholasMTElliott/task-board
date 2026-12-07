@@ -212,7 +212,7 @@ Each phase ends with proof you can watch or read in under a minute.
 - Step, Attempt, and Evidence entities.
 - Contract stage.
 - One commit per step; the harness re-runs checks.
-- Step card, CYCLE and REWORK, approval modes A and B.
+- Step card, CYCLE and REWORK, approval modes Checkpoints and Every step.
 
 **Exit**:
 - A clip of step 2 rejected with a note, then attempt 2, then approved.

@@ -15,7 +15,7 @@ public static class StartupConfigValidator
 
     public readonly record struct Finding(Severity Severity, string Key, string Message);
 
-    private static readonly string[] KnownBoardProviders = { "github", "trello", "live", "stub" };
+    private static readonly string[] KnownBoardProviders = { "github", "trello", "live", "db", "stub" };
     /// <summary>
     /// Recognised provider keys for <c>AgentExecutor</c> selection, role
     /// providers, candidate overrides, and role fallbacks. Internal so other
@@ -78,6 +78,20 @@ public static class StartupConfigValidator
                 findings.Add(new Finding(Severity.Error, "Trello",
                     $"BoardProvider={boardProvider} but required Trello fields are missing: " +
                     $"{string.Join(", ", missing)}."));
+            }
+        }
+
+        // ── Error 4: BoardProvider=db but DbBoard / Database incomplete ──────
+        if (boardProvider == "db")
+        {
+            var missing = new List<string>();
+            if (string.IsNullOrWhiteSpace(config["DbBoard:Project"])) missing.Add("DbBoard:Project");
+            if (string.IsNullOrWhiteSpace(config["Database:ConnectionString"])) missing.Add("Database:ConnectionString");
+
+            if (missing.Count > 0)
+            {
+                findings.Add(new Finding(Severity.Error, "DbBoard",
+                    $"BoardProvider=db but required fields are missing: {string.Join(", ", missing)}."));
             }
         }
 

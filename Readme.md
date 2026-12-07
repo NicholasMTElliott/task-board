@@ -414,7 +414,7 @@ Press **Ctrl+C twice** to force quit immediately (may leave a card stuck in an i
 ```powershell
 $env:BOARD_PROVIDER = "github"
 $env:AGENT_EXECUTOR = "claude-cli"
-$env:WORKFLOW_CONFIG_PATH = "workflow.github.json"
+$env:WorkflowConfigPath = "workflow.github.json"
 $env:GitHubProjects__Owner = "YourGitHubUser"
 $env:GitHubProjects__Repo = "YourUser/your-repo"
 $env:GitHubProjects__ProjectNumber = "1"

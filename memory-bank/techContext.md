@@ -17,7 +17,7 @@
 | Git isolation | Git worktrees | `GitWorkspaceManager` |
 | Agent sandbox image | `docker/agent-sandbox/Dockerfile` | node:22-slim + Claude CLI + git + ripgrep + curl + ca-certificates; non-root `agent`; base image / UID/GID configurable via build args |
 | Image download | `ImageDownloader` + named HttpClient | Bearer auth via `gh auth token` for GitHub user-attachment URLs |
-| Workflow config | `workflow.github.json` | File-based, selected via `WORKFLOW_CONFIG_PATH` |
+| Workflow config | `workflow.github.json` | File-based, selected via `WorkflowConfigPath` (env or `--workflow-config`) |
 | Example workflow configs | `workflow.github.example.json`, `workflow.simple.example.json`, `workflow.story-decomposition.example.json` | Ship at install root via csproj `<Content Include>` |
 
 ### Edge / Ingestion (Legacy Queue Path)
@@ -43,6 +43,7 @@
 |----------|---------------|---------|
 | GitHub Projects | `GitHubProjectsClient` | `BOARD_PROVIDER=github` |
 | Trello | `TrelloClient` | `BOARD_PROVIDER=trello` |
+| DB (Phase 1 target) | `DbTaskBoardClient` | `BOARD_PROVIDER=db` + `DbBoard:Project` + `Database:ConnectionString` |
 | Stub | `StubTaskBoardClient` | `BOARD_PROVIDER=stub` (default) |
 
 Agent executor selection: `AGENT_EXECUTOR` supports `stub`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`, or unset auto-detect. Docker-specific selections fail fast when Docker is unavailable. `docker-claude-cli` also registers the `claude-cli` alias for transparent substitution. Host executors (`claude-cli`, `codex`) register only with `--unsafe` / `Unsafe=true`. Multi-executor resolution uses `AgentExecutorResolver`.
@@ -65,7 +66,7 @@ Requires: `gh` CLI authenticated with `project` + `repo` scopes.
 ### Migration Tooling
 - Flyway via Docker (`redgate/flyway`) for SQL-first schema migrations
 - Scripts in `db/migrations`, applied via `scripts/migrate.ps1`
-- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate`
+- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`)
 
 ## Decided Architecture Items
 - ✅ Board abstraction: `ITaskBoardClient` with GitHub Projects, Trello, and Stub implementations.
