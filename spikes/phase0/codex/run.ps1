@@ -42,7 +42,7 @@ if ($Login) {
 
 function Get-AuthState {
   $js = "const f=require('os').homedir()+'/.codex/auth.json';const fs=require('fs');if(!fs.existsSync(f)){console.log('missing');process.exit(0)}const b=fs.readFileSync(f);const j=JSON.parse(b);console.log(require('crypto').createHash('sha256').update(b).digest('hex').slice(0,12)+' '+(j.last_refresh||'n/a')+' '+(j.auth_mode||(j.tokens?'chatgpt':'?')))"
-  (& docker run @base $Image node -e $js 2>&1 | Out-String).Trim()
+  (& docker run @base -e NODE_NO_WARNINGS=1 $Image node -e $js 2>&1 | Out-String).Trim()
 }
 
 $before = Get-AuthState
@@ -50,8 +50,13 @@ if ($before -eq "missing") { throw "No login in volume $Volume. Run: pwsh spikes
 
 $modelArgs = if ($Model) { @("-m", $Model) } else { @() }
 function Invoke-CodexRun([string]$label) {
-  $out = & docker run @base -w /tmp $Image codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox @modelArgs "Reply with exactly: OK $label" 2>&1 | Out-String
-  [pscustomobject]@{ Run = $label; Exit = $LASTEXITCODE; Ok = ($out -match "OK $label"); Tail = (($out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' / ') }
+  # Judge only Codex's final message (-o), never stdout: stdout echoes the prompt, which contains "OK $label".
+  $m = ($modelArgs -join ' ')
+  $sh = "codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox $m -o /tmp/last.txt 'Reply with exactly: OK $label' >/tmp/log.txt 2>&1; echo EXIT=`$?; echo LAST=`$(cat /tmp/last.txt 2>/dev/null); tail -n 3 /tmp/log.txt"
+  $out = & docker run @base -e NODE_NO_WARNINGS=1 -w /tmp $Image sh -c $sh 2>&1 | Out-String
+  $exit = if ($out -match 'EXIT=(\d+)') { [int]$Matches[1] } else { $LASTEXITCODE }
+  $last = if ($out -match 'LAST=(.*)') { $Matches[1].Trim() } else { "" }
+  [pscustomobject]@{ Run = $label; Exit = $exit; Ok = ($exit -eq 0 -and $last -eq "OK $label"); Tail = "final: '$last'" }
 }
 
 $r1 = Invoke-CodexRun "run1"
