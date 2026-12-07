@@ -13,6 +13,9 @@
   --stop: #b42318;     /* blocked / error */
   --stop-wash: #fbe7e5;
   --done: #3f7d3a;
+  --on-you: #ffffff;   /* text on filled cobalt */
+  --on-stop: #ffffff;
+  color-scheme: light dark;
 
   --step--1: 0.875rem;
   --step-0: 1.0625rem;
@@ -25,6 +28,27 @@
   line-height: 1.5;
   color: var(--ink);
   background: var(--paper);
+}
+
+/* Dark mode: same meanings, lighter accents for text, dark text on filled accents. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111827;
+    --surface: #1f2937;
+    --ink: #f3f4f6;
+    --muted: #b6c2d1;
+    --rule: #374151;
+    --control: #6b7280;
+    --you: #abc5ff;
+    --you-wash: #1e2a4a;
+    --agent: #7dd3cf;
+    --agent-wash: #123634;
+    --stop: #ff9a94;
+    --stop-wash: #3b1716;
+    --done: #8fd18a;
+    --on-you: #111827;
+    --on-stop: #111827;
+  }
 }
 
 * { box-sizing: border-box; }
@@ -50,7 +74,7 @@ pre { margin: 0; }
 .wordmark { font-weight: 700; font-size: var(--step-1); text-decoration: none; letter-spacing: -0.01em; }
 .project-pick select { font: inherit; font-weight: 700; padding: 0.3rem 0.5rem; border: 1px solid var(--control); border-radius: 6px; background: var(--surface); }
 .need-count { text-decoration: none; color: var(--muted); }
-.need-count.has { color: #fff; background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
+.need-count.has { color: var(--on-you); background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
 .user { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
 
 .banner { padding: 0.75rem 1rem; border-radius: 6px; }
@@ -64,7 +88,7 @@ button {
   font: inherit; cursor: pointer; padding: 0.55rem 1rem; border-radius: 6px;
   border: 1px solid var(--ink); background: var(--surface); color: var(--ink);
 }
-button.primary { background: var(--you); border-color: var(--you); color: #fff; font-weight: 700; }
+button.primary { background: var(--you); border-color: var(--you); color: var(--on-you); font-weight: 700; }
 button:disabled { opacity: 0.5; cursor: default; }
 input, textarea, select { font: inherit; color: inherit; }
 input[type="text"], input:not([type]), textarea {
@@ -79,7 +103,7 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
   display: inline-block; font-size: var(--step--1); font-weight: 700; padding: 0.05rem 0.55rem;
   border-radius: 4px; white-space: nowrap;
 }
-.tag-you { background: var(--you); color: #fff; }
+.tag-you { background: var(--you); color: var(--on-you); }
 .tag-agents { background: var(--agent-wash); color: var(--agent); }
 .tag-queued { background: var(--surface); color: var(--agent); border: 1px dashed var(--agent); }
 .tag-backlog, .tag-other { background: var(--surface); color: var(--muted); border: 1px solid var(--rule); }
@@ -111,7 +135,7 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .decision.next .decision-title { font-size: var(--step-2); }
 .decision:hover { background: var(--you-wash); }
 .decision .tag { justify-self: start; }
-.tag-stop { background: var(--stop); color: #fff; }
+.tag-stop { background: var(--stop); color: var(--on-stop); }
 .decision-title { font-weight: 700; font-size: var(--step-1); }
 .decision-ask { font-size: var(--step-0); }
 .decision-where { color: var(--muted); font-size: var(--step--1); }
