@@ -89,16 +89,34 @@ export function kindOf(card: CardSummary): string {
 
 export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
 
-const markerRe = /<!--\s*aiboard-log\s+([^>]*?)-->/;
+// Only a marker at the very start of the body is trusted: the orchestrator writes it there.
+// Agent text after it is untrusted and may contain look-alike markers or hidden HTML comments,
+// so nothing else is stripped — the owner sees exactly what downstream agents will read.
+const leadingMarkerRe = /^\s*<!--\s*aiboard-log\s+([^>]*?)-->/;
 const attrRe = /(\w+):("([^"]*)"|\S+)/g;
 
-/** One history chunk per comment. Agent comments are labelled from their aiboard-log marker. */
+/** One history chunk per comment. Agent vs human comes from the server (stored author kind). */
 export function toChunk(c: Comment): Chunk {
   const when = new Date(c.createdAt);
-  // Plain text only (agent output is untrusted); drop markdown bold markers that would read as noise.
-  const text = c.body.replace(/<!--[\s\S]*?-->/g, "").replaceAll("**", "").trim();
-  const chunk = chunkOf(c, text, when);
-  return chunk.isAgent ? { ...chunk, text: stripBoilerplate(text) } : chunk;
+  const m = c.isAgent ? c.body.match(leadingMarkerRe) : null;
+  // Plain text only (agent output is untrusted); drop markdown bold markers that read as noise.
+  const raw = (m ? c.body.slice(m[0].length) : c.body).replaceAll("**", "").trim();
+  if (!c.isAgent) return { title: "Comment", kind: "human", text: raw, author: c.author, when, isAgent: false };
+
+  const attrs: Record<string, string> = {};
+  if (m) for (const a of m[1].matchAll(attrRe)) attrs[a[1]] = a[3] ?? a[2];
+  const kind = attrs.kind ?? "log";
+  const step = (attrs.step ?? "").replaceAll("_", " ");
+  const titles: Record<string, string> = {
+    step: step ? `Step: ${step}` : "Step",
+    gate: "Gate check",
+    optional: step ? `Specialist review: ${step}` : "Specialist review",
+    run: "Run note",
+    cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
+    dependency_blocked: "Blocked by another card",
+    log: "Agent note",
+  };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: c.author, when, isAgent: true };
 }
 
 // Agent comments open with routing lines the owner never needs ("implementer in Implementing
@@ -112,23 +130,4 @@ function stripBoilerplate(text: string): string {
   while (i < lines.length && (lines[i].trim() === "" || boilerplate.some((re) => re.test(lines[i].trim())))) i++;
   const rest = lines.slice(i).map((l) => l.replace(/^#{1,6}\s+/, ""));
   return rest.join("\n").trim() || text;
-}
-
-function chunkOf(c: Comment, text: string, when: Date): Chunk {
-  const m = c.body.match(markerRe);
-  if (!m) return { title: "Comment", kind: "human", text, author: c.author, when, isAgent: false };
-
-  const attrs: Record<string, string> = {};
-  for (const a of m[1].matchAll(attrRe)) attrs[a[1]] = a[3] ?? a[2];
-  const kind = attrs.kind ?? "log";
-  const step = (attrs.step ?? "").replaceAll("_", " ");
-  const titles: Record<string, string> = {
-    step: step ? `Step: ${step}` : "Step",
-    gate: "Gate check",
-    optional: step ? `Specialist review: ${step}` : "Specialist review",
-    run: "Run note",
-    cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
-    dependency_blocked: "Blocked by another card",
-  };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text, author: c.author, when, isAgent: true };
 }

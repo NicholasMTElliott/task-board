@@ -274,5 +274,7 @@ Each phase ends with proof you can watch or read in under a minute.
 
 ## 7. Open items
 
+- Agent containers must not reach Postgres or the API. Today's Docker executors default to `NetworkMode=host`, and the dev DB uses `aiboard/aiboard`; a prompt-injected agent could write board rows directly. Fix with the Phase 3 internal network + egress proxy, and a non-default DB password.
+
 - Pick the local Qwen adapter after the Phase 0.5 data.
 - Exact specialist-review shortlist (~8), chosen from usage data.

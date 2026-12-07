@@ -214,10 +214,11 @@ public sealed class DbTaskBoardClient(
     private async Task InsertCommentAsync(long cardId, string body, CancellationToken ct)
     {
         await using var cmd = dataSource.CreateCommand(
-            "INSERT INTO board_comment (card_id, author, body) VALUES ($1, $2, $3)");
+            "INSERT INTO board_comment (card_id, author, body, author_kind) VALUES ($1, $2, $3, $4)");
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(_options.AgentUser);
         cmd.Parameters.AddWithValue(body);
+        cmd.Parameters.AddWithValue(_options.CommentAuthorKind);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 

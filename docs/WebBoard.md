@@ -29,7 +29,17 @@ Agent text is always shown as plain text, never as HTML. An agent that read a ma
 
 ## Why Cloudflare Access, checked twice
 
-Cloudflare Tunnel publishes the API without opening a port, and Cloudflare Access makes you sign in first. The API does not trust that alone. It validates the signed token Access adds to every request (`Cf-Access-Jwt-Assertion`): the signature (RS256, keys from your team's certs URL), the issuer, your application's audience tag, and the expiry. If the tunnel or Access policy is ever misconfigured, the API still refuses anonymous requests with 401.
+Cloudflare Tunnel publishes the API without opening a port, and Cloudflare Access makes you sign in first. The API does not trust that alone:
+
+- It validates the signed token Access adds to every request (`Cf-Access-Jwt-Assertion`): signature (RS256, keys from your team's certs URL), issuer, your application's audience tag, and expiry. No valid token means 401.
+- It keeps its own allowlist (`CloudflareAccess:AllowedEmails`). A valid token for anyone else gets 403, so a too-broad Access policy can't let strangers in.
+- It only answers to known host names (`AllowedHosts`), which stops DNS-rebinding tricks.
+- State-changing requests must come from the board's own pages (`Sec-Fetch-Site` / `Origin` check), which blocks cross-site form posts.
+- A Content-Security-Policy header limits the page to its own scripts and styles.
+
+If the tunnel or Access policy is ever misconfigured, the API still refuses anonymous requests.
+
+**Who wrote what is stored, not guessed.** Each comment records whether an agent or a person wrote it. Agent text is shown exactly as written, hidden HTML comments included, because downstream agents read it too.
 
 ## Run it locally
 
@@ -39,17 +49,18 @@ You need Postgres (`docker compose up -d postgres migrate`), the .NET 10 SDK, an
 # 1. Build the UI into the API's wwwroot
 cd web; npm install; npm run build; cd ..
 
-# 2. Start the API as a local dev user (Development + loopback only)
+# 2. Start the API as a local dev user
 cd lambda/src/TaskBoard.Api
 $env:ASPNETCORE_ENVIRONMENT = "Development"
 $env:CloudflareAccess__DevUser = "you@local"
 dotnet run --no-launch-profile
-# → http://127.0.0.1:5080
 ```
 
-`DevUser` exists only for local work. The API ignores it unless all three hold: the environment is Development, the request comes from this machine, and the request carries no Cloudflare edge headers. A request that came through the tunnel can never use it. Never run Development mode behind the tunnel.
+3. The log prints a line like `Open http://127.0.0.1:5080/dev-login?key=…`. Open it once; it sets a browser cookie and takes you to the board.
 
-For UI work with hot reload, keep the API running and use `npm run dev` in `web/` (http://127.0.0.1:5173, proxies `/api`).
+The dev user applies only when all of these hold: Development mode, a request from this machine, no Cloudflare edge headers, and the dev-login cookie. Other programs on this machine, including agent containers, don't have the cookie. Never run Development mode behind the tunnel.
+
+For UI work with hot reload, keep the API running and use `npm run dev` in `web/` (http://127.0.0.1:5173, proxies `/api`). Cookies are shared across ports on 127.0.0.1, so the same dev login works.
 
 ## Run agents against it
 
@@ -66,10 +77,14 @@ aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
 ## Publish it (Cloudflare)
 
 1. Create an Access application for the hostname, and copy its **Audience (AUD) tag**.
-2. Set `CloudflareAccess:TeamDomain` (for example `myteam.cloudflareaccess.com`) and `CloudflareAccess:Audience` on the API.
+2. Set on the API:
+   - `CloudflareAccess:TeamDomain`, for example `myteam.cloudflareaccess.com`
+   - `CloudflareAccess:Audience`, the AUD tag
+   - `CloudflareAccess:AllowedEmails`, your sign-in email(s)
+   - `AllowedHosts`, adding the public hostname: `localhost;127.0.0.1;board.example.com`
 3. Point a tunnel route at `http://127.0.0.1:5080`.
 
-The API refuses to start in Production without both settings.
+The API refuses to start in Production without the three `CloudflareAccess` settings, or without a readable workflow file (`WorkflowConfigPath`, relative to the API folder).
 
 ## What's not here yet
 

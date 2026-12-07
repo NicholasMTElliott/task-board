@@ -79,14 +79,14 @@ public static partial class BoardApi
             var refs = new DbCrossReferenceResolver(db, Opts(project, null));
             try
             {
-                var card = await board.GetCardAsync(id, ct);
-                var comments = await board.GetCardCommentsAsync(id, ct);
+                var card = await board.GetCardAsync(id, ct); // project-scoped; throws if not ours
+                var comments = await CommentsAsync(db, card.Id, ct);
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
-                    comments.Select(c => new CommentDto(c.Author, c.Body, c.CreatedAt, c.Body.Contains(AgentMarker))).ToList(),
+                    comments,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList()));
@@ -101,7 +101,7 @@ public static partial class BoardApi
             ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
-            if (string.IsNullOrWhiteSpace(req.Title)) return Results.BadRequest(new { error = "Title is required." });
+            if (string.IsNullOrWhiteSpace(req?.Title)) return Results.BadRequest(new { error = "Title is required." });
             if (req.Column is not null && !wf.Contains(req.Column))
                 return Results.BadRequest(new { error = $"Unknown column '{req.Column}'." });
             if ((req.Body ?? "").Contains(AgentMarker)) return Results.BadRequest(new { error = "Body may not contain agent log markers." });
@@ -121,10 +121,10 @@ public static partial class BoardApi
             WorkflowColumns wf, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
-            if (!wf.Contains(req.Column)) return Results.BadRequest(new { error = $"Unknown column '{req.Column}'." });
+            if (!wf.Contains(req?.Column)) return Results.BadRequest(new { error = $"Unknown column '{req?.Column}'." });
             try
             {
-                await Client(db, project, null).MoveCardToColumnAsync(id, req.Column, ct);
+                await Client(db, project, null).MoveCardToColumnAsync(id, req!.Column, ct);
                 return Results.NoContent();
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
@@ -137,7 +137,7 @@ public static partial class BoardApi
             ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
-            if (string.IsNullOrWhiteSpace(req.Body)) return Results.BadRequest(new { error = "Comment is empty." });
+            if (string.IsNullOrWhiteSpace(req?.Body)) return Results.BadRequest(new { error = "Comment is empty." });
             if (req.Body.Contains(AgentMarker)) return Results.BadRequest(new { error = "Comment may not contain agent log markers." });
             try
             {
@@ -152,7 +152,25 @@ public static partial class BoardApi
     }
 
     private static IOptions<DbBoardOptions> Opts(string project, ClaimsPrincipal? user) =>
-        Options.Create(new DbBoardOptions { Project = project, AgentUser = user?.Identity?.Name ?? "aiboard-agent" });
+        Options.Create(new DbBoardOptions
+        {
+            Project = project,
+            AgentUser = user?.Identity?.Name ?? "aiboard-agent",
+            CommentAuthorKind = user is null ? "agent" : "human",
+        });
+
+    /// <summary>Comments with the stored author kind; <paramref name="cardId"/> must already be project-checked.</summary>
+    private static async Task<List<CommentDto>> CommentsAsync(NpgsqlDataSource db, string cardId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "SELECT author, body, created_at_utc, author_kind FROM board_comment WHERE card_id = $1 ORDER BY comment_id");
+        cmd.Parameters.AddWithValue(long.Parse(cardId));
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        var list = new List<CommentDto>();
+        while (await r.ReadAsync(ct))
+            list.Add(new CommentDto(r.GetString(0), r.GetString(1), new DateTimeOffset(r.GetDateTime(2), TimeSpan.Zero), r.GetString(3) == "agent"));
+        return list;
+    }
 
     /// <summary>Per-request client: scoped to the route's project; writes are attributed to the signed-in user.</summary>
     private static DbTaskBoardClient Client(NpgsqlDataSource db, string project, ClaimsPrincipal? user) =>

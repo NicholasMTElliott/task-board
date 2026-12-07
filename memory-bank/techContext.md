@@ -68,7 +68,7 @@ Requires: `gh` CLI authenticated with `project` + `repo` scopes.
 ### Migration Tooling
 - Flyway via Docker (`redgate/flyway`) for SQL-first schema migrations
 - Scripts in `db/migrations`, applied via `scripts/migrate.ps1`
-- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`)
+- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`) → V27 `board_comment.author_kind`
 
 ## Decided Architecture Items
 - ✅ Board abstraction: `ITaskBoardClient` with GitHub Projects, Trello, and Stub implementations.

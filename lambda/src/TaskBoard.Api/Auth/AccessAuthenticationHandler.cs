@@ -10,7 +10,8 @@ namespace TaskBoard.Api.Auth;
 /// <summary>
 /// Validates the Cloudflare Access JWT (<c>Cf-Access-Jwt-Assertion</c>): RS256 signature by a team key,
 /// issuer, audience, and lifetime. No token → no identity → 401 from the fallback policy.
-/// User name = <c>email</c> claim, or <c>common_name</c> for Access service tokens.
+/// User name = <c>email</c> claim, or <c>common_name</c> for Access service tokens. The allowlist
+/// (<see cref="AccessOptions.AllowedEmails"/>) is enforced by the authorization policy (403).
 /// </summary>
 public sealed class AccessAuthenticationHandler(
     IOptionsMonitor<AuthenticationSchemeOptions> schemeOptions,
@@ -18,7 +19,8 @@ public sealed class AccessAuthenticationHandler(
     UrlEncoder encoder,
     IOptions<AccessOptions> accessOptions,
     IAccessSigningKeys signingKeys,
-    IHostEnvironment environment) : AuthenticationHandler<AuthenticationSchemeOptions>(schemeOptions, loggerFactory, encoder)
+    IHostEnvironment environment,
+    IServiceProvider services) : AuthenticationHandler<AuthenticationSchemeOptions>(schemeOptions, loggerFactory, encoder)
 {
     public const string SchemeName = "CloudflareAccess";
     public const string HeaderName = "Cf-Access-Jwt-Assertion";
@@ -36,9 +38,19 @@ public sealed class AccessAuthenticationHandler(
         if (!opts.IsConfigured)
             return AuthenticateResult.Fail("Cloudflare Access is not configured.");
 
-        var result = await ValidateAsync(token, opts, forceRefresh: false);
-        if (!result.IsValid && result.Exception is SecurityTokenSignatureKeyNotFoundException)
-            result = await ValidateAsync(token, opts, forceRefresh: true); // key rotation
+        TokenValidationResult result;
+        try
+        {
+            result = await ValidateAsync(token, opts, forceRefresh: false);
+            if (!result.IsValid && result.Exception is SecurityTokenSignatureKeyNotFoundException)
+                result = await ValidateAsync(token, opts, forceRefresh: true); // key rotation
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // Signing keys unavailable: fail closed with 401, not a 500.
+            Logger.LogError(e, "Could not load Cloudflare Access signing keys");
+            return AuthenticateResult.Fail("Signing keys unavailable.");
+        }
 
         if (!result.IsValid)
         {
@@ -50,8 +62,7 @@ public sealed class AccessAuthenticationHandler(
         if (string.IsNullOrEmpty(name))
             return AuthenticateResult.Fail("Access token has no email or common_name.");
 
-        var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, name)], SchemeName);
-        return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
+        return Success(name);
     }
 
     private async Task<TokenValidationResult> ValidateAsync(string token, AccessOptions opts, bool forceRefresh)
@@ -73,6 +84,10 @@ public sealed class AccessAuthenticationHandler(
     private static string? Claim(TokenValidationResult r, string type) =>
         r.Claims.TryGetValue(type, out var v) ? v?.ToString() : null;
 
+    private static AuthenticateResult Success(string name) =>
+        AuthenticateResult.Success(new AuthenticationTicket(
+            new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name)], SchemeName)), SchemeName));
+
     private AuthenticateResult? TryDevUser(AccessOptions opts)
     {
         if (string.IsNullOrWhiteSpace(opts.DevUser) || !environment.IsDevelopment())
@@ -82,8 +97,9 @@ public sealed class AccessAuthenticationHandler(
         // Tunnelled requests also arrive from loopback (cloudflared); Cloudflare edge headers mark them.
         if (Request.Headers.ContainsKey("Cf-Ray") || Request.Headers.ContainsKey("Cf-Connecting-Ip"))
             return null;
-
-        var identity = new ClaimsIdentity([new Claim(ClaimTypes.Name, opts.DevUser)], SchemeName);
-        return AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), SchemeName));
+        var key = services.GetService<DevLoginKey>();
+        if (key is null || !key.Matches(Request.Cookies[DevLoginKey.CookieName]))
+            return null;
+        return Success(opts.DevUser);
     }
 }

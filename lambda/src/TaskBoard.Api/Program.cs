@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Npgsql;
@@ -7,28 +8,65 @@ using TaskBoard.Api.Board;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.Configure<AccessOptions>(builder.Configuration.GetSection(AccessOptions.SectionName));
-builder.Services.AddHttpClient(CloudflareAccessSigningKeys.HttpClientName);
+builder.Services.AddHttpClient(CloudflareAccessSigningKeys.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddSingleton<IAccessSigningKeys, CloudflareAccessSigningKeys>(); // singleton: holds the key cache
 
 builder.Services.AddAuthentication(AccessAuthenticationHandler.SchemeName)
     .AddScheme<AuthenticationSchemeOptions, AccessAuthenticationHandler>(AccessAuthenticationHandler.SchemeName, _ => { });
 
-// Fail closed: every endpoint needs an authenticated user unless it opts out explicitly.
+var access = builder.Configuration.GetSection(AccessOptions.SectionName).Get<AccessOptions>() ?? new AccessOptions();
+
+// Fail closed: every endpoint needs an allowlisted user unless it opts out explicitly.
 builder.Services.AddAuthorizationBuilder()
-    .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+    .SetFallbackPolicy(new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .RequireAssertion(ctx => access.IsAllowed(ctx.User.Identity?.Name))
+        .Build());
 
 var connectionString = builder.Configuration["Database:ConnectionString"]
     ?? throw new InvalidOperationException("Database:ConnectionString is required.");
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddSingleton(sp => WorkflowColumns.Load(
-    builder.Configuration["WorkflowConfigPath"], sp.GetRequiredService<ILoggerFactory>().CreateLogger("Workflow")));
+    builder.Configuration["WorkflowConfigPath"], builder.Environment.ContentRootPath,
+    sp.GetRequiredService<ILoggerFactory>().CreateLogger("Workflow")));
+
+var devLogin = builder.Environment.IsDevelopment() && !string.IsNullOrWhiteSpace(access.DevUser);
+if (devLogin)
+    builder.Services.AddSingleton(new DevLoginKey(
+        string.IsNullOrWhiteSpace(access.DevKey) ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) : access.DevKey));
 
 var app = builder.Build();
 
-var access = builder.Configuration.GetSection(AccessOptions.SectionName).Get<AccessOptions>() ?? new AccessOptions();
-if (!access.IsConfigured && !(app.Environment.IsDevelopment() && !string.IsNullOrWhiteSpace(access.DevUser)))
+if (!devLogin && (!access.IsConfigured || access.AllowedEmails.Length == 0))
     throw new InvalidOperationException(
-        $"{AccessOptions.SectionName}:TeamDomain and :Audience are required (DevUser is allowed only in Development).");
+        $"{AccessOptions.SectionName}:TeamDomain, :Audience and :AllowedEmails are required " +
+        "(DevUser is allowed only in Development).");
+_ = app.Services.GetRequiredService<WorkflowColumns>(); // fail at startup if the workflow file is missing
+
+app.Use(async (ctx, next) =>
+{
+    var h = ctx.Response.Headers;
+    h.ContentSecurityPolicy = "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    h.XContentTypeOptions = "nosniff";
+    h["Referrer-Policy"] = "no-referrer";
+
+    // CSRF: state-changing requests must come from this site's own pages.
+    if (!HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method) && !HttpMethods.IsOptions(ctx.Request.Method))
+    {
+        var site = ctx.Request.Headers["Sec-Fetch-Site"].ToString();
+        var origin = ctx.Request.Headers.Origin.ToString();
+        var sameOrigin = site is "same-origin" or "none" ||
+            (site.Length == 0 && (origin.Length == 0 ||
+                Uri.TryCreate(origin, UriKind.Absolute, out var o) &&
+                string.Equals(o.Authority, ctx.Request.Host.Value, StringComparison.OrdinalIgnoreCase)));
+        if (!sameOrigin)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+    }
+    await next();
+});
 
 app.UseDefaultFiles();
 app.UseStaticFiles(); // built React UI in wwwroot (index.html itself is public; all data is behind /api)
@@ -36,7 +74,22 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapGet("/healthz", () => Results.Ok("ok")).AllowAnonymous();
+
+if (devLogin)
+{
+    var key = app.Services.GetRequiredService<DevLoginKey>();
+    app.Logger.LogWarning("Dev login enabled for {User}. Open http://127.0.0.1:5080/dev-login?key={Key}", access.DevUser, key.Value);
+    app.MapGet("/dev-login", (string? key, HttpContext ctx, DevLoginKey expected) =>
+    {
+        if (!expected.Matches(key)) return Results.NotFound();
+        ctx.Response.Cookies.Append(DevLoginKey.CookieName, expected.Value,
+            new CookieOptions { HttpOnly = true, SameSite = SameSiteMode.Strict, Path = "/" });
+        return Results.Redirect("/");
+    }).AllowAnonymous();
+}
+
 BoardApi.Map(app);
+app.Map("/api/{**rest}", () => Results.NotFound()); // unknown API paths: authenticated 404, never the SPA
 app.MapFallbackToFile("index.html").AllowAnonymous();
 
 app.Run();

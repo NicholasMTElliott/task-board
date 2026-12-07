@@ -35,9 +35,11 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
     setBusy(true);
     setErr("");
     try {
-      if (note.trim()) await api.comment(project, cardId, note.trim());
+      if (note.trim()) {
+        await api.comment(project, cardId, note.trim());
+        setNote(""); // posted; a failed move below must not post it again on retry
+      }
       await api.move(project, cardId, to);
-      setNote("");
       load();
       onChanged();
     } catch (x) {

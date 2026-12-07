@@ -15,16 +15,17 @@ public sealed class WorkflowColumns
 
     public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns) => Columns = columns;
 
-    public bool Contains(string column) =>
-        Columns.Count == 0 || Columns.Any(c => string.Equals(c.Name, column, StringComparison.Ordinal));
+    public bool Contains(string? column) =>
+        column is not null && Columns.Any(c => string.Equals(c.Name, column, StringComparison.Ordinal));
 
-    public static WorkflowColumns Load(string? path, ILogger logger)
+    /// <summary>Loads the workflow file; relative paths resolve against the content root. Missing file = startup error.</summary>
+    public static WorkflowColumns Load(string? path, string contentRoot, ILogger logger)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-        {
-            logger.LogWarning("WorkflowConfigPath '{Path}' not found; columns are unrestricted.", path);
-            return new WorkflowColumns([]);
-        }
+        if (string.IsNullOrWhiteSpace(path))
+            throw new InvalidOperationException("WorkflowConfigPath is required.");
+        path = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(contentRoot, path));
+        if (!File.Exists(path))
+            throw new InvalidOperationException($"WorkflowConfigPath '{path}' does not exist.");
 
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
         var columns = new List<WorkflowColumn>();
@@ -37,6 +38,7 @@ public sealed class WorkflowColumns
             var order = s.TryGetProperty("pipelineOrder", out var o) && o.TryGetInt32(out var oi) ? oi : 0;
             columns.Add(new WorkflowColumn(name, gate, order));
         }
+        if (columns.Count == 0) throw new InvalidOperationException($"Workflow '{path}' defines no states.");
         logger.LogInformation("Loaded {Count} board columns from {Path}", columns.Count, path);
         return new WorkflowColumns(columns);
     }

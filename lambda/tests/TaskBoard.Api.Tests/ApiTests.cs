@@ -32,6 +32,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public string HostEnvironment { get; init; } = "Production";
     public string? DevUser { get; init; }
+    public string[] Allowed { get; init; } = ["owner@example.com"];
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -39,26 +40,29 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("CloudflareAccess:TeamDomain", Team);
         builder.UseSetting("CloudflareAccess:Audience", Aud);
         if (DevUser is not null) builder.UseSetting("CloudflareAccess:DevUser", DevUser);
+        for (var i = 0; i < Allowed.Length; i++) builder.UseSetting($"CloudflareAccess:AllowedEmails:{i}", Allowed[i]);
         builder.UseSetting("Database:ConnectionString", ConnectionString);
         builder.UseSetting("WorkflowConfigPath", Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../workflow.github.json")));
         builder.ConfigureTestServices(s => s.AddSingleton<IAccessSigningKeys, TestKeys>());
     }
 
     public static string Token(string? email = "owner@example.com", string aud = Aud, string issuer = "https://" + Team,
-        RsaSecurityKey? key = null, DateTime? expires = null)
+        RsaSecurityKey? key = null, DateTime? expires = null, DateTime? notBefore = null, bool noExpiry = false,
+        SigningCredentials? credentials = null)
     {
         var claims = new Dictionary<string, object>();
         if (email is not null) claims["email"] = email;
         var now = DateTime.UtcNow;
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        var exp = expires ?? now.AddMinutes(10);
+        return new JsonWebTokenHandler { SetDefaultTimesOnTokenCreation = false }.CreateToken(new SecurityTokenDescriptor
         {
             Issuer = issuer,
             Audience = aud,
             Claims = claims,
-            IssuedAt = (expires ?? now.AddMinutes(10)).AddMinutes(-20),
-            NotBefore = (expires ?? now.AddMinutes(10)).AddMinutes(-20),
-            Expires = expires ?? now.AddMinutes(10),
-            SigningCredentials = new SigningCredentials(key ?? TestKeys.Good, SecurityAlgorithms.RsaSha256),
+            IssuedAt = now.AddMinutes(-20),
+            NotBefore = notBefore ?? now.AddMinutes(-20),
+            Expires = noExpiry ? null : exp,
+            SigningCredentials = credentials ?? new SigningCredentials(key ?? TestKeys.Good, SecurityAlgorithms.RsaSha256),
         });
     }
 
@@ -87,6 +91,10 @@ public class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
         { "wrong issuer", ApiFactory.Token(issuer: "https://evil.cloudflareaccess.com") },
         { "expired", ApiFactory.Token(expires: DateTime.UtcNow.AddMinutes(-5)) },
         { "no email", ApiFactory.Token(email: null) },
+        { "no expiry", ApiFactory.Token(noExpiry: true) },
+        { "not valid yet", ApiFactory.Token(notBefore: DateTime.UtcNow.AddMinutes(10), expires: DateTime.UtcNow.AddMinutes(20)) },
+        { "HS256 signed with the RSA public key", ApiFactory.Token(credentials: new SigningCredentials(
+            new SymmetricSecurityKey(TestKeys.Good.Rsa.ExportSubjectPublicKeyInfo()), SecurityAlgorithms.HmacSha256)) },
     };
 
     [Theory]
@@ -113,6 +121,54 @@ public class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
         r.EnsureSuccessStatusCode();
         var body = await r.Content.ReadFromJsonAsync<Dictionary<string, string>>();
         Assert.Equal("owner@example.com", body!["name"]);
+    }
+
+    [Fact]
+    public async Task ValidTokenForSomeoneNotAllowlisted_Returns403()
+    {
+        var r = await factory.ClientWith(ApiFactory.Token("stranger@example.com")).GetAsync("/api/me");
+        Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
+    }
+
+    [Fact]
+    public async Task UnknownApiPath_NeedsAuth_Then404()
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await factory.ClientWith(null).GetAsync("/api/nope")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await factory.ClientWith(ApiFactory.Token()).GetAsync("/api/nope")).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("Sec-Fetch-Site", "cross-site")]
+    [InlineData("Origin", "https://evil.example")]
+    public async Task CrossSitePost_Returns403(string header, string value)
+    {
+        var http = factory.ClientWith(ApiFactory.Token());
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/projects") { Content = JsonContent.Create(new { id = "x" }) };
+        req.Headers.Add(header, value);
+        Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(req)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Responses_CarrySecurityHeaders()
+    {
+        var r = await factory.ClientWith(null).GetAsync("/healthz");
+        Assert.Contains("default-src 'self'", r.Headers.GetValues("Content-Security-Policy").Single());
+        Assert.Equal("nosniff", r.Headers.GetValues("X-Content-Type-Options").Single());
+    }
+
+    [Fact]
+    public void Startup_FailsWithoutAllowlist()
+    {
+        using var f = new ApiFactory { Allowed = [] };
+        Assert.ThrowsAny<Exception>(() => f.CreateClient());
+    }
+
+    [Fact]
+    public async Task DevLogin_NotAvailableOutsideDevelopment()
+    {
+        await using var f = new ApiFactory { DevUser = "dev@local" };
+        var r = await f.ClientWith(null).GetAsync("/dev-login?key=anything");
+        Assert.False(r.Headers.TryGetValues("Set-Cookie", out _));
     }
 
     [Fact]
@@ -194,6 +250,36 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         var storyDetail = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{story.Id}");
         Assert.Equal([task.Id], storyDetail!.Children.Select(x => x.Id));
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/move", new { column = (string?)null })).StatusCode);
+
+        // A comment the worker writes is an agent comment even without a marker; author kind is stored, not guessed.
+        await using (var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString))
+        {
+            var worker = new TaskBoard.Worker.Clients.DbTaskBoardClient(ds,
+                Microsoft.Extensions.Options.Options.Create(new TaskBoard.Worker.Clients.DbBoardOptions { Project = project }),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<TaskBoard.Worker.Clients.DbTaskBoardClient>.Instance);
+            await worker.AppendAgentCommentAsync(task.Id, "plain agent text, no marker", default);
+        }
+        var withAgent = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{task.Id}");
+        Assert.Equal([false, true], withAgent!.Comments.Select(x => x.IsAgent));
+
+        // Another project's card can't be read or used as a parent.
+        var other = "api-" + Guid.NewGuid().ToString("N")[..8];
+        await http.PostAsJsonAsync("/api/projects", new { id = other });
+        try
+        {
+            var foreign = await (await http.PostAsJsonAsync($"/api/projects/{other}/cards", new { title = "foreign" })).Content.ReadFromJsonAsync<Created>();
+            Assert.Equal(HttpStatusCode.NotFound, (await http.GetAsync($"/api/projects/{project}/cards/{foreign!.Id}")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync($"/api/projects/{project}/cards", new { title = "t", parentId = foreign.Id })).StatusCode);
+        }
+        finally
+        {
+            await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+            await using var cmd = ds.CreateCommand("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1");
+            cmd.Parameters.AddWithValue(other);
+            await cmd.ExecuteNonQueryAsync();
+        }
 
         var list = await http.GetFromJsonAsync<List<Summary>>($"/api/projects/{project}/cards");
         Assert.Equal(2, list!.Count);

@@ -19,4 +19,7 @@ public sealed class DbBoardOptions
 
     /// <summary>Name the agent writes comments as and resolves for <c>{{agent}}</c>.</summary>
     public string AgentUser { get; init; } = "aiboard-agent";
+
+    /// <summary>Stored as <c>board_comment.author_kind</c>: <c>agent</c> (worker) or <c>human</c> (web API on a user's behalf).</summary>
+    public string CommentAuthorKind { get; init; } = "agent";
 }
