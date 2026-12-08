@@ -95,7 +95,10 @@ Phase 2 splits a task into small steps, one commit each, so you check small piec
 3. **Accept or send back.** If a step is flagged ("You check this"), its check failed, or the agent raised a BLOCKER, the card waits in **Step Review**. The decision box leads with the agent's one-line verdict, then the check result, then callouts (blockers first), then each criterion with numbered links to the evidence that supports it. Sending a step back needs a note; the next attempt starts from the same commit as the first, with your note in the prompt. Rejected attempts stay reachable under `refs/aiboard/attempts/…`.
 4. **Approval mode.** "Only flagged steps" (default) accepts unflagged steps automatically when their check passes. "Every step" stops after each one. Switch per task from the plan header.
 
-When every step is accepted the task moves on to code review and then your final approval.
+When every step is accepted the task moves on to code review.
+
+5. **Code review adds fix steps.** The reviewer looks at the whole branch. It does not hand back a vague "please fix"; each problem it finds becomes a new step (F-1, F-2, …) with its own done criteria and check, appended to the plan. The card goes back to the step loop and the fixes run like any other step. Then review runs again. A clean review sends the card to **Tested** for your final approval.
+6. **No endless loops.** After three rounds of fixes, review stops adding steps and asks you instead (**Review Questions**): send it back with guidance, or accept the work as it is.
 
 ## UX tests
 
@@ -112,5 +115,5 @@ Each test seeds its own throwaway project straight into the database and deletes
 
 ## What's not here yet
 
-- Code-review rework ("Fix F-1" steps appended from review findings) and the step position on the home screen.
+- The step position ("step 2 of 5") on the home screen.
 - Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).

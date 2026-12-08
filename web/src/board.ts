@@ -45,6 +45,7 @@ export function askFor(card: CardSummary): string {
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
   if (c === "Step Review") return "A step is ready for you to check.";
+  if (c === "Review Questions") return "Code review keeps finding problems. Send it back with guidance, or accept it as is.";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
   if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
   if (c === "Backlog") return "Ready for an agent to design?";
@@ -73,6 +74,11 @@ export function actionsFor(card: CardSummary): Action[] {
       return [
         { label: "Approve and merge", to: "Approved", primary: true },
         { label: "Send back to build", to: "Ready for Implementation" },
+      ];
+    case "Review Questions":
+      return [
+        { label: "Send back to code review", to: "Ready for Code Review", primary: true },
+        { label: "Accept as is", to: "Tested" },
       ];
     case "Error":
       return [{ label: "Park in backlog", to: "Backlog" }];
@@ -117,7 +123,7 @@ export function toChunk(c: Comment): Chunk {
     run: "Run note",
     cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
     dependency_blocked: "Blocked by another card",
-    step_loop: step === "done" ? "All steps accepted" : step === "halt" ? "Step stopped" : step ? `Step ${step}` : "Step",
+    step_loop: step === "done" ? "All steps accepted" : step === "halt" ? "Step stopped" : step === "rework" ? "Code review fixes" : step ? `Step ${step}` : "Step",
     log: "Agent note",
   };
   return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: c.author, when, isAgent: true };
@@ -157,6 +163,7 @@ export function receiptFor(to: string, posted: boolean): string {
     const stage = to.slice("Ready for ".length).toLowerCase();
     return `${sent}Queued for ${stage}. Next update when the agent finishes ${stage}.`;
   }
+  if (to === "Tested") return `${sent}Accepted as is. The card now waits for your final approval.`;
   if (to === "Approved") return `${sent}Approved. Merge queued; the card moves to Done when it lands.`;
   if (to === "Backlog") return `${sent}Parked in backlog.`;
   return `${sent}Moved to ${to}.`;

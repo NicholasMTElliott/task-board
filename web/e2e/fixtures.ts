@@ -91,6 +91,10 @@ export class Seed {
     return ids;
   }
 
+  async reworkRound(cardId: string, label: string, round: number) {
+    await this.db.query("UPDATE task_step SET rework_round = $3 WHERE card_id = $1 AND label = $2", [cardId, label, round]);
+  }
+
   async attempt(stepId: number, a: AttemptSeed): Promise<number> {
     const n = Number((await this.db.query("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM step_attempt WHERE step_id = $1", [stepId])).rows[0].n);
     const r = await this.db.query(

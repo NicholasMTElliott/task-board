@@ -45,7 +45,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
-        string Repo, List<string> CheckCommands);
+        string Repo, List<string> CheckCommands, AgentRunner Agents);
 
     private async Task<Ctx?> TryCreateAsync()
     {
@@ -98,7 +98,15 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             steps, new FileArtifactStore(Path.Combine(root, "artifacts")), checks, NullLogger<StepLoopRunner>.Instance);
-        return new Ctx(runner, board, steps, agent, repo, commands);
+        var identity = new AgentIdentity("Agent", "TestMachine");
+        var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
+            new StubCrossReferenceResolver(), identity,
+            new UpdateFileProcessor(board, config, identity, NullLogger<UpdateFileProcessor>.Instance),
+            NullRunStore.Instance,
+            new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
+            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
+            stepStore: steps);
+        return new Ctx(runner, board, steps, agent, repo, commands, agents);
     }
 
     [Fact]
@@ -216,6 +224,70 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Equal(StepStatus.Failed, step.Status);
         Assert.Contains("questions", step.Attempts.Single().Verdict);
         Assert.Equal("Step Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+    }
+
+    [Fact]
+    public async Task CodeReview_AddsFixSteps_LoopsBack_ThenPasses_AndKeepsTheBranch()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Reviewed work", "One step."), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [
+            new StepSpec("Add the greeting file", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "", false),
+        ], ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // step 1 auto-accepted
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // nothing left → Ready for Code Review
+        Assert.Equal("Ready for Code Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+
+        // Round 1: review finds a problem → fix step F-1, card back in the step loop.
+        var review1 = await ctx.Agents.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        Assert.Equal(AgentOutcome.COMPLETE, review1.Outcome);
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var fix = (await ctx.Steps.GetStepsAsync(id, false, ct)).Last();
+        Assert.Equal(("F-1", "fix", 1, StepStatus.Queued), (fix.Label, fix.Kind, fix.ReworkRound, fix.Status));
+        var comments = await ctx.Board.GetCardCommentsAsync(cardId, ct);
+        Assert.Contains(comments, c => c.Body.Contains("Code review round 1 found 1 problem(s)") && c.Body.Contains("F-1: Add the review fix file"));
+
+        // The review stage (discard) must not delete the branch holding the accepted step.
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.NotEmpty(branch);
+        Assert.Contains("Step 1:", await Git(ctx.Repo, "log", "--format=%s", branch));
+
+        // The fix runs like any step, then review round 2 passes → Tested.
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        Assert.Equal("Ready for Code Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var review2 = await ctx.Agents.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        Assert.Equal(AgentOutcome.COMPLETE, review2.Outcome);
+        Assert.Equal("Tested", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Equal(1, await ctx.Steps.GetReworkRoundAsync(id, ct));
+
+        var log = (await Git(ctx.Repo, "log", "--format=%s", "main.." + branch)).Trim().Split('\n').Select(l => l.Trim());
+        Assert.Equal(["Step F-1: Add the review fix file", "Step 1: Add the greeting file"], log);
+    }
+
+    [Fact]
+    public async Task CodeReview_AfterMaxRounds_AsksTheOwnerInsteadOfAddingMoreFixes()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Endless review", ""), ct);
+        var id = long.Parse(cardId);
+        for (var i = 0; i < AgentRunner.MaxReworkRounds; i++)
+            await ctx.Steps.AppendFixRoundAsync(id, [new StepSpec($"Old fix {i}", ["shall"], null, "", false)], ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Ready for Code Review", ct);
+
+        var result = await ctx.Agents.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
+        Assert.Contains("after 3 rounds", Assert.Single(result.Questions!).Question);
+        Assert.Equal("Review Questions", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Equal(3, (await ctx.Steps.GetStepsAsync(id, false, ct)).Count); // nothing appended
     }
 
     // ── helpers ──────────────────────────────────────────────────────────

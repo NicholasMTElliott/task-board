@@ -86,6 +86,16 @@ public static class WorkflowConfigValidator
 
         foreach (var (stateId, state) in config.States)
         {
+            foreach (var step in state.Steps ?? [])
+            {
+                if (step.ProducesContract && step.ProducesFixes)
+                    errors.Add($"State '{stateId}' step '{step.Name}' cannot set both producesContract and producesFixes.");
+                if ((step.ProducesContract || step.ProducesFixes) && state.GateType != GateTypes.AgentRun)
+                    errors.Add($"State '{stateId}' step '{step.Name}': producesContract/producesFixes need gateType agent_run.");
+                if (step.ProducesFixes && !state.Transitions.ContainsKey(TransitionKeys.Rework))
+                    errors.Add($"State '{stateId}' step '{step.Name}' sets producesFixes but the state has no REWORK transition.");
+            }
+
             // gateType enum check
             if (!string.IsNullOrWhiteSpace(state.GateType) && !KnownGateTypes.Contains(state.GateType))
                 errors.Add($"State '{stateId}' ({state.Name}) has unknown gateType '{state.GateType}'. Expected one of: {string.Join(", ", KnownGateTypes)}.");

@@ -23,6 +23,8 @@ public sealed class StubAgentExecutor(ILogger<StubAgentExecutor> logger) : IAgen
             await WriteStubContractAsync(context.WorkspacePath, cancellationToken);
             return new AgentResult(AgentOutcome.COMPLETE, "Proposed a 3-step contract.");
         }
+        if (NextOutcome == AgentOutcome.COMPLETE && context.TaskPrompt.Contains(ReviewPromptMarker))
+            return await WriteStubReviewAsync(context.WorkspacePath, cancellationToken);
         if (NextOutcome == AgentOutcome.COMPLETE && context.TaskPrompt.Contains(StepLoopPromptMarker))
             return await WriteStubStepAsync(context.WorkspacePath, cancellationToken);
 
@@ -60,6 +62,22 @@ public sealed class StubAgentExecutor(ILogger<StubAgentExecutor> logger) : IAgen
 
     public const string ContractPromptMarker = "<!-- aiboard:contract -->";
     public const string StepLoopPromptMarker = "<!-- aiboard:step-loop -->";
+    public const string ReviewPromptMarker = "<!-- aiboard:review -->";
+
+    /// <summary>First review asks for one fix (F-1); once F-1's file exists the review passes.</summary>
+    private static async Task<AgentResult> WriteStubReviewAsync(string workspace, CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.Combine(workspace, ".aiboard"));
+        var fixed1 = File.Exists(Path.Combine(workspace, "stub-steps", "F-1.txt"));
+        var json = fixed1
+            ? """{ "fixes": [] }"""
+            : """
+              { "fixes": [ { "title": "Add the review fix file", "doneCriteria": ["shall create stub-steps/F-1.txt"],
+                             "check": "test -f stub-steps/F-1.txt", "proof": "Note describing the fix", "needsOwner": false } ] }
+              """;
+        await File.WriteAllTextAsync(Path.Combine(workspace, ".aiboard", "fixes.json"), json, ct);
+        return new AgentResult(AgentOutcome.COMPLETE, fixed1 ? "No problems found." : "Found 1 problem.");
+    }
 
     // 1×1 PNG, enough to exercise the image evidence path.
     private static readonly byte[] TinyPng = Convert.FromBase64String(

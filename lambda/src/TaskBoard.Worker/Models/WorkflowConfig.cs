@@ -408,7 +408,13 @@ public sealed record WorkflowStep(
     /// Phase 2: the agent writes <c>.aiboard/contract.json</c> (the task's step plan); on COMPLETE the
     /// orchestrator stores it as proposed steps (<c>ContractProcessor</c>) for owner approval.
     /// </summary>
-    bool ProducesContract = false)
+    bool ProducesContract = false,
+    /// <summary>
+    /// Phase 2 REWORK: the agent (code review) writes <c>.aiboard/fixes.json</c>. Each problem becomes a
+    /// fix step (F-n) appended to the task; the state then takes its <c>REWORK</c> transition (back to the
+    /// step loop) instead of <c>COMPLETE</c>. An empty list means the review passed.
+    /// </summary>
+    bool ProducesFixes = false)
 {
     /// <summary>
     /// Returns the canonical slots list for this step:

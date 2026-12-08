@@ -66,16 +66,18 @@
       "pipelineOrder": 4,
       "providerParams": { "effort": "medium" },
       "steps": [
-        { "name": "code_review", "role": "code_reviewer", "taskPromptFile": "prompts/states/steps/code_review.md" }
+        { "name": "code_review", "role": "code_reviewer", "taskPromptFile": "prompts/states/steps/review_steps.md", "producesFixes": true }
       ],
       "transitions": {
         "IN_PROGRESS": "Reviewing Code",
         "COMPLETE": "Tested",
-        "NEEDS_INFO": "Step Review",
+        "REWORK": "Steps",
+        "NEEDS_INFO": "Review Questions",
         "ERROR": "Error"
       }
     },
     "Reviewing Code": { "name": "Reviewing Code", "gateType": "in_progress", "transitions": {} },
+    "Review Questions": { "name": "Review Questions", "gateType": "holding", "transitions": {} },
     "Tested": { "name": "Tested", "gateType": "manual_gate", "transitions": {} },
 
     "Approved": {

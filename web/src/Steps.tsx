@@ -203,8 +203,11 @@ function StepRow({ project, step, open, shownAbove }: { project: string; step: S
     <li className={`step step-${step.status}`}>
       <details open={open}>
         <summary>
-          <span className="step-label">{step.kind === "fix" ? `Fix ${step.label}` : step.label}</span>
-          <span className="step-title">{step.title}</span>
+          <span className="step-label">{step.label}</span>
+          <span className="step-title">
+            {step.title}
+            {step.kind === "fix" && <span className="step-origin">Fix from code review{step.reworkRound ? `, round ${step.reworkRound}` : ""}</span>}
+          </span>
           <span className={`chip chip-${step.status}`}>{status}</span>
           {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
         </summary>

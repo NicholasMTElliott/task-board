@@ -58,6 +58,43 @@ public class StepFilesTests : IDisposable
     }
 
     [Fact]
+    public void ReadFixes_EmptyListMeansReviewPassed()
+    {
+        Write(StepFiles.FixesPath, """{ "fixes": [] }""");
+        var (fixes, error) = StepFiles.ReadFixes(_dir);
+        Assert.Null(error);
+        Assert.Empty(fixes!);
+    }
+
+    [Fact]
+    public void ReadFixes_ParsesFixesAsSteps()
+    {
+        Write(StepFiles.FixesPath, """{ "fixes": [ { "title": "Handle nulls", "doneCriteria": ["shall not throw on null"], "check": "dotnet test" } ] }""");
+        var f = Assert.Single(StepFiles.ReadFixes(_dir).Fixes!);
+        Assert.Equal(("Handle nulls", "dotnet test", false), (f.Title, f.CheckCommand, f.NeedsOwner));
+    }
+
+    [Theory]
+    [InlineData(null, "did not write")]
+    [InlineData("""{ "steps": [] }""", "needs a \"fixes\" list")]
+    [InlineData("""{ "fixes": [ { "title": "No criteria" } ] }""", "Fix 1 has no done criteria")]
+    public void ReadFixes_Invalid_ReturnsReason(string? json, string reason)
+    {
+        if (json is not null) Write(StepFiles.FixesPath, json);
+        var (fixes, error) = StepFiles.ReadFixes(_dir);
+        Assert.Null(fixes);
+        Assert.Contains(reason, error);
+    }
+
+    [Fact]
+    public void ReadFixes_TooMany_Rejected()
+    {
+        var items = string.Join(",", Enumerable.Range(0, StepFiles.MaxFixesPerRound + 1).Select(i => $$"""{ "title": "F{{i}}", "doneCriteria": ["shall"] }"""));
+        Write(StepFiles.FixesPath, $$"""{ "fixes": [{{items}}] }""");
+        Assert.Contains("per review", StepFiles.ReadFixes(_dir).Error);
+    }
+
+    [Fact]
     public void ReadManifest_KeepsValidItems_RejectsEscapesAndUnknownTypes()
     {
         Write(".aiboard/evidence/a.png", "png");

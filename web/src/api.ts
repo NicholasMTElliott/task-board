@@ -39,6 +39,7 @@ export type Attempt = {
 export type Step = {
   id: number; seq: number; label: string; title: string; doneCriteria: string[]; checkCommand: string | null;
   proof: string; needsOwner: boolean; kind: "planned" | "fix"; status: string; stale: boolean; attempts: Attempt[];
+  reworkRound: number | null;
 };
 export type StepsInfo = { approvalMode: "checkpoints" | "every_step"; contractStatus: string | null; steps: Step[] };
 

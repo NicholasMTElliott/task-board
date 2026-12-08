@@ -440,6 +440,7 @@ public sealed partial class AgentRunner(
             // 6. Variables needed both inside the session lifecycle and after it
             var commentPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity);
             AgentResult? lastResult = null;
+            var reworkRequested = false; // code review added fix steps → REWORK transition
 
             try // session lifecycle: dispose after all LLM invocations complete
             {
@@ -530,7 +531,7 @@ public sealed partial class AgentRunner(
                     }
                     else if (gitBehavior == "discard")
                     {
-                        await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                        await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
                     }
 
                     // Restore card to trigger column (best effort — same pattern as rate-limit restore)
@@ -614,7 +615,9 @@ public sealed partial class AgentRunner(
                 // input bundle (operator content + comments + prior section
                 // hashes + step config + prompts) hasn't changed since the
                 // prior COMPLETE.
-                if (cacheGate is not null)
+                // Contract and code-review steps read the code, not just the card, so an unchanged
+                // card must not short-circuit them (round 2 of a review would otherwise be skipped).
+                if (cacheGate is not null && !step.ProducesContract && !step.ProducesFixes)
                 {
                     string systemPromptContents = "";
                     try
@@ -993,6 +996,33 @@ public sealed partial class AgentRunner(
                     }
                 }
 
+                // 6d-ii-a2. Code review (Phase 2 REWORK): problems become fix steps on the task.
+                if (step.ProducesFixes && !cacheHit && lastResult.Outcome == AgentOutcome.COMPLETE)
+                {
+                    var (rework, fixError, ownerQuestion) = await AppendFixStepsAsync(worktreePath, cardId, cancellationToken);
+                    if (fixError is not null)
+                    {
+                        logger.LogWarning("Fix step '{Step}' on card {CardId} failed: {Error}", step.Name, cardId, fixError);
+                        lastResult = lastResult with
+                        {
+                            Outcome = AgentOutcome.ERROR,
+                            Detail = $"Review result rejected by the orchestrator: {fixError}\n\n{lastResult.Detail}",
+                        };
+                    }
+                    else if (ownerQuestion is not null)
+                    {
+                        lastResult = lastResult with
+                        {
+                            Outcome = AgentOutcome.NEEDS_INFO,
+                            Questions = [new AgentQuestion(ownerQuestion, ["Accept the work as it is", "Send back to code review with guidance"])],
+                        };
+                    }
+                    else
+                    {
+                        reworkRequested = rework;
+                    }
+                }
+
                 // 6d-ii-b. If update processing produced estimates (e.g., generate_tasks step),
                 //          capture the total for use in the COMPLETE transition's setField action.
                 if (updateResult.TotalEstimate.HasValue)
@@ -1191,7 +1221,7 @@ public sealed partial class AgentRunner(
                         gitBehavior, worktreePath, branchName, targetCard, state, lastResult, cancellationToken);
 
                     if (gitBehavior == "discard")
-                        await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                        await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
 
                     await SafeDbCallAsync(() => runStore.CompleteRunAsync(runId, lastResult.Outcome, lastResult.Detail, null, cancellationToken));
                     return new AgentRunResult(lastResult.Outcome, lastResult.Detail, lastResult.Questions);
@@ -1233,7 +1263,7 @@ public sealed partial class AgentRunner(
                     gitBehavior, worktreePath, branchName, targetCard, state, lastResult!, cancellationToken);
 
                 if (gitBehavior == "discard")
-                    await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                    await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
 
                 return gateCheckResult.BlockingResult;
             }
@@ -1254,7 +1284,7 @@ public sealed partial class AgentRunner(
                         cancellationToken);
 
                     if (gitBehavior == "discard")
-                        await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                        await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
 
                     return optionalResult;
                 }
@@ -1289,7 +1319,9 @@ public sealed partial class AgentRunner(
 
             await SafeDbCallAsync(() => runStore.CompleteRunAsync(runId, lastResult!.Outcome, null, null, cancellationToken));
 
-            var completeKey = lastResult!.Outcome.ToString();
+            var completeKey = reworkRequested && lastResult!.Outcome == AgentOutcome.COMPLETE
+                ? TransitionKeys.Rework
+                : lastResult!.Outcome.ToString();
             if (state.Transitions.TryGetValue(completeKey, out var completeTarget))
             {
                 await TransitionExecutor.ExecuteAsync(
@@ -1300,7 +1332,7 @@ public sealed partial class AgentRunner(
             // 10. Cleanup worktree for discard stages
             if (gitBehavior == "discard")
             {
-                await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
             }
 
             logger.LogInformation("Agent run complete for card {CardId}: outcome={Outcome}, detail={Detail}",
@@ -1323,7 +1355,7 @@ public sealed partial class AgentRunner(
             {
                 try
                 {
-                    await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                    await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
                 }
                 catch (Exception cleanupEx)
                 {
@@ -1412,7 +1444,7 @@ public sealed partial class AgentRunner(
                 else
                 {
                     // Discard stage: clean up the worktree
-                    await CleanupWorktreeAsync(workspacePath, branchName, cancellationToken);
+                    await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
                 }
             }
 
@@ -1452,6 +1484,46 @@ public sealed partial class AgentRunner(
         CliInfrastructureException => FailureReason.INFRASTRUCTURE,
         _ => FailureReason.AGENT_ERROR,
     };
+
+    /// <summary>Code-review rounds that may add fix steps before the owner is asked instead.</summary>
+    internal const int MaxReworkRounds = 3;
+
+    /// <summary>
+    /// Reads the reviewer's <c>.aiboard/fixes.json</c> and appends the problems as fix steps.
+    /// Returns Rework=true when steps were added; an Error for a missing/invalid file; or an
+    /// OwnerQuestion when review keeps finding problems after <see cref="MaxReworkRounds"/> rounds.
+    /// </summary>
+    private async Task<(bool Rework, string? Error, string? OwnerQuestion)> AppendFixStepsAsync(
+        string worktreePath, string cardId, CancellationToken cancellationToken)
+    {
+        if (stepStore is null) return (false, "Fix steps need the DB board (BoardProvider=db with a database).", null);
+        if (!long.TryParse(cardId, out var id)) return (false, $"Card id '{cardId}' is not numeric.", null);
+        var (fixes, error) = Steps.StepFiles.ReadFixes(worktreePath);
+        if (fixes is null) return (false, error, null);
+        if (fixes.Count == 0) return (false, null, null);
+
+        var done = await stepStore.GetReworkRoundAsync(id, cancellationToken);
+        var titles = string.Join("; ", fixes.Select(f => f.Title));
+        if (done >= MaxReworkRounds)
+            return (false, null,
+                $"Code review still found {fixes.Count} problem(s) after {done} rounds of fixes: {titles}. " +
+                "Accept the work as it is, or send it back to code review with guidance?");
+
+        var (round, labels) = await stepStore.AppendFixRoundAsync(id, fixes, cancellationToken);
+        logger.LogInformation("Code review round {Round} added fix steps {Labels} to card {CardId}", round, string.Join(", ", labels), cardId);
+        try
+        {
+            var lines = string.Join("\n", labels.Zip(fixes, (l, f) => $"- {l}: {f.Title}"));
+            await boardClient.AppendAgentCommentAsync(cardId,
+                $"<!-- aiboard-log kind:step_loop step:rework -->\nCode review round {round} found {fixes.Count} problem(s). Added fix steps:\n{lines}",
+                cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not post the rework comment on card {CardId}", cardId);
+        }
+        return (true, null, null);
+    }
 
     /// <summary>Reads the agent's contract and stores it as proposed steps. Returns an error message, or null on success.</summary>
     private async Task<string?> ProposeContractAsync(string worktreePath, string cardId, CancellationToken cancellationToken)
@@ -1569,13 +1641,18 @@ public sealed partial class AgentRunner(
         return $"Agent: {state.Name} complete for {card.Title}";
     }
 
+    /// <summary>
+    /// Removes a discard stage's worktree. The branch is deleted only when this run created it:
+    /// an existing card branch holds earlier work (implementation, accepted step commits) that a
+    /// read-only stage such as test or code review must not destroy.
+    /// </summary>
     private async Task CleanupWorktreeAsync(
-        string repoPath, string branchName, CancellationToken cancellationToken)
+        string repoPath, string branchName, bool deleteBranch, CancellationToken cancellationToken)
     {
         try
         {
             await gitWorkspaceManager.RemoveWorktreeAsync(
-                repoPath, branchName, deleteBranch: true, cancellationToken);
+                repoPath, branchName, deleteBranch, cancellationToken);
             logger.LogInformation("Cleaned up worktree for branch {Branch}", branchName);
         }
         catch (Exception ex)

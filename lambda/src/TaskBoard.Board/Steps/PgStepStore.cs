@@ -18,10 +18,10 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     public async Task<IReadOnlyList<StepView>> GetStepsAsync(long cardId, bool includeStale, CancellationToken ct)
     {
         var steps = new List<(long Id, int Seq, string Label, string Title, string Criteria, string? Check, string Proof,
-            bool NeedsOwner, string Kind, string Status, bool Stale)>();
+            bool NeedsOwner, string Kind, string Status, bool Stale, int? Round)>();
         await using (var cmd = db.CreateCommand(
             """
-            SELECT step_id, seq, label, title, done_criteria::text, check_command, proof, needs_owner, kind, status, stale
+            SELECT step_id, seq, label, title, done_criteria::text, check_command, proof, needs_owner, kind, status, stale, rework_round
             FROM task_step WHERE card_id = $1 AND ($2 OR NOT stale) ORDER BY seq
             """))
         {
@@ -30,7 +30,8 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
                 steps.Add((r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetString(4),
-                    r.IsDBNull(5) ? null : r.GetString(5), r.GetString(6), r.GetBoolean(7), r.GetString(8), r.GetString(9), r.GetBoolean(10)));
+                    r.IsDBNull(5) ? null : r.GetString(5), r.GetString(6), r.GetBoolean(7), r.GetString(8), r.GetString(9), r.GetBoolean(10),
+                    r.IsDBNull(11) ? null : r.GetInt32(11)));
         }
         if (steps.Count == 0) return [];
 
@@ -80,7 +81,7 @@ public sealed class PgStepStore(NpgsqlDataSource db)
 
         return steps.Select(s => new StepView(s.Id, s.Seq, s.Label, s.Title,
             JsonSerializer.Deserialize<List<string>>(s.Criteria) ?? [], s.Check, s.Proof, s.NeedsOwner, s.Kind, s.Status, s.Stale,
-            attempts.GetValueOrDefault(s.Id) ?? [])).ToList();
+            attempts.GetValueOrDefault(s.Id) ?? [], s.Round)).ToList();
     }
 
     public async Task<AttemptOwner?> GetAttemptOwnerAsync(long attemptId, CancellationToken ct)
@@ -160,15 +161,39 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    /// <summary>REWORK: appends a "Fix F-n" step after all existing steps. Returns its label.</summary>
-    public async Task<string> AppendFixStepAsync(long cardId, StepSpec step, CancellationToken ct)
+    /// <summary>
+    /// REWORK: appends one code-review round of fix steps (F-n, F-n+1, …) after all existing steps,
+    /// tagged with the round number. Returns the round and the new labels.
+    /// </summary>
+    public async Task<(int Round, IReadOnlyList<string> Labels)> AppendFixRoundAsync(long cardId, IReadOnlyList<StepSpec> fixes, CancellationToken ct)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
-        var label = $"F-{await CountAsync(conn, tx, cardId, "fix", ct) + 1}";
-        await InsertStepAsync(conn, tx, cardId, await NextSeqAsync(conn, tx, cardId, ct), label, "fix", step, ct);
+        int round;
+        await using (var cmd = new NpgsqlCommand("SELECT COALESCE(MAX(rework_round), 0) + 1 FROM task_step WHERE card_id = $1", conn, tx))
+        {
+            cmd.Parameters.AddWithValue(cardId);
+            round = (int)(await cmd.ExecuteScalarAsync(ct))!;
+        }
+        var next = await CountAsync(conn, tx, cardId, "fix", ct);
+        var seq = await NextSeqAsync(conn, tx, cardId, ct);
+        var labels = new List<string>();
+        foreach (var fix in fixes)
+        {
+            var label = $"F-{++next}";
+            await InsertStepAsync(conn, tx, cardId, seq++, label, "fix", fix, ct, round);
+            labels.Add(label);
+        }
         await tx.CommitAsync(ct);
-        return label;
+        return (round, labels);
+    }
+
+    /// <summary>How many code-review rounds have added fix steps (0 = none).</summary>
+    public async Task<int> GetReworkRoundAsync(long cardId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand("SELECT COALESCE(MAX(rework_round), 0) FROM task_step WHERE card_id = $1 AND NOT stale");
+        cmd.Parameters.AddWithValue(cardId);
+        return (int)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
     /// <summary>First step (by seq) that isn't accepted, or null when every live step is accepted.</summary>
@@ -335,12 +360,12 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     }
 
     private static async Task InsertStepAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, int seq, string label,
-        string kind, StepSpec s, CancellationToken ct)
+        string kind, StepSpec s, CancellationToken ct, int? reworkRound = null)
     {
         await using var cmd = new NpgsqlCommand(
             """
-            INSERT INTO task_step (card_id, seq, label, title, done_criteria, check_command, proof, needs_owner, kind)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)
+            INSERT INTO task_step (card_id, seq, label, title, done_criteria, check_command, proof, needs_owner, kind, rework_round)
+            VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
             """, conn, tx);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(seq);
@@ -351,6 +376,7 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         cmd.Parameters.AddWithValue(s.Proof);
         cmd.Parameters.AddWithValue(s.NeedsOwner);
         cmd.Parameters.AddWithValue(kind);
+        cmd.Parameters.Add(Int(reworkRound));
         await cmd.ExecuteNonQueryAsync(ct);
     }
 

@@ -262,3 +262,4 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
   .step > details > summary { grid-template-columns: 2.4rem 1fr; }
   .step-body { padding-left: 0; }
 }
+.step-origin { display: block; font-weight: 400; color: var(--muted); font-size: var(--step--1); }

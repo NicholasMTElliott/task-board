@@ -11,12 +11,14 @@ namespace TaskBoard.Worker.Processing.Steps;
 public static class StepFiles
 {
     public const string ContractPath = ".aiboard/contract.json";
+    public const string FixesPath = ".aiboard/fixes.json";
     public const string StepSpecPath = ".aiboard/step.json";
     public const string StepResultPath = ".aiboard/step-result.json";
     public const string EvidenceDir = ".aiboard/evidence";
     public const string ManifestPath = ".aiboard/evidence/manifest.json";
 
     public const int MaxSteps = 30;
+    public const int MaxFixesPerRound = 10;
     public const int MaxEvidenceItems = 20;
     public const long MaxEvidenceBytes = 50L * 1024 * 1024;
 
@@ -29,34 +31,54 @@ public static class StepFiles
 
     // ── contract ─────────────────────────────────────────────────────────
 
-    private sealed record ContractDoc(List<ContractStep>? Steps);
+    private sealed record StepsDoc(List<ContractStep>? Steps, List<ContractStep>? Fixes);
     private sealed record ContractStep(string? Title, List<string>? DoneCriteria, string? Check, string? Proof, bool? NeedsOwner);
 
     /// <summary>Reads <c>.aiboard/contract.json</c>. Returns the steps, or an error the agent/owner can act on.</summary>
     public static (IReadOnlyList<StepSpec>? Steps, string? Error) ReadContract(string worktreePath)
     {
-        var path = Path.Combine(worktreePath, ContractPath);
-        if (!File.Exists(path)) return (null, $"The agent did not write {ContractPath}.");
+        var (doc, error) = ReadDoc(worktreePath, ContractPath);
+        if (doc is null) return (null, error);
+        if (doc.Steps is not { Count: > 0 }) return (null, $"{ContractPath} has no steps.");
+        if (doc.Steps.Count > MaxSteps) return (null, $"{ContractPath} has {doc.Steps.Count} steps; the limit is {MaxSteps}. Split the task.");
+        return ToSpecs(doc.Steps, "Step");
+    }
 
-        ContractDoc? doc;
-        try { doc = JsonSerializer.Deserialize<ContractDoc>(File.ReadAllText(path), Json); }
-        catch (JsonException ex) { return (null, $"{ContractPath} is not valid JSON: {ex.Message}"); }
+    /// <summary>
+    /// Reads <c>.aiboard/fixes.json</c> from a code review. An empty list means the review passed;
+    /// a missing file is an error (the reviewer must say "no problems" explicitly).
+    /// </summary>
+    public static (IReadOnlyList<StepSpec>? Fixes, string? Error) ReadFixes(string worktreePath)
+    {
+        var (doc, error) = ReadDoc(worktreePath, FixesPath);
+        if (doc is null) return (null, error);
+        if (doc.Fixes is null) return (null, $"{FixesPath} needs a \"fixes\" list (empty when the review found nothing).");
+        if (doc.Fixes.Count > MaxFixesPerRound)
+            return (null, $"{FixesPath} has {doc.Fixes.Count} fixes; the limit is {MaxFixesPerRound} per review. Keep only the problems that matter.");
+        return ToSpecs(doc.Fixes, "Fix");
+    }
 
-        var steps = doc?.Steps;
-        if (steps is not { Count: > 0 }) return (null, $"{ContractPath} has no steps.");
-        if (steps.Count > MaxSteps) return (null, $"{ContractPath} has {steps.Count} steps; the limit is {MaxSteps}. Split the task.");
+    private static (StepsDoc? Doc, string? Error) ReadDoc(string worktreePath, string rel)
+    {
+        var path = Path.Combine(worktreePath, rel);
+        if (!File.Exists(path)) return (null, $"The agent did not write {rel}.");
+        try { return (JsonSerializer.Deserialize<StepsDoc>(File.ReadAllText(path), Json), null); }
+        catch (JsonException ex) { return (null, $"{rel} is not valid JSON: {ex.Message}"); }
+    }
 
+    private static (IReadOnlyList<StepSpec>? Steps, string? Error) ToSpecs(List<ContractStep> steps, string noun)
+    {
         var result = new List<StepSpec>();
         for (var i = 0; i < steps.Count; i++)
         {
             var s = steps[i];
             var n = i + 1;
             var title = s.Title?.Trim() ?? "";
-            if (title.Length == 0) return (null, $"Step {n} has no title.");
-            if (title.Length > 200) return (null, $"Step {n} title is over 200 characters.");
+            if (title.Length == 0) return (null, $"{noun} {n} has no title.");
+            if (title.Length > 200) return (null, $"{noun} {n} title is over 200 characters.");
             var criteria = (s.DoneCriteria ?? []).Select(c => c?.Trim() ?? "").ToList();
-            if (criteria.Count == 0) return (null, $"Step {n} has no done criteria.");
-            if (criteria.Any(c => c.Length == 0)) return (null, $"Step {n} has an empty done criterion.");
+            if (criteria.Count == 0) return (null, $"{noun} {n} has no done criteria.");
+            if (criteria.Any(c => c.Length == 0)) return (null, $"{noun} {n} has an empty done criterion.");
             var check = string.IsNullOrWhiteSpace(s.Check) ? null : s.Check.Trim();
             result.Add(new StepSpec(title, criteria, check, s.Proof?.Trim() ?? "", s.NeedsOwner ?? false));
         }

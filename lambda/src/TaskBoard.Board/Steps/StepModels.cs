@@ -28,7 +28,8 @@ public sealed record StepView(
     long Id, int Seq, string Label, string Title,
     IReadOnlyList<string> DoneCriteria, string? CheckCommand, string Proof,
     bool NeedsOwner, string Kind, string Status, bool Stale,
-    IReadOnlyList<AttemptView> Attempts);
+    IReadOnlyList<AttemptView> Attempts,
+    int? ReworkRound = null);
 
 /// <summary>Where an attempt lives, for authorisation checks (attempt → card → project).</summary>
 public sealed record AttemptOwner(long AttemptId, long StepId, long CardId, string ProjectId, string AttemptStatus);

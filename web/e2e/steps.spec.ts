@@ -178,3 +178,38 @@ test.describe("Step review", () => {
     expect(await axe(owner)).toEqual([]);
   });
 });
+
+test.describe("Code review fixes (REWORK)", () => {
+  test("fix steps show where they came from", async ({ owner, seed }) => {
+    const id = await seed.card("Reviewed work", "Steps");
+    const [s1] = await seed.steps(id, [
+      { title: "Add greet function", status: "accepted" },
+      { title: "Handle an empty name", kind: "fix", status: "queued" },
+    ]);
+    await seed.attempt(s1, { status: "accepted", autoAccepted: true, verdict: "Added greet()." });
+    await seed.reworkRound(id, "F-1", 1);
+    await seed.comment(id, "<!-- aiboard-log kind:step_loop step:rework -->\nCode review round 1 found 1 problem(s). Added fix steps:\n- F-1: Handle an empty name");
+
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.getByRole("heading", { name: "Plan: Step 2 of 2" })).toBeVisible();
+    const fix = owner.locator(".steps > li").nth(1);
+    await expect(fix.locator(".step-label")).toHaveText("F-1");
+    await expect(fix.locator(".step-origin")).toHaveText("Fix from code review, round 1");
+    await expect(owner.locator(".history .h-title").first()).toHaveText("Code review fixes");
+  });
+
+  test("when review keeps finding problems, the owner can send it back with guidance or accept as is", async ({ owner, seed }) => {
+    const id = await seed.card("Endless review", "Review Questions");
+    await seed.comment(id, "<!-- aiboard-log kind:step step:code_review -->\nFound 2 problems.\nCode review still found 2 problem(s) after 3 rounds of fixes.");
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".ask")).toHaveText("Code review keeps finding problems. Send it back with guidance, or accept it as is.");
+
+    // Sending back needs guidance; accepting as is does not.
+    await decide.getByRole("button", { name: "Send answer" }).click();
+    await expect(decide.getByRole("alert")).toHaveText("Write your answer first.");
+    await decide.getByRole("button", { name: "Accept as is" }).click();
+    await expect(owner.getByRole("status")).toContainText("Accepted as is. The card now waits for your final approval.");
+    await expect.poll(() => seed.column(id)).toBe("Tested");
+  });
+});

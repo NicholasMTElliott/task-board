@@ -12,6 +12,8 @@ internal static class TransitionKeys
     public const string Error = "ERROR";
     public const string GateFail = "GATE_FAIL";
     public const string MergeConflict = "MERGE_CONFLICT";
+    /// <summary>Phase 2: code review added fix steps; send the card back to the step loop.</summary>
+    public const string Rework = "REWORK";
 }
 
 /// <summary>

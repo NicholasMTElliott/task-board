@@ -51,8 +51,9 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   const planDecision = card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
   const stepDecision = card.column === "Step Review" && stepNow && attemptNow && (attemptNow.status === "presented" || attemptNow.status === "failed");
 
-  const move = async (to: string) => {
-    if (answering && !note.trim()) {
+  // An answer is required only for the "send it back to the agent" action, not for manual moves.
+  const move = async (to: string, needsAnswer = false) => {
+    if (needsAnswer && !note.trim()) {
       setActionErr("Write your answer first.");
       return;
     }
@@ -139,7 +140,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
           {actionErr && <p className="error" role="alert">{actionErr}</p>}
           <div className="actions">
             {actionsFor(card).map((a) => (
-              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy} onClick={() => move(a.to)}>
+              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy} onClick={() => move(a.to, answering && a.primary)}>
                 {answering && a.primary ? "Send answer" : a.label}
               </button>
             ))}
