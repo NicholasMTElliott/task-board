@@ -10,15 +10,13 @@ public static class LogText
     private const char LineSeparator = (char)0x2028;
     private const char ParagraphSeparator = (char)0x2029;
 
-    public static string Safe(string? value)
-    {
-        if (string.IsNullOrEmpty(value)) return value ?? "";
-        return value
+    // No early return: every path goes through Replace, which CodeQL's cs/log-forging treats as the sanitizer.
+    public static string Safe(string? value) =>
+        (value ?? "")
             .Replace("\r\n", " ")
             .Replace('\r', ' ')
             .Replace('\n', ' ')
             .Replace(NextLine, ' ')
             .Replace(LineSeparator, ' ')
             .Replace(ParagraphSeparator, ' ');
-    }
 }

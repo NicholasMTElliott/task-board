@@ -120,7 +120,7 @@ public sealed class DbTaskBoardClient(
         await using var tx = await conn.BeginTransactionAsync(ct);
         await effect.ApplyAsync(conn, tx, id, ct);
         await tx.CommitAsync(ct);
-        logger.LogInformation("Decided card #{CardId}: {From} → {To}", cardId, fromColumn, toColumn);
+        logger.LogInformation("Decided card #{CardId}: {From} → {To}", id, LogText.Safe(fromColumn), LogText.Safe(toColumn));
     }
 
     /// <summary>
