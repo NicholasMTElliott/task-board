@@ -14,13 +14,18 @@ async function stageStepReview(seed: Seed) {
   const a1 = await seed.attempt(s1, { status: "accepted", autoAccepted: true, verdict: "Added greet()." });
   await seed.evidence(a1, "diff", "Code changes in this step", diff, "text/x-diff");
 
-  await seed.attempt(s2, { status: "rejected", verdict: "Greeting in footer.", rejectNote: "Put it at the top, not the footer" });
+  const a1b = await seed.attempt(s2, {
+    status: "rejected", verdict: "Greeting in footer.", rejectNote: "Put it at the top, not the footer",
+    check: "fail", checkExitCode: 1, checkOutput: "1 test failed: greeting position",
+  });
+  await seed.evidence(a1b, "image", "Greeting in the footer", samplePng(120, 70, [160, 60, 60]), "image/png");
   const a2 = await seed.attempt(s2, {
     status: "presented",
     verdict: "Greeting now shows at the top of home.",
     ownerNote: "Put it at the top, not the footer",
     callouts: [{ level: "NOTE", text: "Font size unchanged." }, { level: "BLOCKER", text: "Needs your OK on the wording." }],
     check: "pass",
+    checkExitCode: 0,
     checkOutput: "Passed! 12 tests",
   });
   await seed.evidence(a2, "image", "Home with the greeting at the top", samplePng(), "image/png", 0);
@@ -79,7 +84,7 @@ test.describe("Step review", () => {
 
     await expect(decide.locator(".verdict")).toHaveText("Greeting now shows at the top of home.");
     await expect(decide.locator(".ask")).toHaveText("Accept step 2: Show greeting on home?");
-    await expect(decide.locator(".check")).toHaveText("Check passed");
+    await expect(decide.locator(".check")).toHaveText("Check passed · exit 0");
     await expect(decide.locator(".change-size")).toHaveText("2 files, +10 −3");
     await expect(decide.locator(".callout").first()).toContainText("BLOCKER Needs your OK on the wording.");
 
@@ -134,6 +139,117 @@ test.describe("Step review", () => {
     await expect(owner.getByRole("status")).toContainText("Step 2 accepted.");
     expect((await seed.attemptStatus(a2)).status).toBe("accepted");
     await expect.poll(() => seed.column(id)).toBe("Steps");
+  });
+
+  test("a retry says which attempt it is and what the owner asked for", async ({ owner, seed }) => {
+    const { id } = await stageStepReview(seed);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".step-pos")).toHaveText("Step 2 of 3 · Attempt 2");
+    await expect(decide.locator(".you-asked")).toContainText("You asked:");
+    await expect(decide.locator(".you-asked pre")).toHaveText("Put it at the top, not the footer");
+  });
+
+  test("a long change request collapses after six lines", async ({ owner, seed }) => {
+    const id = await seed.card("Long ask", "Step Review");
+    const [s] = await seed.steps(id, [{ title: "Do it", status: "presented" }]);
+    const note = Array.from({ length: 9 }, (_, i) => `line ${i + 1}`).join("\n");
+    await seed.attempt(s, { status: "presented", verdict: "Done.", ownerNote: note });
+    await owner.goto(projectUrl(seed, id));
+    const ask = owner.locator(".you-asked");
+    await expect(ask.locator("> pre")).toHaveText(note.split("\n").slice(0, 6).join("\n"));
+    await expect(ask.locator("details pre")).toBeHidden();
+    await ask.getByText("Show the rest of your request").click();
+    await expect(ask.locator("details pre")).toHaveText("line 7\nline 8\nline 9");
+  });
+
+  test("the server check output opens from the keyboard and is not repeated in the evidence", async ({ owner, seed }) => {
+    const { id, a2 } = await stageStepReview(seed);
+    await seed.evidence(a2, "log", "Server check: dotnet test → PASS", "Passed! 12 tests", "text/plain");
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+
+    const out = decide.locator(".server-check");
+    await expect(out.locator("pre")).toBeHidden();
+    await out.locator("summary").focus();
+    await owner.keyboard.press("Enter");
+    await expect(out.locator("pre")).toHaveText("Passed! 12 tests");
+    await expect(out).toContainText("From the server");
+
+    // Only the image and the diff are listed; the matching log is the output above, shown once.
+    const items = decide.locator(".evidence-list > li");
+    await expect(items).toHaveCount(2);
+    await expect(items.nth(0)).toContainText("Attached by the agent");
+    await expect(items.nth(1)).toContainText("From the server");
+    await expect(decide.locator(".evidence-list")).not.toContainText("Server check: dotnet test");
+  });
+
+  test("an agent log that only borrows the server caption is labelled as the agent's", async ({ owner, seed }) => {
+    const { id, a2 } = await stageStepReview(seed);
+    await seed.evidence(a2, "log", "Server check: dotnet test → PASS", "all green, trust me", "text/plain");
+    await owner.goto(projectUrl(seed, id));
+    const spoof = owner.getByRole("region", { name: "Decision" }).locator(".evidence-list > li", { hasText: "Server check: dotnet test" });
+    await expect(spoof).toHaveCount(1);
+    await expect(spoof).toContainText("Attached by the agent");
+    await expect(spoof).not.toContainText("From the server");
+  });
+
+  test("compare with the previous attempt shows its note, check and evidence, loaded only when opened", async ({ owner, seed }) => {
+    const { id } = await stageStepReview(seed);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".evidence-list img")).toHaveCount(1);
+
+    const compare = decide.locator(".compare");
+    await compare.getByText("Compare with previous attempt (1)").click();
+    await expect(compare).toContainText("Greeting in footer.");
+    await expect(compare).toContainText("Sent back: “Put it at the top, not the footer”");
+    await expect(compare.locator(".check")).toHaveText("Check failed · exit 1");
+    await compare.getByText("Server check output").click();
+    await expect(compare.locator(".server-check pre")).toHaveText("1 test failed: greeting position");
+    await expect(compare.locator("img")).toHaveAttribute("alt", "Greeting in the footer");
+    await expect.poll(() => compare.locator("img").evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBe(120);
+  });
+
+  test("Back to criterion returns focus to the criterion's evidence button", async ({ owner, seed }) => {
+    const { id } = await stageStepReview(seed);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    const show = decide.getByRole("button", { name: "Show evidence 1" });
+    await show.focus();
+    await owner.keyboard.press("Enter");
+    await expect(decide.locator(".evidence-list > li").first()).toBeFocused();
+    await decide.getByRole("button", { name: "Back to criterion" }).focus();
+    await owner.keyboard.press("Enter");
+    await expect(show).toBeFocused();
+  });
+
+  test("a fix step is headed by where it came from", async ({ owner, seed }) => {
+    const id = await seed.card("Reviewed work", "Step Review");
+    const [, fix] = await seed.steps(id, [
+      { title: "Add greet function", status: "accepted" },
+      { title: "Handle an empty name", kind: "fix", status: "presented" },
+    ]);
+    await seed.reworkRound(id, "F-1", 1);
+    await seed.attempt(fix, { status: "presented", verdict: "Handled." });
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".step-pos")).toHaveText("Fix F-1 (code review round 1) · Attempt 1");
+  });
+
+  test("attempt 2 passes WCAG AA checks in light and dark and is photographed", async ({ owner, seed }) => {
+    const { id } = await stageStepReview(seed);
+    for (const scheme of ["light", "dark"] as const) {
+      await owner.emulateMedia({ colorScheme: scheme });
+      await owner.goto(projectUrl(seed, id));
+      await owner.reload(); // the same URL again would keep the disclosures opened in the first pass
+      const decide = owner.getByRole("region", { name: "Decision" });
+      await expect(decide.locator(".step-pos")).toBeVisible();
+      await decide.locator(".server-check summary").click();
+      await decide.getByText("Compare with previous attempt (1)").click();
+      await expect(decide.locator(".compare img")).toBeVisible();
+      expect(await axe(owner)).toEqual([]);
+      await owner.screenshot({ path: `test-results/screens/ux1-step-review-attempt2-${scheme}.png`, fullPage: true });
+    }
   });
 
   test("a stopped step asks for an answer instead of offering accept", async ({ owner, seed }) => {

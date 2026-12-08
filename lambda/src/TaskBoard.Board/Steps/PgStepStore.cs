@@ -70,12 +70,23 @@ public sealed class PgStepStore(NpgsqlDataSource db)
                 var stepId = r.GetInt64(0);
                 var attemptId = r.GetInt64(1);
                 if (!attempts.TryGetValue(stepId, out var list)) attempts[stepId] = list = [];
+                var checkOutput = Str(r, 12);
+                // Same bytes the worker hashes when it stores the check output as a log (StepLoopRunner).
+                var outputSha = string.IsNullOrEmpty(checkOutput)
+                    ? null
+                    : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(checkOutput))).ToLowerInvariant();
+                var marked = (evidence.GetValueOrDefault(attemptId) ?? []).Select(e => e with
+                {
+                    Source = e.Kind == "diff" ? "server" : "agent",
+                    DuplicatesCheckOutput = e.Kind == "log" && outputSha is not null
+                        && string.Equals(e.Sha256, outputSha, StringComparison.OrdinalIgnoreCase),
+                }).ToList();
                 list.Add(new AttemptView(
                     attemptId, r.GetInt32(2), r.GetString(3), Str(r, 4), Str(r, 5), Str(r, 6), Str(r, 7), Str(r, 8),
                     JsonSerializer.Deserialize<List<Callout>>(r.GetString(9), Json) ?? [],
                     Str(r, 10), Int(r, 11), Str(r, 12), Int(r, 13), Int(r, 14), Int(r, 15),
                     Str(r, 16), Time(r, 17), Str(r, 18), r.GetBoolean(19), Time(r, 20)!.Value, Time(r, 21),
-                    evidence.GetValueOrDefault(attemptId) ?? []));
+                    marked));
             }
         }
 

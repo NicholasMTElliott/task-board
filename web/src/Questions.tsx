@@ -99,7 +99,7 @@ function QuestionBlock({ project, q, d, onChange }: {
       </legend>
       {q.context && <p className="q-context">{q.context}</p>}
       {q.evidence.length > 0 && (
-        <EvidenceList project={project} evidence={q.evidence.map((e, i) => ({
+        <EvidenceList project={project} idPrefix="ev-q" evidence={q.evidence.map((e, i) => ({
           id: q.id * 100 + i, seq: i + 1, kind: e.kind, caption: e.caption, criterionIndex: null,
           sha256: e.sha256, contentType: e.contentType, bytes: e.bytes,
         }))} />

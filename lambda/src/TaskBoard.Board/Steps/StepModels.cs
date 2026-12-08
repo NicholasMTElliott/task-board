@@ -10,9 +10,15 @@ public sealed record StepSpec(
 
 public sealed record Callout(string Level, string Text);
 
+/// <summary>
+/// <see cref="Source"/> is "server" only for a diff (the worker computes it; an agent cannot produce that kind) and
+/// "agent" for everything else. <see cref="DuplicatesCheckOutput"/>: a log whose bytes equal the attempt's recorded server
+/// check output (shown once, from the database column), never a claim that the log itself is trustworthy.
+/// </summary>
 public sealed record EvidenceView(
     long Id, int Seq, string Kind, string Caption, int? CriterionIndex,
-    string Sha256, string ContentType, long Bytes);
+    string Sha256, string ContentType, long Bytes,
+    string Source = "agent", bool DuplicatesCheckOutput = false);
 
 public sealed record AttemptView(
     long Id, int N, string Status, string? OwnerNote,

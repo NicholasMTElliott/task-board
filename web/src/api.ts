@@ -54,6 +54,10 @@ export type CardDetail = {
 export type Evidence = {
   id: number; seq: number; kind: "image" | "video" | "markdown" | "diff" | "log"; caption: string;
   criterionIndex: number | null; sha256: string; contentType: string; bytes: number;
+  /** Computed by the server. "server" only for a diff; every log, image and note is "agent", whatever its caption says. */
+  source?: "agent" | "server";
+  /** A log whose bytes equal the attempt's recorded check output: shown once, from `checkOutput`. */
+  duplicatesCheckOutput?: boolean;
 };
 export type Callout = { level: "BLOCKER" | "CAUTION" | "NOTE"; text: string };
 export type Attempt = {

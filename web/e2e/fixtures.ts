@@ -30,6 +30,7 @@ export type AttemptSeed = {
   callouts?: { level: string; text: string }[];
   check?: "pass" | "fail" | "error" | "none";
   checkOutput?: string;
+  checkExitCode?: number;
   rejectNote?: string;
   ownerNote?: string;
   autoAccepted?: boolean;
@@ -197,13 +198,13 @@ export class Seed {
   async attempt(stepId: number, a: AttemptSeed): Promise<number> {
     const n = Number((await this.db.query("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM step_attempt WHERE step_id = $1", [stepId])).rows[0].n);
     const r = await this.db.query(
-      `INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha, commit_sha, verdict, callouts, check_status, check_output,
+      `INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha, commit_sha, verdict, callouts, check_status, check_output, check_exit_code,
          files_changed, lines_added, lines_removed, reject_note, auto_accepted, decided_by, finished_at_utc)
-       VALUES ($1, $2, $3, $4, 'aaaa', $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, NOW()) RETURNING attempt_id`,
+       VALUES ($1, $2, $3, $4, 'aaaa', $5, $6, $7::jsonb, $8, $9, $16, $10, $11, $12, $13, $14, $15, NOW()) RETURNING attempt_id`,
       [stepId, n, a.status, a.ownerNote ?? null, crypto.randomBytes(20).toString("hex"), a.verdict ?? null,
         JSON.stringify(a.callouts ?? []), a.check ?? "pass", a.checkOutput ?? null,
         a.files?.[0] ?? 2, a.files?.[1] ?? 10, a.files?.[2] ?? 3, a.rejectNote ?? null, a.autoAccepted ?? false,
-        a.status === "accepted" ? (a.autoAccepted ? "aiboard (auto)" : "owner") : null],
+        a.status === "accepted" ? (a.autoAccepted ? "aiboard (auto)" : "owner") : null, a.checkExitCode ?? null],
     );
     return Number(r.rows[0].attempt_id);
   }

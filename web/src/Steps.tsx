@@ -22,6 +22,14 @@ export function planPosition(steps: Step[]): string {
   return i < 0 ? `All ${steps.length} steps accepted` : `Step ${i + 1} of ${steps.length}`;
 }
 
+/** "Step 2 of 3 · Attempt 2", or "Fix F-1 (code review round 1) · Attempt 1" for a fix step. */
+export function stepHeading(steps: Step[], step: Step, attempt: Attempt): string {
+  const where = step.kind === "fix"
+    ? `Fix ${step.label}${step.reworkRound ? ` (code review round ${step.reworkRound})` : ""}`
+    : `Step ${steps.findIndex((s) => s.id === step.id) + 1} of ${steps.length}`;
+  return `${where} · Attempt ${attempt.n}`;
+}
+
 export const currentStep = (steps: Step[]) => steps.find((s) => s.status !== "accepted") ?? null;
 export const lastAttempt = (step: Step | null) => step?.attempts.at(-1) ?? null;
 
@@ -98,10 +106,11 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFa
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone, onFailed }: {
-  project: string; cardId: string; step: Step; attempt: Attempt; onSubmit: () => void; onDone: (receipt: string) => void;
+export function StepDecision({ project, cardId, step, attempt, heading, onSubmit, onDone, onFailed }: {
+  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
   onFailed: (message: string) => void;
 }) {
+  const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -132,16 +141,24 @@ export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone,
 
   return (
     <section className="decide" aria-label="Decision">
+      <p className="step-pos">{heading}</p>
+      {attempt.ownerNote && <OwnerAsk text={attempt.ownerNote} />}
       {attempt.verdict && <p className="verdict">{attempt.verdict}</p>}
       <p className="ask">
         {failed ? `Step ${step.label} stopped. What should the agent do?` : `Accept step ${step.label}: ${step.title}?`}
       </p>
       <p className="check-line">
-        <CheckBadge attempt={attempt} /> {attempt.filesChanged !== null && <ChangeSize attempt={attempt} />}
+        <CheckBadge attempt={attempt} withExit /> {attempt.filesChanged !== null && <ChangeSize attempt={attempt} />}
       </p>
+      <ServerCheck attempt={attempt} />
       <Callouts callouts={attempt.callouts} />
-      <Criteria project={project} step={step} attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} />
+      <Criteria step={step} attempt={attempt} />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />
+      {previous && (
+        <LazyDisclosure className="compare" summary={`Compare with previous attempt (${previous.n})`}>
+          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+        </LazyDisclosure>
+      )}
       <label className="note">
         {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
         <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
@@ -237,9 +254,10 @@ function StepRow({ project, step, open, shownAbove, working }: {
           )}
           {a && !shownAbove && (
             <>
+              <ServerCheck attempt={a} />
               <Callouts callouts={a.callouts} />
-              <Criteria project={project} step={step} attempt={a} />
-              <EvidenceList project={project} evidence={a.evidence} />
+              <Criteria step={step} attempt={a} />
+              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion />
             </>
           )}
           {step.attempts.length > 1 && (
@@ -248,8 +266,11 @@ function StepRow({ project, step, open, shownAbove, working }: {
               <ol>
                 {step.attempts.slice(0, -1).map((x) => (
                   <li key={x.id}>
-                    Attempt {x.n}: {x.verdict ?? "(no result)"}
-                    {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}
+                    <LazyDisclosure
+                      summary={<>Attempt {x.n}: {x.verdict ?? "(no result)"}
+                        {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}</>}>
+                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false} />
+                    </LazyDisclosure>
                   </li>
                 ))}
               </ol>
@@ -263,10 +284,64 @@ function StepRow({ project, step, open, shownAbove, working }: {
 
 // ── shared pieces ────────────────────────────────────────────────────
 
-function CheckBadge({ attempt }: { attempt: Attempt }) {
+function CheckBadge({ attempt, withExit = false }: { attempt: Attempt; withExit?: boolean }) {
   const s = attempt.checkStatus ?? "none";
   const text = { pass: "Check passed", fail: "Check failed", error: "Check could not run", none: "No automatic check" }[s];
-  return <span className={`check check-${s}`}>{text}</span>;
+  const exit = withExit && s !== "none" && attempt.checkExitCode !== null ? ` · exit ${attempt.checkExitCode}` : "";
+  return <span className={`check check-${s}`}>{text}{exit}</span>;
+}
+
+/** The server's own check output, read from the database column (never from an evidence caption), as plain text. */
+function ServerCheck({ attempt }: { attempt: Attempt }) {
+  if (!attempt.checkOutput?.trim()) return null;
+  return (
+    <details className="server-check">
+      <summary>Server check output <span className="src src-server">From the server</span></summary>
+      <pre className="agent-text">{attempt.checkOutput}</pre>
+    </details>
+  );
+}
+
+/** The owner's own change request that started this attempt; long ones collapse after 6 lines. Plain text. */
+function OwnerAsk({ text }: { text: string }) {
+  const lines = text.split("\n");
+  const rest = lines.slice(6).join("\n");
+  return (
+    <div className="you-asked">
+      <p className="you-asked-title">You asked:</p>
+      <pre className="agent-text">{lines.slice(0, 6).join("\n")}</pre>
+      {rest.trim() && (
+        <details>
+          <summary>Show the rest of your request</summary>
+          <pre className="agent-text">{rest}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+/** Content is built only once opened, so evidence images of a past attempt are not fetched until then. */
+function LazyDisclosure({ summary, className, children }: { summary: ReactNode; className?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={className} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary>{summary}</summary>
+      {open && children}
+    </details>
+  );
+}
+
+/** What one earlier attempt showed: what the agent said, how the check went, and its evidence. */
+function AttemptProof({ project, attempt, idPrefix, lead = true }: { project: string; attempt: Attempt; idPrefix: string; lead?: boolean }) {
+  return (
+    <div className="attempt-proof">
+      {lead && attempt.verdict && <p className="step-verdict">{attempt.verdict}</p>}
+      {lead && attempt.rejectNote && <p className="reject-note">Sent back: “{attempt.rejectNote}”</p>}
+      <p className="check-line"><CheckBadge attempt={attempt} withExit /></p>
+      <ServerCheck attempt={attempt} />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled />
+    </div>
+  );
 }
 
 function ChangeSize({ attempt }: { attempt: Attempt }) {
@@ -294,17 +369,18 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
 }
 
 /** Done criteria, each with the numbers of the evidence that supports it. */
-function Criteria({ step, attempt }: { project: string; step: Step; attempt: Attempt }) {
+function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
   return (
     <ul className="criteria">
       {step.doneCriteria.map((c, i) => {
-        const refs = attempt.evidence.filter((e) => e.criterionIndex === i);
+        // A log that only repeats the server check output is not listed, so it is not linked either.
+        const refs = attempt.evidence.filter((e) => e.criterionIndex === i && !e.duplicatesCheckOutput);
         return (
           <li key={i}>
             {c}
             {refs.length > 0
               ? <span className="refs"> Evidence {refs.map((e) => (
-                  <button key={e.id} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(e.id)}>
+                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(`ev-s-${e.id}`)}>
                     {e.seq}
                   </button>
                 )).reduce<ReactNode[]>((acc, x, j) => j ? [...acc, ", ", x] : [x], [])}</span>
@@ -317,20 +393,43 @@ function Criteria({ step, attempt }: { project: string; step: Step; attempt: Att
 }
 
 // Not an <a href="#…">: the app routes on the URL hash, so an anchor would navigate away.
-function showEvidence(id: number) {
-  const el = document.getElementById(`ev-${id}`);
+function showEvidence(elementId: string) {
+  const el = document.getElementById(elementId);
   if (!el) return;
   el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
   el.focus({ preventScroll: true });
 }
 
-export function EvidenceList({ project, evidence }: { project: string; evidence: Evidence[] }) {
-  if (evidence.length === 0) return <p className="quiet">No evidence attached.</p>;
+function backToCriterion(evidenceId: number) {
+  const el = document.getElementById(`ref-${evidenceId}`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+  el.focus({ preventScroll: true });
+}
+
+/**
+ * `idPrefix` keeps element ids unique where the same attempt's evidence can appear twice on a page
+ * (ev-s = the decision, ev-s-cmp = Compare, ev-s-tl = timeline, ev-q = a question). `labelled` shows where each item
+ * came from: the server (a diff) or the agent. Logs that only repeat the server check output are left out.
+ */
+export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false }: {
+  project: string; evidence: Evidence[]; idPrefix: string; labelled?: boolean; backToCriterion?: boolean;
+}) {
+  const shown = evidence.filter((e) => !e.duplicatesCheckOutput);
+  if (shown.length === 0) return <p className="quiet">No evidence attached.</p>;
   return (
     <ol className="evidence-list">
-      {evidence.map((e) => (
-        <li key={e.id} id={`ev-${e.id}`} tabIndex={-1}>
+      {shown.map((e) => (
+        <li key={e.id} id={`${idPrefix}-${e.id}`} tabIndex={-1}>
+          {labelled && (
+            <span className={`src src-${e.source === "server" ? "server" : "agent"}`}>
+              {e.source === "server" ? "From the server" : "Attached by the agent"}
+            </span>
+          )}
           <EvidenceItem project={project} e={e} />
+          {backable && e.criterionIndex !== null && (
+            <button type="button" className="link back-to-criterion" onClick={() => backToCriterion(e.id)}>Back to criterion</button>
+          )}
         </li>
       ))}
     </ol>

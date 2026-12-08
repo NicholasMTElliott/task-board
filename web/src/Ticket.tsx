@@ -4,7 +4,7 @@ import { useNoteDraft, useQuestionDrafts } from "./drafts";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { Sections } from "./Sections";
-import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
+import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
 
 type Props = {
@@ -138,6 +138,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
             <>
               {banner}
               <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
