@@ -3,7 +3,7 @@ import "./steps.css";
 import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
 import { BarButton, Composer, DecisionBar, RequestChangesButtons, useBarGate, useComposer } from "./DecisionBar";
 import { useNoteDraft } from "./drafts";
-import { EvidenceList, EvidenceOpener, showEvidence } from "./Evidence";
+import { EvidenceList, EvidenceOpener, EvidenceViewerContext, showEvidence } from "./Evidence";
 import { ClampedText, ProofSummary } from "./ProofParts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
@@ -265,6 +265,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
   const gate = useBarGate(compact);
   const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
   const openEvidence = useContext(EvidenceOpener);
+  const viewer = useContext(EvidenceViewerContext);
   const [extrasOpen, setExtrasOpen] = useState(false);
 
   const act = async (accept: boolean) => {
@@ -298,8 +299,11 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
     const quote = [`Step ${step.label}: ${step.title}`, ...step.doneCriteria.map((c) => `- ${c}`)].join("\n");
     // The evidence list sits in the folded section; opening an item there must show it first (the viewer, when it replaces the
     // default opener, needs no list on screen).
-    const open = (id: string) => {
-      if (openEvidence === showEvidence) {
+    // The strip knows its items, so the viewer opens from the item itself (the list behind the fold isn't mounted to be looked up).
+    const open = (e: Attempt["evidence"][number], trigger: HTMLElement) => {
+      const id = `ev-s-${e.id}`;
+      if (viewer) viewer({ elementId: id, project, evidence: e, provenance: heading }, trigger);
+      else if (openEvidence === showEvidence) {
         setExtrasOpen(true);
         setTimeout(() => openEvidence(id), 0);
       } else openEvidence(id);
@@ -324,7 +328,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
           </summary>
           <Criteria step={step} attempt={attempt} />
           {/* Mounted when opened, so the images behind a closed fold aren't fetched. */}
-          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />}
+          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} />}
         </details>
         {previous && (
           <LazyDisclosure className="compare focus-extra" summary={`Compare with previous attempt (${previous.n})`}>
@@ -360,7 +364,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
       <ServerCheck attempt={attempt} />
       <Callouts callouts={attempt.callouts} />
       <Criteria step={step} attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} />
       {previous && (
         <LazyDisclosure className="compare" summary={`Compare with previous attempt (${previous.n})`}>
           <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
@@ -619,7 +623,7 @@ function FocusNotes({ callouts }: { callouts: Callout[] }) {
 const evidenceWord: Record<string, string> = { image: "image", video: "video", diff: "diff", log: "log", markdown: "note" };
 
 /** The evidence as a few big buttons: "Agent image: Home with progress", "Server diff: 2 files, +10 −3". */
-function EvidenceStrip({ evidence, attempt, onOpen }: { evidence: Attempt["evidence"]; attempt: Attempt; onOpen: (elementId: string) => void }) {
+function EvidenceStrip({ evidence, attempt, onOpen }: { evidence: Attempt["evidence"]; attempt: Attempt; onOpen: (e: Attempt["evidence"][number], trigger: HTMLElement) => void }) {
   if (evidence.length === 0) return <p className="quiet no-evidence">No evidence attached.</p>;
   return (
     <ul className="ev-strip" aria-label="Evidence">
@@ -630,7 +634,7 @@ function EvidenceStrip({ evidence, attempt, onOpen }: { evidence: Attempt["evide
           : e.caption;
         return (
           <li key={e.id}>
-            <button type="button" className="strip-item" onClick={() => onOpen(`ev-s-${e.id}`)}>
+            <button type="button" className="strip-item" onClick={(ev) => onOpen(e, ev.currentTarget)}>
               <span>{who} {evidenceWord[e.kind] ?? e.kind}: {label}</span>
               <span aria-hidden="true">›</span>
             </button>

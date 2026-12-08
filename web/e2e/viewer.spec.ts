@@ -8,7 +8,7 @@ import { stageViewerCard } from "./viewer-fixtures";
 test.describe("Evidence viewer", () => {
   test("keyboard path: criterion → viewer (Close focused) → Escape → focus back → Accept → Review next → next card @phone @phone-only", async ({ owner, seed }) => {
     const { id, next } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full");
     const decide = owner.getByRole("region", { name: "Decision" });
     const show = decide.getByRole("button", { name: "Show evidence 1" });
     await show.focus();
@@ -40,7 +40,7 @@ test.describe("Evidence viewer", () => {
 
   test("Back closes the viewer, the URL does not change, and focus returns @phone @phone-only", async ({ owner, seed }) => {
     const { id } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the criteria and evidence list are open on the Full card
     const url = owner.url();
     const show = owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Show evidence 1" });
     await show.click();
@@ -62,7 +62,7 @@ test.describe("Evidence viewer", () => {
 
   test("a diff opens as plain text; Wrap lines is on for a phone and toggles @phone @phone-only", async ({ owner, seed }) => {
     const { id } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the criteria and evidence list are open on the Full card
     await owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Show evidence 2" }).click();
     const viewer = owner.getByRole("dialog");
     await expect(viewer).toContainText("From the server");
@@ -82,7 +82,7 @@ test.describe("Evidence viewer", () => {
 
   test("an agent log that claims to be from the server still reads Attached by the agent @phone @phone-only", async ({ owner, seed }) => {
     const { id } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the criteria and evidence list are open on the Full card
     await owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Show evidence 3" }).click();
     const viewer = owner.getByRole("dialog");
     await expect(viewer.getByRole("heading")).toContainText("From the server: all checks passed"); // the caption is the agent's words
@@ -92,7 +92,7 @@ test.describe("Evidence viewer", () => {
 
   test("Actual size scrolls the image; the viewer is 44 px targets and passes axe in both themes @phone @phone-only", async ({ owner, seed }) => {
     const { id } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the criteria and evidence list are open on the Full card
     await owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Show evidence 1" }).click();
     const viewer = owner.getByRole("dialog");
     await expect(viewer.locator("img")).toBeVisible();
@@ -106,7 +106,7 @@ test.describe("Evidence viewer", () => {
 
   test("a click on an image opens the viewer at desktop width; Show evidence still scrolls there", async ({ owner, seed }) => {
     const { id } = await stageViewerCard(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the criteria and evidence list are open on the Full card
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("button", { name: "Show evidence 1" }).click();
     await expect(owner.getByRole("dialog")).toHaveCount(0);

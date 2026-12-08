@@ -5,7 +5,7 @@ import { useNoteDraft, useQuestionDrafts } from "./drafts";
 import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
-import { Sections } from "./Sections";
+import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
 import { useFocusLayout } from "./viewport";
@@ -52,12 +52,6 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
   const [settleFailed, setSettleFailed] = useState(false);
   // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
   const [decisionCount, setDecisionCount] = useState(0);
-  // Section editors with unsaved text, by key. Nothing reads it yet; decisions will wait on it.
-  const dirtySections = useRef(new Set<string>());
-  const onDirtyChange = useCallback((key: string, dirty: boolean) => {
-    if (dirty) dirtySections.current.add(key); else dirtySections.current.delete(key);
-  }, []);
-
   const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
   const fetchSteps = useCallback(() => api.steps(project, cardId), [project, cardId]);
   const fetchQuestions = useCallback(() => api.questions(project, cardId), [project, cardId]);
@@ -68,6 +62,8 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
   const steps = dataOf(stepsRes.res);
   const questions = dataOf(questionsRes.res);
   const drafts = useQuestionDrafts(project, cardId, questions);
+  // Section editors with unsaved text (a draft restored after a reload counts). Approving, planning and step decisions wait on it.
+  const dirty = useDirtySections(detail?.sections);
 
   const { reload: reloadCard } = cardRes;
   const { reload: reloadSteps } = stepsRes;
@@ -161,7 +157,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
   // The last answer was "no open questions" but the latest read failed: that may be out of date, so nothing can be sent yet.
   const decidable = lane === "you" || lane === "backlog";
   const unconfirmed = !settling && decidable && questions !== undefined && questions.length === 0 && questionsRes.res.status === "failed";
-  const blockReason = unconfirmed ? "unconfirmed" : undefined;
+  const blockReason = unconfirmed ? "unconfirmed" : dirty.reason;
   const retry = () => { load(); };
   if (settling) {
     if (settleFailed) {
@@ -352,9 +348,11 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={async () => { await load(); }} onDirtyChange={onDirtyChange} />
+        working={!!card.working} user={user} reload={load} onDirtyChange={dirty.onDirtyChange} />
 
       {(decision || showDecide) && dependencyNote}
+
+      {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} />}
 
       {decision}
 

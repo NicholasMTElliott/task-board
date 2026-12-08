@@ -187,12 +187,19 @@ test.describe("Focus layout on a phone @phone-only", () => {
     await expectTabStopsClear(owner, 30);
   });
 
-  test("a strip button shows its evidence; the unlinked criteria are named", async ({ owner, seed }) => {
+  test("a strip button opens the evidence viewer with the step position; Escape returns focus to it; the unlinked criteria are named", async ({ owner, seed }) => {
     const id = await stepReview(seed);
     await open(owner, seed, id);
-    await owner.getByRole("button", { name: /Agent image: Home with the progress at the top/ }).click();
-    await expect(owner.locator("#ev-s-" + (await owner.locator(".evidence-list li").first().getAttribute("id"))!.replace("ev-s-", ""))).toBeVisible();
-    await expect(owner.locator(".evidence-list img").first()).toBeVisible();
+    const strip = owner.getByRole("button", { name: /Agent image: Home with the progress at the top/ });
+    await strip.click();
+    const viewer = owner.getByRole("dialog");
+    await expect(viewer).toBeVisible();
+    await expect(viewer).toContainText("Step 2 of 3 · Attempt");
+    await expect(viewer.locator("img")).toBeVisible();
+    await owner.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
+    await expect(strip).toBeFocused();
+    await owner.getByText(/criteri(on|a)/).first().click();
     await expect(owner.locator(".criteria .none").first()).toContainText("No evidence linked");
   });
 

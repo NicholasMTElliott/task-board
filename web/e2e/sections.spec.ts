@@ -273,6 +273,83 @@ test.describe("Card sections", () => {
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   });
 
+  test("an unsaved section edit blocks approving with a stated reason; Discard or Save unblocks; questions are not blocked", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id) + "/full");
+    const decide = owner.getByRole("region", { name: "Decision" });
+    const approve = decide.getByRole("button", { name: "Approve, plan the steps" });
+    await expect(approve).toBeVisible();
+    await expect(approve).not.toHaveAttribute("aria-disabled", "true");
+
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    // Opening the editor alone doesn't block.
+    await expect(approve).not.toHaveAttribute("aria-disabled", "true");
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Unsaved rewrite.");
+    await expect(approve).toHaveAttribute("aria-disabled", "true");
+    await expect(owner.locator("#dirty-edit-reason")).toContainText("Save or discard your edit to Design first.");
+    await approve.click({ force: true }); // the click guard: nothing is sent
+    expect(await seed.column(id)).toBe("Designed");
+
+    // A draft kept across a reload still blocks.
+    await owner.reload();
+    await expect(owner.getByText("Your unsaved edit is restored.")).toBeVisible();
+    await expect(approve).toHaveAttribute("aria-disabled", "true");
+
+    // Go to your edit moves focus to the editor.
+    await owner.locator("#dirty-edit-reason").getByRole("button", { name: "Go to your edit" }).click();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toBeFocused();
+
+    await owner.getByRole("button", { name: "Cancel" }).click();
+    await expect(approve).not.toHaveAttribute("aria-disabled", "true");
+    await expect(owner.locator("#dirty-edit-reason")).toHaveCount(0);
+
+    // Save also unblocks.
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Saved rewrite.");
+    await expect(approve).toHaveAttribute("aria-disabled", "true");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(owner.locator(".section-text")).toContainText("Saved rewrite.");
+    await expect(approve).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  test("an unsaved section edit blocks the plan and step decisions but not answering questions", async ({ owner, seed }) => {
+    const plan = await seed.card("Plan card", "Contract Review");
+    await seed.contract(plan, "proposed");
+    await seed.steps(plan, [{ title: "Add greet function", check: "dotnet test" }]);
+    await seed.section(plan, "design", DESIGN);
+    await owner.goto(projectUrl(seed, plan) + "/full");
+    await owner.locator("details.section > summary", { hasText: "Design" }).click();
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Unsaved.");
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.getByRole("button", { name: "Approve plan" })).toHaveAttribute("aria-disabled", "true");
+    await expect(decide.getByRole("button", { name: "Request changes" })).toHaveAttribute("aria-disabled", "true");
+
+    const step = await seed.card("Step card", "Step Review");
+    await seed.contract(step, "approved");
+    const [s1] = await seed.steps(step, [{ title: "Show greeting", status: "presented", needsOwner: true }]);
+    await seed.attempt(s1, { status: "presented", verdict: "Done.", check: "pass", checkExitCode: 0, checkOutput: "ok" });
+    await seed.section(step, "design", DESIGN);
+    await owner.goto(projectUrl(seed, step) + "/full");
+    await owner.locator("details.section > summary", { hasText: "Design" }).click();
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Unsaved.");
+    const stepDecide = owner.getByRole("region", { name: "Decision" });
+    await expect(stepDecide.getByRole("button", { name: /^Accept step/ })).toHaveAttribute("aria-disabled", "true");
+    await expect(stepDecide.getByRole("button", { name: /^Accept step/ })).toHaveAccessibleDescription(/Save or discard your edit to Design/);
+
+    const asked = await seed.card("Asking card", "Design Questions");
+    await seed.question(asked, [{ question: "Which database?", header: "Database", options: [{ label: "Postgres" }, { label: "SQLite" }] }]);
+    await seed.section(asked, "design", DESIGN);
+    await owner.goto(projectUrl(seed, asked) + "/full");
+    await owner.locator("details.section > summary", { hasText: "Design" }).click();
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Unsaved.");
+    await owner.getByRole("radio", { name: /Postgres/ }).check();
+    await expect(owner.getByRole("button", { name: /Send answers?/ })).not.toHaveAttribute("aria-disabled", "true");
+  });
+
   test("phone: the conflict compare fits, buttons are 44 px, and it passes axe in both themes @phone @phone-only", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
