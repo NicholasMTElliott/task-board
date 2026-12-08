@@ -451,7 +451,7 @@ public class UpdateFileProcessorTests : IDisposable
             "This comment should still be posted.");
 
         _boardClient.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new InvalidOperationException("gh CLI failed"));
+            .ThrowsAsync(new InvalidOperationException("database lookup failed"));
 
         var result = await _processor.ProcessUpdatesAsync(
             _tempDir, SourceCardId, StepName, [], CancellationToken.None);

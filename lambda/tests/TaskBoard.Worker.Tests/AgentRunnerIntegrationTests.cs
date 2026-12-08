@@ -32,7 +32,7 @@ namespace TaskBoard.Worker.Tests;
 public class AgentRunnerIntegrationTests : IDisposable
 {
     private readonly string _repoRoot;
-    private readonly ITaskBoardClient _trelloClient;
+    private readonly ITaskBoardClient _board;
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
@@ -52,7 +52,7 @@ public class AgentRunnerIntegrationTests : IDisposable
 
         _output.WriteLine($"Workspace (repo root): {_repoRoot}");
 
-        _trelloClient = Substitute.For<ITaskBoardClient>();
+        _board = Substitute.For<ITaskBoardClient>();
         _taskFileManager = new TaskFileManager(NullLogger<TaskFileManager>.Instance);
         _gitWorkspaceManager = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance);
         _workflowConfig = BuildDesignWorkflowConfig().Normalised();
@@ -130,7 +130,7 @@ public class AgentRunnerIntegrationTests : IDisposable
             $"Expected SUCCESS but got {result.Outcome}. ErrorDetail: {result.ErrorDetail}");
 
         // With discard behavior, the card body should have been updated via the board client
-        await _trelloClient.Received(1).UpdateCardBodyAsync(
+        await _board.Received(1).UpdateCardBodyAsync(
             TargetCardId,
             Arg.Is<string>(s => s.Length > description.Length + 100),
             Arg.Any<CancellationToken>());
@@ -211,9 +211,9 @@ public class AgentRunnerIntegrationTests : IDisposable
     private AgentRunner CreateRunner(IAgentExecutor executor)
     {
         return new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -222,7 +222,7 @@ public class AgentRunnerIntegrationTests : IDisposable
 
     private void SetupBoardCards(string targetDescription, string targetTitle = "User Registration Endpoint")
     {
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>
             {
                 new(TargetCardId, targetTitle, targetDescription, DesignListId),

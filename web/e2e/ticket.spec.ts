@@ -76,4 +76,17 @@ test.describe("Ticket: actions follow the workflow", () => {
     await expect(owner.getByRole("status")).toContainText("Design approved. An agent now splits the work into small steps");
     await expect.poll(() => seed.column(id)).toBe("Ready for Contract");
   });
+
+  test("a story at Designed can still be approved when the workflow has no tasking column", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter feature", "Designed", { labels: ["type:story"] });
+    await seed.comment(id, "<!-- aiboard-log kind:step step:create_design -->\nDesign: a greeter feature.");
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".ask")).toHaveText("Approve the design?");
+    await expect(decide.getByRole("button", { name: "Approve, split into tasks" })).toHaveCount(0);
+    await expect(decide.getByRole("button", { name: "Redo design" })).toBeVisible();
+    expect(await axe(owner)).toEqual([]);
+    await decide.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect.poll(() => seed.column(id)).toBe("Ready for Contract");
+  });
 });

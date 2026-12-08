@@ -66,7 +66,7 @@ public class PrerequisiteValidatorTests
     public void ValidatePromptFiles_AllExist_NoErrors()
     {
         var repoRoot = FindRepoRoot();
-        var json = File.ReadAllText(Path.Combine(repoRoot, "workflow.github.json"));
+        var json = File.ReadAllText(Path.Combine(repoRoot, "workflow.classic.json"));
         var config = JsonSerializer.Deserialize<WorkflowConfig>(json,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!
             .Normalised();
@@ -285,132 +285,6 @@ public class PrerequisiteValidatorTests
         Assert.Contains(errors, e => e.Contains("missing_merge_resolver.md") && e.Contains("not found"));
     }
 
-    // ── GitHub options validation ────────────────────────────────────────────
-
-    [Fact]
-    public async Task ValidateAsync_GitHubProvider_NullOptions_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "github", AnyProvider(), Path.GetTempPath(),
-            githubOptions: null);
-
-        Assert.Contains(errors, e => e.Contains("GitHubProjectsOptions not configured"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_GitHubProvider_MissingOwner_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var options = new GitHubProjectsOptions { Owner = "", Repo = "user/repo", ProjectNumber = "1" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "github", AnyProvider(), Path.GetTempPath(),
-            githubOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("GitHubProjects__Owner"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_GitHubProvider_MissingRepo_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var options = new GitHubProjectsOptions { Owner = "user", Repo = "", ProjectNumber = "1" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "github", AnyProvider(), Path.GetTempPath(),
-            githubOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("GitHubProjects__Repo"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_GitHubProvider_MissingProjectNumber_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var options = new GitHubProjectsOptions { Owner = "user", Repo = "user/repo", ProjectNumber = "" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "github", AnyProvider(), Path.GetTempPath(),
-            githubOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("GitHubProjects__ProjectNumber"));
-    }
-
-    // ── Trello options validation ────────────────────────────────────────────
-
-    [Fact]
-    public async Task ValidateAsync_TrelloProvider_MissingApiKey_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var options = new TrelloClientOptions { ApiKey = "", ApiToken = "token" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "trello", AnyProvider(), Path.GetTempPath(),
-            trelloOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("Trello API key"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_TrelloProvider_MissingApiToken_ReportsError()
-    {
-        var config = MakeMinimalConfig();
-        var options = new TrelloClientOptions { ApiKey = "key", ApiToken = "" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "trello", AnyProvider(), Path.GetTempPath(),
-            trelloOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("Trello API token"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_LiveProvider_TrelloAlias_ValidatesOptions()
-    {
-        // "live" is an alias for "trello" in the board provider switch
-        var config = MakeMinimalConfig();
-        var options = new TrelloClientOptions { ApiKey = "", ApiToken = "" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "live", AnyProvider(), Path.GetTempPath(),
-            trelloOptions: options);
-
-        Assert.Contains(errors, e => e.Contains("Trello API key"));
-        Assert.Contains(errors, e => e.Contains("Trello API token"));
-    }
-
-    // ── Stub provider ────────────────────────────────────────────────────────
-
-    [Fact]
-    public async Task ValidateAsync_StubProvider_SkipsProviderChecks()
-    {
-        var config = MakeMinimalConfig();
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", AnyProvider(), Path.GetTempPath());
-
-        // Stub providers produce no provider-specific errors
-        Assert.DoesNotContain(errors, e =>
-            e.Contains("GitHubProjects") ||
-            e.Contains("Trello") ||
-            e.Contains("gh CLI"));
-    }
-
-    [Fact]
-    public async Task ValidateAsync_UnrecognizedProvider_SkipsProviderChecks()
-    {
-        var config = MakeMinimalConfig();
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "some_future_provider", AnyProvider(), Path.GetTempPath());
-
-        Assert.DoesNotContain(errors, e =>
-            e.Contains("GitHubProjects") ||
-            e.Contains("Trello") ||
-            e.Contains("gh CLI"));
-    }
-
     // ── Git availability ─────────────────────────────────────────────────────
 
     [Fact]
@@ -420,7 +294,7 @@ public class PrerequisiteValidatorTests
         var config = MakeMinimalConfig();
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", AnyProvider(), Path.GetTempPath());
+            config, AnyProvider(), Path.GetTempPath());
 
         Assert.DoesNotContain(errors, e => e.Contains("git") && e.Contains("not found"));
     }
@@ -434,7 +308,7 @@ public class PrerequisiteValidatorTests
         var emptyProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", emptyProviders, Path.GetTempPath());
+            config, emptyProviders, Path.GetTempPath());
 
         Assert.Contains(errors, e => e.Contains("No AI agent providers are available"));
     }
@@ -446,28 +320,9 @@ public class PrerequisiteValidatorTests
         var providers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", providers, Path.GetTempPath());
+            config, providers, Path.GetTempPath());
 
         Assert.DoesNotContain(errors, e => e.Contains("No AI agent providers are available"));
-    }
-
-    // ── Error collection (all errors reported, not fail-fast) ───────────────
-
-    [Fact]
-    public async Task ValidateAsync_MultipleConfigErrors_AllReported()
-    {
-        var config = MakeMinimalConfig();
-        // GitHub options with all three fields missing
-        var options = new GitHubProjectsOptions { Owner = "", Repo = "", ProjectNumber = "" };
-
-        var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "github", AnyProvider(), Path.GetTempPath(),
-            githubOptions: options);
-
-        // All three missing-field errors should appear together
-        Assert.Contains(errors, e => e.Contains("Owner"));
-        Assert.Contains(errors, e => e.Contains("Repo"));
-        Assert.Contains(errors, e => e.Contains("ProjectNumber"));
     }
 
     // ── Docker provider ──────────────────────────────────────────────────────
@@ -479,7 +334,7 @@ public class PrerequisiteValidatorTests
         var providers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "docker" };
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", providers, Path.GetTempPath());
+            config, providers, Path.GetTempPath());
 
         Assert.DoesNotContain(errors, e => e.Contains("No AI agent providers are available"));
     }
@@ -491,7 +346,7 @@ public class PrerequisiteValidatorTests
         var emptyProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", emptyProviders, Path.GetTempPath());
+            config, emptyProviders, Path.GetTempPath());
 
         Assert.Contains(errors, e =>
             e.Contains("No AI agent providers are available") && e.Contains("docker"));

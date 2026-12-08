@@ -26,7 +26,6 @@ public sealed class PollingRunner(
     private const double IdleBackoffMultiplier = 1.5;  // each idle cycle multiplies delay
     private const int MaxIdleDelaySeconds = 600;       // cap: 10 minutes
     private const int MaxErrorDelaySeconds = 300;      // cap: 5 minutes
-    private const int RateLimitDelaySeconds = 120;     // base board-API rate-limit backoff: 2 minutes
     private const int AgentRateLimitDelaySeconds = 1800;    // base agent rate-limit backoff: 30 minutes
     private const int MaxAgentRateLimitDelaySeconds = 7200; // cap: 2 hours
 
@@ -217,9 +216,7 @@ public sealed class PollingRunner(
             catch (RateLimitException ex)
             {
                 consecutiveErrors++;
-                var rateLimitDelay = ex.Source == RateLimitSource.AgentCli
-                    ? ComputeAgentRateLimitDelay(consecutiveErrors)
-                    : ComputeRateLimitDelay(consecutiveErrors);
+                var rateLimitDelay = ComputeAgentRateLimitDelay(consecutiveErrors);
                 logger.LogWarning(ex,
                     "Rate limit hit — source={Source} (cycle {Cycle}, consecutive errors: {ConsecutiveErrors}). " +
                     "Backing off for {DelaySec}s",
@@ -281,16 +278,6 @@ public sealed class PollingRunner(
     private static TimeSpan ComputeErrorDelay(TimeSpan baseInterval, int consecutiveErrors)
     {
         var seconds = baseInterval.TotalSeconds * Math.Pow(2, Math.Min(consecutiveErrors - 1, 5));
-        return TimeSpan.FromSeconds(Math.Min(seconds, MaxErrorDelaySeconds));
-    }
-
-    /// <summary>
-    /// Board-API rate limit backoff: 2 minutes * 2^(errors-1), capped at 5 minutes.
-    /// More aggressive than generic errors since rate limits need time to reset.
-    /// </summary>
-    private static TimeSpan ComputeRateLimitDelay(int consecutiveErrors)
-    {
-        var seconds = RateLimitDelaySeconds * Math.Pow(2, Math.Min(consecutiveErrors - 1, 3));
         return TimeSpan.FromSeconds(Math.Min(seconds, MaxErrorDelaySeconds));
     }
 

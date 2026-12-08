@@ -94,11 +94,8 @@ public static class PrerequisiteValidator
     /// </summary>
     public static async Task<List<string>> ValidateAsync(
         WorkflowConfig config,
-        string boardProvider,
         HashSet<string> availableProviders,
         string promptBaseDirectory,
-        GitHubProjectsOptions? githubOptions = null,
-        TrelloClientOptions? trelloOptions = null,
         CancellationToken cancellationToken = default)
     {
         var errors = new List<string>();
@@ -106,22 +103,6 @@ public static class PrerequisiteValidator
         // Git is always required (worktree operations)
         await ValidateCliToolAsync(errors, "git", ["--version"],
             "git is required for worktree operations", cancellationToken);
-
-        // Board-provider-specific checks
-        switch (boardProvider)
-        {
-            case "github":
-                await ValidateCliToolAsync(errors, "gh", ["--version"],
-                    "gh CLI is required for GitHub Projects provider", cancellationToken);
-                await ValidateGhAuthAsync(errors, cancellationToken);
-                ValidateGitHubOptions(errors, githubOptions);
-                break;
-            case "trello":
-            case "live":
-                ValidateTrelloOptions(errors, trelloOptions);
-                break;
-            // "stub" and unrecognized → no provider checks
-        }
 
         // Validate at least one AI provider is available
         if (availableProviders.Count == 0)
@@ -267,51 +248,6 @@ public static class PrerequisiteValidator
             errors.Add($"{contextMessage}. " +
                 $"Could not run '{fileName} {string.Join(' ', args)}': {output}");
         }
-    }
-
-    private static async Task ValidateGhAuthAsync(List<string> errors, CancellationToken cancellationToken)
-    {
-        var (success, output) = await TryRunCommandAsync("gh", ["auth", "status"], cancellationToken: cancellationToken);
-        if (!success)
-        {
-            errors.Add("gh CLI is not authenticated. " +
-                $"Run 'gh auth login' with project and repo scopes. Detail: {output}");
-        }
-    }
-
-    private static void ValidateGitHubOptions(
-        List<string> errors, GitHubProjectsOptions? options)
-    {
-        if (options is null)
-        {
-            errors.Add("GitHubProjectsOptions not configured. " +
-                "Set GitHubProjects__Owner, GitHubProjects__Repo, " +
-                "and GitHubProjects__ProjectNumber environment variables.");
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(options.Owner))
-            errors.Add("GitHubProjects__Owner is not set.");
-        if (string.IsNullOrWhiteSpace(options.Repo))
-            errors.Add("GitHubProjects__Repo is not set.");
-        if (string.IsNullOrWhiteSpace(options.ProjectNumber))
-            errors.Add("GitHubProjects__ProjectNumber is not set.");
-    }
-
-    private static void ValidateTrelloOptions(
-        List<string> errors, TrelloClientOptions? options)
-    {
-        if (options is null)
-        {
-            errors.Add("TrelloClientOptions not configured. " +
-                "Set Trello__ApiKey and Trello__ApiToken.");
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(options.ApiKey))
-            errors.Add("Trello API key is not configured.");
-        if (string.IsNullOrWhiteSpace(options.ApiToken))
-            errors.Add("Trello API token is not configured.");
     }
 
     private static void ValidatePromptFiles(

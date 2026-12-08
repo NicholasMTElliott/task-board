@@ -12,7 +12,7 @@ public class AgentRunnerTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _worktreeBase;
-    private readonly ITaskBoardClient _trelloClient;
+    private readonly ITaskBoardClient _board;
     private readonly StubAgentExecutor _agentExecutor;
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
@@ -34,21 +34,21 @@ public class AgentRunnerTests : IDisposable
         InitGitRepo(_tempDir);
         _defaultBranch = RunGitSyncWithOutput(_tempDir, "branch", "--show-current");
 
-        _trelloClient = Substitute.For<ITaskBoardClient>();
+        _board = Substitute.For<ITaskBoardClient>();
         _agentExecutor = new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance);
         _taskFileManager = new TaskFileManager(NullLogger<TaskFileManager>.Instance);
         _gitWorkspaceManager = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance);
         _workflowConfig = BuildWorkflowConfig().Normalised();
 
         _runner = new AgentRunner(
-            _trelloClient,
+            _board,
             AgentExecutorResolver.ForSingleExecutor(_agentExecutor),
             _taskFileManager,
             _gitWorkspaceManager,
             _workflowConfig,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -130,7 +130,7 @@ public class AgentRunnerTests : IDisposable
         var pushedBranches = RunGitSyncWithOutput(bareRemotePath, "branch");
         var postedComments = string.Join(
             "\n---\n",
-            _trelloClient.ReceivedCalls()
+            _board.ReceivedCalls()
                 .Where(c => c.GetMethodInfo().Name is "AppendAgentCommentAsync" or "UpsertAgentCommentAsync")
                 .Select(c => string.Join("\n", c.GetArguments().OfType<string>())));
         Assert.True(
@@ -211,7 +211,7 @@ public class AgentRunnerTests : IDisposable
     [Fact]
     public async Task ExecuteAsync_CardNotFound_ReturnsError()
     {
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>());
 
         var result = await _runner.ExecuteAsync("nonexistent", BoardId, _tempDir, CancellationToken.None);
@@ -223,7 +223,7 @@ public class AgentRunnerTests : IDisposable
     [Fact]
     public async Task ExecuteAsync_CardInUnknownList_ReturnsError()
     {
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>
             {
                 new(TargetCardId, "Card", "Desc", "unknown-list"),
@@ -248,7 +248,7 @@ public class AgentRunnerTests : IDisposable
 
         var runner = CreateRunnerWithConfig(configWithNoRole);
 
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>
             {
                 new(TargetCardId, "Card", "Desc", DesignListId),
@@ -268,9 +268,9 @@ public class AgentRunnerTests : IDisposable
             .Returns<AgentResult>(_ => throw new InvalidOperationException("LLM provider is down"));
 
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             BuildWorkflowConfig().Normalised(), new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, BuildWorkflowConfig().Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, BuildWorkflowConfig().Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -319,7 +319,7 @@ public class AgentRunnerTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
         // Verify IN_PROGRESS move happened (first call) then COMPLETE move (second call)
-        var moveCalls = _trelloClient.ReceivedCalls()
+        var moveCalls = _board.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "MoveCardToColumnAsync")
             .ToList();
         Assert.Equal(2, moveCalls.Count);
@@ -336,7 +336,7 @@ public class AgentRunnerTests : IDisposable
         await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         // Only one move call (the COMPLETE transition in post-processing)
-        var moveCalls = _trelloClient.ReceivedCalls()
+        var moveCalls = _board.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "MoveCardToColumnAsync")
             .ToList();
         Assert.Single(moveCalls);
@@ -352,11 +352,11 @@ public class AgentRunnerTests : IDisposable
         await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         // Verify the step comment was posted via the rerun-redesign Append path
-        await _trelloClient.Received().AppendAgentCommentAsync(
+        await _board.Received().AppendAgentCommentAsync(
             TargetCardId, Arg.Is<string>(s => s.Contains("Agent Complete")), Arg.Any<CancellationToken>());
 
         // Verify card was moved to COMPLETE column
-        await _trelloClient.Received().MoveCardToColumnAsync(
+        await _board.Received().MoveCardToColumnAsync(
             TargetCardId, "list-review", Arg.Any<CancellationToken>());
     }
 
@@ -625,9 +625,9 @@ public class AgentRunnerTests : IDisposable
         });
 
         var runner = new AgentRunner(
-            _trelloClient, resolver, _taskFileManager, _gitWorkspaceManager,
+            _board, resolver, _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -644,7 +644,7 @@ public class AgentRunnerTests : IDisposable
     private void SetupBoardCards(string? listId = null)
     {
         var targetList = listId ?? DesignListId;
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>
             {
                 new(TargetCardId, TargetCardTitle, "Implement JWT authentication", targetList),
@@ -655,9 +655,9 @@ public class AgentRunnerTests : IDisposable
     private AgentRunner CreateRunnerWithConfig(WorkflowConfig config)
     {
         return new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -667,9 +667,9 @@ public class AgentRunnerTests : IDisposable
     private AgentRunner CreateRunnerWithConfig(WorkflowConfig config, IRunStore runStore)
     {
         return new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -679,14 +679,14 @@ public class AgentRunnerTests : IDisposable
     private AgentRunner CreateRunnerWithRunStore(IRunStore runStore)
     {
         return new AgentRunner(
-            _trelloClient,
+            _board,
             AgentExecutorResolver.ForSingleExecutor(_agentExecutor),
             _taskFileManager,
             _gitWorkspaceManager,
             _workflowConfig,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig,
+            new UpdateFileProcessor(_board, _workflowConfig,
                 new AgentIdentity("Agent", "TestMachine"),
                 NullLogger<UpdateFileProcessor>.Instance),
             runStore,
@@ -787,7 +787,7 @@ public class AgentRunnerTests : IDisposable
         // path; no run-level comment for discard states (gitNote is null).
         // The aiboard-log marker is the first line of the body in the new
         // shape (kind:step), not a separate marker arg as in the legacy upsert.
-        var commentCalls = _trelloClient.ReceivedCalls()
+        var commentCalls = _board.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "AppendAgentCommentAsync")
             .ToList();
         Assert.Equal(2, commentCalls.Count);
@@ -798,7 +798,7 @@ public class AgentRunnerTests : IDisposable
         Assert.Contains(bodies, b => b.Contains("aiboard-log") && b.Contains("step:step_two"));
 
         // Card should be moved to COMPLETE column
-        await _trelloClient.Received().MoveCardToColumnAsync(
+        await _board.Received().MoveCardToColumnAsync(
             TargetCardId, "list-review", Arg.Any<CancellationToken>());
     }
 
@@ -820,9 +820,9 @@ public class AgentRunnerTests : IDisposable
 
         var config = BuildMultiStepWorkflowConfig().Normalised();
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(sequencedExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(sequencedExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -835,7 +835,7 @@ public class AgentRunnerTests : IDisposable
         Assert.Equal(2, callCount); // Both steps were attempted
 
         // Card should be moved to NEEDS_INFO column
-        await _trelloClient.Received().MoveCardToColumnAsync(
+        await _board.Received().MoveCardToColumnAsync(
             TargetCardId, "list-questions", Arg.Any<CancellationToken>());
     }
 
@@ -853,9 +853,9 @@ public class AgentRunnerTests : IDisposable
 
         var config = BuildMultiStepWorkflowConfig().Normalised();
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(errorExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(errorExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -868,7 +868,7 @@ public class AgentRunnerTests : IDisposable
         Assert.Equal(1, callCount); // Only first step ran
 
         // Card should be moved to ERROR column
-        await _trelloClient.Received().MoveCardToColumnAsync(
+        await _board.Received().MoveCardToColumnAsync(
             TargetCardId, "list-error", Arg.Any<CancellationToken>());
     }
 
@@ -881,7 +881,7 @@ public class AgentRunnerTests : IDisposable
         _agentExecutor.NextOutcome = AgentOutcome.COMPLETE;
 
         // Setup GetCardCommentsAsync to return comments (simulating step comments being fetched back)
-        _trelloClient.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
+        _board.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
             .Returns(new List<CardComment>
             {
                 new("Step 1 output", "agent", DateTime.UtcNow),
@@ -893,7 +893,7 @@ public class AgentRunnerTests : IDisposable
 
         // GetCardCommentsAsync should be called:
         // 1x initial fetch (before step loop) + 1x after each step (2 steps) = 3 total
-        await _trelloClient.Received(3).GetCardCommentsAsync(
+        await _board.Received(3).GetCardCommentsAsync(
             TargetCardId, Arg.Any<CancellationToken>());
     }
 
@@ -965,7 +965,7 @@ public class AgentRunnerTests : IDisposable
 
         // Rerun redesign: comments now flow through Append with the
         // aiboard-log marker on the body's first line (no separate marker arg).
-        var commentCalls = _trelloClient.ReceivedCalls()
+        var commentCalls = _board.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "AppendAgentCommentAsync")
             .Select(c => new
             {
@@ -989,9 +989,9 @@ public class AgentRunnerTests : IDisposable
     public async Task ExecuteAsync_StepCreatesUpdateFiles_ProcessedAfterStep()
     {
         SetupBoardCards();
-        _trelloClient.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
+        _board.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
             .Returns(new List<CardComment>());
-        _trelloClient.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
+        _board.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
             .Returns("99");
 
         // Use a custom executor that writes an update file to the worktree
@@ -1009,9 +1009,9 @@ public class AgentRunnerTests : IDisposable
             });
 
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -1022,12 +1022,12 @@ public class AgentRunnerTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
         // CreateCardAsync was called for the new ticket
-        await _trelloClient.Received(1).CreateCardAsync(
+        await _board.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r => r.Title == "Auth Race Condition Bug"),
             Arg.Any<CancellationToken>());
 
         // Notification comment posted on source card — marker only in commentMarker param, not body
-        await _trelloClient.Received(1).UpsertAgentCommentAsync(
+        await _board.Received(1).UpsertAgentCommentAsync(
             TargetCardId,
             Arg.Is<string>(s => s.Contains("#99") && !s.Contains("kind:created_ticket_dedupe")),
             Arg.Is<string>(s => s.Contains("kind:created_ticket_dedupe")
@@ -1039,9 +1039,9 @@ public class AgentRunnerTests : IDisposable
     public async Task ExecuteAsync_NonCompleteStep_UpdateFilesStillProcessed()
     {
         SetupBoardCards();
-        _trelloClient.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
+        _board.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
             .Returns(new List<CardComment>());
-        _trelloClient.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
+        _board.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
             .Returns("50");
 
         var executor = Substitute.For<IAgentExecutor>();
@@ -1059,9 +1059,9 @@ public class AgentRunnerTests : IDisposable
             });
 
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -1072,7 +1072,7 @@ public class AgentRunnerTests : IDisposable
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
 
         // Update files processed even though step returned NEEDS_INFO
-        await _trelloClient.Received(1).CreateCardAsync(
+        await _board.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r => r.Title == "Discovered Issue"),
             Arg.Any<CancellationToken>());
     }
@@ -1087,7 +1087,7 @@ public class AgentRunnerTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
         // CreateCardAsync never called (no update files)
-        await _trelloClient.DidNotReceive().CreateCardAsync(
+        await _board.DidNotReceive().CreateCardAsync(
             Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
     }
 
@@ -1139,7 +1139,7 @@ public class AgentRunnerTests : IDisposable
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         // Verify board received trimmed content (no <details> blocks)
-        await _trelloClient.Received().UpdateCardBodyAsync(
+        await _board.Received().UpdateCardBodyAsync(
             TargetCardId,
             Arg.Is<string>(body => !body.Contains("<details>") && body.Contains("## Approach")),
             Arg.Any<CancellationToken>());
@@ -1155,7 +1155,7 @@ public class AgentRunnerTests : IDisposable
         var result = await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         // Verify board received FULL content (NullRunStore = no trimming)
-        await _trelloClient.Received().UpdateCardBodyAsync(
+        await _board.Received().UpdateCardBodyAsync(
             TargetCardId,
             Arg.Is<string>(body => body.Contains("<details>")),
             Arg.Any<CancellationToken>());
@@ -1172,7 +1172,7 @@ public class AgentRunnerTests : IDisposable
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         // Step comments should not contain "conversation log"
-        await _trelloClient.Received().AppendAgentCommentAsync(
+        await _board.Received().AppendAgentCommentAsync(
             TargetCardId,
             Arg.Is<string>(c => !c.Contains("Agent conversation log")),
             Arg.Any<CancellationToken>());
@@ -1202,9 +1202,9 @@ public class AgentRunnerTests : IDisposable
 
         var mockRunStore = Substitute.For<IRunStore>();
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -1227,9 +1227,9 @@ public class AgentRunnerTests : IDisposable
 
         var mockRunStore = Substitute.For<IRunStore>();
         var runner = new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,

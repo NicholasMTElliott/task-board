@@ -1,12 +1,12 @@
 # Agent.md — LLM operator's guide to AI Board
 
-This file is the **single source of truth** an LLM coding agent should consume to understand AI Board, configure a new project, and choose the right executor + model + role + workflow shape for the work at hand. Read it end-to-end once; subsequent edits to `appsettings.user.json` or `workflow.*.json` should be informed by it without going back to the source code.
+This file is the **single source of truth** an LLM coding agent should consume to understand AI Board, configure a new project, and choose the right executor + model + role + workflow shape for the work at hand. Read it end-to-end once; subsequent edits to `appsettings.json` or `workflow.*.json` should be informed by it without going back to the source code.
 
 ---
 
 ## 1. What AI Board is
 
-AI Board turns a Kanban board (GitHub Projects v2 or Trello) into an asynchronous control plane for autonomous AI agents. A card moves into a **"Ready for X"** column → the orchestrator picks it up → invokes a specific AI role with the card's context → agent posts results back as a comment + (optionally) commits code in an isolated git worktree → orchestrator transitions the card to the next column based on the structured `outcome` the agent returned. Manual approval gates are first-class — the system pauses at human-readable columns until a person drags the card forward.
+AI Board turns its own Postgres-backed Kanban board (web UI + API) into an asynchronous control plane for autonomous AI agents. A card moves into a **"Ready for X"** column → the orchestrator picks it up → invokes a specific AI role with the card's context → agent posts results back as a comment + (optionally) commits code in an isolated git worktree → orchestrator transitions the card to the next column based on the structured `outcome` the agent returned. Manual approval gates are first-class — the system pauses at human-readable columns until a person drags the card forward.
 
 **Core invariants the orchestrator enforces:**
 
@@ -19,10 +19,12 @@ AI Board turns a Kanban board (GitHub Projects v2 or Trello) into an asynchronou
 **Execution modes** (CLI flags):
 
 - `--mode agent --card-id N` — process one card directly
-- `--mode polling --board-id 1` — watch all "Ready for" columns, pick highest-priority card automatically
+- `--mode polling` — watch the trigger columns, pick the highest-priority card automatically; the database wakes the worker the moment a card moves
 - `--mode metrics [--card-id N | --since 7d]` — read-only metrics report
-- `--mode validation --board-id N` — read-only check that the workflow config is consistent with the live board (fields exist, options match, prompts present)
-- `--mode queue` — legacy webhook-driven queue mode
+- `--mode validation` — read-only check of the workflow config (static rules, prompt files, Docker images)
+- `--mode diagnose --card-id N` — read-only explanation of why a card isn't being picked up
+
+Every mode needs `DbBoard:Project` and `Database:ConnectionString`. `--board-id` defaults to `DbBoard:Project`; a different value is refused.
 
 Press **Ctrl+C once** for graceful shutdown (finishes the current card); **twice** to force quit.
 
@@ -31,10 +33,10 @@ Press **Ctrl+C once** for graceful shutdown (finishes the current card); **twice
 ## 2. Architecture in one diagram
 
 ```
-GitHub Projects / Trello (the board)
+Postgres board (web UI + API, tables `board_*`)
         │
         ▼
-ITaskBoardClient (GitHubProjectsClient, TrelloClient, StubTaskBoardClient)
+ITaskBoardClient (DbTaskBoardClient)
         │
         ▼
 PollingRunner / AgentRunner (the orchestrator)
@@ -49,7 +51,7 @@ PollingRunner / AgentRunner (the orchestrator)
         │   ├─► DockerClaudeQwenAgentExecutor               (docker-claude-qwen → local Qwen)
         │   ├─► ClaudeAgentExecutor                         (claude-cli, host — REQUIRES --unsafe)
         │   ├─► CodexAgentExecutor                          (codex, host — REQUIRES --unsafe)
-        │   └─► StubAgentExecutor                           (testing)
+        │   └─► StubAgentExecutor                           (agent stub for tests)
         ├─► CandidateExecutor                               (optional: parallel A/B + evaluator)
         ├─► HandleGitBehaviorAsync                          (commit / push / discard)
         └─► IRunStore.SaveStepResultAsync                   (PostgreSQL row per step)
@@ -94,47 +96,27 @@ The schema is enforced server-side when the executor supports it: Claude CLI's `
 
 ## 4. Configuration files and their precedence
 
-> **⚠️ READ THIS FIRST IF YOU ARE AN AGENT CONFIGURING aiboard FOR YOUR PROJECT**
->
-> Configuration is layered, and **the directory of the project you are working on
-> takes precedence over the directory where `aiboard.exe` is installed**. If you are
-> setting up aiboard for the project at the current working directory:
->
-> - **DO** create `./.aiboard/appsettings.json` and `./.aiboard/workflow.json` (or
->   `workflow.github.json`) **inside the project's repo root**. These files travel
->   with the project, get committed (or gitignored) per the project's policy, and
->   are loaded automatically when `aiboard` runs from anywhere inside the repo.
-> - **DO NOT** edit the `appsettings.json` next to `aiboard.exe` itself. Per-project
->   `.aiboard/` files override that global file silently — your edits to the global
->   file will appear to do nothing because the project's local `.aiboard/` copy
->   wins. This is a common confusion that costs hours of debugging when the global
->   file *was* recently updated and the agent assumes its own edits took effect.
->
-> Same rule for `workflow.json`: the project-local one wins. If the project ships
-> a `.aiboard/workflow.json` it must be edited in place, not at the global install.
+Setup is being rebuilt (Roadmap B7). Until then, see [docs/WebBoard.md](docs/WebBoard.md) for running the board, API and worker locally.
 
 Sources merge to produce the runtime configuration. **Later overrides earlier on key collision.**
 
-1. **`appsettings.json`** (next to `aiboard.exe`) — committed defaults shipped with the release. **Operators rarely edit this**; it's the floor.
-2. **`./.aiboard/appsettings.json`** (in the agent workspace's repo root) — **per-project config; the file an agent should edit when setting up aiboard for a new project.** Override-on-collision: any key here wins over the global `appsettings.json`. Travels with the project (committed or gitignored as the project's `.gitignore` dictates).
-3. **`--config <path>`** CLI argument — explicit override file (one-off; rarely used in normal flows).
-4. **`appsettings.user.json`** (next to `aiboard.exe`, **gitignored**) — the operator's machine-local secrets that span every project. Useful for keys that don't belong in any individual project's `.aiboard/` (e.g., a personal Anthropic API key, a Trello token).
-5. **Environment variables** — standard .NET configuration provider (e.g. `GitHubProjects__Owner=acme` overrides `GitHubProjects.Owner`).
-6. **CLI flags** — highest precedence (`--card-id`, `--board-id`, `--mode`, `--workspace`, `--state`, `--since`).
+1. **Worker binary directory**: `appsettings.json`, `appsettings.{Environment}.json`, `appsettings.user.json` (committed defaults, then machine-local).
+2. **`./.aiboard/`** under the process working directory (not the `--workspace` repo): `appsettings.json`, then `appsettings.user.json`. Per-project config; wins over the binary directory.
+3. **Working directory** (skipped when it is the binary directory): `appsettings.json`, `appsettings.{Environment}.json`, `appsettings.user.json`.
+4. **`--config <path>`**: explicit override file (must exist).
+5. **Environment variables**: standard .NET provider (e.g. `DbBoard__Project=my-project`).
+6. **CLI flags**: highest precedence (`--card-id`, `--board-id`, `--mode`, `--workspace`, `--state`, `--since`).
 
-**Decision rule for where to put a setting:**
+Edit the project's `.aiboard/` files, not the binary directory's `appsettings.json`: the project copy silently wins. Note that `.aiboard/` is found from where you launch the worker, so run it from the project root.
 
 | Setting type | Where it belongs |
 |---|---|
-| Project's GitHub repo / project number / Trello board ID | `./.aiboard/appsettings.json` (project-local — different per project) |
-| Project's workflow shape (states, roles, transitions) | `./.aiboard/workflow.json` (project-local) |
-| Personal LLM API keys / tokens (any provider) | `appsettings.user.json` (next to `aiboard.exe`, gitignored, machine-local) |
-| Default executor or model preferences across all your projects | `appsettings.user.json` |
-| Release defaults that ship to every operator | `appsettings.json` (next to `aiboard.exe` — only the maintainer edits this) |
+| Project key, workflow shape (states, roles, transitions) | `./.aiboard/` (project-local) |
+| Personal LLM API keys / tokens | `appsettings.user.json` (machine-local, gitignored) |
 
-If the worker can't find a required value (e.g. `GitHubProjects.Owner` when `BoardProvider=github`), it lists every config source that was probed in the failure message — no silent defaults.
+If the worker can't find a required value (e.g. `DbBoard:Project`), the failure message names the key to set. There are no silent defaults.
 
-`workflow.*.json` paths are resolved relative to the directory containing the active `appsettings*.json` first, then the working directory. The recommended pattern is to put both `appsettings.json` and `workflow.json` (or `workflow.github.json`) under `./.aiboard/` in the project repo, and set `WorkflowConfigPath: "./workflow.github.json"` (relative path, resolved against `.aiboard/`).
+`WorkflowConfigPath` (and `--workflow-config`, `--config`, `--prompt-root`) resolve by their first character: a path starting with `.` is relative to the current working directory (`./workflow.steps.json`); an absolute path is used as is; anything else (including a bare `workflow.steps.json`) is relative to the worker executable directory, where the repo workflows are not copied. Shipped workflows: `workflow.steps.json` (step loop, the API default) and `workflow.classic.json` (design → implement → test).
 
 ---
 
@@ -145,34 +127,21 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 ```json
 {
   // === Top-level selection ===
-  "BoardProvider": "github",                     // github | trello | stub
+  "BoardProvider": "db",                         // db (default when unset); anything else is refused
   "AgentExecutor": "claude-cli",                 // see §7
-  "WorkflowConfigPath": "./workflow.github.json",
+  "WorkflowConfigPath": "./workflow.steps.json",
 
-  // === Database (run + step tracking, metrics) ===
-  // Omit to disable DB persistence (NullRunStore + NullMetricsStore activate)
+  // === Database (board tables, run + step tracking, metrics) — required ===
   "Database": {
     "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
   },
 
-  // === Board provider configs (only the active one needs values) ===
-  "GitHubProjects": {
-    "Owner": "your-github-username",             // required when BoardProvider=github
-    "Repo": "your-username/your-repo",           // required (full owner/repo form)
-    "ProjectNumber": "1"                         // required, the project number from the URL
-  },
-  "Trello": {
-    "ApiKey": "...",                             // required when BoardProvider=trello
-    "ApiToken": "...",
-    "BoardId": "abc123"
-  },
-  "Stub": {
-    "TenantName": "test"                         // optional; default "test" when BoardProvider=stub
+  // === Board ===
+  "DbBoard": {
+    "Project": "my-project"                      // required; the project slug (also the --board-id default)
   },
 
-  // === Stub tenant naming ===
-  // tenant_id format = "{provider}:{identifier}"
-  // Example: github:owner/repo/4 — partitions all DB rows so multiple projects can share one Postgres
+  // tenant_id format = "db:{project}" — partitions all DB rows so multiple projects can share one Postgres
 
   // === Agent executor configs ===
 
@@ -276,9 +245,9 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 ```
 
 `StartupConfigValidator` flags inconsistencies before the host starts:
-- **Errors (exit)**: unknown `BoardProvider`; `BoardProvider=github` missing any of Owner/Repo/ProjectNumber; `BoardProvider=trello` missing any of ApiKey/ApiToken/BoardId.
+- **Errors (exit)**: `BoardProvider` other than `db`; missing `DbBoard:Project` or `Database:ConnectionString`.
 - **Errors (exit)**: unsafe Docker `ContainerUser=root|0`; invalid `DockerAgents:*:PerformanceVolumes` paths (absolute paths, `..`, `.git`, workspace root).
-- **Warnings (continue)**: GitHubProjects populated but provider≠github (and vice versa for Trello); both populated (winner is named); legacy `Docker` section in use (migrate to `DockerAgents:Claude`); unrecognized `AgentExecutor` value.
+- **Warnings (continue)**: legacy `Docker` section in use (migrate to `DockerAgents:Claude`); unrecognized `AgentExecutor` value.
 
 `DockerAgents:*:PerformanceVolumes` is for hot, reproducible dependency/cache directories that should live on Docker's native Linux volume filesystem instead of the host worktree bind mount. Good examples: `node_modules`, `.pnpm-store`, `.gradle`, `target`, `.godot/imported`. Do not use it for source directories or generated artifacts that must be committed. Each path mounts as `/workspace/{path}` after the workspace bind mount, so it shadows that subdirectory. Volume names are deterministic per worktree/path and labeled `aiboard-perf=1`.
 
@@ -297,7 +266,7 @@ The workflow file maps board columns to roles, prompts, and transition actions. 
   "estimation":      { "calibrationTicketId": "34", "calibrationSize": 1, "fieldName": "Estimate", "scale": [1, 2, 4, 8] },
   "dependencyPolicy": { "enabled": false, "enforcedStates": ["Ready for Implementation", "Ready for Test", "Approved"], "satisfiedColumns": ["Done"], "commentOnBlocked": true },
   "cardTypes":       { "<typeKey>": { /* card type definition */ } },
-  "cardTypeField":   "Type"   // optional: project field that holds card type (alternative to labels)
+  "cardTypeField":   "Type"   // optional: card field that holds card type (alternative to labels)
 }
 ```
 
@@ -450,8 +419,8 @@ A transition value is **either a string** (column name) or an **array of actions
 | `clearField` | `field` | Clear a project field. |
 | `assign` | `value` (username; supports `{{agent}}`) | Assign the card to a user. Common pattern: `{ "type": "assign", "value": "{{agent}}" }` in IN_PROGRESS to claim the card so other pollers skip it (paired with an `assignee isEmpty` filter — see §6.1). |
 | `unassign` | `value` (optional username; omit to remove all assignees) | Remove an assignee. Typical use: bare `{ "type": "unassign" }` in COMPLETE / ERROR / GATE_FAIL transitions to release the WIP lock. |
-| `addLabel` | `value` (label name) | Add a label to the card. The label must exist on the repo — `aiboard --mode scaffold-board` can pre-create labels referenced by transition actions. |
-| `removeLabel` | `value` (label name) | Remove a label. Symmetric with `addLabel`; `gh issue edit --remove-label` errors on unknown labels, so the label must already exist. |
+| `addLabel` | `value` (label name) | Add a label to the card. Labels are created on first use. |
+| `removeLabel` | `value` (label name) | Remove a label. Symmetric with `addLabel`. |
 | `updateParentSum` | `field` | If card has a parent (via `trackedInIssues`), recompute parent's `field` as the sum across `sub_item` children. Used to roll up child estimates to the parent story. |
 | `completeParentIfReady` | (none) | If card's parent has all siblings in terminal states, fire the parent's COMPLETE transition; otherwise upsert a progress comment on the parent. Drives event-driven story completion when child tasks finish. |
 
@@ -461,7 +430,7 @@ All actions except `moveToColumn` are **lenient** — failures are logged as war
 
 | Variable | Resolved to | Available in |
 |---|---|---|
-| `{{agent}}` | The authenticated board user (e.g. the bot's GitHub username), resolved once per agent run via the board client. Used to make the WIP-lock pattern portable across operator machines. | All transitions; resolves to empty string if the board client can't fetch the current user. |
+| `{{agent}}` | The board user the worker acts as (`DbBoard:AgentUser`), resolved once per agent run via the board client. Used to make the WIP-lock pattern portable across operator machines. | All transitions; resolves to empty string if the board client can't fetch the current user. |
 | `{{estimation}}` | The numeric estimate captured from the `estimator` role's structured output (`structured_output.estimate`). | Only in COMPLETE transitions of states that actually ran an `estimator` step. Unresolved → action skipped with a warning. |
 
 When templates resolve to placeholders the action can't use (e.g. unresolved `{{estimation}}` because no estimator step ran), `TransitionExecutor` skips the action with a warning rather than failing the transition.
@@ -524,7 +493,7 @@ See `docs/CardTypesAndGeneration.md` for the full discriminator, `setFields`, an
 - `completeParentIfReady` on the task's terminal `Done` transition, so the parent automatically advances when the last sibling completes.
 - Label filters (`{ "type": "label", "operator": "exists", "value": "type:story" }` vs. `"type:task"`) to route stories and tasks to different states sharing the same column key.
 
-This file is a reference, not a template — `aiboard --mode init` doesn't scaffold from it. Operators wanting decomposition should diff it against the `from-scratch-*` templates and merge the relevant states / transitions / `cardTypes` block into their existing `workflow.json`.
+This file is a reference, not a template. Operators wanting decomposition should diff it against their workflow and merge the relevant states / transitions / `cardTypes` block.
 
 ### 6.9 Polling
 
@@ -553,7 +522,7 @@ There are **six real executors** plus a stub. All implement `IAgentExecutor`; so
 | `docker-claude-qwen` | `DockerClaudeQwenAgentExecutor` | Claude CLI in Docker → same local llama.cpp proxy | Server-side via `--json-schema` → tool-call → llama.cpp grammar | $0 (local) | yes | Free with **wire-enforced** schema. Same llama-server as `docker-opencode` but via Anthropic Messages format. |
 | `claude-cli` | `ClaudeAgentExecutor` | Claude CLI subprocess on the host | Server-side via `--json-schema` | Anthropic pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev where you trust the agent and don't want a Docker dependency. |
 | `codex` | `CodexAgentExecutor` | OpenAI Codex CLI subprocess on the host | Server-side via `--output-schema` | OpenAI pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev. The defensive diagnostics path is shared with `docker-codex`, so prefer the Docker variant for sandbox parity. |
-| `stub` | `StubAgentExecutor` | Fake responses | n/a | $0 | yes (no agent runs) | Tests / dev. Set `AgentExecutor=stub` to map every provider key to the stub. |
+| `stub` | `StubAgentExecutor` | Fake agent responses | n/a | $0 | yes (no agent runs) | Tests / dev. Set `AgentExecutor=stub` to map every provider key to the stub. The board is still the Postgres board. |
 
 **Auto-detection vs. explicit selection:**
 
@@ -635,7 +604,7 @@ Both executors target the same llama.cpp proxy (`local-llm` sibling project) via
 
 ## 9. Pre-built role catalog (in the example workflow)
 
-If you copy `workflow.github.example.json` and adjust, you start with these roles:
+`workflow.classic.json` defines these roles:
 
 | Role | Default model | Default provider | Purpose | Sections written to card body |
 |---|---|---|---|---|
@@ -889,174 +858,39 @@ Sections are suppressed when their underlying tables are empty.
 
 ---
 
-## 11. Setting up a brand-new project (step by step)
+## 11. Setting up a brand-new project
 
-This is the canonical bootstrap flow. Follow it once when wiring AI Board to a new GitHub Projects board.
+Setup is being rebuilt (Roadmap B7): a one-command local start and an `init` for new projects. Until then, follow [docs/WebBoard.md](docs/WebBoard.md) to start Postgres, the API and the worker.
 
-### 11.1 Prerequisites on the operator machine
+Facts that hold regardless:
 
-- .NET 10 SDK (only needed if building from source; releases ship self-contained binaries)
-- Docker Desktop running (only required for `docker-*` executors)
-- `gh` CLI authenticated with `project` + `repo` scopes (`gh auth login`)
-- `claude` CLI authenticated (only required for `claude-cli` / `docker-claude-cli`)
-- A GitHub Project (v2) attached to the target repo
+- Postgres comes up with `docker compose up -d`. Apply migrations with `docker compose run --rm migrate`.
+- The worker needs `DbBoard:Project` and `Database:ConnectionString`. The project row is created on first card.
+- Per-project config lives in the project repo's `.aiboard/` (§4). Keep runtime files out of git:
 
-On Windows, AI Board writes GitHub issue/comment bodies through UTF-8 temp files (`gh --body-file` / `gh api --input <file>`) and configures child process stdio as UTF-8. Do not reintroduce `gh --body ...` or `gh --input -` for user-authored or agent-authored body text; those paths can mojibake non-ASCII characters on legacy console code pages.
+  ```gitignore
+  .aiboard/*
+  !.aiboard/workflow.json
+  !.aiboard/appsettings.json
+  ```
 
-### 11.2 Place the binaries + config
-
-Unpack the release zip into a directory (call it `aiboard/`). This is the **install directory** — it stays put once unpacked. Confirm the layout:
-
-```
-aiboard/                            # install directory (one per machine)
-├── aiboard.exe                     # the worker binary (or aiboard on Linux/macOS)
-├── appsettings.json                # shipped defaults — DO NOT EDIT
-├── appsettings.user.json           # (you create this if you have machine-wide secrets — gitignored)
-├── appsettings.user.example.json   # template
-├── workflow.github.example.json    # template — DO NOT EDIT; copy into your project's .aiboard/
-├── prompts/                        # all role + state + gate prompts
-├── docs/                           # human docs
-├── db/migrations/                  # Flyway SQL — needed if running Postgres
-├── docker-compose.yml              # local Postgres + Grafana stack
-├── QUICKSTART.md
-└── Agent.md                        # (this file)
-```
-
-Per-project config lives in **the project repo's root**, NOT in this install directory:
-
-```
-your-project/                       # any number of projects can use the same install
-├── .git/
-├── .aiboard/                       # CREATE THIS for per-project config
-│   ├── appsettings.json            # board ID, workflow path, repo (project-specific)
-│   └── workflow.github.json        # workflow shape (states, roles, transitions)
-├── src/
-└── ...
-```
-
-The project-local `.aiboard/` files override the install-directory `appsettings.json` silently. If `aiboard` is run from anywhere inside `your-project/`, the project's `.aiboard/` is loaded automatically.
-
-**Optional but recommended: install the bundled Claude Code skill once per machine.** The release ships a `/aiboard` slash-command skill at `{install-dir}/skills/aiboard/`. Installing it gives Claude Code the conversational routing layer (init / scaffold-board / diagnose / validation / agent / polling / metrics) on top of the CLI. Run once after extracting the release:
-
-```bash
-aiboard --install
-```
-
-This copies every bundled skill into `~/.claude/skills/<name>/` (user-scope — available in every Claude Code conversation on this machine). Idempotent: re-running after a new aiboard release upgrades the skill in place. Combine with another mode to do both at once: `aiboard --install --mode init` installs the skill then scaffolds the project's `.aiboard/`.
-
-### 11.3 Create the project's `.aiboard/` directory
-
-In **the project repo's root** (NOT next to `aiboard.exe`), create a `.aiboard/` directory and put `appsettings.json` inside it:
-
-```json
-// {project-repo-root}/.aiboard/appsettings.json
-{
-  "BoardProvider": "github",
-  "WorkflowConfigPath": "./workflow.github.json",
-  "GitHubProjects": {
-    "Owner": "<your-github-username-or-org>",
-    "Repo": "<owner>/<repo>",
-    "ProjectNumber": "<the project number from the URL>"
-  },
-  "Database": {
-    "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
-  }
-}
-```
-
-Leave `AgentExecutor` unset to enable per-role provider selection (recommended). If you only have Claude CLI on the host and no Docker, set `"AgentExecutor": "claude-cli"`.
-
-> **Why `.aiboard/` and not the global `appsettings.json`?** The project's `.aiboard/appsettings.json` overrides the shipped `appsettings.json` next to `aiboard.exe`. Putting per-project values (board ID, workflow path, repo) in the project keeps them committed alongside the project code and prevents one project's config from contaminating another's. Editing the global file silently fails to take effect once a project ships its own `.aiboard/`. See §4 for the full precedence rules.
-
-If you have **personal credentials that span every project** (e.g., a personal Anthropic API key, a Trello token), put those in `appsettings.user.json` next to `aiboard.exe` instead — gitignored, machine-local, never committed:
-
-```json
-// {aiboard-install-dir}/appsettings.user.json
-{
-  "ClaudeCli": { "ExecutablePath": "claude" }
-}
-```
-
-> **Canonical `.gitignore` for `.aiboard/`.** The directory mixes **two kinds of files**: project config (workflow + appsettings — should be committed and travel with the repo) and runtime ephemera (`tasks/`, `comments/`, `images/`, `updates/` — written by the orchestrator on every agent run, churns constantly, must never be committed). Add this snippet to the project repo's root `.gitignore`:
->
-> ```gitignore
-> .aiboard/*
-> !.aiboard/workflow.json
-> !.aiboard/appsettings.json
-> ```
->
-> If you renamed the workflow file (e.g. `workflow.github.json`), add a matching `!.aiboard/<name>.json` line. If your project also keeps a `appsettings.user.json` for machine-local secrets (different from the install-dir one — same name, different scope), do **not** add a `!`-line for it — it should stay gitignored as the wildcard already excludes it. `aiboard --mode init` prints this snippet at the end of its output as a reminder.
-
-### 11.4 Create the project's `.aiboard/workflow.github.json`
-
-Copy `workflow.github.example.json` from the aiboard install directory into the project's `.aiboard/workflow.github.json` (NOT alongside the example file at the install). The example wires the full SDLC pipeline (Backlog → Ready for Design → Designing → Designed → Ready for Implementation → ... → Done). At minimum:
-
-1. Verify the **state keys match your board column names** (case-sensitive). `WorkflowConfig.ResolveState` throws on mismatch.
-2. Decide which roles route to which providers (§7 + §9).
-3. Set `polling.priorityFieldName` to the actual priority field on your board, and `priorityOrder` to its option values (e.g. `["P0", "P1", "P2"]`).
-4. Set `estimation.calibrationTicketId` to a real ticket on your board you'd call "size N" (where N = `calibrationSize`). This anchors the estimator.
-5. Set `estimation.fieldName` to the project field that holds estimates.
-6. Confirm `cardTypes` matches how you label cards (defaults assume `type:story` / `type:task` labels).
-
-### 11.5 Validate the wiring before running anything
-
-```powershell
-.\aiboard.exe --mode validation --board-id <projectNumber>
-```
-
-This is read-only. It cross-checks every column / field / option / prompt referenced in `workflow.github.json` against the live board and the filesystem. **Fix every Error before running any agent.** Warnings are advisory.
-
-### 11.6 Bring up the database (optional but recommended)
-
-```powershell
-docker compose up -d
-```
-
-Postgres on `localhost:5432`, Flyway migrations run automatically, Grafana dashboard at `http://localhost:3000` (admin/admin).
-
-### 11.7 Build the sandbox image (only if using docker-* executors)
-
-```powershell
-.\scripts\build-sandbox.ps1               # for docker-claude-cli + docker-claude-qwen
-.\scripts\build-codex-sandbox.ps1         # for docker-codex
-.\scripts\build-opencode-sandbox.ps1      # for docker-opencode
-```
-
-For Qwen-target executors, also bring up the sibling [`local-llm`](../local-llm/) project (`cd ..\local-llm && docker compose up -d`) and verify `docker network ls | Select-String llm-net`.
-
-If your project's agent work needs additional tooling baked into the sandbox (a game engine, a JVM, a specific compiler, etc.), don't fork the upstream `Dockerfile` — overlay it. See [docs/ProjectOverlays.md](docs/ProjectOverlays.md) for the `FROM aiboard-X-sandbox:latest` pattern, build-script template, and `DockerAgents:*:ImageName` wiring.
-
-### 11.8 First run
-
-```powershell
-.\aiboard.exe --mode agent --card-id <id> --board-id <projectNumber> --workspace .
-```
-
-…or for hands-off polling:
-
-```powershell
-.\aiboard.exe --mode polling --board-id <projectNumber> --workspace .
-```
-
-### 11.9 Iterate via metrics
-
-```powershell
-.\aiboard.exe --mode metrics --since 7d
-```
-
-Use the per-(role, provider) data to refine routing. If a role's win rate drops, change its `provider` in `workflow.github.json`.
+  Add a matching `!.aiboard/<name>.json` line for a renamed workflow file.
+- Build sandbox images only for the `docker-*` executors you use: `.\scripts\build-sandbox.ps1` (Claude, Claude-Qwen), `.\scripts\build-codex-sandbox.ps1`, `.\scripts\build-opencode-sandbox.ps1`. Qwen-target executors also need the sibling `local-llm` project and its `llm-net` network. Project tooling goes in an overlay image: [docs/ProjectOverlays.md](docs/ProjectOverlays.md).
+- Check wiring read-only with `aiboard --mode validation`. Fix every Error before running an agent.
+- Run one card with `aiboard --mode agent --card-id <id> --workspace .`, or poll with `aiboard --mode polling --workspace .`.
+- Refine routing with `aiboard --mode metrics --since 7d`. If a role's win rate drops, change its `provider` in the workflow file.
 
 ---
 
 ## 12. Operational notes worth knowing
 
-- **Multi-tenant DB partitioning.** Every per-tenant table carries `tenant_id TEXT NOT NULL` (format `{provider}:{identifier}`, e.g. `github:owner/repo/4`). Two projects can share one Postgres without colliding. Resolved fail-fast at startup from `BoardProvider` + the active board's config.
+- **Multi-tenant DB partitioning.** Every per-tenant table carries `tenant_id TEXT NOT NULL` (format `db:{project}`). Two projects can share one Postgres without colliding. Resolved fail-fast at startup from `DbBoard:Project`.
 
-- **Graceful shutdown.** Polling and queue modes honor two-phase Ctrl+C. First press finishes the current card; second press force-quits. The runner restores in-progress cards to their trigger column on shutdown.
+- **Graceful shutdown.** Polling mode honors two-phase Ctrl+C. First press finishes the current card; second press force-quits. The runner restores in-progress cards to their trigger column on shutdown.
 
 - **Worktree paths.** Worktrees are created at `{repo}-worktrees/aiboard/{cardId}` by default. Override with `WorktreeBasePath` in `appsettings.user.json`. Candidate worktrees live at `{repo}-worktrees/aiboard-cand/{cardId}-{groupShort}-{index}-{provider}` (sibling — never nested).
 
-- **Image downloading.** `ImageDownloader` pulls images referenced in card bodies into `.aiboard/images/{cardId}/`. GitHub's `user-attachments` URLs need a Bearer token; `ImageDownloader` obtains one via `gh auth token` at startup when `BoardProvider=github`.
+- **Image downloading.** `ImageDownloader` pulls images referenced in card bodies into `.aiboard/images/{cardId}/`.
 
 - **Cross-references.** `#5`, `#12` etc. in card bodies are resolved by `CrossReferenceResolver` and the referenced cards are pulled into the agent's workspace.
 
@@ -1066,7 +900,7 @@ Use the per-(role, provider) data to refine routing. If a role's win rate drops,
 
 - **Codex defensive diagnostics.** When a role uses `provider=codex`, the executor runs in loud-failure mode: startup `codex --version` probe, per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
 
-- **Schema migrations.** Flyway in `docker-compose.yml`. Latest migration is V19 (partial UNIQUE index on candidate slot). When adding a new migration, prefer `DROP VIEW IF EXISTS` before `CREATE VIEW` in any view that adds/reorders columns — Postgres rejects column reorders in `CREATE OR REPLACE VIEW`.
+- **Schema migrations.** Flyway via `docker compose run --rm migrate`. Migrations are in `db/migrations`; the latest is V33 (drops the retired queue tables). When adding a new migration, prefer `DROP VIEW IF EXISTS` before `CREATE VIEW` in any view that adds/reorders columns — Postgres rejects column reorders in `CREATE OR REPLACE VIEW`.
 
 ---
 
@@ -1074,11 +908,11 @@ Use the per-(role, provider) data to refine routing. If a role's win rate drops,
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `No agent executor registered for provider 'X'` | The provider key in `workflow.json` doesn't match a registered executor, or its prerequisite (Docker / CLI / image) is missing. | `--mode validation` lists what's available. Build the sandbox image; check `AGENT_EXECUTOR`. |
-| `BoardProvider=github but GitHubProjects:Owner missing` (and similar) | Required config not in any source. | Set in `appsettings.user.json` or via env (`GitHubProjects__Owner`). |
+| `No agent executor registered for provider 'X'` | The provider key in `workflow.json` doesn't match a registered executor, or its prerequisite (Docker / CLI / image) is missing. | `--mode validation` lists what's available. Build the sandbox image; check `AgentExecutor`. |
+| `DbBoard:Project` or `Database:ConnectionString` missing | Required config not in any source. | Set in `.aiboard/appsettings.json` or via env (`DbBoard__Project`). |
 | Flyway migration aborts with "cannot change name of view column" | A `CREATE OR REPLACE VIEW` is reordering columns. | Add `DROP VIEW IF EXISTS <name>;` immediately before it. |
 | Card stuck in "Designing" / "Implementing" after a crash | Orchestrator died between IN_PROGRESS and COMPLETE. | Manually drag back to the "Ready for X" column to retry. |
-| `ApplicationException: rate limited` then retry | Rate limit detected from CLI stderr (`AgentCli`) or board API (`BoardApi`). | Wait — `PollingRunner` backs off 30 min for CLI, 2 min for board. |
+| `ApplicationException: rate limited` then retry | Rate limit detected from CLI stderr or stdout (`AgentCli`). | Wait — `PollingRunner` backs off 30 min. |
 | Qwen first request takes 60+ seconds | Cold prefix cache. Normal. | Defaults are `TimeoutSeconds: 7200` hard cap and `InactivityTimeoutSeconds: 1200` stuck detection in DockerAgents:OpenCode / DockerAgents:ClaudeQwen. |
 | Two concurrent candidates against Qwen are slow / time out | `local-llm` server is `--parallel 1`. Concurrent calls bust the prefix cache; the second waits and may hit the inactivity timer. | Configure the `local-llm` resource pool (§10.3) and tag both `docker-opencode` and `docker-claude-qwen` to it. With `MaxConcurrent: 1`, the second candidate waits cleanly on the semaphore. **Required** for any project that pairs both Qwen-target providers in a candidate slot. |
 | OpenCode keeps returning ERROR with raw stdout | Model isn't producing parseable JSON; bounded retry exhausted. **Check the structurer ran** — startup logs `Docker/OpenCode invoking structurer for card N` on first parse failure (v0.0.22+). If the structurer also failed, look for `falling through to retry loop` followed by `OpenCode CLI produced no parseable Agent Contract JSON after N attempts`. | Check `CliFailureHintDetector.OpenCodeSignatures` matches in logs. May indicate model misconfiguration or upstream rate-limit on the proxy. If the agent's narrative looks correct but doesn't end with JSON, the structurer should be recovering it — verify `EnableStructurer: true` in `DockerAgents:OpenCode`. |
@@ -1088,13 +922,13 @@ Use the per-(role, provider) data to refine routing. If a role's win rate drops,
 
 ## 14. Where to read deeper
 
-The `docs/` folder ships in the release. After reading this file, target reads based on the work:
+After reading this file, target reads based on the work:
 
 - `docs/DockerSandbox.md` — real-Anthropic Docker sandbox how-to (build image, mount layout)
 - `docs/OpenCodeSandbox.md` — OpenCode → local Qwen, including dual-model setup
 - `docs/ClaudeQwenSandbox.md` — Claude CLI → local Qwen, including A/B framing vs OpenCode
 - `docs/CandidateEvaluation.md` — multi-agent candidate evaluation in depth
 - `docs/CardTypesAndGeneration.md` — label-based vs field-based card type discrimination + `setFields`
-- `QUICKSTART.md` — operator-friendly first-run walkthrough (less LLM-targeted than this file)
+- `docs/WebBoard.md` — the web board, API, step loop and running it locally
 
-The source repository additionally maintains a `memory-bank/` directory (architecture-as-data notes, decision lists) that's kept in lockstep with code changes. Those files are not bundled with the release; if you have access to the source tree, prefer them for the most authoritative architectural detail.
+The repository also maintains `memory-bank/` (architecture-as-data notes) in lockstep with code. Prefer it for the most authoritative architectural detail.

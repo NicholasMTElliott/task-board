@@ -141,7 +141,7 @@ public sealed record WorkflowConfig(
     /// Returns the effective board column name for a state.
     /// If the state has an explicit <see cref="WorkflowState.Column"/> set, that value is returned.
     /// Otherwise the dictionary key (state ID) is returned as the fallback, which matches the
-    /// existing convention used in workflow.github.json where state keys equal column names.
+    /// convention used in workflow.classic.json where state keys equal column names.
     /// </summary>
     public string GetEffectiveColumn(string stateId) =>
         States.TryGetValue(stateId, out var state) && state.Column is not null

@@ -17,7 +17,7 @@ public class AgentRunnerDesignTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _worktreeBase;
-    private readonly ITaskBoardClient _trelloClient;
+    private readonly ITaskBoardClient _board;
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
@@ -47,7 +47,7 @@ public class AgentRunnerDesignTests : IDisposable
         InitGitRepo(_tempDir);
         _defaultBranch = RunGitSyncWithOutput(_tempDir, "branch", "--show-current");
 
-        _trelloClient = Substitute.For<ITaskBoardClient>();
+        _board = Substitute.For<ITaskBoardClient>();
         _taskFileManager = new TaskFileManager(NullLogger<TaskFileManager>.Instance);
         _gitWorkspaceManager = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance);
         _workflowConfig = BuildDesignWorkflowConfig().Normalised();
@@ -77,7 +77,7 @@ public class AgentRunnerDesignTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
         // Card body should be updated with design content
-        await _trelloClient.Received(1).UpdateCardBodyAsync(
+        await _board.Received(1).UpdateCardBodyAsync(
             TargetCardId,
             Arg.Is<string>(s => s.Contains("## Technical Design") && s.Contains("Architecture")),
             Arg.Any<CancellationToken>());
@@ -107,7 +107,7 @@ public class AgentRunnerDesignTests : IDisposable
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
 
         // Comment should contain questions
-        await _trelloClient.Received(1).AppendAgentCommentAsync(
+        await _board.Received(1).AppendAgentCommentAsync(
             TargetCardId,
             Arg.Is<string>(s => s.Contains("Questions")),
             Arg.Any<CancellationToken>());
@@ -128,7 +128,7 @@ public class AgentRunnerDesignTests : IDisposable
         Assert.Equal(AgentOutcome.ERROR, result.Outcome);
 
         // Comment should contain error info
-        await _trelloClient.Received(1).AppendAgentCommentAsync(
+        await _board.Received(1).AppendAgentCommentAsync(
             TargetCardId,
             Arg.Is<string>(s => s.Contains("Agent Error")),
             Arg.Any<CancellationToken>());
@@ -157,9 +157,9 @@ public class AgentRunnerDesignTests : IDisposable
     private AgentRunner CreateRunner(IAgentExecutor executor)
     {
         return new AgentRunner(
-            _trelloClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
+            _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_trelloClient, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
@@ -168,7 +168,7 @@ public class AgentRunnerDesignTests : IDisposable
 
     private void SetupBoardCards(string targetDescription)
     {
-        _trelloClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+        _board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
             .Returns(new List<BoardCard>
             {
                 new(TargetCardId, "Build Auth Endpoint", targetDescription, DesignListId),

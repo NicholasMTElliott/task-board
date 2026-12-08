@@ -1,6 +1,6 @@
 # Web board
 
-The web board replaces GitHub Projects as the place where you see and approve work. It has three parts:
+The web board is where you see and approve work. It has three parts:
 
 | Part | Where | What it does |
 |---|---|---|
@@ -8,7 +8,7 @@ The web board replaces GitHub Projects as the place where you see and approve wo
 | API | `lambda/src/TaskBoard.Api` (`aiboard-api`) | Reads and changes cards for the UI. Every request must be signed in through Cloudflare Access |
 | UI | `web/` (React + TypeScript, Vite) | Home and ticket screens. Builds into the API's `wwwroot` |
 
-The worker (`aiboard`) talks to the same tables when you set `BoardProvider=db`. The UI and the agents share one source of truth, and `gh` is not needed.
+The worker (`aiboard`) talks to the same tables (the Postgres board is the only board). The UI and the agents share one source of truth.
 
 ## What you see
 
@@ -66,14 +66,15 @@ For UI work with hot reload, keep the API running and use `npm run dev` in `web/
 ## Run agents against it
 
 ```powershell
-$env:BoardProvider = "db"
 $env:DbBoard__Project = "my-project"
 $env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
-$env:WorkflowConfigPath = "C:/path/to/workflow.github.json"
+$env:WorkflowConfigPath = "./workflow.steps.json"  # a leading "." means relative to the current directory; run from the repo root
 aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
 ```
 
 `--board-id` is the project's short name.
+
+The API and the worker both default to `workflow.steps.json`. To use the classic design, implement, test workflow instead, set `WorkflowConfigPath` to `workflow.classic.json` in both the API and the worker.
 
 The worker doesn't poll on a timer. The database tells it the moment a card moves, for example when you click Accept, so the next step starts within a second or two. It still checks once a minute in case a notification is missed.
 
@@ -110,7 +111,7 @@ When every step is accepted the task moves on to code review.
 
 Agents are untrusted, workers can crash, and you may click twice. The step loop is built so none of that loses work:
 
-- **One worker per card, at every stage.** Before any agent runs (design, plan, steps, code review, merge), the worker claims the card with a 10-minute lease in a single database update and renews it while it works. A second worker, or a direct `--mode agent` run, can't take the same card. If a worker dies, the next poll finds cards in a working column ("Designing", "Writing Contract", "Running Step", "Reviewing Code", "Merging") whose lease ran out and moves each back to the column that started it, so it runs again; an unfinished step attempt is closed and retried. This only applies to the web board's own database, not to GitHub Projects or Trello.
+- **One worker per card, at every stage.** Before any agent runs (design, plan, steps, code review, merge), the worker claims the card with a 10-minute lease in a single database update and renews it while it works. A second worker, or a direct `--mode agent` run, can't take the same card. If a worker dies, the next poll finds cards in a working column ("Designing", "Writing Contract", "Running Step", "Reviewing Code", "Merging") whose lease ran out and moves each back to the column that started it, so it runs again; an unfinished step attempt is closed and retried.
 - **Nothing stays stuck.** Whatever fails during an attempt (git, the agent, the commit, the check) closes the attempt and moves the card out of **Running Step**: back to **Steps** for a stop or a rate limit, to **Error** otherwise.
 - **Decisions are all or nothing.** Approving a plan, accepting or sending back a step, and answering questions each happen in one transaction, together with the comment and the card move. If two tabs decide at once, one wins and the other is told the card changed.
 - **A BLOCKER always stops.** Callouts are sorted by severity before the display limit is applied, so a blocker can't be pushed out by a pile of notes.

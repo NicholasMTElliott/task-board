@@ -4,15 +4,12 @@ namespace TaskBoard.Worker.Validation;
 
 /// <summary>
 /// Read-only validation pass: loads workflow config, runs static checks,
-/// filesystem (prompt file) checks, and live board-shape cross-checks.
+/// filesystem (prompt file) checks, and Docker image presence.
 /// Exits with code 1 if any Error finding is produced, else 0.
 /// </summary>
 public sealed class ValidationRunner(
     WorkflowConfig config,
-    IBoardShapeProbe probe,
     IDockerImageProbe dockerImageProbe,
-    string boardProvider,
-    string boardId,
     ILogger<ValidationRunner> logger)
 {
     public async Task<int> RunAsync(CancellationToken ct)
@@ -26,31 +23,7 @@ public sealed class ValidationRunner(
         // Pass 2: prompt files on disk
         findings.AddRange(CheckPromptFiles(config));
 
-        // Pass 3: live board introspection
-        BoardShape? shape = null;
-        try
-        {
-            shape = await probe.ProbeAsync(boardId, ct);
-        }
-        catch (Exception ex)
-        {
-            findings.Add(new ValidationFinding(
-                ValidationSeverity.Warning, "board", "",
-                $"Board introspection failed: {ex.Message}. Board-side checks skipped."));
-        }
-
-        if (shape is null)
-        {
-            findings.Add(new ValidationFinding(
-                ValidationSeverity.Info, "board", "",
-                $"Board introspection unavailable for provider '{boardProvider}'. Skipping board-side checks."));
-        }
-        else
-        {
-            findings.AddRange(BoardShapeChecks.Check(config, shape));
-        }
-
-        // Pass 4: docker images for every docker-* provider referenced by the
+        // Pass 3: docker images for every docker-* provider referenced by the
         // workflow (roles AND candidate overrides). Catches the "workflow loads
         // fine but runtime fails on missing image" case (the reported v0.0.15 with
         // docker-opencode candidates and no aiboard-opencode-sandbox built).

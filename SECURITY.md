@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Versions are tagged on GitHub. For this small project, only the latest tagged release line receives security fixes.
+There are no release artifacts. Only the latest `mainline` receives security fixes.
 
 | Version | Supported |
 | --- | --- |
-| Latest GitHub release | Yes |
-| Older releases | No |
+| Latest `mainline` | Yes |
+| Anything older | No |
 
 ## Reporting a Vulnerability
 

@@ -54,10 +54,10 @@ You should see `aiboard-opencode-sandbox:latest`.
 
 ## 3. Enable the OpenCode executor
 
-Set `AGENT_EXECUTOR=docker-opencode` in your environment (or `.env.local`) to make `docker-opencode` the explicitly-requested executor. Even without this env var, the executor is auto-registered whenever Docker is available; this variable just fails startup loud if Docker isn't reachable:
+Set `AgentExecutor=docker-opencode` in your environment (or `.env.local`) to make `docker-opencode` the explicitly-requested executor. Even without this env var, the executor is auto-registered whenever Docker is available; this variable just fails startup loud if Docker isn't reachable:
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-opencode"
+$env:AgentExecutor = "docker-opencode"
 ```
 
 At startup the worker logs:
@@ -143,7 +143,7 @@ The executor sets `OPENCODE_MODEL_NAME` from the workflow role's `model` field p
 
 ## 4. Route a role to OpenCode
 
-The executor is registered under provider key `docker-opencode`. Opt in by changing the role's `provider` in `workflow.github.json` and choosing which Qwen variant fits the role:
+The executor is registered under provider key `docker-opencode`. Opt in by changing the role's `provider` in `workflow.classic.json` and choosing which Qwen variant fits the role:
 
 ```json
 "gate_checker": {

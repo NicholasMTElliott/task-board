@@ -608,8 +608,8 @@ public sealed class UpdateFileProcessor(
 
         var edge = (blockedCardId, blockerCardId);
         // Direct A↔B back-references only. Longer cycles (A→B→C→A) are not
-        // detected here; the dependency provider (e.g. GitHub Issues) is the
-        // source of truth and rejects deeper cycles itself.
+        // detected here; the dependency store is the
+        // source of truth for deeper cycles.
         if (plannedEdges.Contains((blockerCardId, blockedCardId)))
         {
             logger.LogWarning(

@@ -540,61 +540,6 @@ public class PollingRunnerTests
     }
 
     [Fact]
-    public async Task RunAsync_BoardApiRateLimit_UsesExistingShortBackoff()
-    {
-        var boardClient = Substitute.For<ITaskBoardClient>();
-        boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
-            .Throws(new RateLimitException("board api rate limited", RateLimitSource.BoardApi));
-
-        var agentRunner = new AgentRunner(
-            boardClient,
-            AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
-            new TaskFileManager(NullLogger<TaskFileManager>.Instance),
-            new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance),
-            TestConfig,
-            new StubCrossReferenceResolver(),
-            new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(boardClient, TestConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
-            NullRunStore.Instance,
-            new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
-
-        var mergeRunner = new MergeRunner(
-            boardClient,
-            new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance),
-            TestConfig,
-            new AgentIdentity("Agent", "TestMachine"),
-            Substitute.For<ICrossReferenceResolver>(),
-            Substitute.For<IAgentExecutorResolver>(),
-            NullLogger<MergeRunner>.Instance);
-
-        var completionRunner2 = new CompletionRunner(
-            boardClient,
-            new StubCrossReferenceResolver(),
-            TestConfig,
-            new AgentIdentity("Agent", "TestMachine"),
-            NullLogger<CompletionRunner>.Instance);
-
-        var fakeLogger = new FakeLogger<PollingRunner>();
-        var pollingRunner = new PollingRunner(
-            boardClient,
-            agentRunner,
-            mergeRunner,
-            completionRunner2,
-            TestConfig,
-            AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
-            fakeLogger);
-
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-        await pollingRunner.RunAsync(BoardId, Workspace, TimeSpan.FromMilliseconds(50), cts.Token);
-
-        // Verify warning logged mentions BoardApi source
-        Assert.Contains(fakeLogger.Logs, l =>
-            l.Message.Contains("BoardApi") || l.Message.Contains("Rate limit"));
-    }
-
-    [Fact]
     public async Task RunAsync_NoEligibleCards_LogsAtInformationLevel()
     {
         var boardClient = Substitute.For<ITaskBoardClient>();

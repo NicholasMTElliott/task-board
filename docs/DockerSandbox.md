@@ -42,10 +42,10 @@ You should see `aiboard-agent-sandbox:latest`.
 
 ## 3. Enable the Docker executor
 
-Set `AGENT_EXECUTOR=docker-claude-cli` in your environment (or `.env.local`):
+Set `AgentExecutor=docker-claude-cli` in your environment (or `.env.local`):
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-claude-cli"
+$env:AgentExecutor = "docker-claude-cli"
 ```
 
 At startup the worker probes the Docker daemon (`PrerequisiteValidator.IsDockerAvailableAsync`). If Docker is reachable, the `docker-claude-cli` provider is registered and `claude-cli` roles are transparently routed through it. If the daemon is unreachable, startup fails fast with a diagnostic message.
@@ -113,8 +113,8 @@ Socket permissions are host-dependent. If Docker commands inside the sandbox fai
 ## 4. Run an agent on a card
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker"
-.\scripts\run_once.ps1 -CardId 3
+$env:AgentExecutor = "docker-claude-cli"
+aiboard --mode agent --card-id 3 --workspace C:/path/to/repo
 ```
 
 ---
@@ -158,7 +158,7 @@ aiboard --mode metrics --card-id 3
 - `agent_run.session_startup_ms` — time to create + start the container
 - `step_result.session_exec_ms` — `docker exec` duration per step
 
-If both are `NULL` after a run with `AGENT_EXECUTOR=docker-claude-cli`, the session did not activate. Most common causes:
+If both are `NULL` after a run with `AgentExecutor=docker-claude-cli`, the session did not activate. Most common causes:
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -174,7 +174,7 @@ Confirm both code paths work by flipping `DockerAgents:Claude:ReuseContainer` (l
 
 ## 6. Disable
 
-Either unset `AGENT_EXECUTOR` (defaults back to stub / whatever `appsettings.json` selects) or set it explicitly to `claude-cli`. No image cleanup needed.
+Either unset `AgentExecutor` (defaults back to stub / whatever `appsettings.json` selects) or set it explicitly to `claude-cli`. No image cleanup needed.
 
 ---
 

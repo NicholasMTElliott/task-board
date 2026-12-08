@@ -5,8 +5,6 @@ namespace TaskBoard.Worker.Clients;
 /// </summary>
 public enum RateLimitSource
 {
-    /// <summary>Board provider API (GitHub, Trello).</summary>
-    BoardApi,
     /// <summary>Agent CLI subprocess (Claude, Codex).</summary>
     AgentCli
 }
@@ -17,7 +15,7 @@ public enum RateLimitSource
 /// </summary>
 public sealed class RateLimitException(
     string message,
-    RateLimitSource source = RateLimitSource.BoardApi,
+    RateLimitSource source = RateLimitSource.AgentCli,
     DateTimeOffset? resetAt = null) : InvalidOperationException(message)
 {
     /// <summary>Which subsystem hit the rate limit.</summary>

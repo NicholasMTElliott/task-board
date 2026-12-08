@@ -5,21 +5,21 @@ namespace TaskBoard.Worker.Clients;
 
 /// <summary>
 /// Identifies the tenant (project/board) this worker process is operating against.
-/// Format: "{provider}:{provider-specific-identifier}", e.g. "github:owner/repo/4".
+/// Format: "{provider}:{provider-specific-identifier}", e.g. "db:myproject".
 /// Stored on every per-tenant DB row and used to scope queries.
 /// </summary>
 public interface ITenantIdentifier
 {
-    /// <summary>Full canonical tenant string, e.g. "github:owner/repo/4".</summary>
+    /// <summary>Full canonical tenant string, e.g. "db:myproject".</summary>
     string Value { get; }
 
-    /// <summary>Provider prefix, e.g. "github", "trello", "stub".</summary>
+    /// <summary>Provider prefix; always "db".</summary>
     string Provider { get; }
 
     /// <summary>
     /// Stable 8-char hex hash of <see cref="Value"/>. Used in places where the
     /// full tenant string is too long or character-restricted (Docker container
-    /// names, PGMQ queue names).
+    /// names).
     /// </summary>
     string ShortHash { get; }
 }
@@ -59,58 +59,11 @@ internal sealed class TenantIdentifier : ITenantIdentifier
 /// </summary>
 public static class TenantIdentifierFactory
 {
-    public static ITenantIdentifier Create(
-        string boardProvider,
-        GitHubProjectsOptions? githubOptions,
-        TrelloClientOptions? trelloOptions,
-        string? stubTenantName,
-        DbBoardOptions? dbBoardOptions = null)
+    public static ITenantIdentifier Create(DbBoardOptions? dbBoardOptions)
     {
-        switch (boardProvider)
-        {
-            case "db":
-            {
-                if (dbBoardOptions is null || string.IsNullOrWhiteSpace(dbBoardOptions.Project))
-                    throw Missing("BoardProvider=db", ["DbBoard:Project"]);
-                return new TenantIdentifier("db", dbBoardOptions.Project);
-            }
-
-            case "github":
-            {
-                var missing = new List<string>();
-                if (githubOptions is null || string.IsNullOrWhiteSpace(githubOptions.Owner))
-                    missing.Add("GitHubProjects:Owner");
-                if (githubOptions is null || string.IsNullOrWhiteSpace(githubOptions.Repo))
-                    missing.Add("GitHubProjects:Repo");
-                if (githubOptions is null || string.IsNullOrWhiteSpace(githubOptions.ProjectNumber))
-                    missing.Add("GitHubProjects:ProjectNumber");
-                if (missing.Count > 0)
-                    throw Missing("BoardProvider=github", missing);
-
-                var repo = githubOptions!.Repo.Contains('/')
-                    ? githubOptions.Repo.Split('/', 2)[1]
-                    : githubOptions.Repo;
-                return new TenantIdentifier(
-                    "github",
-                    $"{githubOptions.Owner}/{repo}/{githubOptions.ProjectNumber}");
-            }
-
-            case "trello":
-            case "live":
-            {
-                var missing = new List<string>();
-                if (trelloOptions is null || string.IsNullOrWhiteSpace(trelloOptions.BoardId))
-                    missing.Add("Trello:BoardId");
-                if (missing.Count > 0)
-                    throw Missing($"BoardProvider={boardProvider}", missing);
-
-                return new TenantIdentifier("trello", trelloOptions!.BoardId);
-            }
-
-            case "stub":
-            default:
-                return new TenantIdentifier("stub", stubTenantName ?? "test");
-        }
+        if (dbBoardOptions is null || string.IsNullOrWhiteSpace(dbBoardOptions.Project))
+            throw Missing("the DB board", ["DbBoard:Project"]);
+        return new TenantIdentifier("db", dbBoardOptions.Project);
     }
 
     private static InvalidOperationException Missing(string context, IReadOnlyList<string> keys) =>

@@ -22,7 +22,7 @@ if (CliDefinitions.ShouldShowHelp(args))
     return;
 }
 
-// Normalise bare boolean flags (e.g. --force, --non-interactive) into
+// Normalise bare boolean flags (e.g. --unsafe) into
 // --name=true form so AddCommandLine binds them. Must happen BEFORE every
 // downstream consumer (AddCommandLine, ValidateKnownFlags). All downstream
 // code uses normalisedArgs instead of args.
@@ -121,63 +121,6 @@ configSources.Add($"  cli    command-line arguments  [{(args.Length == 0 ? "none
     }
 }
 
-// ── --install: install bundled Claude Code skills (early, before host build) ─
-// Runs first when --install is set so `aiboard --install --mode <X>` installs
-// the skill and then continues with the requested mode. When --install is the
-// only argument (no Mode resolved from merged config), exits cleanly with 0.
-// On failure, exits with the runner's non-zero exit code without continuing.
-{
-    var installRequested = string.Equals(
-        builder.Configuration["Install"]?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
-    if (installRequested)
-    {
-        using var installLoggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o =>
-        {
-            o.SingleLine = true;
-            o.TimestampFormat = "HH:mm:ss ";
-        }));
-        var installLogger = installLoggerFactory.CreateLogger("Install");
-        var installRunner = new InstallRunner(installLogger);
-        var installExit = await installRunner.RunAsync(CancellationToken.None);
-        if (installExit != 0)
-        {
-            Environment.ExitCode = installExit;
-            return;
-        }
-
-        // Standalone install (no --mode resolved from any config layer) → exit
-        // cleanly. Otherwise fall through and continue with the requested mode.
-        var requestedMode = builder.Configuration["Mode"]?.Trim();
-        if (string.IsNullOrEmpty(requestedMode))
-        {
-            return;
-        }
-    }
-}
-
-// ── Mode: init (early bail-out before host build) ────────────────────────────
-// Init scaffolds .aiboard/ in the cwd and exits. Runs before WorkflowConfig is
-// registered (no workflow.json yet) and before provider/executor probing (no
-// reason to validate Docker/postgres for a scaffold-only run).
-{
-    var initMode = builder.Configuration["Mode"]?.Trim();
-    if (string.Equals(initMode, "init", StringComparison.OrdinalIgnoreCase))
-    {
-        using var initLoggerFactory = LoggerFactory.Create(b => b.AddSimpleConsole(o =>
-        {
-            o.SingleLine = true;
-            o.TimestampFormat = "HH:mm:ss ";
-        }));
-        var initLogger = initLoggerFactory.CreateLogger("Init");
-        var initRunner = new InitRunner(
-            builder.Configuration, initLogger,
-            runExternal: InitRunner.RunProcessAsync);
-        var initExit = await initRunner.RunAsync(CancellationToken.None);
-        Environment.ExitCode = initExit;
-        return;
-    }
-}
-
 // ── 3. Resolve prompt base directory ─────────────────────────────────────────
 var promptBaseDir = promptRootArg is not null
     ? CliDefinitions.ResolvePath(promptRootArg)
@@ -198,7 +141,6 @@ else
     {
         Path.Combine(Directory.GetCurrentDirectory(), ".aiboard", "workflow.json"),
         Path.Combine(AppContext.BaseDirectory, "workflow.json"),
-        Path.Combine(AppContext.BaseDirectory, "workflow.v1.json"),
     };
     workflowPath = Array.Find(workflowProbed, File.Exists);
 }
@@ -253,59 +195,14 @@ builder.Services.AddSingleton<WorkflowConfig>(serviceProvider =>
     return config;
 });
 
-// ── 5. Board provider selection ──────────────────────────────────────────────
-var boardProvider = builder.Configuration["BoardProvider"]?.ToLowerInvariant() ?? "stub";
-
-switch (boardProvider)
-{
-    case "trello":
-    case "live":
-        builder.Services.Configure<TrelloClientOptions>(builder.Configuration.GetSection(TrelloClientOptions.SectionName));
-        var trelloBaseUrl = builder.Configuration.GetSection("Trello")["BaseUrl"] ?? "https://api.trello.com";
-        builder.Services.AddTransient(sp =>
-        {
-            var opts = sp.GetRequiredService<IOptions<TrelloClientOptions>>().Value;
-            return new TrelloClient.TrelloAuthHandler(opts) { InnerHandler = new HttpClientHandler() };
-        });
-        builder.Services.AddHttpClient<ITaskBoardClient, TrelloClient>(client =>
-        {
-            client.BaseAddress = new Uri(trelloBaseUrl);
-            client.Timeout = TimeSpan.FromSeconds(30);
-        })
-        .AddHttpMessageHandler<TrelloClient.TrelloAuthHandler>();
-        builder.Services.AddHttpClient<ICrossReferenceResolver, TrelloCrossReferenceResolver>(client =>
-        {
-            client.BaseAddress = new Uri(trelloBaseUrl);
-            client.Timeout = TimeSpan.FromSeconds(30);
-        })
-        .AddHttpMessageHandler<TrelloClient.TrelloAuthHandler>();
-        break;
-    case "github":
-        builder.Services.Configure<GitHubProjectsOptions>(builder.Configuration.GetSection(GitHubProjectsOptions.SectionName));
-        builder.Services.AddSingleton<ITaskBoardClient, GitHubProjectsClient>();
-        builder.Services.AddSingleton<ICrossReferenceResolver, GitHubCrossReferenceResolver>();
-        builder.Services.AddSingleton<ICardDependencyClient, GitHubIssueDependencyClient>();
-        builder.Services.AddSingleton<IBoardShapeProbe, GitHubProjectShapeProbe>();
-        builder.Services.AddSingleton<IBoardShapeApplier, GitHubProjectShapeApplier>();
-        break;
-    case "db":
-        // Self-hosted board in Postgres (V26). NpgsqlDataSource is registered in the Database section below;
-        // StartupConfigValidator requires Database:ConnectionString + DbBoard:Project for this provider.
-        builder.Services.Configure<DbBoardOptions>(builder.Configuration.GetSection(DbBoardOptions.SectionName));
-        builder.Services.AddSingleton<ITaskBoardClient, DbTaskBoardClient>();
-        builder.Services.AddSingleton<ICrossReferenceResolver, DbCrossReferenceResolver>();
-        builder.Services.AddSingleton<ICardDependencyClient, DbCardDependencyClient>();
-        break;
-    default:
-        builder.Services.AddSingleton<ITaskBoardClient, StubTaskBoardClient>();
-        builder.Services.AddSingleton<ICrossReferenceResolver, StubCrossReferenceResolver>();
-        break;
-}
-
-// Default probe for providers without a dedicated implementation (stub, trello)
-builder.Services.TryAddSingleton<ICardDependencyClient>(NullCardDependencyClient.Instance);
-builder.Services.TryAddSingleton<IBoardShapeProbe, NullBoardShapeProbe>();
-builder.Services.TryAddSingleton<IBoardShapeApplier, NullBoardShapeApplier>();
+// ── 5. Board (the Postgres DB board is the only board) ───────────────────────
+// NpgsqlDataSource is registered in the Database section below.
+// StartupConfigValidator requires Database:ConnectionString + DbBoard:Project and
+// rejects any BoardProvider other than "db" (unset means db).
+builder.Services.Configure<DbBoardOptions>(builder.Configuration.GetSection(DbBoardOptions.SectionName));
+builder.Services.AddSingleton<ITaskBoardClient, DbTaskBoardClient>();
+builder.Services.AddSingleton<ICrossReferenceResolver, DbCrossReferenceResolver>();
+builder.Services.AddSingleton<ICardDependencyClient, DbCardDependencyClient>();
 
 // Docker image probe — used by ValidationRunner to warn about missing sandbox
 // images. Always registers the real probe; if Docker isn't available it
@@ -314,19 +211,19 @@ builder.Services.TryAddSingleton<IBoardShapeApplier, NullBoardShapeApplier>();
 builder.Services.AddSingleton<IDockerImageProbe, DockerImageProbe>();
 
 // ── 6. Agent executor selection ──────────────────────────────────────────────
-// AGENT_EXECUTOR=stub              → all providers mapped to stub (testing/dev)
-// AGENT_EXECUTOR=docker-claude-cli → Docker executor registered under both
+// AgentExecutor=stub              → all providers mapped to stub (testing/dev)
+// AgentExecutor=docker-claude-cli → Docker executor registered under both
 //                                    "docker-claude-cli" and "claude-cli" keys
 //                                    (transparent substitution; fails if Docker unavailable)
-// AGENT_EXECUTOR=docker-opencode   → OpenCode-in-Docker executor registered
+// AgentExecutor=docker-opencode   → OpenCode-in-Docker executor registered
 //                                    under "docker-opencode" (distinct provider key;
 //                                    no aliasing, fails if Docker unavailable)
-// AGENT_EXECUTOR=docker-claude-qwen→ Claude-CLI-in-Docker pointed at the local
+// AgentExecutor=docker-claude-qwen→ Claude-CLI-in-Docker pointed at the local
 //                                    llama.cpp proxy (Qwen3.6) registered under
 //                                    "docker-claude-qwen". Distinct from docker-opencode
 //                                    so both Qwen-target executors can be A/B'd via
 //                                    candidate evaluation. Fails if Docker unavailable.
-// AGENT_EXECUTOR=docker-codex      → Codex-CLI-in-Docker registered under
+// AgentExecutor=docker-codex      → Codex-CLI-in-Docker registered under
 //                                    "docker-codex" (sandboxed Codex with --yolo;
 //                                    container is the security boundary). Fails
 //                                    if Docker unavailable.
@@ -427,7 +324,7 @@ else
 
     // OpenCode-in-Docker executor (provider key: docker-opencode).
     // Registered whenever Docker is available so workflow configs can route to it.
-    // If AGENT_EXECUTOR=docker-opencode is explicitly requested but Docker is
+    // If AgentExecutor=docker-opencode is explicitly requested but Docker is
     // unavailable, the fail-fast check below will fire.
     if (detectedProviders.Contains("docker") || openCodeModeRequested)
     {
@@ -527,18 +424,22 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
     return new AgentExecutorResolver(executors);
 });
 
-// Pre-flight config validation — flags contradictions (e.g. GitHubProjects
-// populated but BoardProvider is stub) before tenant resolution would throw
-// with a less-informative message. Uses a temporary console logger since the
-// host isn't built yet.
+// Pre-flight config validation — flags missing DbBoard/Database keys and unsupported BoardProvider
+// before tenant resolution would throw with a less-informative message. Uses a temporary
+// console logger since the host isn't built yet.
 {
-    using var preHostLoggerFactory = LoggerFactory.Create(b =>
+    // Dispose the factory (flushes the console logger's queue) BEFORE exiting, or the errors are lost.
+    bool configOk;
+    using (var preHostLoggerFactory = LoggerFactory.Create(b =>
     {
         b.AddSimpleConsole(o => { o.SingleLine = true; o.TimestampFormat = "HH:mm:ss "; });
-    });
-    var preHostLogger = preHostLoggerFactory.CreateLogger("Config");
-    var findings = StartupConfigValidator.Validate(builder.Configuration);
-    if (!StartupConfigValidator.LogAndMaybeExit(findings, preHostLogger))
+    }))
+    {
+        var preHostLogger = preHostLoggerFactory.CreateLogger("Config");
+        var findings = StartupConfigValidator.Validate(builder.Configuration);
+        configOk = StartupConfigValidator.LogAndMaybeExit(findings, preHostLogger);
+    }
+    if (!configOk)
         Environment.Exit(1);
 }
 
@@ -547,19 +448,8 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
 // Resolved eagerly so any missing required config fails fast at startup
 // (before the host starts and before any rows could be written untenanted).
 {
-    var ghOpts = boardProvider == "github"
-        ? builder.Configuration.GetSection(GitHubProjectsOptions.SectionName).Get<GitHubProjectsOptions>()
-        : null;
-    var trelloOpts = boardProvider is "trello" or "live"
-        ? builder.Configuration.GetSection(TrelloClientOptions.SectionName).Get<TrelloClientOptions>()
-        : null;
-    var stubName = builder.Configuration["Stub:TenantName"];
-
-    var dbBoardOpts = boardProvider == "db"
-        ? builder.Configuration.GetSection(DbBoardOptions.SectionName).Get<DbBoardOptions>()
-        : null;
-
-    var tenant = TenantIdentifierFactory.Create(boardProvider, ghOpts, trelloOpts, stubName, dbBoardOpts);
+    var dbBoardOpts = builder.Configuration.GetSection(DbBoardOptions.SectionName).Get<DbBoardOptions>();
+    var tenant = TenantIdentifierFactory.Create(dbBoardOpts);
     builder.Services.AddSingleton(tenant);
 }
 
@@ -584,36 +474,9 @@ builder.Services.AddSingleton(sp => sp.GetRequiredService<IOptions<DockerClaudeA
 // Mount builder: builds workspace/credential mounts for Docker/Claude container execution
 builder.Services.AddSingleton<DockerClaudeMountBuilder>();
 
-// Agent mode services — resolve GitHub token for authenticated image downloads
-string? ghImageToken = null;
-if (boardProvider == "github")
-{
-    try
-    {
-        var ghTokenPsi = new System.Diagnostics.ProcessStartInfo("gh", "auth token")
-        {
-            RedirectStandardOutput = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        ProcessRunner.ConfigureUtf8Io(ghTokenPsi);
-        using var ghTokenProc = System.Diagnostics.Process.Start(ghTokenPsi);
-        if (ghTokenProc is not null)
-        {
-            ghImageToken = (await ghTokenProc.StandardOutput.ReadToEndAsync()).Trim();
-            await ghTokenProc.WaitForExitAsync();
-            if (ghTokenProc.ExitCode != 0) ghImageToken = null;
-        }
-    }
-    catch { /* gh not available — image downloads will be best-effort */ }
-}
-
 builder.Services.AddHttpClient("ImageDownloader", client =>
 {
     client.DefaultRequestHeaders.UserAgent.ParseAdd("TaskBoard-Worker/1.0");
-    if (!string.IsNullOrEmpty(ghImageToken))
-        client.DefaultRequestHeaders.Authorization =
-            new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", ghImageToken);
 });
 builder.Services.AddSingleton<ImageDownloader>();
 builder.Services.AddSingleton<TaskFileManager>();
@@ -646,46 +509,30 @@ builder.Services.AddSingleton<MergeRunner>();
 builder.Services.AddSingleton<CompletionRunner>();
 builder.Services.AddSingleton<PollingRunner>();
 
-// ── Database services (registered if Database connection is configured) ───────
-var dbConnectionString = builder.Configuration.GetSection(DatabaseOptions.SectionName)["ConnectionString"];
-if (!string.IsNullOrWhiteSpace(dbConnectionString))
-{
-    builder.Services.AddSingleton(NpgsqlDataSource.Create(dbConnectionString));
-    builder.Services.AddSingleton<IRunStore, PgRunStore>();
-    builder.Services.AddSingleton<IDependencyWaitStore, PgDependencyWaitStore>();
-    builder.Services.AddSingleton<IMetricsStore, PgMetricsStore>();
-    builder.Services.AddSingleton<MetricsRunner>();
-    builder.Services.Configure<PgmqOptions>(builder.Configuration.GetSection(PgmqOptions.SectionName));
-    builder.Services.AddSingleton<IPingQueueClient, PgmqPingQueueClient>();
-    builder.Services.AddSingleton<ICardClaimService, CardClaimService>();
-    builder.Services.AddSingleton<QueueDrivenRunner>();
+// ── Database services (Database:ConnectionString is required; checked by StartupConfigValidator) ──
+var dbConnectionString = builder.Configuration.GetSection(DatabaseOptions.SectionName)["ConnectionString"]
+    ?? throw new InvalidOperationException("Database:ConnectionString is required.");
+builder.Services.AddSingleton(NpgsqlDataSource.Create(dbConnectionString));
+builder.Services.AddSingleton<IRunStore, PgRunStore>();
+builder.Services.AddSingleton<IDependencyWaitStore, PgDependencyWaitStore>();
+builder.Services.AddSingleton<IMetricsStore, PgMetricsStore>();
+builder.Services.AddSingleton<MetricsRunner>();
 
-    // Phase 2 steps/attempts/evidence live next to the DB board.
-    if (string.Equals(boardProvider, "db", StringComparison.OrdinalIgnoreCase))
-    {
-        builder.Services.AddSingleton<PgStepStore>();
-        builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
-        builder.Services.AddSingleton<CardClaimGuard>();
-        // LISTEN holds a connection for the whole run: give it its own non-pooled data source.
-        builder.Services.AddSingleton(sp => new TaskBoard.Board.Clients.Db.PgBoardChanges(
-            NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(dbConnectionString) { Pooling = false }.ConnectionString),
-            sp.GetRequiredService<ILogger<TaskBoard.Board.Clients.Db.PgBoardChanges>>()));
-        builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
-        builder.Services.AddSingleton<QuestionRecorder>();
-        builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));
-        var stepLoopOptions = builder.Configuration.GetSection(StepLoopOptions.SectionName).Get<StepLoopOptions>() ?? new StepLoopOptions();
-        builder.Services.AddSingleton(stepLoopOptions);
-        builder.Services.AddSingleton<StepCheckRunner>();
-        builder.Services.AddSingleton<StepLoopRunner>();
-    }
-}
-else
-{
-    builder.Services.AddSingleton<IRunStore>(NullRunStore.Instance);
-    builder.Services.AddSingleton<IDependencyWaitStore>(NullDependencyWaitStore.Instance);
-    builder.Services.AddSingleton<IMetricsStore>(NullMetricsStore.Instance);
-    builder.Services.AddSingleton<MetricsRunner>();
-}
+// Steps/attempts/evidence live next to the DB board.
+builder.Services.AddSingleton<PgStepStore>();
+builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+builder.Services.AddSingleton<CardClaimGuard>();
+// LISTEN holds a connection for the whole run: give it its own non-pooled data source.
+builder.Services.AddSingleton(sp => new TaskBoard.Board.Clients.Db.PgBoardChanges(
+    NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(dbConnectionString) { Pooling = false }.ConnectionString),
+    sp.GetRequiredService<ILogger<TaskBoard.Board.Clients.Db.PgBoardChanges>>()));
+builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
+builder.Services.AddSingleton<QuestionRecorder>();
+builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));
+var stepLoopOptions = builder.Configuration.GetSection(StepLoopOptions.SectionName).Get<StepLoopOptions>() ?? new StepLoopOptions();
+builder.Services.AddSingleton(stepLoopOptions);
+builder.Services.AddSingleton<StepCheckRunner>();
+builder.Services.AddSingleton<StepLoopRunner>();
 
 using var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Program");
@@ -715,9 +562,9 @@ void LogMissingConfig(string requiredKeys)
         && !string.Equals(rawAgentExec, "docker-claude-qwen", StringComparison.OrdinalIgnoreCase)
         && !string.Equals(rawAgentExec, "docker-codex", StringComparison.OrdinalIgnoreCase))
     {
-        // Warn if AGENT_EXECUTOR is set to a real provider name (now deprecated for provider selection)
+        // Warn if AgentExecutor is set to a real provider name (now deprecated for provider selection)
         logger.LogWarning(
-            "AGENT_EXECUTOR is set to '{Value}' but this value is no longer used for provider selection — " +
+            "AgentExecutor is set to '{Value}' but this value is no longer used for provider selection — " +
             "real providers are now auto-detected. Only 'stub', 'docker-claude-cli', 'docker-codex', 'docker-opencode', and 'docker-claude-qwen' retain special meaning.",
             rawAgentExec);
     }
@@ -726,8 +573,9 @@ void LogMissingConfig(string requiredKeys)
     if (dockerModeRequested && !detectedProviders.Contains("docker-claude-cli"))
     {
         logger.LogError(
-            "AGENT_EXECUTOR=docker-claude-cli is configured but Docker is not available. " +
+            "AgentExecutor=docker-claude-cli is configured but Docker is not available. " +
             "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed).");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -735,9 +583,10 @@ void LogMissingConfig(string requiredKeys)
     if (openCodeModeRequested && !detectedProviders.Contains("docker-opencode"))
     {
         logger.LogError(
-            "AGENT_EXECUTOR=docker-opencode is configured but Docker is not available. " +
+            "AgentExecutor=docker-opencode is configured but Docker is not available. " +
             "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
             "and that the aiboard-opencode-sandbox image has been built (scripts/build-opencode-sandbox.ps1).");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -745,9 +594,10 @@ void LogMissingConfig(string requiredKeys)
     if (claudeQwenModeRequested && !detectedProviders.Contains("docker-claude-qwen"))
     {
         logger.LogError(
-            "AGENT_EXECUTOR=docker-claude-qwen is configured but Docker is not available. " +
+            "AgentExecutor=docker-claude-qwen is configured but Docker is not available. " +
             "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
             "and that the aiboard-agent-sandbox image (Claude CLI) has been built (scripts/build-sandbox.ps1).");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -755,9 +605,10 @@ void LogMissingConfig(string requiredKeys)
     if (codexDockerModeRequested && !detectedProviders.Contains("docker-codex"))
     {
         logger.LogError(
-            "AGENT_EXECUTOR=docker-codex is configured but Docker is not available. " +
+            "AgentExecutor=docker-codex is configured but Docker is not available. " +
             "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
             "and that the aiboard-codex-sandbox image has been built (scripts/build-codex-sandbox.ps1).");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -782,6 +633,7 @@ void LogMissingConfig(string requiredKeys)
         if (!gateResult.Allow)
         {
             logger.LogError("{ErrorMessage}", gateResult.ErrorMessage);
+            Environment.ExitCode = 1;
             return;
         }
 
@@ -794,22 +646,15 @@ void LogMissingConfig(string requiredKeys)
         }
     }
 
-    GitHubProjectsOptions? ghOpts = boardProvider == "github"
-        ? host.Services.GetRequiredService<IOptions<GitHubProjectsOptions>>().Value
-        : null;
-    TrelloClientOptions? trelloOpts = boardProvider is "trello" or "live"
-        ? host.Services.GetRequiredService<IOptions<TrelloClientOptions>>().Value
-        : null;
-
     var prereqErrors = await PrerequisiteValidator.ValidateAsync(
-        config, boardProvider, detectedProviders,
-        promptBaseDir, ghOpts, trelloOpts);
+        config, detectedProviders, promptBaseDir);
 
     if (prereqErrors.Count > 0)
     {
         logger.LogError(
             "Prerequisite validation failed:\n{Errors}",
             string.Join("\n", prereqErrors));
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -825,7 +670,7 @@ void LogMissingConfig(string requiredKeys)
         var codexOpts = host.Services.GetRequiredService<IOptions<CodexCliLlmOptions>>().Value;
         var codexOk = await CliVersionStartupCheck.CheckAsync(
             CliKey.Codex, codexOpts.ExecutablePath, logger);
-        if (!codexOk) return;
+        if (!codexOk) { Environment.ExitCode = 1; return; }
     }
 
     // Claude CLI is exercised via three providers (claude-cli direct,
@@ -839,7 +684,7 @@ void LogMissingConfig(string requiredKeys)
         var claudeOpts = host.Services.GetRequiredService<IOptions<ClaudeCliLlmOptions>>().Value;
         var claudeOk = await CliVersionStartupCheck.CheckAsync(
             CliKey.Claude, claudeOpts.ExecutablePath, logger);
-        if (!claudeOk) return;
+        if (!claudeOk) { Environment.ExitCode = 1; return; }
     }
 
     // Check for orphaned aiboard-* containers from prior crashed runs
@@ -854,22 +699,14 @@ void LogMissingConfig(string requiredKeys)
             string.Join(" ", orphanedContainers));
     }
 
-    if (!string.IsNullOrWhiteSpace(dbConnectionString))
+    var (pgOk, pgError) = await PrerequisiteValidator.ValidatePostgresAsync(dbConnectionString);
+    if (!pgOk)
     {
-        var (pgOk, pgError) = await PrerequisiteValidator.ValidatePostgresAsync(
-            dbConnectionString);
-        if (!pgOk)
-        {
-            logger.LogError("PostgreSQL connection failed: {Error}", pgError);
-            return;
-        }
-        logger.LogInformation("PostgreSQL connection verified");
+        logger.LogError("PostgreSQL connection failed: {Error}", pgError);
+        Environment.ExitCode = 1;
+        return;
     }
-    else
-    {
-        logger.LogWarning(
-            "Database:ConnectionString not configured — run tracking and metrics disabled (using NullRunStore)");
-    }
+    logger.LogInformation("PostgreSQL connection verified");
 }
 
 logger.LogInformation("Agent identity: {AgentName}", agentIdentity.DisplayName);
@@ -919,9 +756,17 @@ if (detectedProviders.Contains("docker-claude-qwen"))
 }
 
 // ── 8. Resolve shared runtime parameters from merged configuration ───────────
-var boardId = builder.Configuration["BoardId"]
-    ?? (boardProvider == "github" ? builder.Configuration["GitHubProjects:ProjectNumber"]
-        : boardProvider == "db" ? builder.Configuration[$"{DbBoardOptions.SectionName}:Project"] : null);
+// The board is the DB project: --board-id defaults to DbBoard:Project and must match it when given.
+var dbProject = builder.Configuration[$"{DbBoardOptions.SectionName}:Project"]!;
+var boardId = builder.Configuration["BoardId"] ?? dbProject;
+if (!string.Equals(boardId, dbProject, StringComparison.Ordinal))
+{
+    logger.LogError(
+        "--board-id '{BoardId}' does not match DbBoard:Project '{Project}'. The worker serves only DbBoard:Project; " +
+        "pass the same value or omit --board-id.", boardId, dbProject);
+    Environment.ExitCode = 1;
+    return;
+}
 
 var workspacePathRaw = builder.Configuration["AgentWorkspacePath"];
 var workspacePath = workspacePathRaw is not null ? CliDefinitions.ResolvePath(workspacePathRaw) : null;
@@ -935,18 +780,15 @@ if (mode == "agent")
     if (string.IsNullOrWhiteSpace(cardId))
     {
         LogMissingConfig("CardId (or --card-id) — required for agent mode");
+        Environment.ExitCode = 1;
         return;
     }
 
-    if (string.IsNullOrWhiteSpace(boardId))
-    {
-        LogMissingConfig("BoardId / GitHubProjects:ProjectNumber (or --board-id) — required for agent mode");
-        return;
-    }
 
     if (string.IsNullOrWhiteSpace(workspacePath))
     {
         LogMissingConfig("AgentWorkspacePath (or --workspace) — required for agent mode");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1023,29 +865,14 @@ if (mode == "agent")
 
 if (mode == "polling")
 {
-    if (string.IsNullOrWhiteSpace(boardId))
-    {
-        LogMissingConfig("BoardId / GitHubProjects:ProjectNumber (or --board-id) — required for polling mode");
-        return;
-    }
 
     if (string.IsNullOrWhiteSpace(workspacePath))
     {
         LogMissingConfig("AgentWorkspacePath (or --workspace) — required for polling mode");
+        Environment.ExitCode = 1;
         return;
     }
 
-    if (boardProvider == "db")
-    {
-        var dbProject = builder.Configuration[$"{DbBoardOptions.SectionName}:Project"];
-        if (!string.Equals(boardId, dbProject, StringComparison.Ordinal))
-        {
-            logger.LogError(
-                "--board-id '{BoardId}' does not match DbBoard:Project '{Project}'. The DB board polls only DbBoard:Project; " +
-                "pass the same value or omit --board-id.", boardId, dbProject);
-            return;
-        }
-    }
 
     var pollIntervalStr = builder.Configuration["PollIntervalSeconds"];
     var pollInterval = TimeSpan.FromSeconds(
@@ -1058,6 +885,7 @@ if (mode == "polling")
     {
         logger.LogError("Workflow config polling validation failed:\n{Errors}",
             string.Join("\n", pollingErrors));
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1092,84 +920,13 @@ if (mode == "polling")
     return;
 }
 
-// ── Mode: queue (webhook-driven via PGMQ pings queue) ──────────────────────
-if (mode == "queue")
-{
-    if (string.IsNullOrWhiteSpace(boardId))
-    {
-        LogMissingConfig("BoardId (or --board-id) — required for queue mode");
-        return;
-    }
-
-    if (string.IsNullOrWhiteSpace(workspacePath))
-    {
-        LogMissingConfig("AgentWorkspacePath (or --workspace) — required for queue mode");
-        return;
-    }
-
-    if (string.IsNullOrWhiteSpace(dbConnectionString))
-    {
-        LogMissingConfig("Database:ConnectionString (or --db-connection) — required for queue mode");
-        return;
-    }
-
-    // Validate polling-specific config (queue mode reuses the same validation)
-    var queueErrors = WorkflowConfigValidator.Validate(
-        host.Services.GetRequiredService<WorkflowConfig>(), validatePolling: true);
-    if (queueErrors.Count > 0)
-    {
-        logger.LogError("Workflow config validation failed:\n{Errors}",
-            string.Join("\n", queueErrors));
-        return;
-    }
-
-    using var cts = new CancellationTokenSource();
-    Console.CancelKeyPress += (_, e) =>
-    {
-        e.Cancel = true;
-        if (shutdownCoordinator.RequestShutdown())
-        {
-            // First Ctrl+C — graceful shutdown
-            logger.LogWarning(
-                "Shutdown requested — finishing current work before exiting. " +
-                "Press Ctrl+C again to force quit immediately.");
-        }
-        else
-        {
-            // Second Ctrl+C — hard abort
-            logger.LogWarning("Force shutdown initiated.");
-            cts.Cancel();
-        }
-    };
-
-    using var scope = host.Services.CreateScope();
-    var queueRunner = scope.ServiceProvider.GetRequiredService<QueueDrivenRunner>();
-
-    logger.LogInformation(
-        "Queue mode: board={BoardId} workspace={Workspace} queue={Queue}",
-        boardId, workspacePath,
-        builder.Configuration.GetSection(PgmqOptions.SectionName)["PingQueueName"] ?? "pings");
-
-    await using var sleepInhibitor = await SystemSleepInhibitor.CreateAsync(logger);
-    await queueRunner.RunAsync(boardId, workspacePath, cts.Token);
-    return;
-}
-
 if (mode == "validation")
 {
-    if (string.IsNullOrWhiteSpace(boardId))
-    {
-        LogMissingConfig("BoardId / GitHubProjects:ProjectNumber (or --board-id) — required for validation mode");
-        return;
-    }
-
     using var scope = host.Services.CreateScope();
     var workflowCfg = scope.ServiceProvider.GetRequiredService<WorkflowConfig>();
-    var probe = scope.ServiceProvider.GetRequiredService<IBoardShapeProbe>();
     var dockerImageProbe = scope.ServiceProvider.GetRequiredService<IDockerImageProbe>();
     var runnerLogger = scope.ServiceProvider.GetRequiredService<ILogger<ValidationRunner>>();
-    var validationRunner = new ValidationRunner(
-        workflowCfg, probe, dockerImageProbe, boardProvider, boardId, runnerLogger);
+    var validationRunner = new ValidationRunner(workflowCfg, dockerImageProbe, runnerLogger);
 
     var exitCode = await validationRunner.RunAsync(CancellationToken.None);
     Environment.ExitCode = exitCode;
@@ -1182,6 +939,7 @@ if (mode == "diagnose")
     if (string.IsNullOrWhiteSpace(cardId))
     {
         LogMissingConfig("CardId (or --card-id) — required for diagnose mode");
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1189,37 +947,13 @@ if (mode == "diagnose")
     var boardClient = scope.ServiceProvider.GetRequiredService<ITaskBoardClient>();
     var workflowCfg = scope.ServiceProvider.GetRequiredService<WorkflowConfig>();
     var diagnoseLogger = scope.ServiceProvider.GetRequiredService<ILogger<DiagnoseRunner>>();
-    // DependencyGuard is registered unconditionally (with a Null waitStore when
-    // no DB connection is configured), so we always pass it. CheckAsync is a
+    // DependencyGuard is registered unconditionally. CheckAsync is a
     // no-op when DependencyPolicy.Enabled is false.
     var depGuard = scope.ServiceProvider.GetService<DependencyGuard>();
     var diagnoseRunner = new DiagnoseRunner(boardClient, workflowCfg, diagnoseLogger,
         dependencyGuard: depGuard);
 
     var exitCode = await diagnoseRunner.RunAsync(cardId, CancellationToken.None);
-    Environment.ExitCode = exitCode;
-    return;
-}
-
-if (mode == "scaffold-board")
-{
-    if (string.IsNullOrWhiteSpace(boardId))
-    {
-        LogMissingConfig("BoardId / GitHubProjects:ProjectNumber (or --board-id) — required for scaffold-board mode");
-        return;
-    }
-
-    var apply = string.Equals(builder.Configuration["Scaffold:Apply"], "true",
-        StringComparison.OrdinalIgnoreCase);
-
-    using var scope = host.Services.CreateScope();
-    var workflowCfg = scope.ServiceProvider.GetRequiredService<WorkflowConfig>();
-    var probe = scope.ServiceProvider.GetRequiredService<IBoardShapeProbe>();
-    var applier = scope.ServiceProvider.GetRequiredService<IBoardShapeApplier>();
-    var scaffoldLogger = scope.ServiceProvider.GetRequiredService<ILogger<ScaffoldBoardRunner>>();
-    var scaffoldRunner = new ScaffoldBoardRunner(workflowCfg, probe, applier, scaffoldLogger);
-
-    var exitCode = await scaffoldRunner.RunAsync(boardId, apply, CancellationToken.None);
     Environment.ExitCode = exitCode;
     return;
 }
@@ -1235,6 +969,7 @@ if (mode == "metrics")
         logger.LogError(
             "Invalid --since value '{SinceArg}'. Use format <N><unit> where unit is h, d, or w. Example: 7d",
             sinceArg);
+        Environment.ExitCode = 1;
         return;
     }
 
@@ -1247,8 +982,9 @@ if (mode == "metrics")
 // No recognized mode — show diagnostic + help
 LogMissingConfig(
     mode is null
-        ? "Mode (or --mode) — must be agent, polling, queue, metrics, or validation"
-        : $"Mode='{mode}' is not recognized — must be agent, polling, queue, metrics, or validation");
+        ? "Mode (or --mode) — must be agent, polling, metrics, validation, or diagnose"
+        : $"Mode='{mode}' is not recognized — must be agent, polling, metrics, validation, or diagnose");
+Environment.ExitCode = 1;
 CliDefinitions.PrintHelp();
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

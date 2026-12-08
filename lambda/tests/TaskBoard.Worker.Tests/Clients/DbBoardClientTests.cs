@@ -142,7 +142,7 @@ public class DbBoardClientTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ParentChild_StructuredRefs_MatchGitHubReferenceTypes()
+    public async Task ParentChild_StructuredRefs_UseSubItemAndParentItemTypes()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
@@ -202,8 +202,8 @@ public class DbBoardClientTests : IAsyncLifetime
     [Fact]
     public void TenantFactory_Db_UsesProjectSlug()
     {
-        var tenant = TenantIdentifierFactory.Create("db", null, null, null, new DbBoardOptions { Project = "whitehole" });
+        var tenant = TenantIdentifierFactory.Create(new DbBoardOptions { Project = "whitehole" });
         Assert.Equal("db:whitehole", tenant.Value);
-        Assert.Throws<InvalidOperationException>(() => TenantIdentifierFactory.Create("db", null, null, null, null));
+        Assert.Throws<InvalidOperationException>(() => TenantIdentifierFactory.Create(null));
     }
 }

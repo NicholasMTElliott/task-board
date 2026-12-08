@@ -39,9 +39,10 @@ export const laneText: Record<Lane, string> = {
 };
 
 /** Plain-language question the owner answers for a card in their lane. */
-export function askFor(card: CardSummary): string {
+export function askFor(card: CardSummary, columns: Column[] = []): string {
   const c = card.column;
-  if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design?";
+  const canSplit = columns.length === 0 || columns.some((col) => col.name === "Ready for Tasking");
+  if (c === "Designed") return isStory(card) && canSplit ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
   if (c === "Step Review") return "A step is ready for you to check.";
@@ -70,7 +71,7 @@ function suggested(card: CardSummary, has: (name: string) => boolean): Action[] 
       return [{ label: "Send to design", to: "Ready for Design", primary: true }];
     case "Designed":
       return [
-        isStory(card)
+        isStory(card) && has("Ready for Tasking")
           ? { label: "Approve, split into tasks", to: "Ready for Tasking", primary: true }
           : has("Ready for Contract")
             ? { label: "Approve, plan the steps", to: "Ready for Contract", primary: true }

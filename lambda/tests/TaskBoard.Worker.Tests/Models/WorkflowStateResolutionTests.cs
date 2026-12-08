@@ -331,9 +331,9 @@ public class WorkflowStateResolutionTests
     }
 
     [Fact]
-    public void ResolveState_BackwardCompatible_GithubWorkflowStyle()
+    public void ResolveState_BackwardCompatible_ClassicWorkflowStyle()
     {
-        // Simulate a typical workflow.github.json pattern: state keys = column names, no Column property
+        // Simulate a typical workflow.classic.json pattern: state keys = column names, no Column property
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {

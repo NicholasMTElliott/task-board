@@ -17,7 +17,7 @@ You MUST create tests as part of your implementation. Code without tests is inco
 - **Test the contract, not the implementation.** Assert on observable behavior from the caller's perspective — return values, state changes, side effects. Do not assert on internal method calls, field values, or execution order. Tests must survive refactoring.
 - **Cover success AND failure cases.** Happy paths prove features work; error paths prove features fail gracefully.
 - **Follow existing test patterns** in the codebase. Use the same frameworks (xUnit), mocking libraries (NSubstitute), helpers, and file organization already present in the test project.
-- **Use available infrastructure** for complex dependencies: Docker for PostgreSQL, SQLite for lightweight data stores, existing mock/stub helpers (MockHttpMessageHandler, StubTaskBoardClient, StubAgentExecutor). Do not over-mock — if a real dependency is easy to set up (e.g., temp directories, in-memory collections), prefer it over a mock.
+- **Use available infrastructure** for complex dependencies: Docker for PostgreSQL, SQLite for lightweight data stores, existing mock/stub helpers (MockHttpMessageHandler, StubAgentExecutor). Do not over-mock — if a real dependency is easy to set up (e.g., temp directories, in-memory collections), prefer it over a mock.
 - **Name tests descriptively.** Follow the existing pattern: `MethodName_Scenario_ExpectedBehavior`.
 
 ## Pre-Completion Checklist

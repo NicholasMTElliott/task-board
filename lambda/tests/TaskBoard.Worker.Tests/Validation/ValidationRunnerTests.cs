@@ -6,17 +6,7 @@ namespace TaskBoard.Worker.Tests.Validation;
 
 public class ValidationRunnerTests
 {
-    private sealed class FakeProbe(BoardShape? shape, Exception? ex = null) : IBoardShapeProbe
-    {
-        public Task<BoardShape?> ProbeAsync(string boardId, CancellationToken ct)
-        {
-            if (ex is not null) throw ex;
-            return Task.FromResult(shape);
-        }
-    }
-
-    // The Docker image probe is orthogonal to these tests — they exercise the
-    // board-shape and prompt-file passes only. Use a no-op probe so missing
+    // The Docker image probe is orthogonal to these tests. Use a no-op probe so missing
     // images don't pollute the findings under test.
     private static readonly IDockerImageProbe NoDockerProbe = new NullDockerImageProbe();
 
@@ -40,9 +30,8 @@ public class ValidationRunnerTests
     [Fact]
     public async Task HappyPath_ReturnsZero()
     {
-        var shape = new BoardShape(["Ready", "Done"], [], []);
         var runner = new ValidationRunner(
-            ValidConfig(), new FakeProbe(shape), NoDockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
+            ValidConfig(), NoDockerProbe, NullLogger<ValidationRunner>.Instance);
 
         var exit = await runner.RunAsync(CancellationToken.None);
 
@@ -56,55 +45,14 @@ public class ValidationRunnerTests
         cfg.States["Ready"] = cfg.States["Ready"] with { GateType = "bogus" };
 
         var runner = new ValidationRunner(
-            cfg, new FakeProbe(new BoardShape(["Ready", "Done"], [], [])),
-            NoDockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
+            cfg,
+            NoDockerProbe, NullLogger<ValidationRunner>.Instance);
 
         var exit = await runner.RunAsync(CancellationToken.None);
 
         Assert.Equal(1, exit);
     }
 
-    [Fact]
-    public async Task BoardColumnMismatch_CausesNonZeroExit()
-    {
-        // Board is missing the "Done" column
-        var runner = new ValidationRunner(
-            ValidConfig(), new FakeProbe(new BoardShape(["Ready"], [], [])),
-            NoDockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
-
-        var exit = await runner.RunAsync(CancellationToken.None);
-
-        Assert.Equal(1, exit);
-    }
-
-    [Fact]
-    public async Task ProbeReturnsNull_EmitsInfo_NotError()
-    {
-        // stub provider: probe can't introspect, should not fail the run
-        var runner = new ValidationRunner(
-            ValidConfig(), new FakeProbe(shape: null),
-            NoDockerProbe, "stub", "1", NullLogger<ValidationRunner>.Instance);
-
-        var exit = await runner.RunAsync(CancellationToken.None);
-
-        Assert.Equal(0, exit);
-    }
-
-    [Fact]
-    public async Task ProbeThrows_EmitsWarning_StaticChecksStillRun()
-    {
-        var cfg = ValidConfig();
-        cfg.States["Ready"] = cfg.States["Ready"] with { GateType = "bogus" };
-
-        var runner = new ValidationRunner(
-            cfg, new FakeProbe(null, new InvalidOperationException("auth")),
-            NoDockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
-
-        var exit = await runner.RunAsync(CancellationToken.None);
-
-        // Static error still fails the run
-        Assert.Equal(1, exit);
-    }
 
     [Fact]
     public async Task MissingPromptFile_CausesNonZeroExit()
@@ -130,8 +78,8 @@ public class ValidationRunnerTests
         };
 
         var runner = new ValidationRunner(
-            cfg, new FakeProbe(new BoardShape(["Ready", "Done"], [], [])),
-            NoDockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
+            cfg,
+            NoDockerProbe, NullLogger<ValidationRunner>.Instance);
 
         var exit = await runner.RunAsync(CancellationToken.None);
 
@@ -185,8 +133,8 @@ public class ValidationRunnerTests
         ]);
 
         var runner = new ValidationRunner(
-            cfg, new FakeProbe(new BoardShape(["Ready", "Done"], [], [])),
-            dockerProbe, "github", "1", NullLogger<ValidationRunner>.Instance);
+            cfg,
+            dockerProbe, NullLogger<ValidationRunner>.Instance);
 
         var exit = await runner.RunAsync(CancellationToken.None);
 

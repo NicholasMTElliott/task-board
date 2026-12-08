@@ -15,70 +15,47 @@
 | Agent executor (local LLM, Claude CLI) | Claude CLI inside Docker | `DockerClaudeQwenAgentExecutor`; provider key `docker-claude-qwen`; reuses `aiboard-agent-sandbox:latest`; targets llama.cpp through Anthropic Messages; schema enforced through `--json-schema` tool-call path |
 | Agent executor (host Claude, **--unsafe required**) | Claude CLI subprocess | `ClaudeAgentExecutor`; provider key `claude-cli`; `--output-format stream-json` + `--json-schema`; bypasses Docker filesystem isolation |
 | Agent executor (host Codex, **--unsafe required**) | OpenAI Codex CLI subprocess | `CodexAgentExecutor`; provider key `codex`; bypasses Docker filesystem isolation |
-| Board provider (primary) | GitHub Projects v2 | `GitHubProjectsClient` via `gh` CLI (GraphQL + REST) |
-| Board provider (legacy) | Trello | `TrelloClient` via REST API |
+| Board | Postgres board (`BoardProvider=db`, only board) | `DbTaskBoardClient`; tables V26+; GitHub is only a git remote |
 | Git isolation | Git worktrees | `GitWorkspaceManager` |
 | Agent sandbox image | `docker/agent-sandbox/Dockerfile` | node:22-slim + Claude CLI + git + ripgrep + curl + ca-certificates; non-root `agent`; base image / UID/GID configurable via build args |
-| Image download | `ImageDownloader` + named HttpClient | Bearer auth via `gh auth token` for GitHub user-attachment URLs |
-| Workflow config | `workflow.github.json` | File-based, selected via `WorkflowConfigPath` (env or `--workflow-config`) |
-| Example workflow configs | `workflow.github.example.json`, `workflow.simple.example.json`, `workflow.story-decomposition.example.json` | Ship at install root via csproj `<Content Include>` |
-
-### Edge / Ingestion (Legacy Queue Path)
-| Layer | Technology | Notes |
-|-------|------------|-------|
-| Webhook receiver | Cloudflare Worker (TypeScript) | Cost-first prototype ingress |
-| Event queue | PGMQ on Neon Postgres | SQL-only install |
-| Compute | AWS Lambda | C#/.NET runtime |
+| Image download | `ImageDownloader` + named HttpClient | No auth header |
+| Workflow config | `workflow.steps.json` (step loop, API default), `workflow.classic.json` (design → implement → test) | File-based, selected via `WorkflowConfigPath` (env or `--workflow-config`) |
+| Example workflow configs | `workflow.simple.example.json`, `workflow.story-decomposition.example.json` | Reference only |
 
 ### External APIs
 | API | Purpose |
 |-----|---------|
-| GitHub Projects v2 GraphQL | Read project items, move status, resolve field/option IDs |
-| GitHub Issues REST dependency API | Read/write native issue dependencies (`blocked_by`, `blocking`) |
-| GitHub Issues REST (via `gh`) | Read/update issue body, post/edit comments |
-| Trello REST API | Read card state, write sections, post comments, move cards |
 | Claude CLI | Agent inference via subprocess or Docker |
 | OpenAI Codex CLI | Agent inference via subprocess or Docker |
 | OpenCode CLI | Local-LLM inference via Docker |
 
 ### Board Provider Selection
-| Provider | Implementation | Env Var |
-|----------|---------------|---------|
-| GitHub Projects | `GitHubProjectsClient` | `BOARD_PROVIDER=github` |
-| Trello | `TrelloClient` | `BOARD_PROVIDER=trello` |
-| DB (Phase 1 target) | `DbTaskBoardClient` | `BOARD_PROVIDER=db` + `DbBoard:Project` + `Database:ConnectionString` |
-| Stub | `StubTaskBoardClient` | `BOARD_PROVIDER=stub` (default) |
+`BoardProvider` unset or `db` → `DbTaskBoardClient` (`DbBoard:Project` + `Database:ConnectionString` required in every mode). Any other value → startup error. Tests use NSubstitute or the real DB board.
 
-Agent executor selection: `AGENT_EXECUTOR` supports `stub`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`, or unset auto-detect. Docker-specific selections fail fast when Docker is unavailable. `docker-claude-cli` also registers the `claude-cli` alias for transparent substitution. Host executors (`claude-cli`, `codex`) register only with `--unsafe` / `Unsafe=true`. Multi-executor resolution uses `AgentExecutorResolver`.
+Agent executor selection: `AgentExecutor` supports `stub`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`, or unset auto-detect. Docker-specific selections fail fast when Docker is unavailable. `docker-claude-cli` also registers the `claude-cli` alias for transparent substitution. Host executors (`claude-cli`, `codex`) register only with `--unsafe` / `Unsafe=true`. Multi-executor resolution uses `AgentExecutorResolver`.
 
 ## Development Environment
 - IDE: Visual Studio Code
 - OS: Windows 11
 - Shell: PowerShell 7
-- Runtime tools: dotnet, node, docker, aws CLI, terraform, git, gh (GitHub CLI)
+- Runtime tools: dotnet, node, docker, git
 
 ### Local Execution
-- Single secret source: `/.env.local` (gitignored), template: `/.env.example`
-- Helper: `scripts/local-secrets.ps1` loads env vars and generates `worker/.dev.vars`
-- Run: `.\scripts\run_once.ps1 -CardId N` or `scripts/local-secrets.ps1 -Action run-dotnet -Mode one`
-
-### GitHub Projects Config
-Env vars: `GitHubProjects__Owner`, `GitHubProjects__Repo`, `GitHubProjects__ProjectNumber`.
-Requires: `gh` CLI authenticated with `project` + `repo` scopes.
+- Config via `appsettings*.json`, `.aiboard/`, env vars (`DbBoard__Project`, `Database__ConnectionString`, `WorkflowConfigPath`, `AgentExecutor`); template `/.env.example`.
+- Run: `dotnet run --project lambda/src/TaskBoard.Worker -- --mode agent --card-id N --workspace .`. Setup details: docs/WebBoard.md (rebuild tracked as Roadmap B7).
 
 ### Migration Tooling
 - Flyway via Docker (`redgate/flyway`) for SQL-first schema migrations
-- Scripts in `db/migrations`, applied via `scripts/migrate.ps1`
-- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`) → V27 `board_comment.author_kind` → V28 `task_step`/`step_attempt`/`step_evidence` + `board_card.approval_mode`/`contract_status` → V29 `task_step.rework_round` → V30 `card_question` → V31 `board_card.claim_token`/`claim_expires_utc` → V32 `board_card_changed` notify trigger
+- Scripts in `db/migrations`, applied via `docker compose run --rm migrate`
+- Migration chain: V1-V8 (queue tables, removed by V33) → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`) → V27 `board_comment.author_kind` → V28 `task_step`/`step_attempt`/`step_evidence` + `board_card.approval_mode`/`contract_status` → V29 `task_step.rework_round` → V30 `card_question` → V31 `board_card.claim_token`/`claim_expires_utc` → V32 `board_card_changed` notify trigger → V33 drops pgmq extension/schema and `card_state`, `processed_events`
 
 ## Decided Architecture Items
-- ✅ Board abstraction: `ITaskBoardClient` with GitHub Projects, Trello, and Stub implementations.
-- ✅ GitHub Projects integration uses `gh` CLI + GraphQL/REST; body writes use UTF-8 no-BOM temp files (`--body-file` or `gh api --input <temp-json>`), never stdin body piping on Windows. `ProcessRunner.ConfigureUtf8Io` sets UTF-8 stdio plus `PYTHONIOENCODING=utf-8` and `DOTNET_SYSTEM_CONSOLE_UTF8IO=1`.
+- ✅ Board abstraction: `ITaskBoardClient` with the DB implementation only.
+- ✅ `ProcessRunner.ConfigureUtf8Io` sets UTF-8 stdio plus `PYTHONIOENCODING=utf-8` and `DOTNET_SYSTEM_CONSOLE_UTF8IO=1` for child tools.
 - ✅ Agent contract: structured outcomes `COMPLETE | NEEDS_INFO | ERROR`; Claude-family executors enforce with `--json-schema`; Codex/OpenCode parsers wrap compatible structured output. See [memory-bank/systemPatterns.md](systemPatterns.md) → Agent Contract.
-- ✅ Multi-step states, gate checks, optional specialist reviewers, estimation, story-to-task decomposition, priority propagation, estimate rollup, event-driven parent completion, cross-reference resolution, dependency gating, image download, metrics, direct mode, polling mode, and legacy queue mode are current architecture. See [memory-bank/systemPatterns.md](systemPatterns.md).
+- ✅ Multi-step states, gate checks, optional specialist reviewers, estimation, story-to-task decomposition, priority propagation, estimate rollup, event-driven parent completion, cross-reference resolution, dependency gating, image download, metrics, direct mode, and polling mode are current architecture. See [memory-bank/systemPatterns.md](systemPatterns.md).
 - ✅ Failure classification persists `FailureReason` values `RATE_LIMIT`, `AGENT_ERROR`, `INFRASTRUCTURE`, `TIMEOUT` to `agent_run.failure_reason`. `AgentRunner.ClassifyFailure(Exception)` maps `TimeoutException` → `TIMEOUT`, `CliInfrastructureException` → `INFRASTRUCTURE`, everything else → `AGENT_ERROR`; `RateLimitException` has a dedicated restore-and-backoff path.
-- ✅ CLI rate-limit detection covers Claude stderr patterns, Claude stdout `rate_limit_event` NDJSON, Codex stderr patterns plus operator `CodexCliLlmOptions.RateLimitPatterns`, and GitHub API 429/abuse/secondary-rate responses.
-- ✅ `GetCardAsync` includes project field metadata such as priority and estimate via `gh project item-list`.
+- ✅ CLI rate-limit detection covers Claude stderr patterns, Claude stdout `rate_limit_event` NDJSON, Codex stderr patterns plus operator `CodexCliLlmOptions.RateLimitPatterns`.
 - ✅ Docker sandbox images: Claude (`docker/agent-sandbox/Dockerfile`), Codex (`docker/codex-sandbox/Dockerfile`), OpenCode (`docker/opencode-sandbox/`). Build via provider-specific scripts or Docker Compose profiles. Project-specific tooling uses overlay images documented in [docs/ProjectOverlays.md](../docs/ProjectOverlays.md).
 - ✅ Docker runtime config is shared through `DockerAgentOptionsBase` / `DockerMountBuilderBase`: image, user, memory/CPU, network mode, reuse, host Docker socket, group-add, additional mounts, performance volumes. `ContainerUser=root` is startup-invalid. `PerformanceVolumes` are workspace-relative Docker named-volume overlays for cache/dependency dirs (`node_modules`, `.pnpm-store`, `.gradle`, `target`, `.godot/imported`), not source or commit-required outputs.
 - ✅ Docker workspace mounting uses RW worktree at `/workspace`, RO base `.git` at `/repo/.git`, RO `.git` file override pointing to container-internal gitdir, `GIT_OPTIONAL_LOCKS=0`, and Windows path normalization. Agents do no git writes.
@@ -86,15 +63,12 @@ Requires: `gh` CLI authenticated with `project` + `repo` scopes.
 - ✅ `.aiboard/git-mode-changes.txt` lets agents declare executable-bit changes as `+x path` / `-x path`; `GitWorkspaceManager.CommitAsync` applies them with `git update-index --chmod` after `git add .` and before `git commit`.
 - ✅ Container sessions use `IAgentExecutorSession` / `ISessionableAgentExecutor`; `DockerClaudeAgentOptions.ReuseContainer=true` by default; sessions span steps, gate checks, and optional reviewers. Timeout/cancellation cleanup uses `docker stop -t 30` then `docker rm -f` best-effort.
 - ✅ Orphaned container detection only targets agent-run prefixes (`aiboard-run-`, `aiboard-cdx-`, `aiboard-cq-`, `aiboard-oc-`), not operator support containers.
-- ✅ Two-phase graceful shutdown applies to polling and queue modes: first Ctrl+C stops new claims and cancels idle delays; second Ctrl+C hard-cancels. `AgentRunner` inter-step shutdown commits/pushes partial work when configured and restores the card to the trigger column.
+- ✅ Two-phase graceful shutdown applies to polling mode: first Ctrl+C stops new claims and cancels idle delays; second Ctrl+C hard-cancels. `AgentRunner` inter-step shutdown commits/pushes partial work when configured and restores the card to the trigger column.
 - ✅ Shared-column workflows use `WorkflowState.Column`, filters, and `WorkflowConfig.ResolveState`; `--mode agent --state <stateId>` overrides filter-based resolution for direct invocation. `workflow.simple.example.json` demonstrates the pattern.
-- ✅ Multi-tenant DB partitioning uses `ITenantIdentifier` (`{provider}:{identifier}` plus 8-char `ShortHash`) on `agent_run`, `step_result`, `card_state`, and `processed_events`; all per-tenant stores filter by `tenant_id`. PGMQ queue names remain global because queue mode is legacy.
-- ✅ Config-only invocation resolves required values from merged configuration (`appsettings.json` < `.aiboard/appsettings.json` < `--config` < `appsettings.user.json` < env vars < CLI args). Help appears only on explicit help flags.
-- ✅ Startup config validation is strict: unknown provider/executor, incomplete board config, provider/section contradictions, both GitHub and Trello sections populated, legacy `Docker` section, and unsupported `CodexCli:MaxBudgetUsd` abort startup. Sensible defaults are allowed for `WorktreeBasePath`, `PollIntervalSeconds`, `ClaudeCli:ExecutablePath`, and `Stub:TenantName`.
-- ✅ `--mode validation` checks workflow static rules, prompt files, live board shape (`IBoardShapeProbe`), and Docker image availability (`IDockerImageProbe`). Findings are grouped by Error/Warning/Info; errors exit 1.
-- ✅ `--mode init` scaffolds `./.aiboard/` from bundled `templates/from-scratch-{claude,codex,opencode}/`; substitutes owner/repo/project placeholders; `--force` overwrites template files while preserving operator-added files; runs before DI/provider/DB probing.
-- ✅ `--install` copies bundled Claude Code skills from `{exeDir}/skills/<name>/` to `{userHome}/.claude/skills/<name>/`; re-install overwrites bundled files and preserves operator-added destination files.
-- ✅ `--mode scaffold-board --board-id N [--apply]` computes a dry-run board shape plan from workflow requirements, creates missing GitHub project single-select fields and labels when applied, treats already-exists as success, rejects comma-containing option names, and leaves existing-field option additions / Status columns as warnings.
+- ✅ Multi-tenant DB partitioning uses `ITenantIdentifier` (`db:{project}` plus 8-char `ShortHash`) on `agent_run` and `step_result`; all per-tenant stores filter by `tenant_id`.
+- ✅ Config-only invocation resolves required values from merged configuration (lowest to highest: exe-dir `appsettings.json` < `.{Env}.json` < `appsettings.user.json`; then `.aiboard/appsettings.json` < `.aiboard/appsettings.user.json` under the process working directory; then cwd `appsettings*.json` (skipped if cwd == exe dir); then `--config`; env vars; CLI args). Help appears only on explicit help flags.
+- ✅ Startup config validation is strict: `BoardProvider` other than `db`/empty, missing `DbBoard:Project` or `Database:ConnectionString`, unknown executor, legacy `Docker` section, and unsupported `CodexCli:MaxBudgetUsd` abort startup. Sensible defaults are allowed for `WorktreeBasePath`, `PollIntervalSeconds`, and `ClaudeCli:ExecutablePath`.
+- ✅ `--mode validation` checks workflow static rules, prompt files, and Docker image availability (`IDockerImageProbe`). Findings are grouped by Error/Warning/Info; errors exit 1.
 - ✅ `--mode diagnose --card-id N` is read-only card pickup triage. It reports card metadata, resolved state or filter failures, assignee-isEmpty lock commands, dependency blockers via `DependencyGuard(recordSideEffects:false)`, and returns 0 on successful diagnosis.
 - ✅ Codex defensive diagnostics include startup version logging, prompt/schema/policy command logs, >200 KB prompt warning, stderr hint categories, loud no-structured-output errors, unknown-event/malformed-line warnings, and 4000-char exception stderr cap.
 - ✅ `ProcessRunnerDelegate` is injected into CLI executors for subprocess-output replay in tests; production defaults to `ProcessRunner.RunProcessAsync`.
@@ -112,20 +86,16 @@ Requires: `gh` CLI authenticated with `project` + `repo` scopes.
 - ✅ CLI version policy uses `CliVersionPolicy.KnownGood`, `CliVersionStartupCheck`, parser corpus fixtures under `lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/{cli}/{version}/`, and skip-by-default live tests enabled by `AIBOARD_TEST_LIVE_CLI=1`. Codex minimum is 0.125.0; Claude/OpenCode are logged but unenforced.
 - ✅ `board_analyst` role uses `claude-haiku-4-5-20251001` and `prompts/board_analyst.md` for `review_related_tickets`; it forbids source-code reads, subprocess execution, tests/builds/linters, and edits outside `.aiboard/`. Codex candidates for this step should use read-only sandbox provider params.
 - ✅ `prompts/evaluator/design_candidates.md`, `code_review_candidates.md`, and `gate_check_candidates.md` provide step-type-specific evaluator rubrics.
-- ✅ Unknown CLI flags are rejected by `CliDefinitions.ValidateKnownFlags`; common typo hints map `--validate`, `--metrics`, `--polling`, `--agent`, `--queue`, and `--help-me` to valid usage.
-- ✅ Release artifacts publish self-contained single-file assets (`aiboard-{rid}.{zip,tar.gz}`) and framework-dependent assets (`aiboard-{rid}-fdd.{zip,tar.gz}`) for `win-x64`, `linux-x64`, `osx-x64`, and `osx-arm64`.
-- ✅ Release output must be self-contained for fresh machines. `lambda/src/TaskBoard.Worker/TaskBoard.Worker.csproj` `<Content Include=...>` ships required docs/scripts/Dockerfiles and excludes repo-internal docs. End-user docs must reference paths present in publish output; repo-internal docs must be excluded.
+- ✅ Unknown CLI flags are rejected by `CliDefinitions.ValidateKnownFlags`; common typo hints map `--validate`, `--metrics`, `--polling`, `--agent`, and `--help-me` to valid usage.
 - ✅ Canonical project `.gitignore` pattern for `.aiboard/`:
   ```gitignore
   .aiboard/*
   !.aiboard/workflow.json
   !.aiboard/appsettings.json
   ```
-  Renamed workflow files require an additional `!.aiboard/<name>.json` line. `InitRunner.PrintNextSteps` prints this reminder and does not mutate `.gitignore`.
+  Renamed workflow files require an additional `!.aiboard/<name>.json` line.
 - ✅ Metrics expansion persists usage/cost tokens, structurer fallback flag, rate-limit event counter, evaluator regression flag, and evaluator prompt char count. `MetricsRunner` conditionally prints Provider × Role Metrics (`Cost$ / InTok / OutTok / Struct%`), Evaluator Reliability, and Cache Hit Rate.
 - ✅ `AgentIdentity` is `(FamilyName, MachineName)` plus deterministic provider/model given name. `Generate()` assigns one family per process; `ResolveGivenName(provider, model)` hashes `provider:model` into a 200-entry pool; `FormatAgentName(provider, model)` returns `"GivenName FamilyName on MachineName"` or `DisplayName` when provider/model is null. `agent_run.agent_identity` stores `DisplayName`.
 
 ## Open Technical Decisions
-- [ ] Webhook/event-driven triggers (currently manual CLI or polling)
-- [ ] .NET Lambda deployment model (native AOT vs. managed runtime)
 - [ ] IaC toolchain (Terraform vs. SAM vs. CDK)

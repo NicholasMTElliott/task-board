@@ -35,9 +35,9 @@ docker run --rm aiboard-opencode-sandbox:dotnet   dotnet --version
 
 ## Wiring
 
-Task-board's run scripts ([`scripts/run_polling.ps1`](../../scripts/run_polling.ps1) and [`scripts/run_once.ps1`](../../scripts/run_once.ps1)) export `DockerAgents__*__ImageName` env vars pointing at the `:dotnet` tags so polling agents inside containers can `dotnet build` / `dotnet test` against this repo.
+To let agents inside containers run `dotnet build` / `dotnet test` against this repo, set the `DockerAgents__*__ImageName` env vars to the `:dotnet` tags before starting the worker.
 
-If you want to use stock `:latest` images instead (e.g. operating on a non-.NET project from this same install), unset those env vars or override with `:latest` tags.
+If you want to use stock `:latest` images instead (e.g. operating on a non-.NET project), leave those env vars unset or set them to `:latest` tags.
 
 ## When to rebuild
 

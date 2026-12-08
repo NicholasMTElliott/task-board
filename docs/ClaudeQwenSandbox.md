@@ -54,10 +54,10 @@ This is the same image used by `docker-claude-cli` (real Anthropic) — no separ
 
 ## 2. Enable the executor
 
-Set `AGENT_EXECUTOR=docker-claude-qwen` to make it the explicitly-requested executor (fails fast if Docker is unavailable). Even without this, the executor is auto-registered whenever Docker is detected:
+Set `AgentExecutor=docker-claude-qwen` to make it the explicitly-requested executor (fails fast if Docker is unavailable). Even without this, the executor is auto-registered whenever Docker is detected:
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-claude-qwen"
+$env:AgentExecutor = "docker-claude-qwen"
 ```
 
 At startup the worker logs:

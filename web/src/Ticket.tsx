@@ -42,7 +42,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
 
   const card = detail.card;
   const lane = laneOf(card.column, columns);
-  const ask = lane === "you" || lane === "backlog" ? askFor(card) : "";
+  const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.comments.map(toChunk);
   const latestAgent = [...chunks].reverse().find((c) => c.isAgent);
   const answering = card.column.endsWith("Questions");

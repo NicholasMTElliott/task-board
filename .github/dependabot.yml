@@ -19,7 +19,7 @@ updates:
         update-types: ["minor", "patch"]
 
   - package-ecosystem: "npm"
-    directory: "/worker"
+    directory: "/web"
     schedule:
       interval: "weekly"
     groups:

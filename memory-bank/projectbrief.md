@@ -1,10 +1,10 @@
 # Project Brief: AI Kanban Agent Orchestrator
 
 ## Purpose
-Turn a kanban board (GitHub Projects, Trello, or other providers) into an asynchronous, state-driven control plane where autonomous AI agents act as specialized SDLC roles (Senior Engineer, QA), automatically progressing tickets through a structured pipeline.
+Turn the project's own Postgres-backed kanban board into an asynchronous, state-driven control plane where autonomous AI agents act as specialized SDLC roles (Senior Engineer, QA), automatically progressing tickets through a structured pipeline.
 
 ## Direction (in progress, phases tracked in docs/Roadmap.md)
-Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + artifact store) + leased worker pool running agents in hardened Docker. Replaces GitHub Projects/Trello as board. Owner decisions: docs/Decisions.md.
+Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + artifact store) + leased worker pool running agents in hardened Docker. Owner decisions: docs/Decisions.md.
 - Hierarchy Epic → Story (parallel) → Task (serial) → Step → Attempt. One commit per step; harness-verified evidence (image/video/md/diff) per step.
 - Approval mode per task: Checkpoints (flagged steps + task end; default) | Every step.
 - Backlog→Ready = owner approval only.
@@ -24,7 +24,7 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 - Multi-step agent execution within states (e.g., implement → code review)
 - Senior Engineer, QA, Implementer, Code Reviewer, Gate Checker, Estimator, and Merge Resolver roles
 - Manual approval gates at Designed and Tested
-- Provider-agnostic board abstraction (`ITaskBoardClient`) — supports GitHub Projects and Trello
+- Board abstraction (`ITaskBoardClient`); the Postgres board (`BoardProvider=db`, default) is the only board. GitHub is only a git remote
 - IN_PROGRESS transitions (card moves to "X-ing" column while agent works)
 - Human-in-the-loop via Questions holding columns
 - Direct CLI invocation (`--mode agent --card-id N`) and polling mode (`--mode polling`)
@@ -33,17 +33,19 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 - Optional specialist-reviewer steps triggered by gate checks
 - Blocking dependencies between tickets; blocked cards are skipped/refused until blockers are satisfied
 - Multi-agent candidate evaluation: parallel candidate branches per step with evaluator-selected promotion
-- Single active board per worker process; multi-tenant DB partitioning lets multiple projects share one Postgres instance
+- Single active project per worker process (`DbBoard:Project`); multi-tenant DB partitioning lets multiple projects share one Postgres instance
 
 ### Out of Scope (v1)
-- Webhook-triggered automation (currently manual CLI invocation or polling)
 - SLA timers / retry policies
 - State replay
 - Mission Control dashboard
 - Complex RBAC
 - Autonomous production deployment
 
-## Active State Pipeline (GitHub Projects)
+## Pipelines
+`workflow.steps.json` (API default): Backlog → Ready for Design → Designed → Ready for Contract → Contract Review → Steps ⇄ Step Review → Ready for Code Review → Tested → Approved → Done (+ in-progress and holding columns). See systemPatterns.md → Step loop.
+
+`workflow.classic.json`:
 | # | State | Role(s) | Gate Type |
 |---|-------|---------|-----------|
 | 1 | Backlog | — | Manual entry |

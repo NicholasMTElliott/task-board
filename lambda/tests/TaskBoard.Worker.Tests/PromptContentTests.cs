@@ -37,7 +37,7 @@ public class PromptContentTests
         Assert.Contains("requirement", content, StringComparison.OrdinalIgnoreCase);
         // References to existing test infrastructure
         Assert.True(
-            content.Contains("xUnit") || content.Contains("NSubstitute") || content.Contains("StubTaskBoardClient"),
+            content.Contains("xUnit") || content.Contains("NSubstitute"),
             "Implementation prompt should reference existing test infrastructure");
     }
 
@@ -107,7 +107,7 @@ public class PromptContentTests
     [Fact]
     public void SeniorEngineerRole_IncludesDesignReviewSummarySection()
     {
-        var configPath = Path.Combine(RepoRoot, "workflow.github.json");
+        var configPath = Path.Combine(RepoRoot, "workflow.classic.json");
         var json = File.ReadAllText(configPath);
         var config = JsonSerializer.Deserialize<WorkflowConfig>(json, new JsonSerializerOptions
         {
@@ -121,7 +121,7 @@ public class PromptContentTests
     [Fact]
     public void AllWorkflowPromptFiles_Exist()
     {
-        var configPath = Path.Combine(RepoRoot, "workflow.github.json");
+        var configPath = Path.Combine(RepoRoot, "workflow.classic.json");
         var json = File.ReadAllText(configPath);
         var config = JsonSerializer.Deserialize<WorkflowConfig>(json, new JsonSerializerOptions
         {
@@ -164,7 +164,7 @@ public class PromptContentTests
         }
 
         Assert.True(missingFiles.Count == 0,
-            $"Missing prompt files referenced in workflow.github.json:\n{string.Join("\n", missingFiles)}");
+            $"Missing prompt files referenced in workflow.classic.json:\n{string.Join("\n", missingFiles)}");
     }
 
     [Fact]

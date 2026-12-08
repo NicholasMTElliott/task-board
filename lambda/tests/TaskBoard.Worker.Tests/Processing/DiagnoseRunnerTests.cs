@@ -157,8 +157,7 @@ public class DiagnoseRunnerTests
         Assert.Contains("SKIPPED", output);
         Assert.Contains("assigned to @nicholas", output);
         Assert.Contains("Most likely cause: card is assigned", output);
-        Assert.Contains("gh issue edit 42", output);
-        Assert.Contains("--remove-assignee nicholas", output);
+        Assert.Contains("clear the assignee (@nicholas) on card #42", output);
         // Should NOT trip the field-mismatch headline since we know the
         // assignee is the actual blocker.
         Assert.DoesNotContain("Most likely cause: a field value", output);
@@ -380,7 +379,7 @@ public class DiagnoseRunnerTests
         // Headline must be the assignee fix, NOT field-mismatch, even though
         // the implementation state's assignee filter also fails.
         Assert.Contains("Most likely cause: card is assigned", output);
-        Assert.Contains("--remove-assignee nicholas", output);
+        Assert.Contains("clear the assignee (@nicholas) on card #77", output);
         Assert.DoesNotContain("Most likely cause: a field value", output);
         Assert.DoesNotContain("Most likely cause: a label", output);
     }

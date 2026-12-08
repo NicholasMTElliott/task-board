@@ -16,7 +16,7 @@ Manual ticket management is repetitive: drafting technical designs, generating t
 ## How It Should Work (Operator Perspective)
 1. Operator creates an issue and adds it to the project board in **Backlog**.
 2. Operator writes requirements/scope/context and moves card to **Ready for Design**.
-3. Operator runs: `.\scripts\run_once.ps1 -CardId {N}` (or uses `--mode polling` for automatic pickup)
+3. Operator runs `aiboard --mode agent --card-id {N}` (or uses `--mode polling` for automatic pickup)
 4. Design runs 4 steps: review related tickets → create technical design → review for cross-ticket conflicts → estimate ticket size. Gate check validates output and may trigger optional specialist reviews (security, performance, etc.). Card moves to **Designed** with estimate written to board field. If the card has a parent story, the story's estimate is recalculated as the sum of its children.
 5. Operator reviews design. **For user stories** (`type:story`), approves by moving to **Ready for Tasking**. **For tasks/bugs**, approves by moving to **Ready for Implementation**.
 6. *(Stories only)* Tasking decomposes the story into child tasks. Each child inherits the story's priority, gets a best-guess estimate, and is placed in **Ready for Design**. The story's estimate is set to the sum of child estimates. Story moves to **Waiting for Tasks** and completes automatically when all children reach **Done**.
@@ -34,10 +34,9 @@ On error:
 - Card is moved to **Error** column with error details posted as a comment.
 
 ## User Experience Goals
-- The kanban board (GitHub Projects, Trello, etc.) is the **only** interface the operator needs.
+- The web board (Postgres + API + React UI) is the **only** interface the operator needs.
 - All planning content lives on the card/issue — no context scattered across tools.
 - Each step produces its own comment on the card (with unique markers to avoid collision).
 - Approval is as simple as dragging a card to the next column.
 - Blocked tickets remain visible in their Ready/Approved column with a dependency comment; the runner selects other available work.
-- Board provider is swappable via `ITaskBoardClient` abstraction.
 - System cost is effectively $0 when no tickets are moving.

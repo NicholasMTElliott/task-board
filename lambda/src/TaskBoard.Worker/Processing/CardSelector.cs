@@ -32,7 +32,7 @@ public static class CardSelector
 
     /// <summary>
     /// Returns ALL eligible cards sorted by priority (same logic as <see cref="SelectNext"/>).
-    /// Used by <see cref="QueueDrivenRunner"/> to process multiple cards concurrently
+    /// Used to process multiple cards concurrently
     /// and by <see cref="PollingRunner"/> when a <c>DependencyGuard</c> is configured —
     /// the runner walks eligible cards in priority order and picks the first one
     /// whose blockers are all satisfied.
@@ -100,7 +100,7 @@ public static class CardSelector
                 var posCmp = a.Position.CompareTo(b.Position);
                 if (posCmp != 0) return posCmp;
 
-                // 4. Issue number ascending (earliest created first)
+                // 4. Card number ascending (earliest created first)
                 var aNum = int.TryParse(a.Card.Id, out var an) ? an : int.MaxValue;
                 var bNum = int.TryParse(b.Card.Id, out var bn) ? bn : int.MaxValue;
                 return aNum.CompareTo(bNum);
@@ -120,7 +120,7 @@ public static class CardSelector
         string? value = null;
         if (card.Metadata is not null)
         {
-            // gh CLI lowercases field names; do case-insensitive lookup
+            // field names may differ in case from the workflow config; do case-insensitive lookup
             foreach (var kvp in card.Metadata)
             {
                 if (string.Equals(kvp.Key, fieldName, StringComparison.OrdinalIgnoreCase))

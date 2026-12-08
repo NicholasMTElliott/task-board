@@ -13,9 +13,9 @@ namespace TaskBoard.Worker.Configuration;
 /// operator hasn't opted in via <c>--unsafe</c>. Two carve-outs avoid
 /// false-positives:
 /// <list type="bullet">
-///   <item><c>AGENT_EXECUTOR=stub</c> — every provider key maps to
+///   <item><c>AgentExecutor=stub</c> — every provider key maps to
 ///         <see cref="Clients.StubAgentExecutor"/>; no real CLI runs.</item>
-///   <item><c>AGENT_EXECUTOR=docker-claude-cli</c> — workflow string
+///   <item><c>AgentExecutor=docker-claude-cli</c> — workflow string
 ///         <c>claude-cli</c> is transparently redirected to
 ///         <see cref="Clients.DockerClaudeAgentExecutor"/> (sandboxed).
 ///         <c>codex</c> has no equivalent redirect and is still gated.</item>

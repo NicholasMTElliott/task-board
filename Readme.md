@@ -2,13 +2,13 @@
 
 An autonomous, state-driven multi-agent workflow system built on top of a kanban board.
 
-This project turns a GitHub Projects board (or Trello) into an asynchronous control plane where AI agents act as specialized SDLC roles (Senior Engineer, Implementer, Code Reviewer, QA, Gate Checker, Estimator, Merge Resolver), automatically progressing tickets through a structured pipeline.
+This project runs its own Postgres-backed web board as an asynchronous control plane where AI agents act as specialized SDLC roles (Senior Engineer, Implementer, Code Reviewer, QA, Gate Checker, Estimator, Merge Resolver), automatically progressing tickets through a structured pipeline.
 
 The board is the human-facing surface.
 The orchestrator is the automation brain.
 Agents execute work in isolated git worktrees.
 
-> **Changing direction (2026-12).** This project is moving to its own web board and a pool of sandboxed agent workers. See [docs/Roadmap.md](docs/Roadmap.md). The sections below describe the current implementation.
+> **Direction (2026-12).** The project is building a pool of sandboxed agent workers around its own web board. See [docs/Roadmap.md](docs/Roadmap.md). The sections below describe the current implementation.
 
 ---
 
@@ -20,7 +20,6 @@ Agents execute work in isolated git worktrees.
 | [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
 | [docs/reviews/2026-12-07-ux-review.md](docs/reviews/2026-12-07-ux-review.md) | Independent UX review of the web board (ranked problems, step-card and home designs, theme options) and what was adopted |
 | [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, Playwright UX tests; run locally and publish |
-| [docs/Onboarding.md](docs/Onboarding.md) | Setup lifecycle: `init` → `validation` → `scaffold-board` → `polling`, plus `diagnose` |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
@@ -30,11 +29,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/Deployment.md](docs/Deployment.md) | Deployment notes |
-| [docs/PublishTrimmedSpike.md](docs/PublishTrimmedSpike.md) | Spike: trimmed/single-file publish results |
-| [docs/local-webhook-smoke.md](docs/local-webhook-smoke.md) | Legacy webhook path smoke test |
-| [docs/pgmq-neon-spike-results.md](docs/pgmq-neon-spike-results.md) | Legacy PGMQ-on-Neon spike results |
-| [docs/prototype-config.md](docs/prototype-config.md) | Early prototype configuration notes |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B |
 
 ---
 
@@ -71,21 +66,16 @@ The orchestrator becomes:
 ## Architecture
 
 ```
-Execution modes:
-  --mode init                                 (scaffold ./.aiboard/ for a new project)
+Execution modes (every mode needs DbBoard:Project and Database:ConnectionString;
+--board-id defaults to DbBoard:Project and a different value is refused):
   --mode agent --card-id N                    (direct, single card)
-  --mode polling --board-id 1                 (automatic, priority-sorted pickup)
+  --mode polling                              (automatic, priority-sorted pickup; the database wakes the worker on card moves)
   --mode metrics [--card-id N | --since 7d]   (operational metrics report)
-  --mode validation --board-id N              (read-only workflow vs. board check)
+  --mode validation                           (read-only workflow check: static rules, prompt files, Docker images)
   --mode diagnose --card-id N                 (explain why a card isn't being picked up)
-  --mode scaffold-board --board-id N [--apply] (create missing fields/labels via gh)
-  --install                                   (install bundled Claude Code skill(s) into ~/.claude/skills/; combinable with any --mode)
-
-Conversational front-end (optional):
-  /aiboard                                    (Claude Code skill bundled in skills/aiboard/, install once via `aiboard --install`)
 
 AgentRunner flow (agent_run states):
-  Fetch card → move to IN_PROGRESS column
+  Fetch card → claim it (10-minute lease) → move to IN_PROGRESS column
   → create git worktree, resolve cross-references
   → write task files + comments file
   → [optional] create Docker container session (ISessionableAgentExecutor)
@@ -94,6 +84,8 @@ AgentRunner flow (agent_run states):
   → optional specialist reviews — also routed through session
   → dispose session (docker stop + docker rm)
   → post-process: upsert step comments, handle git, move to outcome column
+
+StepLoopRunner flow (step_loop states): one attempt per pickup; see docs/WebBoard.md
 
 MergeRunner flow (system_merge states):
   Fetch card → find work branch → merge to main (--no-ff)
@@ -109,28 +101,31 @@ Event-driven parent completion (completeParentIfReady):
 
 ---
 
-## Board Structure (GitHub Projects)
+## Board Structure (`workflow.steps.json`)
+
+The web board's columns come from the workflow file. `workflow.steps.json` is the step-loop workflow and the API default. `workflow.classic.json` is the older design → implement → test pipeline on the same board.
 
 | # | Column | Role(s) | Gate Type |
 |---|--------|---------|-----------|
 | 1 | Backlog | -- | Manual entry |
-| 2 | Ready for Design | Senior Engineer + Estimator (4 steps + optional specialist reviews) | agent_run |
+| 2 | Ready for Design | Senior Engineer | agent_run |
 | 3 | Designing | -- | In-progress |
 | 4 | Design Questions | -- | Holding (NEEDS_INFO) |
 | 5 | Designed | -- | Manual gate |
-| 6 | Ready for Tasking | Senior Engineer (1 step: decompose story into tasks) | agent_run |
-| 7 | Tasking | -- | In-progress |
-| 8 | Waiting for Tasks | -- | holding (event-driven via completeParentIfReady) |
-| 9 | Ready for Implementation | Implementer + Code Reviewer (2 steps + optional specialist reviews) | agent_run |
-| 10 | Implementing | -- | In-progress |
-| 11 | Implementation Questions | -- | Holding (NEEDS_INFO) |
-| 12 | Ready for Test | QA + Doc Updater (2 steps + optional specialist reviews) | agent_run |
-| 13 | Testing | -- | In-progress |
-| 14 | Tested | -- | Manual gate |
-| 15 | Approved | -- | system_merge |
-| 16 | Merging | -- | In-progress |
-| 17 | Done | -- | Terminal |
-| 18 | Error | -- | Holding |
+| 6 | Ready for Contract | Senior Engineer (writes the step contract) | agent_run |
+| 7 | Writing Contract | -- | In-progress |
+| 8 | Contract Review | -- | Manual gate |
+| 9 | Steps | Implementer (one step per pickup) | step_loop |
+| 10 | Running Step | -- | In-progress |
+| 11 | Step Review | -- | Manual gate |
+| 12 | Ready for Code Review | Code Reviewer | agent_run |
+| 13 | Reviewing Code | -- | In-progress |
+| 14 | Review Questions | -- | Holding (NEEDS_INFO) |
+| 15 | Tested | -- | Manual gate |
+| 16 | Approved | -- | system_merge |
+| 17 | Merging | -- | In-progress |
+| 18 | Done | -- | Terminal |
+| 19 | Error | -- | Holding |
 
 ---
 
@@ -152,9 +147,9 @@ Event-driven parent completion (completeParentIfReady):
 
 ## How It Works
 
-1. Operator creates an issue, adds it to the project board in **Backlog**. Issues are labeled `type:story`, `type:task`, or `type:bug` to indicate their card type.
+1. Operator creates a card on the web board in **Backlog**. Cards carry a type (`story`, `task`, `bug`) as a label or field.
 2. Operator writes requirements/scope and moves card to **Ready for Design**.
-3. Operator runs: `.\scripts\run_once.ps1 -CardId 3` (or uses `--mode polling` for automatic pickup)
+3. Operator runs `aiboard --mode agent --card-id 3 --workspace .` (or `--mode polling` for automatic pickup).
 4. Design runs 4 steps: review related tickets -> create technical design -> review for cross-ticket conflicts -> estimate ticket size. Gate check validates output and may trigger optional specialist reviews. Card moves to **Designed** with estimate written to board field. If the card has a parent story, the story's estimate is recalculated as the sum of its children.
 5. Operator reviews design. **For user stories**, approves by moving to **Ready for Tasking**. **For tasks/bugs**, approves by moving to **Ready for Implementation**.
 6. *(Stories only)* Tasking decomposes the story into child tasks. Each task inherits the story's priority, gets a best-guess estimate, and is placed in **Ready for Design**. The story moves to **Waiting for Tasks** and completes automatically when all child tasks reach **Done**.
@@ -202,7 +197,7 @@ The orchestrator:
 
 ## Workflow Configuration
 
-File-based config (`workflow.github.json`) maps columns to roles and transitions:
+File-based config (`workflow.classic.json` shown) maps columns to roles and transitions:
 
 ```json
 {
@@ -288,8 +283,7 @@ See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkt
 
 | Layer | Technology |
 |-------|------------|
-| Board provider | GitHub Projects v2 (via `gh` CLI) or Trello (REST API) |
-| Board abstraction | `ITaskBoardClient` interface |
+| Board | Postgres-backed web board: React UI, ASP.NET Core API, `DbTaskBoardClient` behind `ITaskBoardClient` |
 | Orchestrator | C# / .NET 10 |
 | Agent executors | Six implementations behind `IAgentExecutor` — sandboxed by default (`docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`) plus host CLI variants (`claude-cli`, `codex`) gated behind `--unsafe`. See [Agent.md §7](Agent.md) for the full provider table, or per-sandbox how-tos: [docs/DockerSandbox.md](docs/DockerSandbox.md), [docs/CodexSandbox.md](docs/CodexSandbox.md), [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md), [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) |
 | Multi-agent candidate evaluation | `CandidateExecutor` — opt-in per step. Runs N agents in parallel against the same task, an evaluator picks a winner, the winner's branch is promoted, and per-(role, provider) win-rate + quality-score + cost / token / structurer-fallback / evaluator-reliability / re-run-fast-path-hit metrics accumulate. See [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) |
@@ -303,42 +297,33 @@ See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkt
 
 ## For LLM coding agents
 
-If you're an AI coding agent setting this system up for the first time, read **[Agent.md](Agent.md)** before anything else. It's a single-file guide written specifically for LLM consumption that covers the architecture, the JSON schemas for `appsettings.json` and `workflow.*.json`, every available agent executor and model with pros/cons + when-to-use guidance, the role catalog, multi-agent candidate evaluation, and a step-by-step setup flow for a new project. The file ships in the release distribution alongside `aiboard.exe`.
+If you're an AI coding agent configuring this system, read **[Agent.md](Agent.md)** first. It covers the architecture, the JSON schemas for `appsettings.json` and `workflow.*.json`, every agent executor and model with pros/cons and when-to-use guidance, the role catalog, and multi-agent candidate evaluation.
 
-A Claude Code skill (`skills/aiboard/SKILL.md`) is bundled with the distribution. Install it once per machine with `aiboard --install` (copies every bundled skill into `~/.claude/skills/<name>/`). After that, `/aiboard` in any Claude Code conversation routes you through the right `aiboard --mode ...` invocation — the skill detects your project state and picks the right mode. The `--install` flag can also be combined with another mode (e.g. `aiboard --install --mode init`) to install the skill and continue with the requested work. See [skills/README.md](skills/README.md) for details.
-
-For a narrative human-targeted walkthrough of the onboarding lifecycle (`init` → `validation` → `scaffold-board` → `polling`, plus `diagnose` for stuck cards), see [docs/Onboarding.md](docs/Onboarding.md).
+Setup is being rebuilt (Roadmap B7). Until then, [docs/WebBoard.md](docs/WebBoard.md) is the guide to running the board, API and worker.
 
 ---
 
 ## Quick Start
 
-### Install (released binary — recommended for non-developers)
-
-Each release on the [Releases page](https://github.com/NicholasMTElliott/task-board/releases/latest) ships two flavors per platform:
-
-- `aiboard-{rid}.zip` / `.tar.gz` — **self-contained single-file** (default). Bundles the .NET runtime; runs on any host without a separate install. ~33 MB compressed.
-- `aiboard-{rid}-fdd.zip` / `.tar.gz` — **framework-dependent**. Requires the [.NET 10 runtime](https://dotnet.microsoft.com/download/dotnet/10.0) on `PATH`. ~5–10 MB compressed.
-
-Where `{rid}` is one of `win-x64`, `linux-x64`, `osx-x64`, `osx-arm64`. **If you don't know which to pick, use self-contained** — it's the path most users want.
-
-See [QUICKSTART.md](QUICKSTART.md) for what to do after extracting.
-
-### Prerequisites (when building from source)
+### Prerequisites
 
 - .NET 10 SDK
-- Docker (for local PostgreSQL)
-- `gh` CLI authenticated with `project` + `repo` scopes
-- `claude` CLI installed and authenticated
+- Node 22+ (web UI)
+- Docker (Postgres and agent sandboxes)
+- `claude` CLI installed and authenticated (for the Claude sandbox)
 
 ### Start the database
 
 ```powershell
-docker compose up -d
+docker compose up -d postgres
+docker compose run --rm migrate
 ```
 
-This launches PostgreSQL on `localhost:5432`, runs Flyway migrations automatically, and starts a Grafana instance on `http://localhost:3000` (admin/admin) with a pre-provisioned metrics dashboard.
-The default connection string in `appsettings.json` connects to this local instance.
+This launches PostgreSQL on `localhost:5432` and applies the Flyway migrations. `docker compose up -d` also starts a Grafana instance on `http://localhost:3000` (admin/admin) with a pre-provisioned metrics dashboard.
+
+### Start the API and the worker
+
+Follow [docs/WebBoard.md](docs/WebBoard.md): build the UI, start the API with the dev login, then start the worker against the same database.
 
 ### Build the agent sandbox image (optional)
 
@@ -356,7 +341,7 @@ docker compose --profile build up agent-sandbox
 
 Build args: `-BaseImage`, `-AgentUid`, `-AgentGid`, `-ClaudeCliVersion`, `-Tag`, `-NoCache`.
 
-To enable the sandbox at runtime, set `AGENT_EXECUTOR=docker-claude-cli`. It is off by default.
+To enable the sandbox at runtime, set `AgentExecutor=docker-claude-cli`. It is off by default.
 
 For dependency-heavy projects on Docker Desktop Windows, opt into Docker named-volume overlays for hot cache directories so test runners do not traverse thousands of small files through the host bind mount:
 
@@ -386,14 +371,14 @@ A separate sandbox wraps the OpenCode CLI for use with a local llama.cpp server 
 .\scripts\build-opencode-sandbox.ps1
 ```
 
-Requires the `llm-net` Docker network (owned by the `local-llm` project) before any role routes to it. Enable at runtime with `AGENT_EXECUTOR=docker-opencode`.
+Requires the `llm-net` Docker network (owned by the `local-llm` project) before any role routes to it. Enable at runtime with `AgentExecutor=docker-opencode`.
 
 ### Use the Claude CLI against the local Qwen server (optional, for schema-enforced local runs)
 
 The third executor, `docker-claude-qwen`, runs the regular Claude CLI in the same `aiboard-agent-sandbox` image but redirected to the local llama.cpp proxy via `ANTHROPIC_BASE_URL`. Headline benefit: server-side `--json-schema` enforcement — the proxy translates the schema to a tool-call constraint that llama.cpp enforces during generation. Useful when output reliability matters (e.g. the candidate-evaluation evaluator). See [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md).
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-claude-qwen"
+$env:AgentExecutor = "docker-claude-qwen"
 ```
 
 ### Add project-specific tooling to the sandbox (optional)
@@ -405,45 +390,26 @@ No separate image build needed — reuses the Claude sandbox built above. Pair w
 ### Run an agent on a card
 
 ```powershell
-.\scripts\run_once.ps1 -CardId 3
-```
-
-### Run in polling mode (automatic pickup)
-
-```powershell
-.\scripts\run_polling.ps1
-```
-
-### Graceful shutdown (polling and queue modes)
-
-Press **Ctrl+C once** to request a graceful shutdown — the runner finishes the current card and exits cleanly.
-Press **Ctrl+C twice** to force quit immediately (may leave a card stuck in an in-progress column).
-
-### Manual invocation with env vars
-
-```powershell
-$env:BOARD_PROVIDER = "github"
-$env:AGENT_EXECUTOR = "claude-cli"
-$env:WorkflowConfigPath = "workflow.github.json"
-$env:GitHubProjects__Owner = "YourGitHubUser"
-$env:GitHubProjects__Repo = "YourUser/your-repo"
-$env:GitHubProjects__ProjectNumber = "1"
+$env:DbBoard__Project = "my-project"
+$env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
+$env:WorkflowConfigPath = "./workflow.steps.json"
 
 # Single card
-dotnet run --project lambda/src/TaskBoard.Worker -- --mode agent --card-id 3 --board-id 1 --workspace .
+dotnet run --project lambda/src/TaskBoard.Worker -- --mode agent --card-id 3 --workspace .
 
-# Polling (auto-pickup highest priority card from "Ready for" columns)
-dotnet run --project lambda/src/TaskBoard.Worker -- --mode polling --board-id 1 --workspace .
+# Polling (auto-pickup highest priority card from trigger columns)
+dotnet run --project lambda/src/TaskBoard.Worker -- --mode polling --workspace .
 
-# Metrics report (all time)
+# Metrics report (all time / last 7 days / single card)
 dotnet run --project lambda/src/TaskBoard.Worker -- --mode metrics
-
-# Metrics report (last 7 days)
 dotnet run --project lambda/src/TaskBoard.Worker -- --mode metrics --since 7d
-
-# Metrics report (single card)
 dotnet run --project lambda/src/TaskBoard.Worker -- --mode metrics --card-id 3
 ```
+
+### Graceful shutdown (polling mode)
+
+Press **Ctrl+C once** to request a graceful shutdown — the runner finishes the current card and exits cleanly.
+Press **Ctrl+C twice** to force quit immediately (may leave a card stuck in an in-progress column; the next poll recovers it once its lease expires).
 
 ---
 
@@ -462,13 +428,11 @@ dotnet run --project lambda/src/TaskBoard.Worker -- --mode metrics --card-id 3
 
 ## Multi-Tenant Database
 
-Multiple projects (different GitHub repos/projects, Trello boards) can share one Postgres instance without conflicting. Every per-tenant table (`agent_run`, `step_result`, `card_state`, `processed_events`) carries a `tenant_id` column as the leading PK; metrics views project it; stores filter on it.
+Multiple projects can share one Postgres instance without conflicting. Every per-tenant table (`agent_run`, `step_result`) carries a `tenant_id` column as the leading PK; metrics views project it; stores filter on it.
 
-The tenant identifier is `{provider}:{identifier}` — for example `github:owner/repo/4` or `trello:abc123`. It's resolved from the merged configuration at startup (`GitHubProjects:Owner/Repo/ProjectNumber` or `Trello:BoardId`); missing required values fail the startup with a diagnostic naming the offending key. Each worker process is single-tenant — to run two projects against one DB, run two processes with different `.aiboard/` configs.
+The tenant identifier is `db:{project}`, resolved from `DbBoard:Project` at startup. A missing value fails startup with a diagnostic naming the key. Each worker process is single-tenant: to run two projects against one DB, run two processes with different `.aiboard/` configs.
 
 Docker container names also embed an 8-char tenant hash (`aiboard-{hash}-{cardId}-…`) so concurrent runs across tenants with the same numeric card ID never collide.
-
-PGMQ queues are not yet tenant-scoped (queue mode is legacy/secondary).
 
 ---
 
@@ -480,7 +444,6 @@ Idle cost: $0. Costs scale only when an agent executes (LLM tokens are the prima
 
 ## Future Expansion
 
-- Webhook-triggered automation (currently manual CLI or polling)
 - PR creation automation
 - SLA timers / retry policies
 - Visual dashboard
@@ -489,7 +452,6 @@ Idle cost: $0. Costs scale only when an agent executes (LLM tokens are the prima
 
 ## Non-Goals (v1)
 
-- Replacing the board UI
 - Full CMS for workflow editing
 - Autonomous production deployment
 - Complex RBAC

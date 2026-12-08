@@ -18,27 +18,12 @@ internal static class CliDefinitions
         ["--config"] = "ConfigPath",
         ["--prompt-root"] = "PromptRoot",
 
-        // Init mode
-        ["--template"] = "Init:Template",
-        ["--force"] = "Init:Force",
-        ["--non-interactive"] = "Init:NonInteractive",
-
-        // Scaffold-board mode
-        ["--apply"] = "Scaffold:Apply",
-
         // Unsafe mode: opt in to host-CLI executors (claude-cli, codex) that
         // bypass the Docker filesystem sandbox. Without this flag, only
         // docker-* providers are usable.
         ["--unsafe"] = "Unsafe",
 
-        // Install mode: copy bundled Claude Code skills into ~/.claude/skills/.
-        // Runs first when set; if no other mode is requested, exits cleanly.
-        // When combined with --mode <X>, installs the skill then continues to
-        // the requested mode.
-        ["--install"] = "Install",
-
         // General
-        ["--board-provider"] = "BoardProvider",
         ["--agent-executor"] = "AgentExecutor",
         ["--workflow-config"] = "WorkflowConfigPath",
         ["--board-id"] = "BoardId",
@@ -46,33 +31,14 @@ internal static class CliDefinitions
         ["--worktree-base"] = "WorktreeBasePath",
         ["--poll-interval"] = "PollIntervalSeconds",
 
-        // GitHub Projects
-        ["--github-owner"] = "GitHubProjects:Owner",
-        ["--github-repo"] = "GitHubProjects:Repo",
-        ["--github-project"] = "GitHubProjects:ProjectNumber",
-        ["--github-status-field"] = "GitHubProjects:StatusFieldName",
-        ["--github-agent-username"] = "GitHubProjects:AgentUsername",
-
         // Claude CLI
         ["--claude-path"] = "ClaudeCli:ExecutablePath",
         ["--claude-max-turns"] = "ClaudeCli:MaxTurns",
         ["--claude-max-budget"] = "ClaudeCli:MaxBudgetUsd",
         ["--claude-timeout"] = "ClaudeCli:TimeoutSeconds",
 
-        // Trello
-        ["--trello-api-key"] = "Trello:ApiKey",
-        ["--trello-api-token"] = "Trello:ApiToken",
-        ["--trello-base-url"] = "Trello:BaseUrl",
-        ["--trello-agent-username"] = "Trello:AgentUsername",
-
         // Database
         ["--db-connection"] = "Database:ConnectionString",
-        ["--neon-connection"] = "Database:ConnectionString",   // alias for backward compat
-
-        // PGMQ / Queue mode
-        ["--ping-queue"] = "Pgmq:PingQueueName",
-        ["--stale-claim-minutes"] = "Pgmq:StaleClaimMinutes",
-        ["--max-concurrent-agents"] = "Pgmq:MaxConcurrentAgents",
 
         // Metrics mode
         ["--since"] = "Since",
@@ -108,11 +74,7 @@ internal static class CliDefinitions
     public static readonly IReadOnlyCollection<string> BareBooleanFlags =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "--force",
-            "--non-interactive",
-            "--apply",
             "--unsafe",
-            "--install",
         };
 
     /// <summary>
@@ -147,12 +109,8 @@ internal static class CliDefinitions
         ["--metrics"]     = "--mode metrics",
         ["--polling"]     = "--mode polling",
         ["--agent"]       = "--mode agent",
-        ["--queue"]       = "--mode queue",
-        ["--init"]        = "--mode init",
         ["--diagnose"]    = "--mode diagnose",
         ["--diagnostic"]  = "--mode diagnose",
-        ["--scaffold"]    = "--mode scaffold-board",
-        ["--scaffold-board"] = "--mode scaffold-board",
         ["--help-me"]     = "--help",
     };
 
@@ -210,19 +168,16 @@ internal static class CliDefinitions
         Console.WriteLine("aiboard - AI Kanban Agent Orchestrator");
         Console.WriteLine();
         Console.WriteLine("Usage:");
-        Console.WriteLine("  aiboard --mode init                          (scaffold ./.aiboard/ for a new project)");
-        Console.WriteLine("  aiboard --mode agent --card-id 3 --board-id 1 --workspace .");
-        Console.WriteLine("  aiboard --mode polling --board-id 1 --workspace .");
+        Console.WriteLine("  aiboard --mode agent --card-id 3 --workspace .");
+        Console.WriteLine("  aiboard --mode polling --workspace .");
         Console.WriteLine("  aiboard --mode metrics [--card-id 3] [--since 7d]");
-        Console.WriteLine("  aiboard --mode validation --board-id 1     (read-only check of workflow vs. board)");
+        Console.WriteLine("  aiboard --mode validation     (read-only check of workflow config and prompts)");
         Console.WriteLine("  aiboard --mode diagnose --card-id 3        (explain why a card isn't being picked up)");
-        Console.WriteLine("  aiboard --mode scaffold-board --board-id 1 [--apply]   (create missing fields/labels)");
-        Console.WriteLine("  aiboard --install                            (install bundled Claude Code skill(s) into ~/.claude/skills/)");
         Console.WriteLine("  aiboard --config project-a.json --mode polling");
         Console.WriteLine("  aiboard                               (uses ./.aiboard/appsettings.json + ./.aiboard/workflow.json)");
         Console.WriteLine();
         Console.WriteLine("All options can also be set via appsettings.json, appsettings.user.json,");
-        Console.WriteLine("a --config file, or environment variables (e.g. GitHubProjects__Repo).");
+        Console.WriteLine("a --config file, or environment variables (e.g. DbBoard__Project).");
         Console.WriteLine("Precedence (lowest -> highest):");
         Console.WriteLine("  exe-dir < cwd/.aiboard < cwd < --config < env vars < CLI args");
         Console.WriteLine();
@@ -233,34 +188,24 @@ internal static class CliDefinitions
         Console.WriteLine("  bare/path              relative to the aiboard executable directory");
         Console.WriteLine();
 
-        Console.WriteLine("Shutdown behavior (polling and queue modes):");
+        Console.WriteLine("Shutdown behavior (polling mode):");
         Console.WriteLine("  Ctrl+C (first)   Graceful shutdown — finishes the current card, then exits.");
         Console.WriteLine("  Ctrl+C (second)  Force quit — cancels the active operation immediately.");
         Console.WriteLine();
 
         WriteSection("General", [
-            ("--mode <mode>",             "Execution mode: init, agent, polling, metrics, validation, diagnose, scaffold-board", null),
-            ("--card-id <id>",            "Card/issue number (required for agent + diagnose modes)", null),
+            ("--mode <mode>",             "Execution mode: agent, polling, metrics, validation, diagnose", null),
+            ("--card-id <id>",            "Card number (required for agent + diagnose modes)", null),
             ("--state <stateId>",         "Override state key for agent mode dispatch (bypasses filter-based resolution)", null),
             ("--config <path>",           "Additional JSON config file to layer in",           null),
             ("--prompt-root <path>",      "Base directory for prompt file resolution",         "exe directory"),
-            ("--board-provider <name>",   "Board provider: stub, trello, github",              "stub"),
             ("--agent-executor <name>",   "Agent executor: stub, docker-claude-cli, docker-codex, docker-opencode, docker-claude-qwen", "stub"),
-            ("--workflow-config <path>",  "Path to workflow JSON file",                        "workflow.v1.json (exe dir)"),
-            ("--board-id <id>",           "Board identifier / project number",                 null),
+            ("--workflow-config <path>",  "Path to workflow JSON file",                        "workflow.json (.aiboard/ or exe dir)"),
+            ("--board-id <id>",           "DB board project slug (defaults to DbBoard:Project; must match it if given)", null),
             ("--workspace <path>",        "Agent workspace / repository path",                 null),
             ("--worktree-base <path>",    "Base path for git worktrees",                       null),
             ("--poll-interval <secs>",    "Base polling interval in seconds (adaptive backoff scales up on idle/error)", "120"),
             ("--unsafe",                  "Allow host CLI agents (claude-cli, codex) which bypass the Docker sandbox. Off by default — sandboxed (docker-*) agents only.", "off"),
-            ("--install",                 "Install bundled Claude Code skill(s) into ~/.claude/skills/. Runs before any mode dispatch. Combine with --mode <X> to install + continue, or use alone to install + exit.", "off"),
-        ], pad);
-
-        WriteSection("GitHub Projects", [
-            ("--github-owner <owner>",          "GitHub org or user that owns the project",    null),
-            ("--github-repo <owner/repo>",      "Repository in owner/repo format",             null),
-            ("--github-project <number>",       "GitHub project number",                       null),
-            ("--github-status-field <name>",    "Status field name in the project",            "Status"),
-            ("--github-agent-username <name>",  "Override agent's GitHub username",             null),
         ], pad);
 
         WriteSection("Claude CLI", [
@@ -270,25 +215,9 @@ internal static class CliDefinitions
             ("--claude-timeout <secs>",     "Claude CLI timeout in seconds",        "900"),
         ], pad);
 
-        WriteSection("Trello", [
-            ("--trello-api-key <key>",          "Trello API key",                   null),
-            ("--trello-api-token <token>",      "Trello API token",                 null),
-            ("--trello-base-url <url>",         "Trello API base URL",              "https://api.trello.com"),
-            ("--trello-agent-username <name>",  "Override agent's Trello username",  null),
-        ], pad);
-
         WriteSection("Database / Metrics", [
             ("--db-connection <conn>",  "PostgreSQL connection string",                         null),
             ("--since <duration>",      "Time window for metrics (e.g. 24h, 7d, 2w)",          "all time"),
-        ], pad);
-
-        WriteSection("Init mode", [
-            ("--template <name>",       "Template: from-scratch-claude | from-scratch-codex | from-scratch-opencode", "from-scratch-claude"),
-            ("--force",                 "Overwrite an existing ./.aiboard/ directory",          "off"),
-            ("--non-interactive",       "Fail rather than prompt; require all values via flags or env", "off"),
-            ("--github-owner <owner>",  "GitHub user/org that owns the project board",          null),
-            ("--github-repo <owner/repo>", "Repo in owner/repo form",                            null),
-            ("--github-project <n>",    "GitHub project number",                                null),
         ], pad);
     }
 

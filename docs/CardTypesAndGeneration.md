@@ -13,7 +13,7 @@ Two mechanisms are supported; you may use either, or both, on the same board.
 
 ## Mechanism 1 — Label-based (default)
 
-A type is represented by a GitHub/Trello label of the form `{labelPrefix}:{typeKey}`.
+A type is represented by a card label of the form `{labelPrefix}:{typeKey}`.
 
 ```json
 "cardTypes": {
@@ -30,7 +30,7 @@ Set `labelPrefix` to `null` (omit the key) when you don't want labels for a give
 
 ## Mechanism 2 — Field-based
 
-Many teams categorize work using a GitHub Projects single-select field (e.g. `Type` with options `Story`, `Task`, `Bug`) rather than labels. Declare this at the workflow level:
+Many teams categorize work using a single-select card field (e.g. `Type` with options `Story`, `Task`, `Bug`) rather than labels. Declare this at the workflow level:
 
 ```json
 "cardTypeField": "Type",

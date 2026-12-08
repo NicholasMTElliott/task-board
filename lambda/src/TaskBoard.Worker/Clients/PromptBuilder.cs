@@ -80,7 +80,7 @@ internal static class PromptBuilder
         sb.AppendLine("- **NEEDS_INFO**: Any quality gate fails, any requirement is unmet, or you need answers before proceeding. Describe each issue as a question in the questions array with recommendations for resolution.");
         sb.AppendLine("- **ERROR**: Something went wrong that prevents you from doing the work at all (e.g. missing files, broken environment). Describe the issue in the detail field.");
         sb.AppendLine("- Always include a summary in the detail field of your structured response, regardless of outcome. This summary is posted as a comment on the ticket.");
-        sb.AppendLine("- Format the detail field as GitHub-flavored markdown. Use headings, tables, bullet points, and code blocks as appropriate. This content is rendered directly on a GitHub issue.");
+        sb.AppendLine("- Format the detail field as GitHub-flavored markdown. Use headings, tables, bullet points, and code blocks as appropriate. This content is rendered directly on the card.");
         sb.AppendLine();
         AppendAskingTheOwner(sb);
         sb.AppendLine("## Creating Additional Tickets and Cross-Card Comments");
@@ -107,7 +107,7 @@ internal static class PromptBuilder
         sb.AppendLine();
         sb.AppendLine("### Commenting on another ticket");
         sb.AppendLine();
-        sb.AppendLine("Create a file named `{cardId}-comment.md` in `.aiboard/updates/` where `{cardId}` is the issue number. The file content is the comment body in markdown.");
+        sb.AppendLine("Create a file named `{cardId}-comment.md` in `.aiboard/updates/` where `{cardId}` is the card number. The file content is the comment body in markdown.");
         sb.AppendLine();
         sb.AppendLine("### Deduplication");
         sb.AppendLine();

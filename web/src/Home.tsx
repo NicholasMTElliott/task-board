@@ -28,7 +28,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                   <span className="decision-title">
                     <span className="ref">#{c.id}</span> {c.title}
                   </span>
-                  <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c)}</span>
+                  <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c, columns)}</span>
                   {stepLine(c) && <StepMeter card={c} />}
                   <span className="decision-where">{kindOf(c)} in {c.column}</span>
                 </a>

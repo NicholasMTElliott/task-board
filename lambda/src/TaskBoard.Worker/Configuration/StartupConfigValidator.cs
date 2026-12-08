@@ -6,7 +6,7 @@ namespace TaskBoard.Worker.Configuration;
 
 /// <summary>
 /// Pre-flight validation of merged configuration. Flags internally inconsistent
-/// setups (e.g. GitHubProjects populated but BoardProvider is stub) that would
+/// setups (e.g. missing DbBoard:Project or an unsupported BoardProvider) that would
 /// otherwise fail later with confusing "missing required value" errors.
 /// </summary>
 public static class StartupConfigValidator
@@ -15,7 +15,7 @@ public static class StartupConfigValidator
 
     public readonly record struct Finding(Severity Severity, string Key, string Message);
 
-    private static readonly string[] KnownBoardProviders = { "github", "trello", "live", "db", "stub" };
+    private static readonly string[] KnownBoardProviders = { "db" };
     /// <summary>
     /// Recognised provider keys for <c>AgentExecutor</c> selection, role
     /// providers, candidate overrides, and role fallbacks. Internal so other
@@ -33,56 +33,20 @@ public static class StartupConfigValidator
     {
         var findings = new List<Finding>();
 
-        var boardProvider = (config["BoardProvider"] ?? "").Trim().ToLowerInvariant();
-        if (boardProvider.Length == 0) boardProvider = "stub";
-
-        var githubPresent = SectionHasValues(config.GetSection(GitHubProjectsOptions.SectionName));
-        var trelloPresent = SectionHasValues(config.GetSection(TrelloClientOptions.SectionName));
-
-        // ── Error 1: unknown BoardProvider ───────────────────────────────────
         var rawProvider = config["BoardProvider"];
-        if (!string.IsNullOrWhiteSpace(rawProvider) &&
-            !KnownBoardProviders.Contains(boardProvider))
+        var boardProvider = (rawProvider ?? "").Trim().ToLowerInvariant();
+        if (boardProvider.Length == 0) boardProvider = "db";
+
+        // ── Error 1: BoardProvider other than db ─────────────────────────────
+        if (!KnownBoardProviders.Contains(boardProvider))
         {
             findings.Add(new Finding(Severity.Error, "BoardProvider",
-                $"BoardProvider='{rawProvider}' is not recognized. " +
-                $"Accepted values: {string.Join(", ", KnownBoardProviders)}."));
+                $"BoardProvider='{rawProvider}' is not supported. " +
+                "The only board is the built-in Postgres board: set BoardProvider=db or leave it unset."));
         }
 
-        // ── Error 2: BoardProvider=github but GitHubProjects incomplete ──────
-        if (boardProvider == "github")
-        {
-            var missing = new List<string>();
-            if (string.IsNullOrWhiteSpace(config["GitHubProjects:Owner"])) missing.Add("GitHubProjects:Owner");
-            if (string.IsNullOrWhiteSpace(config["GitHubProjects:Repo"])) missing.Add("GitHubProjects:Repo");
-            if (string.IsNullOrWhiteSpace(config["GitHubProjects:ProjectNumber"])) missing.Add("GitHubProjects:ProjectNumber");
-
-            if (missing.Count > 0)
-            {
-                findings.Add(new Finding(Severity.Error, "GitHubProjects",
-                    $"BoardProvider=github but required GitHubProjects fields are missing: " +
-                    $"{string.Join(", ", missing)}."));
-            }
-        }
-
-        // ── Error 3: BoardProvider=trello but Trello incomplete ──────────────
-        if (boardProvider is "trello" or "live")
-        {
-            var missing = new List<string>();
-            if (string.IsNullOrWhiteSpace(config["Trello:ApiKey"])) missing.Add("Trello:ApiKey");
-            if (string.IsNullOrWhiteSpace(config["Trello:ApiToken"])) missing.Add("Trello:ApiToken");
-            if (string.IsNullOrWhiteSpace(config["Trello:BoardId"])) missing.Add("Trello:BoardId");
-
-            if (missing.Count > 0)
-            {
-                findings.Add(new Finding(Severity.Error, "Trello",
-                    $"BoardProvider={boardProvider} but required Trello fields are missing: " +
-                    $"{string.Join(", ", missing)}."));
-            }
-        }
-
-        // ── Error 4: BoardProvider=db but DbBoard / Database incomplete ──────
-        if (boardProvider == "db")
+        // ── Error 4: DbBoard / Database incomplete ───────────────────────────
+        // Every mode needs the board's project and the database it lives in.
         {
             var missing = new List<string>();
             if (string.IsNullOrWhiteSpace(config["DbBoard:Project"])) missing.Add("DbBoard:Project");
@@ -91,39 +55,9 @@ public static class StartupConfigValidator
             if (missing.Count > 0)
             {
                 findings.Add(new Finding(Severity.Error, "DbBoard",
-                    $"BoardProvider=db but required fields are missing: {string.Join(", ", missing)}."));
+                    $"Required configuration is missing: {string.Join(", ", missing)}. " +
+                    "Set them in appsettings.json or as environment variables (use '__' for ':', e.g. DbBoard__Project, Database__ConnectionString); Database:ConnectionString also has --db-connection."));
             }
-        }
-
-        // ── Error 5: GitHubProjects populated but BoardProvider != github ────
-        // Silently dead config is worse than a missing field — promote to error
-        // so operators must explicitly resolve the contradiction.
-        if (githubPresent && boardProvider != "github")
-        {
-            findings.Add(new Finding(Severity.Error, "GitHubProjects",
-                $"GitHubProjects config is present but BoardProvider='{boardProvider}'. " +
-                "These fields would be ignored at runtime. " +
-                "Set BoardProvider=github to use them, or remove the GitHubProjects section."));
-        }
-
-        // ── Error 6: Trello populated but BoardProvider != trello ────────────
-        if (trelloPresent && boardProvider is not ("trello" or "live"))
-        {
-            findings.Add(new Finding(Severity.Error, "Trello",
-                $"Trello config is present but BoardProvider='{boardProvider}'. " +
-                "These fields would be ignored at runtime. " +
-                "Set BoardProvider=trello to use them, or remove the Trello section."));
-        }
-
-        // ── Error 7: both GitHubProjects and Trello populated ────────────────
-        // Two board providers in one config is always a mistake — one is silently
-        // dead weight. Force operator to delete the unused section.
-        if (githubPresent && trelloPresent)
-        {
-            findings.Add(new Finding(Severity.Error, "BoardProvider",
-                "Both GitHubProjects and Trello config sections are populated. " +
-                $"BoardProvider='{boardProvider}' — only one of these sections can be active at runtime. " +
-                "Remove the section that does not match BoardProvider."));
         }
 
         // ── Error 8: unknown AgentExecutor value ─────────────────────────────

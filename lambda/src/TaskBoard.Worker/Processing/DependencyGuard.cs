@@ -27,18 +27,14 @@ public sealed record DependencyGuardResult(
 ///
 /// <para>
 /// <c>DependencyPolicy.SatisfiedColumns</c> matches against the blocker's
-/// column on the project board. A blocker is also treated as satisfied when
-/// the upstream provider reports it as closed with no <c>state_reason</c>
-/// or <c>state_reason = "completed"</c> — so closed-as-not-planned issues
-/// remain blocking.
+/// column on the board. A blocker is also treated as satisfied when the board
+/// reports it closed with no <c>state_reason</c> or <c>state_reason = "completed"</c>,
+/// so a card closed as not planned stays blocking.
 /// </para>
 ///
 /// <para>
-/// Transient lookup failures (auth, 5xx, network) are caught and treated as
-/// "not blocked" so the pipeline keeps moving. Contract violations
-/// (<see cref="DependencyApiContractException"/>) are intentionally NOT
-/// caught — they signal the upstream API shape changed and surface as an
-/// error so the operator notices.
+/// A lookup failure (e.g. a database error) is logged as a warning and treated
+/// as "not blocked" so the pipeline keeps moving. Cancellation always propagates.
 /// </para>
 /// </summary>
 public sealed class DependencyGuard(
@@ -99,8 +95,7 @@ public sealed class DependencyGuard(
         {
             blockers = await dependencyClient.GetBlockersAsync(card.Id, ct);
         }
-        catch (Exception ex) when (ex is not DependencyApiContractException
-                                    and not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogWarning(ex, "Dependency lookup failed for card {CardId}; treating as not blocked", card.Id);
             return DependencyGuardResult.NotBlocked;

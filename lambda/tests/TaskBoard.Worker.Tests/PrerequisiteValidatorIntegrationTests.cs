@@ -4,7 +4,7 @@ using TaskBoard.Worker.Models;
 namespace TaskBoard.Worker.Tests;
 
 /// <summary>
-/// Integration tests for PrerequisiteValidator that use the real workflow.github.json
+/// Integration tests for PrerequisiteValidator that use the real workflow.classic.json
 /// and real filesystem. These tests verify the full validation flow end-to-end.
 /// </summary>
 public class PrerequisiteValidatorIntegrationTests
@@ -26,7 +26,7 @@ public class PrerequisiteValidatorIntegrationTests
     private static WorkflowConfig LoadProductionConfig()
     {
         var repoRoot = FindRepoRoot();
-        var configPath = Path.Combine(repoRoot, "workflow.github.json");
+        var configPath = Path.Combine(repoRoot, "workflow.classic.json");
         var json = File.ReadAllText(configPath);
         return JsonSerializer.Deserialize<WorkflowConfig>(json,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!
@@ -34,16 +34,16 @@ public class PrerequisiteValidatorIntegrationTests
     }
 
     [Fact]
-    public async Task ValidateAsync_ProductionConfig_StubProviders_GitAvailable_NoErrors()
+    public async Task ValidateAsync_ProductionConfig_GitAvailable_NoErrors()
     {
-        // Full validation with real workflow.github.json + real filesystem + stub providers.
+        // Full validation with real workflow.classic.json + real filesystem + stub providers.
         // The only CLI check that runs is `git --version` (always validated).
         // This is the baseline "can the system start?" test.
         var repoRoot = FindRepoRoot();
         var config = LoadProductionConfig();
 
         var errors = await PrerequisiteValidator.ValidateAsync(
-            config, "stub", new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "stub" }, repoRoot);
+            config, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "stub" }, repoRoot);
 
         Assert.True(errors.Count == 0,
             $"Prerequisite validation failed with stub providers:\n{string.Join("\n", errors)}");
@@ -52,7 +52,7 @@ public class PrerequisiteValidatorIntegrationTests
     [Fact]
     public void ValidatePromptFiles_ProductionConfig_AllFilesExist()
     {
-        // Validates that every prompt file referenced in workflow.github.json
+        // Validates that every prompt file referenced in workflow.classic.json
         // actually exists in the repository. This catches typos and deleted files.
         var repoRoot = FindRepoRoot();
         var config = LoadProductionConfig();
@@ -60,7 +60,7 @@ public class PrerequisiteValidatorIntegrationTests
         var errors = PrerequisiteValidator.ValidatePromptFiles(config, repoRoot);
 
         Assert.True(errors.Count == 0,
-            $"Production workflow.github.json references missing prompt files:\n{string.Join("\n", errors)}");
+            $"Production workflow.classic.json references missing prompt files:\n{string.Join("\n", errors)}");
     }
 
     [Fact]
@@ -94,7 +94,7 @@ public class PrerequisiteValidatorIntegrationTests
                 });
 
             var errors = await PrerequisiteValidator.ValidateAsync(
-                config, "stub", new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "stub" }, tempDir);
+                config, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "stub" }, tempDir);
 
             // Both missing files should be reported
             Assert.Contains(errors, e => e.Contains("missing_a.md"));

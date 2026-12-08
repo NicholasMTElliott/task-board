@@ -206,10 +206,8 @@ public sealed class DiagnoseRunner
         }
         stdout.WriteLine();
         stdout.WriteLine("  Action:");
-        stdout.WriteLine("    - Drive each blocker to a satisfied column (`dependencyPolicy.satisfiedColumns`),");
-        stdout.WriteLine("      OR close it as completed on the upstream provider.");
-        stdout.WriteLine("    - Or, if the dependency was declared in error, remove the link via:");
-        stdout.WriteLine("      gh api -X DELETE repos/<owner>/<repo>/issues/<this>/dependencies/blocked_by/<blocker-id>");
+        stdout.WriteLine("    - Move each blocker card to a satisfied column (`dependencyPolicy.satisfiedColumns`) in the web board.");
+        stdout.WriteLine("    - Dependency edits are not yet available in the web board; edit the card dependency rows in the database.");
     }
 
     private void WriteResolvedState(WorkflowState state, string cardId)
@@ -325,8 +323,7 @@ public sealed class DiagnoseRunner
             stdout.WriteLine();
             stdout.WriteLine($"  Assignment is the work-in-progress lock — polling skips assigned cards.");
             stdout.WriteLine($"  Currently assigned to: {string.Join(", ", card.Assignees.Select(a => "@" + a))}");
-            stdout.WriteLine($"  → To re-trigger: unassign the card on the board UI, or run:");
-            stdout.WriteLine($"      gh issue edit {card.Id} {string.Join(" ", card.Assignees.Select(a => "--remove-assignee " + a))}");
+            stdout.WriteLine($"  → To re-trigger: clear the assignee ({string.Join(", ", card.Assignees.Select(a => "@" + a))}) on card #{card.Id}. Assignment edits are not yet available in the web board; edit the card in the database.");
             return;
         }
 

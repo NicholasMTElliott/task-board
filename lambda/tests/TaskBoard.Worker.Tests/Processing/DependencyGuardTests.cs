@@ -152,32 +152,10 @@ public class DependencyGuardTests
     }
 
     [Fact]
-    public async Task CheckAsync_ContractExceptionPropagates_NotSwallowedAsTransient()
-    {
-        // Bug 5: API shape divergence is fatal — DependencyGuard must NOT
-        // catch DependencyApiContractException. Operators need to notice the
-        // upstream broke rather than silently treating every blocked card as
-        // clear.
-        var board = Substitute.For<ITaskBoardClient>();
-        var deps = Substitute.For<ICardDependencyClient>();
-        var store = Substitute.For<IDependencyWaitStore>();
-        var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
-        var state = Config().ResolveState(card)!;
-
-        deps.GetBlockersAsync("10", Arg.Any<CancellationToken>())
-            .ThrowsAsync(new DependencyApiContractException("API shape changed"));
-
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
-
-        await Assert.ThrowsAsync<DependencyApiContractException>(() =>
-            guard.CheckAsync(card, state, "test", CancellationToken.None));
-    }
-
-    [Fact]
     public async Task CheckAsync_TransientLookupFailure_SwallowedAsNotBlocked()
     {
-        // The opposite of the contract test: transient errors (auth, 5xx,
-        // network) are caught and the pipeline keeps moving.
+        // Lookup errors (database, network) are caught and the pipeline keeps
+        // moving.
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();

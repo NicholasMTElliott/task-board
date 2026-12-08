@@ -52,7 +52,7 @@ Provider key: `docker-codex`. The executor is auto-registered when Docker is det
 To force-fail startup if Docker isn't reachable (useful in CI / production environments where missing Docker is a misconfiguration):
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-codex"
+$env:AgentExecutor = "docker-codex"
 ```
 
 At startup the worker logs:
@@ -88,11 +88,11 @@ This is the recommended pattern — different roles can use different providers 
 
 ### Whole-workflow default
 
-To route every role through `docker-codex` without per-role provider fields, leave `provider` off the roles and set `AGENT_EXECUTOR=docker-codex` at the process level:
+To route every role through `docker-codex` without per-role provider fields, leave `provider` off the roles and set `AgentExecutor=docker-codex` at the process level:
 
 ```powershell
-$env:AGENT_EXECUTOR = "docker-codex"
-.\scripts\run_polling.ps1
+$env:AgentExecutor = "docker-codex"
+aiboard --mode polling --workspace C:/path/to/repo
 ```
 
 This is useful when migrating an existing workflow that previously used `codex` (host) — instead of editing every role, just flip the env var. Startup will fail loudly if Docker isn't reachable.
@@ -173,7 +173,7 @@ Defaulting to `--yolo` lets the agent move fast inside its sandbox without appro
 Smoke test against a real card:
 
 ```powershell
-.\scripts\run_once.ps1 -CardId 3
+aiboard --mode agent --card-id 3 --workspace C:/path/to/repo
 ```
 
 In the logs you should see:

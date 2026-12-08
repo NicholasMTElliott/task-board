@@ -16,7 +16,7 @@ public sealed record CreateCardRequest(
 
 /// <summary>
 /// Provider-agnostic interface for task board operations.
-/// Implementations: TrelloClient, GitHubProjectsClient, StubTaskBoardClient.
+/// Implementation: DbTaskBoardClient (tests use NSubstitute).
 /// </summary>
 public interface ITaskBoardClient
 {
@@ -70,7 +70,7 @@ public interface ITaskBoardClient
     /// Returns the username of the currently authenticated agent for this board provider.
     /// Used to resolve {{agent}} template variables in transition actions.
     /// Returns the configured override username if one is set; otherwise resolves from the
-    /// authenticated session (e.g. gh CLI user for GitHub).
+    /// configured AgentUser.
     /// </summary>
     Task<string> GetCurrentUserAsync(CancellationToken cancellationToken);
 }

@@ -69,7 +69,7 @@ internal static partial class DescriptionWriter
             return body;
 
         // Normalize body line endings to LF for predictable splitting. Most
-        // boards (GitHub, Trello) round-trip LF; emitting LF keeps managed
+        // boards round-trip LF; emitting LF keeps managed
         // sections byte-stable across hosts (Problem 1's hash relies on this).
         body ??= "";
         body = body.Replace("\r\n", "\n");

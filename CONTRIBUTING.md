@@ -2,7 +2,7 @@
 
 ## Local Setup
 
-Start with `QUICKSTART.md`. For build and sandbox setup, follow the build sections in `README.md` instead of duplicating those steps here.
+Start with `docs/WebBoard.md` to run the board locally. Setup is being rebuilt (Roadmap B7). For sandbox images, see the sandbox docs linked from `README.md`.
 
 ## Tests
 

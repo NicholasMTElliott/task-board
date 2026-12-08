@@ -8,7 +8,7 @@ namespace TaskBoard.Worker.Clients;
 /// <summary>
 /// <see cref="ICrossReferenceResolver"/> for the DB board. Text refs: <c>#N</c>. Structured refs from
 /// <c>board_card.parent_card_id</c>: children → <c>sub_item</c>, parent → <c>parent_item</c>
-/// (same reference types as <see cref="GitHubCrossReferenceResolver"/>).
+/// (`sub_item` and `parent_item` reference types).
 /// </summary>
 public sealed partial class DbCrossReferenceResolver(
     NpgsqlDataSource dataSource,

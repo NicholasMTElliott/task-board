@@ -10,125 +10,67 @@ public class StartupConfigValidatorTests
             .AddInMemoryCollection(pairs.ToDictionary(p => p.Key, p => p.Value))
             .Build();
 
-    // ── Error: unknown BoardProvider ────────────────────────────────────────
+    private static IConfiguration BuildValid(params (string Key, string? Value)[] extra) =>
+        Build([("DbBoard:Project", "p"), ("Database:ConnectionString", "Host=x"), .. extra]);
+
+    // ── Error: BoardProvider other than db ──────────────────────────────────
 
     [Theory]
-    [InlineData("gh")]
+    [InlineData("github")]
+    [InlineData("trello")]
+    [InlineData("stub")]
+    [InlineData("live")]
     [InlineData("jira")]
-    [InlineData("GITHUB ")] // trimmed+lowered; still valid — this one should NOT error
-    public void UnknownBoardProvider_ProducesError(string provider)
+    public void NonDbBoardProvider_ProducesError(string provider)
     {
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", provider)));
+        var findings = StartupConfigValidator.Validate(BuildValid(("BoardProvider", provider)));
 
-        if (provider.Trim().ToLowerInvariant() is "github")
-        {
-            Assert.DoesNotContain(findings, f =>
-                f.Severity == StartupConfigValidator.Severity.Error && f.Key == "BoardProvider");
-        }
-        else
-        {
-            Assert.Contains(findings, f =>
-                f.Severity == StartupConfigValidator.Severity.Error && f.Key == "BoardProvider");
-        }
-    }
-
-    [Fact]
-    public void EmptyBoardProvider_IsTreatedAsStub_NoUnknownError()
-    {
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", "")));
-
-        Assert.DoesNotContain(findings, f =>
+        var error = Assert.Single(findings, f =>
             f.Severity == StartupConfigValidator.Severity.Error && f.Key == "BoardProvider");
+        Assert.Contains(provider, error.Message);
+        Assert.Contains("db", error.Message);
     }
 
-    // ── Error: github selected but fields missing ───────────────────────────
+    [Theory]
+    [InlineData("db")]
+    [InlineData(" DB ")]
+    [InlineData("")]
+    public void DbOrEmptyBoardProvider_NoBoardProviderError(string provider)
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid(("BoardProvider", provider)));
+
+        Assert.DoesNotContain(findings, f => f.Key == "BoardProvider");
+    }
+
+    // ── Error: DbBoard / Database incomplete ────────────────────────────────
 
     [Fact]
-    public void GithubSelected_WithNoFields_ListsAllThreeMissingKeys()
+    public void NothingConfigured_ListsBothRequiredKeys()
     {
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", "github")));
+        var findings = StartupConfigValidator.Validate(Build());
 
         var error = Assert.Single(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "GitHubProjects");
-        Assert.Contains("Owner", error.Message);
-        Assert.Contains("Repo", error.Message);
-        Assert.Contains("ProjectNumber", error.Message);
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "DbBoard");
+        Assert.Contains("DbBoard:Project", error.Message);
+        Assert.Contains("Database:ConnectionString", error.Message);
     }
 
     [Fact]
-    public void GithubSelected_WithAllFields_NoError()
+    public void MissingProjectOnly_NamesOnlyProject()
     {
-        var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "github"),
-            ("GitHubProjects:Owner", "octo"),
-            ("GitHubProjects:Repo", "widgets"),
-            ("GitHubProjects:ProjectNumber", "4")));
+        var findings = StartupConfigValidator.Validate(Build(("Database:ConnectionString", "Host=x")));
 
-        Assert.DoesNotContain(findings, f => f.Severity == StartupConfigValidator.Severity.Error);
-    }
-
-    // ── Error: trello selected but fields missing ───────────────────────────
-
-    [Fact]
-    public void TrelloSelected_WithNoFields_ListsAllMissingKeys()
-    {
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", "trello")));
-
-        var error = Assert.Single(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "Trello");
-        Assert.Contains("Trello:ApiKey", error.Message);
-        Assert.Contains("Trello:ApiToken", error.Message);
-        Assert.Contains("Trello:BoardId", error.Message);
-    }
-
-    // ── Error: section populated but provider doesn't match ────────────────
-
-    [Fact]
-    public void GithubSectionPopulated_WithoutProviderSet_ProducesError()
-    {
-        // known footgun: GitHubProjects:* set without BoardProvider=github
-        // would silently become dead weight. Promoted to Error so operator must
-        // explicitly resolve the contradiction at startup.
-        var findings = StartupConfigValidator.Validate(Build(
-            ("GitHubProjects:Owner", "octo"),
-            ("GitHubProjects:Repo", "widgets"),
-            ("GitHubProjects:ProjectNumber", "4")));
-
-        var error = Assert.Single(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "GitHubProjects");
-        Assert.Contains("BoardProvider", error.Message);
+        var error = Assert.Single(findings, f => f.Key == "DbBoard");
+        Assert.Contains("DbBoard:Project", error.Message);
+        Assert.StartsWith("Required configuration is missing: DbBoard:Project.", error.Message);
     }
 
     [Fact]
-    public void TrelloSectionPopulated_ButGithubSelected_ProducesError()
+    public void BothKeysSet_NoErrors()
     {
-        var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "github"),
-            ("GitHubProjects:Owner", "octo"),
-            ("GitHubProjects:Repo", "widgets"),
-            ("GitHubProjects:ProjectNumber", "4"),
-            ("Trello:ApiKey", "key"),
-            ("Trello:ApiToken", "token"),
-            ("Trello:BoardId", "abc")));
+        var findings = StartupConfigValidator.Validate(BuildValid());
 
-        Assert.Contains(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "Trello");
-    }
-
-    [Fact]
-    public void BothSectionsPopulated_ProducesAmbiguityError()
-    {
-        var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "github"),
-            ("GitHubProjects:Owner", "octo"),
-            ("GitHubProjects:Repo", "widgets"),
-            ("GitHubProjects:ProjectNumber", "4"),
-            ("Trello:ApiKey", "key"),
-            ("Trello:ApiToken", "token"),
-            ("Trello:BoardId", "abc")));
-
-        Assert.Contains(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "BoardProvider");
+        Assert.Empty(findings);
     }
 
     // ── Error: unknown AgentExecutor ────────────────────────────────────────
@@ -137,7 +79,6 @@ public class StartupConfigValidatorTests
     public void UnknownAgentExecutor_ProducesError()
     {
         var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "stub"),
             ("AgentExecutor", "codexx")));
 
         Assert.Contains(findings, f =>
@@ -155,7 +96,6 @@ public class StartupConfigValidatorTests
     public void KnownAgentExecutorValues_DoNotWarn(string executor)
     {
         var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "stub"),
             ("AgentExecutor", executor)));
 
         Assert.DoesNotContain(findings, f => f.Key == "AgentExecutor");
@@ -163,30 +103,13 @@ public class StartupConfigValidatorTests
 
     // ── Negative cases: things we chose not to flag ─────────────────────────
 
-    [Fact]
-    public void StubProviderWithNoOtherConfig_ProducesNoFindings()
-    {
-        // The zero-config dev flow must remain clean.
-        var findings = StartupConfigValidator.Validate(Build());
-
-        Assert.Empty(findings);
-    }
 
     [Fact]
     public void MissingWorktreeBasePath_IsNotFlagged()
     {
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", "stub")));
+        var findings = StartupConfigValidator.Validate(BuildValid());
 
         Assert.DoesNotContain(findings, f => f.Key.Contains("Worktree"));
-    }
-
-    [Fact]
-    public void MissingDatabaseConnectionString_IsNotFlaggedHere()
-    {
-        // Handled elsewhere as a distinct warning about run-tracking being disabled.
-        var findings = StartupConfigValidator.Validate(Build(("BoardProvider", "stub")));
-
-        Assert.DoesNotContain(findings, f => f.Key.Contains("Database"));
     }
 
     // ── LogAndMaybeExit semantics ───────────────────────────────────────────
@@ -355,19 +278,15 @@ public class StartupConfigValidatorTests
     {
         // The exact legacy Docker setup that was the trigger for promoting these to errors:
         // legacy Docker.ImageName + DockerAgents:Claude/OpenCode/ClaudeQwen all set,
-        // BoardProvider=github, AgentExecutor=docker-claude-cli.
+        // AgentExecutor=docker-claude-cli.
         // Pre-fix: one warning that scrolled away in polling startup.
         // Post-fix: blocking error with migration hint covering all three executors.
         var findings = StartupConfigValidator.Validate(Build(
-            ("BoardProvider", "github"),
             ("AgentExecutor", "docker-claude-cli"),
             ("Docker:ImageName", "aiboard-agent-sandbox:godot"),
             ("DockerAgents:Claude:TimeoutSeconds", "1800"),
             ("DockerAgents:OpenCode:TimeoutSeconds", "3600"),
-            ("DockerAgents:ClaudeQwen:TimeoutSeconds", "3600"),
-            ("GitHubProjects:Owner", "owner"),
-            ("GitHubProjects:Repo", "owner/repo"),
-            ("GitHubProjects:ProjectNumber", "4")));
+            ("DockerAgents:ClaudeQwen:TimeoutSeconds", "3600")));
 
         Assert.False(StartupConfigValidator.LogAndMaybeExit(
             findings, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));

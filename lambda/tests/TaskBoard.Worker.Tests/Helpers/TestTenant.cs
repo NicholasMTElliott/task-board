@@ -10,7 +10,7 @@ internal sealed class TestTenant : ITenantIdentifier
 {
     public static readonly ITenantIdentifier Instance = new TestTenant();
 
-    public string Value => "stub:test";
-    public string Provider => "stub";
+    public string Value => "db:test";
+    public string Provider => "db";
     public string ShortHash => "deadbeef";
 }

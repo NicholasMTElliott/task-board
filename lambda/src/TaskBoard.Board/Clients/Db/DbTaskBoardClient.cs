@@ -118,7 +118,7 @@ public sealed class DbTaskBoardClient(
         if (request.ParentCardId is not null)
             parentId = await RequireCardAsync(request.ParentCardId, cancellationToken);
 
-        // Mirrors GitHubProjectsClient: CardType arrives as the full type label (e.g. "type:task").
+        // CardType arrives as the full type label (e.g. "type:task").
         var labels = new List<string>();
         if (!string.IsNullOrEmpty(request.CardType)) labels.Add(request.CardType);
         if (request.Labels is not null) labels.AddRange(request.Labels);

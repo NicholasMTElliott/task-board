@@ -73,7 +73,7 @@ Add `candidates` and `evaluator` to any agent_run step. Example for the implemen
 | `candidates[].providerParams` | no | Override per-candidate. Merged on top of the state's providerParams. |
 | `candidates[].retries` | no | Number of in-place retries on transient failures. Default 0. |
 | `candidates[].retryOn` | no | Which `FailureReason` values trigger retry. Default `["RATE_LIMIT", "TIMEOUT"]`. |
-| `evaluator.role` | yes | Must be a key in `roles`. Typically a strong reasoning model (`evaluator` → opus by default in `workflow.github.json`). |
+| `evaluator.role` | yes | Must be a key in `roles`. Typically a strong reasoning model (`evaluator` → opus by default in `workflow.classic.json`). |
 | `evaluator.taskPromptFile` | one of | Markdown file with the per-step-type evaluator prompt (see `prompts/evaluator/`). |
 | `evaluator.taskPrompt` | one of | Inline alternative to `taskPromptFile`. |
 | `evaluator.scoring` | no | `WinnerWithScores` (default) records 0–10 quality scores per candidate. `WinnerOnly` skips the scores and just records who won. |

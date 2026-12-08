@@ -5,10 +5,10 @@ namespace TaskBoard.Worker.Tests;
 public class RateLimitExceptionTests
 {
     [Fact]
-    public void Constructor_DefaultSource_IsBoardApi()
+    public void Constructor_DefaultSource_IsAgentCli()
     {
         var ex = new RateLimitException("msg");
-        Assert.Equal(RateLimitSource.BoardApi, ex.Source);
+        Assert.Equal(RateLimitSource.AgentCli, ex.Source);
     }
 
     [Fact]

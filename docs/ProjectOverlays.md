@@ -6,7 +6,7 @@ If your project's agent work needs a runtime that the upstream sandbox doesn't s
 
 | Option | Cost | Verdict |
 |---|---|---|
-| Fork the upstream `Dockerfile` into your project | Every aiboard release that touches the sandbox (CLI bumps, base-image swaps, security patches) is a manual merge. | Brittle. Avoid. |
+| Fork the upstream `Dockerfile` into your project | Every upstream change that touches the sandbox (CLI bumps, base-image swaps, security patches) is a manual merge. | Brittle. Avoid. |
 | Install the runtime at agent-run time | Every card pays the install cost; multiple steps compete for IO; the install is invisible to aiboard's container reuse. | Slow. Avoid. |
 | **Overlay the upstream image** | One small `Dockerfile` per executor family in your project repo; rebuild only when upstream or your tooling changes. | Recommended. |
 
@@ -133,7 +133,7 @@ You only need entries for executor families your workflow actually references; a
 ## 6. Operator workflow
 
 ```powershell
-# When upstream changes (aiboard release, base-image bump, CLI version change):
+# When upstream changes (aiboard sandbox change, base-image bump, CLI version change):
 cd <aiboard-source-or-install>
 .\scripts\build-sandbox.ps1            # or build-codex-sandbox.ps1 / build-opencode-sandbox.ps1
 

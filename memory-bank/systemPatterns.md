@@ -4,11 +4,11 @@
 
 ### Direct Agent Mode (current primary flow)
 ```
-CLI invocation: dotnet run -- --mode agent --card-id N --board-id 1 --workspace .
+CLI invocation: dotnet run -- --mode agent --card-id N --workspace .   (--board-id defaults to DbBoard:Project; a different value is refused)
     ↓
 AgentRunner (C#)
     ↓ fetch cards
-ITaskBoardClient (GitHub Projects / Trello / Stub)
+ITaskBoardClient (DbTaskBoardClient, Postgres)
     ↓ move to IN_PROGRESS column
     ↓ create git worktree, write task files + comments file
     ↓ execute steps sequentially (each step = Claude CLI subprocess)
@@ -17,7 +17,7 @@ Post-process: update card body, upsert step comments, move to outcome column
 
 ### Polling Mode
 ```
-dotnet run -- --mode polling --board-id 1 --workspace .
+dotnet run -- --mode polling --workspace .
     ↓ scans all cards on the board
     ↓ finds cards in "Ready for" trigger columns
     ↓ picks highest-priority card (via priority field)
@@ -35,17 +35,12 @@ MetricsRunner (C#)
 Formats and prints metrics table to stdout
 ```
 
-### Queue-based Mode (legacy, for webhook-triggered flows)
-```
-Webhook → Cloudflare Worker → PGMQ on Neon → .NET EventProcessor → Orchestrator → Board API
-```
-
-> **Current focus:** Direct CLI agent mode, polling mode, and metrics mode with GitHub Projects. Queue-based flow preserved for future webhook integration.
+Every mode requires `DbBoard:Project` + `Database:ConnectionString`. `BoardProvider` unset = `db`; any other value → startup error. GitHub is only a git remote.
 
 ## Core Design Patterns
 
 ### State Machine
-Board columns (GitHub Projects status field / Trello lists) are the authoritative state of a card. By default, each state key in the workflow config equals the column name. With `WorkflowState.Column`, multiple states can share a single column, disambiguated by card filters (field values, assignee, labels). The centralized `WorkflowConfig.ResolveState(BoardCard)` method replaces all direct dictionary lookups — it matches card column name to effective column, evaluates filters, and throws `InvalidOperationException` on ambiguity. The AgentRunner determines transitions deterministically based on workflow config.
+Board columns are the authoritative state of a card. By default, each state key in the workflow config equals the column name. With `WorkflowState.Column`, multiple states can share a single column, disambiguated by card filters (field values, assignee, labels). The centralized `WorkflowConfig.ResolveState(BoardCard)` method replaces all direct dictionary lookups — it matches card column name to effective column, evaluates filters, and throws `InvalidOperationException` on ambiguity. The AgentRunner determines transitions deterministically based on workflow config.
 
 ### Multi-Step Execution
 States can define multiple sequential steps, each with its own role (and therefore model) and task prompt. Steps execute in order within the same worktree. Communication between steps happens via:
@@ -108,20 +103,19 @@ Provider-agnostic interface for all board operations:
 - `MoveCardToColumnAsync(cardId, columnId)` — state transitions
 - `UpsertAgentCommentAsync(cardId, body, marker)` — agent feedback with HTML marker for idempotent upsert
 
-Implementations: `GitHubProjectsClient` (via `gh` CLI), `TrelloClient` (HTTP), `DbTaskBoardClient` (Postgres), `StubTaskBoardClient` (testing).
-Selection via `BOARD_PROVIDER` env var: `github`, `trello`, `db`, or default `stub`.
+Implementation: `DbTaskBoardClient` (Postgres). Tests use NSubstitute or the real DB board; no in-memory board.
 
-**DB board (`BoardProvider=db`, Phase 1).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`), `board_comment` (+`author_kind`, V27), `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, `StartupConfigValidator`). Tenant `db:{Project}`; polling `--board-id` = project slug. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId`. `CreateCardRequest.CardType` stored as a label (mirrors GitHub). Project row auto-created on first `CreateCardAsync`. No `gh`/board-shape probe.
+**DB board (`BoardProvider=db`, the only board).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`), `board_comment` (+`author_kind`, V27), `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, no default project, `StartupConfigValidator`). Tenant `db:{Project}`; `--board-id` (any mode) defaults to the project slug, mismatch refused. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId`. `CreateCardRequest.CardType` stored as a label. Project row auto-created on first `CreateCardAsync`.
 
 **Project layout.** `lambda/src/TaskBoard.Board` (class lib): `ITaskBoardClient`, `ICardDependencyClient`, `ICrossReferenceResolver`, `CardReference`, `Clients/Db/*`; namespaces kept as `TaskBoard.Worker.*`. Referenced by Worker and Api. Api must not reference Worker (Worker content/appsettings would flow into Api output).
 
 **Web API (`lambda/src/TaskBoard.Api`, assembly `aiboard-api`).** ASP.NET Core minimal API, default `http://127.0.0.1:5080`. Auth: `AccessAuthenticationHandler` validates `Cf-Access-Jwt-Assertion` (RS256 via `IAccessSigningKeys` → `CloudflareAccessSigningKeys`, JWKS `https://{TeamDomain}/cdn-cgi/access/certs`, 1h cache, forced refresh ≤1/min on unknown kid; issuer `https://{TeamDomain}`; audience = AUD tag; lifetime, 1 min skew). Name = `email` ?? `common_name`; key-fetch failure → 401 (stale keys kept, 30s backoff, 10s HTTP timeout). Fallback policy = `AccessOptions.IsAllowed(principal)`: name in `CloudflareAccess:AllowedEmails`, or name == `DevUser` AND claim `aiboard:auth=dev-cookie` (a JWT naming DevUser is not enough) (else 403); anonymous only `/healthz`, `/dev-login` (dev), static UI; unknown `/api/*` → authenticated 404. Middleware: CSP/nosniff/no-referrer headers; non-GET/HEAD/OPTIONS require `Sec-Fetch-Site` same-origin|none or, when absent, `Origin` equal (scheme+host+port) to the request origin or `CloudflareAccess:PublicOrigin` (else 403). `AllowedHosts` default `localhost;127.0.0.1` (add tunnel hostname). DevUser honoured only if Development AND loopback AND no `Cf-Ray`/`Cf-Connecting-Ip` AND cookie `aiboard_dev` == `DevLoginKey` (random per run or `CloudflareAccess:DevKey`; set via `/dev-login?key=`, URL logged at startup). Startup throws outside dev-login mode without `TeamDomain`+`Audience`+`AllowedEmails`, and always if `WorkflowConfigPath` (relative to content root) is missing/empty. Endpoints (`Board/BoardApi.cs`): `GET /api/me`, `GET /api/workflow` (columns from `WorkflowConfigPath`, decl. order, first state's gateType), `GET|POST /api/projects`, `GET|POST /api/projects/{p}/cards`, `GET /api/projects/{p}/cards/{id}` (card+comments+parent+children+blockers), `POST …/{id}/move` (column must exist in workflow), `POST …/{id}/comments`. Per-request `DbTaskBoardClient` with `AgentUser` = signed-in user, `CommentAuthorKind=human`. `board_comment.author_kind` (V27, `agent`|`human`, default agent) drives `isAgent`; never inferred from body. `DbTaskBoardClient` marker upsert/delete match `author_kind='agent'` only. Owner decisions are single transactions via `CardEffect(MoveTo, Comment, CommentAuthor, CommentKind)`: `PgStepStore.AcceptAsync/RejectAsync(…, then)`, `DecideContractAsync(card, approve, then)` (conditional on `contract_status='proposed'`), `PgQuestionStore.AnswerAllAsync(…, then, rejectAttemptId, rejectNote)` (rolls back if the attempt was already decided) → 409 on loss. Answer comments (`FormatAnswers`) quote agent text (`> ` lines, quoted option labels, `aiboard-log` → `aiboard_log`); owner words follow `Owner's choice|note|answer:`. Step reject also posts human comment `Change request for step {label} ({title}): {note}`. Human bodies/comments containing `aiboard-log` → 400. Tests: `lambda/tests/TaskBoard.Api.Tests` (WebApplicationFactory, test RSA keys; DB tests self-clean).
 
-**Step loop (Phase 2, DB board only).** Tables V28: `task_step` (label `1..n` | `F-n`, `done_criteria` jsonb, `check_command`, `needs_owner`, status queued|running|verifying|presented|accepted|failed, `stale`), `step_attempt` (n, base_sha, commit_sha, attempt_ref, verdict, callouts jsonb, check_status pass|fail|error|none, reject_note, auto_accepted), `step_evidence` (kind image|video|markdown|diff|log, criterion_index, artifact_sha256); `board_card.approval_mode` (checkpoints|every_step), `contract_status`. Store `TaskBoard.Board/Steps/PgStepStore`; files `FileArtifactStore` (`{sha[..2]}/{sha}`; root `FileArtifactStore.ResolveRoot`: `Artifacts:Root` must be absolute, default `%LOCALAPPDATA%/aiboard/artifacts`, shared by worker and API). Workflow `workflow.steps.json`: … → Ready for Contract (step `producesContract:true`) → Contract Review (manual) → Steps (`step_loop`) ⇄ Running Step / Step Review (manual) → Ready for Code Review → Tested → Approved → Done. Contract: `AgentRunner` reads `.aiboard/contract.json` (`StepFiles.ReadContract`, ≤30 steps, each needs title + ≥1 criterion) → `ProposeContractAsync`; invalid → step ERROR. API approve → card to step-loop column. `StepLoopRunner` (one attempt per pickup): first claims via `PgCardClaims.TryClaimAsync` (V31 `board_card.claim_token`/`claim_expires_utc`; one conditional UPDATE moves loop column → IN_PROGRESS column + sets token; lease 10 min, renewed every lease/3 by `Hold`, released on exit; lost claim → skip). Other gate types (agent_run, system_merge, children_complete) are claimed by `CardClaimGuard.RunAsync` (DB board only; registered with `PgCardClaims`): `TryClaimInPlaceAsync` (card must still be in the picked column, no live claim; runner then does its own IN_PROGRESS move), `Hold` lease, release after; lost claim → `AgentRunResult(COMPLETE, "Claimed by another worker.")`. Used by `PollingRunner.DispatchAsync` and direct `--mode agent`. `PollingRunner` calls `CardClaimGuard.RecoverAbandonedAsync(project)` each cycle: for each claimed gate type's IN_PROGRESS column (`WorkingColumns()`; skipped if several trigger columns lead to it), cards with expired/no lease → trigger column. Under the claim: no unaccepted step → COMPLETE transition; current presented|failed → NEEDS_INFO target; leftover running|verifying attempt → `RequeueAsync`; else worktree `aiboard/{id}-{slug}`, dirty worktree → `git stash push -u` (never reset away), reset+clean to the step's first-attempt `base_sha` (CYCLE), write `.aiboard/step.json` + `.aiboard/.gitignore` (`*`), run role of `state.Steps[0]` with prompt placeholders `{StepLabel} {StepTitle} {DoneCriteria} {CheckCommand} {Proof} {Attempt} {OwnerNote}`; agent writes `.aiboard/evidence/manifest.json` + `.aiboard/step-result.json`. Orchestrator commits `Step {label}: {title}`, `update-ref refs/aiboard/attempts/{card}/{label}/{n}`, pushes only if `origin` and remote tip ∈ this card's attempt commit/base SHAs (`--force-with-lease=refs/heads/{b}:{tip}`); foreign tip or push failure → CAUTION callout, attempt kept locally; stores diff + manifest files (validated: relative, inside evidence dir, ≤50 MB, ≤20 items, png/jpg/webp/gif/mp4/webm/md/txt/log). `StepCheckRunner` runs the check at the commit in a detached temp worktree: `docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --entrypoint sh {StepLoop:CheckImage} -lc <check>` (container prefix `aiboard-chk-`; exit 125–127 + docker stderr → `error`). Auto-accept iff mode checkpoints AND !needs_owner AND check pass AND no BLOCKER → card back to step-loop column; else NEEDS_INFO target. Agent NEEDS_INFO/ERROR → attempt failed; owner answers by rejecting the failed attempt with a note. API reject also appends a human comment `Change request for step {label} ({title}): {note}` (downstream agents read comments, not `reject_note`); `review_steps.md`: owner comments override the design, never fix away an owner request. Whole attempt (git → agent → commit → check → present) is one try: rate limit/cancel → `RequeueAsync` + card to loop column; any other exception → `FailAttemptAsync` + ERROR transition. `FailAttemptAsync`/`RequeueAsync` only touch running|verifying attempts. Callouts sorted BLOCKER→CAUTION→NOTE before the 20 cap (`StepFiles.MaxCallouts`). Check output via `StepCheckRunner.RunBoundedAsync` (`TailBuffer`, last 8000 chars per stream while draining). Agent-file safety: `WorktreeLinks.ScrubAiboard` deletes every symlink/junction under `.aiboard/` (never follows) at run start and after every agent invocation (`AgentRunner.ExecuteWithSessionAsync` finally, candidate runs, step loop prepare + post-agent); `StepFiles.ReadAgentFile` (≤1 MB, no link in path via `WorktreeLinks.HasLinkBelow`) for contract/fixes/step-result/manifest; evidence also rejected through links. Queue mode refuses workflows with `step_loop` states. Comments `<!-- aiboard-log kind:step_loop step:{label|done|halt|rework} -->`. REWORK: step flag `producesFixes` (agent_run only; requires `REWORK` transition; exclusive with `producesContract`); reviewer writes `.aiboard/fixes.json` `{"fixes":[StepSpec…]}` (≤10; `[]` = pass; missing → step ERROR) → `PgStepStore.AppendFixRoundAsync` (labels `F-n`, `task_step.rework_round` V29) → state takes `REWORK` (→ step loop) instead of `COMPLETE`. After `AgentRunner.MaxReworkRounds`=3 rounds → NEEDS_INFO (Review Questions: owner sends back or accepts as is). `producesContract`/`producesFixes` steps bypass `RerunCacheGate`. Stub agent honours prompt markers `<!-- aiboard:contract -->` / `<!-- aiboard:step-loop -->`. Tests: `StepLoopRunnerTests` (real DB + temp git, fake docker), `StepFilesTests`.
+**Step loop (Phase 2, DB board only).** Tables V28: `task_step` (label `1..n` | `F-n`, `done_criteria` jsonb, `check_command`, `needs_owner`, status queued|running|verifying|presented|accepted|failed, `stale`), `step_attempt` (n, base_sha, commit_sha, attempt_ref, verdict, callouts jsonb, check_status pass|fail|error|none, reject_note, auto_accepted), `step_evidence` (kind image|video|markdown|diff|log, criterion_index, artifact_sha256); `board_card.approval_mode` (checkpoints|every_step), `contract_status`. Store `TaskBoard.Board/Steps/PgStepStore`; files `FileArtifactStore` (`{sha[..2]}/{sha}`; root `FileArtifactStore.ResolveRoot`: `Artifacts:Root` must be absolute, default `%LOCALAPPDATA%/aiboard/artifacts`, shared by worker and API). Workflow `workflow.steps.json`: … → Ready for Contract (step `producesContract:true`) → Contract Review (manual) → Steps (`step_loop`) ⇄ Running Step / Step Review (manual) → Ready for Code Review → Tested → Approved → Done. Contract: `AgentRunner` reads `.aiboard/contract.json` (`StepFiles.ReadContract`, ≤30 steps, each needs title + ≥1 criterion) → `ProposeContractAsync`; invalid → step ERROR. API approve → card to step-loop column. `StepLoopRunner` (one attempt per pickup): first claims via `PgCardClaims.TryClaimAsync` (V31 `board_card.claim_token`/`claim_expires_utc`; one conditional UPDATE moves loop column → IN_PROGRESS column + sets token; lease 10 min, renewed every lease/3 by `Hold`, released on exit; lost claim → skip). Other gate types (agent_run, system_merge, children_complete) are claimed by `CardClaimGuard.RunAsync` (DB board only; registered with `PgCardClaims`): `TryClaimInPlaceAsync` (card must still be in the picked column, no live claim; runner then does its own IN_PROGRESS move), `Hold` lease, release after; lost claim → `AgentRunResult(COMPLETE, "Claimed by another worker.")`. Used by `PollingRunner.DispatchAsync` and direct `--mode agent`. `PollingRunner` calls `CardClaimGuard.RecoverAbandonedAsync(project)` each cycle: for each claimed gate type's IN_PROGRESS column (`WorkingColumns()`; skipped if several trigger columns lead to it), cards with expired/no lease → trigger column. Under the claim: no unaccepted step → COMPLETE transition; current presented|failed → NEEDS_INFO target; leftover running|verifying attempt → `RequeueAsync`; else worktree `aiboard/{id}-{slug}`, dirty worktree → `git stash push -u` (never reset away), reset+clean to the step's first-attempt `base_sha` (CYCLE), write `.aiboard/step.json` + `.aiboard/.gitignore` (`*`), run role of `state.Steps[0]` with prompt placeholders `{StepLabel} {StepTitle} {DoneCriteria} {CheckCommand} {Proof} {Attempt} {OwnerNote}`; agent writes `.aiboard/evidence/manifest.json` + `.aiboard/step-result.json`. Orchestrator commits `Step {label}: {title}`, `update-ref refs/aiboard/attempts/{card}/{label}/{n}`, pushes only if `origin` and remote tip ∈ this card's attempt commit/base SHAs (`--force-with-lease=refs/heads/{b}:{tip}`); foreign tip or push failure → CAUTION callout, attempt kept locally; stores diff + manifest files (validated: relative, inside evidence dir, ≤50 MB, ≤20 items, png/jpg/webp/gif/mp4/webm/md/txt/log). `StepCheckRunner` runs the check at the commit in a detached temp worktree: `docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --entrypoint sh {StepLoop:CheckImage} -lc <check>` (container prefix `aiboard-chk-`; exit 125–127 + docker stderr → `error`). Auto-accept iff mode checkpoints AND !needs_owner AND check pass AND no BLOCKER → card back to step-loop column; else NEEDS_INFO target. Agent NEEDS_INFO/ERROR → attempt failed; owner answers by rejecting the failed attempt with a note. API reject also appends a human comment `Change request for step {label} ({title}): {note}` (downstream agents read comments, not `reject_note`); `review_steps.md`: owner comments override the design, never fix away an owner request. Whole attempt (git → agent → commit → check → present) is one try: rate limit/cancel → `RequeueAsync` + card to loop column; any other exception → `FailAttemptAsync` + ERROR transition. `FailAttemptAsync`/`RequeueAsync` only touch running|verifying attempts. Callouts sorted BLOCKER→CAUTION→NOTE before the 20 cap (`StepFiles.MaxCallouts`). Check output via `StepCheckRunner.RunBoundedAsync` (`TailBuffer`, last 8000 chars per stream while draining). Agent-file safety: `WorktreeLinks.ScrubAiboard` deletes every symlink/junction under `.aiboard/` (never follows) at run start and after every agent invocation (`AgentRunner.ExecuteWithSessionAsync` finally, candidate runs, step loop prepare + post-agent); `StepFiles.ReadAgentFile` (≤1 MB, no link in path via `WorktreeLinks.HasLinkBelow`) for contract/fixes/step-result/manifest; evidence also rejected through links. Comments `<!-- aiboard-log kind:step_loop step:{label|done|halt|rework} -->`. REWORK: step flag `producesFixes` (agent_run only; requires `REWORK` transition; exclusive with `producesContract`); reviewer writes `.aiboard/fixes.json` `{"fixes":[StepSpec…]}` (≤10; `[]` = pass; missing → step ERROR) → `PgStepStore.AppendFixRoundAsync` (labels `F-n`, `task_step.rework_round` V29) → state takes `REWORK` (→ step loop) instead of `COMPLETE`. After `AgentRunner.MaxReworkRounds`=3 rounds → NEEDS_INFO (Review Questions: owner sends back or accepts as is). `producesContract`/`producesFixes` steps bypass `RerunCacheGate`. Stub agent honours prompt markers `<!-- aiboard:contract -->` / `<!-- aiboard:step-loop -->`. Tests: `StepLoopRunnerTests` (real DB + temp git, fake docker), `StepFilesTests`.
 
 **Web UI (`web/`).** React 19 + TS + Vite; `npm run build` → `lambda/src/TaskBoard.Api/wwwroot` (gitignored). Hash routes `#/p/{project}[/c/{id}]`; polls every 10s while visible. Lanes from gateType (`board.ts`): manual_gate + holding (except `Waiting*`) → "Waiting on you"; in_progress/system_merge/agent_run/`Waiting*` → "In progress"; manual_entry → Backlog; terminal → Done. Decision box shows latest agent chunk above the question. Agent/comment text rendered as plain text only (prompt-injection safety); only a leading `aiboard-log` marker is stripped/trusted for titles, all other text (incl. HTML comments) shown verbatim. Font Atkinson Hyperlegible (bundled via @fontsource). Theme tokens in `styles.css`; dark mode via `prefers-color-scheme` (D11). Steps UI (`Steps.tsx`): Contract Review → `ContractDecision`; Step Review → `StepDecision` (verdict, server check, callouts BLOCKER-first, criteria → evidence buttons, not `#` anchors since routing is hash-based); `StepTimeline` (position, approval-mode radios, current step open, decided step not repeated). Owner queue order: Error → Questions → Step Review → approvals, then priority. UX tests: Playwright in `web/e2e/` (`npm run test:e2e`; API on :5099, dev-login cookie, seeds/deletes a project via `pg`, axe WCAG 2.1 AA, desktop + phone projects, screenshots in `web/test-results/screens/`). Human doc: `docs/WebBoard.md`.
 
-**GitHub body encoding invariant:** `GitHubProjectsClient` must not send issue/comment/PR body text through `gh --body ...` or stdin (`--input -`) on Windows. All body writes use UTF-8 no-BOM temp files (`--body-file` or `gh api --input <file>`). `ProcessRunner.ConfigureUtf8Io` sets redirected stdin/stdout/stderr encoding to UTF-8 and injects `PYTHONIOENCODING=utf-8`, `DOTNET_SYSTEM_CONSOLE_UTF8IO=1` for child tools. Rationale: Windows OEM code pages can transcode non-ASCII (`→`, `—`, `✓`, CJK) into mojibake when piped to `gh`, and repeated edits compound corruption.
+**Child-process encoding:** `ProcessRunner.ConfigureUtf8Io` sets redirected stdin/stdout/stderr to UTF-8 and injects `PYTHONIOENCODING=utf-8`, `DOTNET_SYSTEM_CONSOLE_UTF8IO=1` (Windows OEM code pages mojibake non-ASCII otherwise).
 
 ### Agent Contract
 The agent executor (`ClaudeAgentExecutor`) uses `--json-schema` to enforce structured output:
@@ -170,8 +164,7 @@ Provider-agnostic dependency surface:
 - `DependencyPolicy` config: `enabled` (default false), `enforcedStates` (no implicit default — empty/null is a no-op so operators must explicitly list the states/columns to gate), `satisfiedColumns` (default terminal columns), `commentOnBlocked`. `enforcedStates` matches against `state.Name` first and the card's column name as a fallback (column matches are coarser in shared-column workflows). Validator (`WorkflowConfigValidator`) accepts state names OR effective columns for both `enforcedStates` and `satisfiedColumns`.
 - `DependencyGuard`: runs before IN_PROGRESS transition. Polling skips blocked cards and selects the next eligible card. Direct agent and merge runs return `NEEDS_INFO` without moving the card. Per-cycle hydration cache (`Dictionary<string, BoardCard>?` parameter on `CheckAsync`) — `PollingRunner` allocates one per cycle so two enforced cards sharing a blocker only fetch the blocker's card body once. Closed-and-completed blockers short-circuit hydration entirely (column lookup unnecessary). Blocked-comment marker: `<!-- aiboard-log kind:dependency_blocked ... -->`. Read-only callers (`DiagnoseRunner`) pass `recordSideEffects: false` to the full-control `CheckAsync` overload — the result is returned without writing to `card_dependency_wait`, posting the blocked-comment, or logging the blocking decision.
 - Satisfaction: blocker column in `satisfiedColumns` OR provider reports closed-and-completed (closed-as-not_planned still blocks).
-- Failure modes: transient lookup errors (auth, 5xx, network) are caught and treated as "not blocked" so the pipeline keeps moving. **Contract violations** (`DependencyApiContractException` — non-array root from `gh api`, non-JSON body) propagate up unswallowed so operators notice when the upstream API shape changes rather than silently treating every blocked card as clear.
-- `GitHubIssueDependencyClient`: caches issue numeric→database id resolution in a `ConcurrentDictionary<string, long>` for the lifetime of the singleton (immutable mapping); avoids re-shelling `gh api` on every `AddBlockedByAsync`/`RemoveBlockedByAsync` for repeated blockers.
+- Failure modes: lookup errors (DB) are caught (`when ex is not OperationCanceledException`), logged as warnings, and treated as "not blocked" so the pipeline keeps moving.
 - `IDependencyWaitStore`: observational DB writes only; provider remains source of truth. `PgDependencyWaitStore` binds the resolution UPDATE's `text[]` parameter explicitly via `NpgsqlDbType.Array | NpgsqlDbType.Text` (Npgsql's inference from `string[]` is brittle).
 
 Ticket creation dependency contract:
@@ -186,19 +179,18 @@ blocks:
 - `blockedBy`: created ticket waits for referenced cards.
 - `blocks`: referenced cards wait for created ticket.
 - Refs: same-batch `new-{slug}.md`, existing issue number, or `current` source card.
-- `UpdateFileProcessor` parses all `new-*.md` files first (sorted alphabetically by filename for deterministic outcome across filesystems — NTFS happens to return name-ordered, ext4 with dir_index does not), creates cards, resolves slugs, rejects self-dependencies and **direct A↔B cycles only** (deeper cycles like A→B→C→A are the provider's responsibility — GitHub Issues rejects them itself), then applies links via `ICardDependencyClient`.
+- `UpdateFileProcessor` parses all `new-*.md` files first (sorted alphabetically by filename for deterministic outcome across filesystems — NTFS happens to return name-ordered, ext4 with dir_index does not), creates cards, resolves slugs, rejects self-dependencies and **direct A↔B cycles only** (deeper cycles like A→B→C→A are not detected), then applies links via `ICardDependencyClient`.
 
 ### Image Downloading
 `ImageDownloader` downloads images referenced in card bodies (markdown `![](url)` and HTML `<img src>`) to `.aiboard/images/{cardId}/` in the worktree. Images are passed to the agent as local files via `TaskFileManager`.
 - Named HttpClient `"ImageDownloader"` configured at startup with `User-Agent: TaskBoard-Worker/1.0`
-- When `boardProvider == "github"`, a GitHub token is obtained via `gh auth token` at startup and set as a Bearer Authorization header (required for `github.com/user-attachments/assets/` URLs which return 404 without auth)
 - Max 20 images per card, 10 MB per image
 - Filenames: SHA256(url)[0:12] + extension (deterministic, deduplicating)
 - Failures are logged and silently skipped — never block agent execution
 
 ### Agent Executor Pattern
-Agent executors are registered via `AgentExecutorResolver` which resolves by provider key (`claude-cli`, `codex`, `stub`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`). `AGENT_EXECUTOR` env var has these modes:
-- `stub` — all providers mapped to stub (testing/dev)
+Agent executors are registered via `AgentExecutorResolver` which resolves by provider key (`claude-cli`, `codex`, `stub`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`). `AgentExecutor` config key (env `AgentExecutor`, flag `--agent-executor`) has these modes:
+- `stub` — all providers mapped to the stub agent (testing/dev; board is still the DB board)
 - `docker-claude-cli` — Docker executor registered under both `docker-claude-cli` and `claude-cli` keys; `claude-cli` workflow roles transparently route to Docker without config changes; fails fast at startup if Docker unavailable
 - `docker-codex`, `docker-opencode`, `docker-claude-qwen` — fail-fast if Docker unavailable; distinct provider keys with no aliasing
 - unset / any other value — production auto-detect mode: Docker-backed executors are registered when Docker is available; host CLIs are registered only when allowed by the unsafe gate; other values trigger a deprecation warning
@@ -316,13 +308,13 @@ The .NET worker invokes the Claude CLI (`claude`) as a subprocess via `ClaudeAge
 - Timeout: event-based capture (`OutputDataReceived`/`ErrorDataReceived`) for partial output on timeout
 
 ### Merge Resolution
-When a merge conflict is detected (via `MERGE_CONFLICT` transition), a `merge_resolver` agent (Sonnet 4.6) is invoked to resolve conflicts before retrying. Configured in `workflow.github.json` under `mergeResolution`.
+When a merge conflict is detected (via `MERGE_CONFLICT` transition), a `merge_resolver` agent (Sonnet 4.6) is invoked to resolve conflicts before retrying. Configured in `workflow.classic.json` under `mergeResolution`.
 
 ### System Merge (Approved → Done)
 The `Approved` state has `gateType: "system_merge"`. The system automatically merges the PR and moves the card to `Done`. On merge conflict, falls back to `Ready for Implementation`.
 
 ### Estimation
-The design pipeline includes a calibration-based estimation step (step 4). Configuration in `workflow.github.json`:
+The design pipeline includes a calibration-based estimation step (step 4). Configuration in `workflow.classic.json`:
 ```json
 "estimation": { "calibrationTicketId": "34", "calibrationSize": 1, "fieldName": "Estimate", "scale": [1, 2, 4, 8] }
 ```
@@ -341,7 +333,7 @@ User stories can generate child task tickets via the `cardTypes` config:
 ```
 
 **Card type discriminators — labels, fields, or both.**
-- Label-based (default): issues are labeled `type:story`, `type:task`, `type:bug`. `CardTypeDefinition.LabelPrefix` controls the format. Set `LabelPrefix` to empty/null to opt a type out of labels.
+- Label-based (default): cards are labeled `type:story`, `type:task`, `type:bug`. `CardTypeDefinition.LabelPrefix` controls the format. Set `LabelPrefix` to empty/null to opt a type out of labels.
 - Field-based: set `WorkflowConfig.CardTypeField` (e.g. `"Type"`) to name a project field that holds the type. `UpdateFileProcessor` writes `CardTypeDefinition.Name` into that field on create and reads it from parent `Metadata` first when resolving parent type for `AllowedChildren` enforcement; labels are checked as a fallback.
 - Both mechanisms can coexist. Validator errors only when a `CardTypeDefinition` has **neither** a non-empty `LabelPrefix` nor a global `CardTypeField`.
 
@@ -378,29 +370,25 @@ Ready for Design → Designed → Ready for Implementation → ... → Approved 
 - `CompletionRunner` still exists for other `children_complete` use cases but is not used in the story-to-task flow
 
 ### Multi-Tenant DB Partitioning
-Multiple projects (different GitHub repos/projects, Trello boards) can share one Postgres instance without colliding or blending data. Every per-tenant table carries a `tenant_id` column as the leading PK; every store query filters on it.
+Multiple projects can share one Postgres instance without colliding or blending data. Every per-tenant table carries a `tenant_id` column as the leading PK; every store query filters on it.
 
 **`ITenantIdentifier`** — process-lifetime singleton resolved once at DI registration:
-- `Value` — canonical `{provider}:{identifier}` string (e.g. `github:owner/repo/4`, `trello:abc123`, `stub:test`)
-- `Provider` — bare prefix (`github`, `trello`, `stub`)
-- `ShortHash` — 8-char lowercase hex of `SHA256(Value)`; used where the full string is too long or character-restricted (Docker container names; future PGMQ queue names)
+- `Value` — canonical `db:{project}` string
+- `Provider` — bare prefix (`db`)
+- `ShortHash` — 8-char lowercase hex of `SHA256(Value)`; used where the full string is too long or character-restricted (Docker container names)
 
-**`TenantIdentifierFactory.Create(boardProvider, ghOpts, trelloOpts, stubName)`** — fail-fast resolution:
-- `github` → requires `Owner`, `Repo`, `ProjectNumber`; throws `InvalidOperationException` naming the missing config key
-- `trello` / `live` → requires `Trello:BoardId`
-- `stub` (and unrecognised providers) → uses `Stub:TenantName` or defaults to `"test"`
+**`TenantIdentifierFactory.Create`** — fail-fast: requires `DbBoard:Project`; throws `InvalidOperationException` naming the missing key.
 
 Resolved during service registration in `Program.cs` so missing required config aborts startup before the host runs (no untenanted rows can be written).
 
-**Tables partitioned (V15):** `agent_run`, `step_result`, `card_state`, `processed_events` — all have `tenant_id TEXT NOT NULL` as the leading PK column. Indexes lead with `tenant_id`. `step_result` FK is composite `(tenant_id, run_id) → agent_run(tenant_id, run_id)`.
+**Tables partitioned:** `agent_run`, `step_result` have `tenant_id TEXT NOT NULL` as the leading PK column. Indexes lead with `tenant_id`. `step_result` FK is composite `(tenant_id, run_id) → agent_run(tenant_id, run_id)`.
 
 **Views (V16):** `v_run_metrics`, `v_step_duration`, `v_card_metrics`, `v_card_rework` all project `tenant_id` so callers can scope queries.
 
-**Stores:** `PgRunStore`, `PgMetricsStore`, `CardClaimService` inject `ITenantIdentifier`; every INSERT carries `tenant_id`, every SELECT/UPDATE filters on it (including run-id-keyed updates — prevents cross-tenant clobbering).
+**Stores:** `PgRunStore`, `PgMetricsStore` inject `ITenantIdentifier`; every INSERT carries `tenant_id`, every SELECT/UPDATE filters on it (including run-id-keyed updates — prevents cross-tenant clobbering).
 
 **Docker container naming:** `DockerClaudeAgentExecutor.BuildContainerName` emits `{prefix}-{tenantHash}-{cardId}-{rand}`; `AgentRunner` session container is `aiboard-{tenantHash}-{cardId}`. Two tenants with the same numeric `card_id` produce different container names. Orphaned-container detection still matches the `aiboard-` prefix.
 
-**Not (yet) tenant-scoped:** PGMQ queues (`events`, `pings`) remain global; queue mode is legacy/secondary. `ITenantIdentifier.ShortHash` is the intended suffix when this is addressed.
 
 **Migration path:** V15 drops & recreates tables (no data preserved by design); V16 recreates the four metrics views.
 
@@ -416,9 +404,9 @@ Resolved during service registration in `Program.cs` so missing required config 
 - `CliRateLimitDetector` holds the per-CLI stderr pattern lists and a single `Matches(stderr, patterns)` helper (case-insensitive substring match). `ClaudePatterns` = "rate limit", "overloaded". `CodexDefaultPatterns` = "rate limit" / "rate-limit" / "rate_limit" / "ratelimit" / "too many requests" / "insufficient_quota" / "quota exceeded". Bare "429" is deliberately omitted (false-positive risk on numeric substrings).
 - `ClaudeAgentExecutor.IsRateLimited` is a shim over the shared detector; `DockerClaudeAgentExecutor` reuses it directly. `CodexAgentExecutor.IsRateLimited` (instance method) merges `CodexDefaultPatterns` with operator-supplied `CodexCliLlmOptions.RateLimitPatterns`.
 - **Stdout NDJSON detection.** Claude CLI `--output-format stream-json` can emit rate limits as stdout events shaped like `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected",...}}`. `AgentOutputParser.HasRejectedRateLimitEvent(stdout)` walks NDJSON and returns true for any `rate_limit_event` whose `rate_limit_info.status` is not `"allowed"`. Matching is type-discriminated; malformed lines are skipped. `ClaudeAgentExecutor.IsRateLimitedStdout(stdout)` wraps the helper, and all Claude-family executors (`ClaudeAgentExecutor`, `DockerClaudeAgentExecutor`, `DockerClaudeQwenAgentExecutor`) check it on non-zero exits after Docker infra exit-code classification (125/126/127/137). Codex has no equivalent event shape.
-- All three executors throw `RateLimitException(RateLimitSource.AgentCli)` on: non-zero exit + matching stderr, OR non-zero exit + matching stdout `rate_limit_event`, OR exit 0 + empty stdout + matching stderr. `GitHubProjectsClient` detects board-side rate limits (HTTP 429, "abuse detection", "secondary rate") and throws with `RateLimitSource.BoardApi`.
+- All three executors throw `RateLimitException(RateLimitSource.AgentCli)` on: non-zero exit + matching stderr, OR non-zero exit + matching stdout `rate_limit_event`, OR exit 0 + empty stdout + matching stderr.
 - `AgentRunner` catches `RateLimitException`, restores card to trigger column for retry.
-- `PollingRunner` applies aggressive backoff: board API = 2min base, agent CLI = 30min base (cap 2hr).
+- `PollingRunner` backs off on agent CLI rate limits: 30min base (cap 2hr).
 
 ### Codex Executor Defensive Diagnostics
 `CodexAgentExecutor` is instrumented for loud failure and rich diagnostics. Silent text fallbacks are avoided.
@@ -438,9 +426,9 @@ All three CLI executors (`ClaudeAgentExecutor`, `CodexAgentExecutor`, `DockerCla
 Per-process stuck detection is layered on top of the hard wall-clock cap. `ProcessRunner.RunProcessAsync` accepts optional `int? inactivityTimeoutSeconds`. When set, a background monitor tracks the most recent stdout/stderr line via `Interlocked.Exchange` and polls every `max(1, min(30, threshold/4))` seconds. If the gap exceeds the threshold while the process is running, it cancels a scoped linked token and converts the resulting `OperationCanceledException` into `InactivityTimeoutException : TimeoutException`. Existing Docker cleanup paths, `AgentRunner.ClassifyFailure`, and candidate retry-on-timeout handling consume it as `TimeoutException`. `InactivityTimeoutSeconds = null` disables the check. Defaults: `TimeoutSeconds=7200`, `InactivityTimeoutSeconds=1200` on `DockerAgentOptionsBase`, `ClaudeCliLlmOptions`, and `CodexCliLlmOptions`.
 
 ### Two-Phase Graceful Shutdown
-Applies to `--mode polling` and `--mode queue` (not agent mode — single card, exits naturally).
+Applies to `--mode polling` (not agent mode — single card, exits naturally).
 
-**`ShutdownCoordinator`** — thread-safe singleton injected into `Program.cs`, `PollingRunner`, `QueueDrivenRunner`, and `AgentRunner`:
+**`ShutdownCoordinator`** — thread-safe singleton injected into `Program.cs`, `PollingRunner`, and `AgentRunner`:
 - `RequestShutdown()` — sets flag via `Interlocked.CompareExchange`; returns `true` only on first call; also cancels `IdleToken`
 - `IsShutdownRequested` — read by runner loops before claiming new work
 - `IdleToken` — `CancellationToken` cancelled on first Ctrl+C; used only for idle/backoff delays (not agent work)
@@ -451,8 +439,7 @@ Applies to `--mode polling` and `--mode queue` (not agent mode — single card, 
 2. Second Ctrl+C → `cts.Cancel()` (hard cancel, existing behavior) + log "Force shutdown initiated."
 
 **Runner loop behaviour:**
-- `PollingRunner` / `QueueDrivenRunner`: loop condition checks `!shutdownCoordinator.IsShutdownRequested`; idle/backoff delays use a linked token (main token + `IdleToken`) so they abort immediately on first Ctrl+C
-- `QueueDrivenRunner`: claim loop also checks `IsShutdownRequested` to prevent new claims; already in-flight `Task.WhenAll` tasks finish naturally
+- `PollingRunner`: loop condition checks `!shutdownCoordinator.IsShutdownRequested`; idle/backoff delays use a linked token (main token + `IdleToken`) so they abort immediately on first Ctrl+C
 
 **`AgentRunner` inter-step check (`stepIndex > 0` guard):**
 - Before each step after the first, checks `IsShutdownRequested`
@@ -463,12 +450,9 @@ Applies to `--mode polling` and `--mode queue` (not agent mode — single card, 
 
 | Component | Responsibility |
 |-----------|----------------|
-| GitHub Projects / Trello | Human UI, planning content, state via column position |
-| ITaskBoardClient | Provider-agnostic board abstraction |
-| ICardDependencyClient | Provider-agnostic blocking dependency abstraction |
-| GitHubProjectsClient | GitHub Projects v2 via `gh` CLI (GraphQL + REST) |
-| GitHubIssueDependencyClient | GitHub issue dependencies via `gh api` REST |
-| TrelloClient | Trello REST API |
+| Web board (Postgres + API + UI) | Human UI, planning content, state via column position |
+| ITaskBoardClient | Board abstraction; `DbTaskBoardClient` is the implementation |
+| ICardDependencyClient | Blocking dependency abstraction (`DbCardDependencyClient`) |
 | AgentRunner | Direct agent execution: fetch cards → worktree → steps → post-process. Per step, `step.GetEffectiveSlots()` selects the single-agent path or ordered slot execution through `CandidateExecutor.ExecuteSlotAsync`. Slot loop: `Failed` advances to the next slot; `Won` and `NeedsInfo` short-circuit; if all slots fail, the last slot result is surfaced. Prior-step context includes only canonical rows, excluding `candidate_group_id`/`candidate_index`, `:cand-` step names, and `:evaluator` rows from `.aiboard/context/step-history.md` and gate `{StepHistory}`. |
 | CandidateExecutor | Optional slot/candidate service. `ExecuteSlotAsync(SlotConfig, slotIndex, totalSlots, request, ct) → SlotResult` creates candidate branches/worktrees from canonical HEAD via `GitWorkspaceManager.CreateWorktreeFromStartPointAsync`, runs all candidates concurrently via one `Task.WhenAll`, preserves declaration-order `candidate_index`, persists per-candidate `step_result` rows (`candidate_group_id`, `candidate_index`, `provider`, `slot_index`), runs an evaluator row (`:evaluator`, with `:slot-N` infix for multi-slot, no `candidate_group_id`), parses `winner_index`/`scores`, updates evaluation rows, and promotes the winner. Per-candidate retries catch `RateLimitException`/`TimeoutException` according to `CandidateOverride.Retries` and `RetryOn` (default `[RATE_LIMIT, TIMEOUT]`) with 30s base, 2x exponential, 5min cap, and ±20% jitter; failed retries are not separate rows. Single-candidate slots may omit `Evaluator`; COMPLETE promotes, NEEDS_INFO returns NeedsInfo, ERROR returns Failed. Commit modes promote with `git reset --hard {winner-branch}`; discard mode uses `PromoteDiscardWinnerArtifacts` to mirror winner `.aiboard/{tasks,updates}/` into canonical without changing git state. Candidate worktrees and branches are best-effort cleaned after promotion. Commit-mode evaluator prompts use `git diff` against `slotStartCanonicalSha`; discard-mode prompts use `.aiboard/tasks/{cardId}.md` plus `.aiboard/updates/*.md`. Gate checks diff against `agent_run.state_entry_canonical_sha` or `runStartCanonicalSha`; the state-entry SHA advances when pre-step merge pulls `origin/<default-branch>` into the card branch so merged mainline progress is excluded. Candidate branch shape: `aiboard-cand/{cardId}-{groupShort}-{index}-{provider}`. |
 | RerunCacheGate | Deterministic skip cache. `EvaluateAsync` builds input-bundle and managed-section hashes, looks up the most recent `COMPLETE` canonical `step_result` for `(card, state, step)`, and returns `IsHit=true` when both hashes match. AgentRunner skips the LLM call and emits `kind:cache_hit` on hit. Only operator-authored inputs and managed-section content can force a re-run. |
@@ -493,22 +477,19 @@ Applies to `--mode polling` and `--mode queue` (not agent mode — single card, 
 | AgentExecutorResolver | Multi-executor registry; resolves by provider key (`claude-cli`, `docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`, `codex`, `stub`). **Host CLI keys (`claude-cli`, `codex`) only register when the `--unsafe` flag is set**; otherwise they're filtered out at startup and any workflow referencing them fails fast with a migration message. |
 | CodexOutputParser | Static class shared by `CodexAgentExecutor` (host) and `DockerCodexAgentExecutor` (container) for NDJSON parsing of `codex exec --json` stream output. Methods: `Parse(stdout, logger) → (resultJson, conversationLog)`, `TryRecoverStructuredOutput`, `TryParseSingleDocumentStructured`, `TryWrapAgentMessageAsStructured`, `BuildNoStructuredOutputDiagnostic`. Supports Codex CLI 0.125.0+ `agent_message` fallback (outcome JSON in final `item.completed` text), version-drift warnings, malformed-line ratio warnings, and error-event sample collection. Host executor instance methods delegate to the shared parser. |
 | GitWorkspaceManager | Git worktree lifecycle for isolated agent execution |
-| ImageDownloader | Downloads card-referenced images to `.aiboard/images/{cardId}/`; authenticated via `gh auth token` for GitHub |
+| ImageDownloader | Downloads card-referenced images to `.aiboard/images/{cardId}/` |
 | TaskFileManager | Write board cards as `.aiboard/tasks/{id}.md` files + comments files. Comments file filters `aiboard-log kind:candidate` + `kind:evaluator`; downstream agents see operator comments + canonical agent history only, never loser/evaluator audit output. |
 | UpdateFileProcessor | Processes `.aiboard/updates/` files for child ticket creation, dependency linking, and cross-card comments |
 | CrossReferenceResolver | Parse card references, fetch dependent cards |
-| ITenantIdentifier / TenantIdentifierFactory | Process-lifetime tenant identity (`{provider}:{id}`); fail-fast resolution from board provider config; injected into all per-tenant DB stores and Docker container naming |
-| IRunStore / PgRunStore | Agent run and step result persistence (PostgreSQL); writes/reads scoped to `tenant_id`; NullRunStore for no-op |
-| IMetricsStore / PgMetricsStore | Read-only analytical queries over agent_run + step_result; scoped to `tenant_id`; NullMetricsStore for no-op |
+| ITenantIdentifier / TenantIdentifierFactory | Process-lifetime tenant identity (`db:{project}`); fail-fast resolution from `DbBoard:Project`; injected into all per-tenant DB stores and Docker container naming |
+| IRunStore / PgRunStore | Agent run and step result persistence (PostgreSQL); writes/reads scoped to `tenant_id` |
+| IMetricsStore / PgMetricsStore | Read-only analytical queries over agent_run + step_result; scoped to `tenant_id` |
 | MetricsRunner | CLI metrics mode: queries IMetricsStore and formats output for `--mode metrics` |
 | SinceParser | Parses `--since` time strings (e.g., `7d`, `24h`, `1w`) into UTC DateTime offsets |
-| PrerequisiteValidator | Startup validation of providers, board config, and prompt files |
-| StartupConfigValidator | Pre-flight IConfiguration validation: flags unknown `BoardProvider`, incomplete GitHubProjects/Trello sections, provider-vs-section contradictions, unknown `AgentExecutor`; errors abort, warnings continue |
-| ValidationRunner / IBoardShapeProbe / BoardShapeChecks | Read-only `--mode validation`: static + prompt-file + live board-shape cross-checks; `GitHubProjectShapeProbe` uses `gh project field-list` + `gh label list`; `NullBoardShapeProbe` returns null (Info, skip board checks); pure `BoardShapeChecks.Check` produces `ValidationFinding` records |
-| InitRunner | `--mode init`: scaffolds `./.aiboard/` from a bundled template under `{exeDir}/templates/<name>/`. Substitutes `__OWNER__` / `__OWNER_SLASH_REPO__` / `__PROJECT_NUMBER__` placeholders from CLI flags / env / prompts. Auto-detects via `gh repo view` when interactive. `--force` overwrites template files but **preserves operator-added files** (e.g. `appsettings.user.json` for local secrets). Bails out before host build (no DI, no Docker probe, no DB). Three bundled templates `from-scratch-{claude,codex,opencode}` — shared-column example (single Ready + Activity + assignee-isEmpty lock), single-candidate per step, provider/model tiered per role. |
-| InstallRunner | `--install` (bare boolean flag): copies bundled Claude Code skill(s) from `{exeDir}/skills/<name>/` into `{userHome}/.claude/skills/<name>/`. Skill = any subdirectory under `{exeDir}/skills/` containing a `SKILL.md`; top-level files (`skills/README.md`) ignored. Per-file overwrite (idempotent re-install upgrades in place); operator-added files at the destination are preserved. Cross-platform home via `Environment.SpecialFolder.UserProfile`. Wired in `Program.cs` BEFORE the init bail-out so combined invocation `aiboard --install --mode init` installs the skill then scaffolds; standalone `aiboard --install` returns when no Mode resolves from merged config. Test seams: `getExeDir`, `getUserHome`, `stdout` (mirroring InitRunner's pattern). Returns 0 on success, 1 on missing source dir / unresolvable home / IO failure; warns + returns 0 when source skills/ dir is empty. |
-| DiagnoseRunner | `--mode diagnose --card-id N`: read-only "why isn't this card being picked up?" triage. Fetches the card, classifies the column, then either describes the resolved state's gateType (ELIGIBLE / BLOCKED BY DEPENDENCIES / HOLDING / DONE / ENTRY / IN PROGRESS / manual gate / ambiguous) or walks each candidate state's filter chain. Per-state listing shows the first failing filter (ordered assignee→field→label by operator-pitfall frequency); a single "Most likely cause" headline picks the highest-priority failure across all states. **Routing uses structured `FilterFailure(CardFilter, string)` records** matched on `Filter.Type`/`Filter.Operator` — never substring-match against description text. Headline branch (assignee-isEmpty filter fails AND card is assigned) prints the exact `gh issue edit N --remove-assignee @user` command — assignment-as-WIP-lock is the highest-frequency operator pitfall on shared-column example workflows. **Dependency-blocked branch** (when a `DependencyGuard` is constructor-injected and the resolved state's gateType is actionable): consults the guard with `recordSideEffects: false` so the diagnose call is fully read-only (no `card_dependency_wait` writes, no blocked-comment upsert, no Info log), and on a blocked verdict surfaces `BLOCKED BY DEPENDENCIES` with the unresolved-blocker list and the exact `gh api -X DELETE …` command for removing the link. Closes the gap where a card with unresolved blockers but no other filter failures would diagnose as ELIGIBLE while polling silently skipped it. Returns 0 on successful diagnosis, 1 only on board-fetch failure. |
-| BoardScaffoldDiff / BoardScaffoldPlan / IBoardShapeApplier / GitHubProjectShapeApplier / NullBoardShapeApplier / ScaffoldBoardRunner | `--mode scaffold-board --board-id N [--apply]`: dry-run-by-default board provisioner. Pure `BoardScaffoldDiff.Compute(WorkflowConfig, BoardShape) → BoardScaffoldPlan` walks every requirement source (filters, all transition action types incl. **symmetric `addLabel`+`removeLabel`** since `gh issue edit --remove-label` fails on unknown labels, polling priority field+order, estimation field+scale, cardTypeField+type names, cardTypes labels) and diffs against the introspected shape — template values `{{...}}` skipped. `IBoardShapeApplier` is the write companion to `IBoardShapeProbe`: `GitHubProjectShapeApplier` runs `gh project field-create --data-type SINGLE_SELECT` and `gh label create --repo`; `NullBoardShapeApplier` returns `CanApply=false` for stub/Trello so the runner short-circuits before writes. **Idempotency**: stderr matched against `"already exists"` / `"name has already been taken"` returns `ApplyOutcome.AlreadyExists` (`=` marker). Bare `"validation failed"` is intentionally NOT matched (would silently swallow real failures). **Process-startup robustness**: gh missing from PATH (Win32Exception/FileNotFoundException) is caught and surfaced as Failed; `OperationCanceledException` propagates for graceful shutdown. **Comma-in-option guard**: option names with `,` are rejected locally before shelling out. Plan-then-apply UX mirrors `terraform plan`/`apply`. v1 surface limited to **creating** new fields/labels; adding options to existing fields and Status columns are WARN items (one click in the GitHub UI; GHv2 GraphQL for option mutation is brittle). |
+| PrerequisiteValidator | Startup validation of providers (git, Docker, orphan containers, Postgres) and prompt files |
+| StartupConfigValidator | Pre-flight IConfiguration validation: `BoardProvider` must be `db` or empty; requires `DbBoard:Project` + `Database:ConnectionString`; unknown `AgentExecutor`, unsafe Docker settings; errors abort, warnings continue |
+| ValidationRunner | Read-only `--mode validation`: static workflow rules + prompt files + Docker image availability; produces `ValidationFinding` records |
+| DiagnoseRunner | `--mode diagnose --card-id N`: read-only "why isn't this card being picked up?" triage. Fetches the card, classifies the column, then either describes the resolved state's gateType (ELIGIBLE / BLOCKED BY DEPENDENCIES / HOLDING / DONE / ENTRY / IN PROGRESS / manual gate / ambiguous) or walks each candidate state's filter chain. Per-state listing shows the first failing filter (ordered assignee→field→label by operator-pitfall frequency); a single "Most likely cause" headline picks the highest-priority failure across all states. **Routing uses structured `FilterFailure(CardFilter, string)` records** matched on `Filter.Type`/`Filter.Operator` — never substring-match against description text. Headline branch (assignee-isEmpty filter fails AND card is assigned) prints board-native guidance (unassign the user on the card in the web board) — assignment-as-WIP-lock is the highest-frequency operator pitfall on shared-column example workflows. **Dependency-blocked branch** (when a `DependencyGuard` is constructor-injected and the resolved state's gateType is actionable): consults the guard with `recordSideEffects: false` so the diagnose call is fully read-only (no `card_dependency_wait` writes, no blocked-comment upsert, no Info log), and on a blocked verdict surfaces `BLOCKED BY DEPENDENCIES` with the unresolved-blocker list and board-native guidance for removing the dependency. Closes the gap where a card with unresolved blockers but no other filter failures would diagnose as ELIGIBLE while polling silently skipped it. Returns 0 on successful diagnosis, 1 only on board-fetch failure. |
 | CardSelector / CardFilterEvaluator | Polling card selection and filtering logic |
 | WorkflowConfig.ResolveState | Centralized state resolution: matches card column + evaluates filters; replaces all direct `States.TryGetValue` lookups; throws on ambiguity |
 | WorkflowConfig.GetEffectiveColumn | Returns state's effective column name (explicit `Column` property or state key fallback) |
@@ -519,13 +500,13 @@ Applies to `--mode polling` and `--mode queue` (not agent mode — single card, 
 | IResourcePool / ResourcePool | Named-resource concurrency caps. Operators declare resources (e.g. `local-llm`) with `MaxConcurrent` slots and tag providers that need them. `AcquireAsync(providerKey, ct)` returns an `IAsyncDisposable` lease holding a `SemaphoreSlim` slot per declared resource, sorted alphabetically to prevent deadlock and released in reverse order. Providers without declared resources get a no-op lease. Wrapped at `AgentRunner.ExecuteWithSessionAsync`, `CandidateExecutor.ExecuteCandidateWithRetriesAsync`, and `CandidateExecutor.RunEvaluatorAsync`. Projects that run both `docker-opencode` and `docker-claude-qwen` against the same local llama.cpp server should map both providers to a `local-llm` pool with `MaxConcurrent=1`. Empty config registers no pools and every acquire is a no-op. |
 | SystemSleepInhibitor | Prevents OS sleep during polling (Windows/Mac/Linux) |
 | PromptBuilder | Assembles system + task prompts for agent execution |
-| workflow.github.json | Workflow config for GitHub Projects (active) |
-| workflow.v1.json | Workflow config for Trello (legacy) |
-| workflow.simple.example.json | Example config demonstrating shared-column multi-phase workflow (5 phases sharing "Ready" column, disambiguated by Activity field + assignee filters). Ships at install root via csproj `<Content Include>`. |
+| workflow.classic.json | Design → implement → test workflow on the DB board |
+| workflow.steps.json | Step-loop workflow; API default `WorkflowConfigPath` |
+| workflow.simple.example.json | Example config demonstrating shared-column multi-phase workflow (5 phases sharing "Ready" column, disambiguated by Activity field + assignee filters). |
 | workflow.story-decomposition.example.json | Example config demonstrating end-to-end parent-story → child-task decomposition: `Ready for Tasking` (story-only, label-filtered) with `generate_tasks` step + `generationConfig`, `Waiting for Tasks` holding state, `updateParentSum` on design COMPLETE for estimate roll-up, `completeParentIfReady` on terminal Done for event-driven parent advance. Reference for remote-Claude workflow design — diff against existing `workflow.json` and merge the decomposition machinery. Ships at install root. |
 
 ## Workflow Configuration
-**File-based** — `workflow.github.json` or `workflow.v1.json`, selected via config key `WorkflowConfigPath` (env var or `--workflow-config`).
+**File-based** — `workflow.steps.json` or `workflow.classic.json`, selected via config key `WorkflowConfigPath` (env var or `--workflow-config`).
 
 Schema:
 ```json
@@ -588,7 +569,7 @@ Schema:
 - New ticket front matter supports `estimate:` field — value is set on the created card and summed for parent rollup
 - New ticket front matter supports `blockedBy:` and `blocks:` lists — dependencies are linked after same-batch slugs resolve
 - `dependencyPolicy` controls pickup/merge gating for dependency links; default disabled
-- State keys are column names for GitHub Projects or list IDs for Trello (unless `column` property is set)
+- State keys are column names (unless `column` property is set)
 - Validator enforces: if multiple states share a column and any has an actionable gate type (`agent_run`, `system_merge`, `children_complete`), all states on that column must have `filters`
 - `--mode agent --state <stateId>` CLI parameter overrides filter-based resolution for direct card invocation
 
@@ -663,7 +644,7 @@ Schema (additions to `WorkflowRole` JSON):
 
 ## Database Tables
 
-All per-tenant tables carry `tenant_id TEXT NOT NULL` as the leading PK column. Format: `{provider}:{identifier}` (e.g. `github:owner/repo/4`).
+All per-tenant tables carry `tenant_id TEXT NOT NULL` as the leading PK column. Format: `db:{project}`.
 
 ### agent_run (run tracking)
 | Column | Description |
@@ -723,33 +704,6 @@ Indexes: `(tenant_id, card_id)`, `(tenant_id, card_id, state_name)`, `(tenant_id
 | `v_slot_outcomes` | Per-`(state, step, slot)` aggregate of slot wins/failures for slot-order tuning |
 
 `PgMetricsStore` queries always include `WHERE tenant_id = $1` so a single process only sees its own tenant's data.
-
-### queue tables (PGMQ, legacy — NOT yet tenant-scoped)
-| Table | Purpose |
-|-------|---------|
-| `pgmq.q_events` | Active event queue |
-| `pgmq.a_events` | Archive table (completed/dead-lettered) |
-| `pgmq.q_pings` | Active ping queue |
-
-Queue mode is legacy/secondary; queue names are global. Multi-tenant queue partitioning is deferred (`ITenantIdentifier.ShortHash` is the intended suffix when addressed).
-
-### processed_events (idempotency)
-| Column | Description |
-|--------|-------------|
-| tenant_id | Tenant scope (PK with action_id) |
-| action_id | Trello action ID (PK with tenant_id) |
-| processed_at_utc | Timestamp |
-
-### card_state
-| Column | Description |
-|--------|-------------|
-| tenant_id | Tenant scope (PK with card_id) |
-| card_id | Card ID (PK with tenant_id) |
-| current_lock | Active run lock ID |
-| claimed_at | Timestamp of current lock acquisition (nullable) |
-| last_known_list | Last confirmed list ID |
-| origin_list_id | Pre-Questions list (for return-path validation) |
-| waiting_on_human | Boolean flag |
 
 ### card_dependency_wait (observational)
 | Column | Description |
