@@ -225,6 +225,11 @@ public class MergeRunnerTests : IDisposable
         // Should use MERGE_CONFLICT transition (→ ReadyForImplCol), not ERROR (→ ErrorCol)
         await _boardClient.Received().MoveCardToColumnAsync(CardId, ReadyForImplCol, Arg.Any<CancellationToken>());
         await _boardClient.DidNotReceive().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
+
+        // The page's Error headline (DecisionProof, A1) accepts a run event with outcome "result" or "error", like every other
+        // merge refusal. A "complete" event would be skipped and the page would show an older failure.
+        var failure = Assert.Single(_events.OfKind(CardEventKind.Run), e => e.Body.Contains("could not be resolved"));
+        Assert.Equal("result", failure.Outcome);
     }
 
     // ── Conflict resolved by the agent, committed through the guarded path ────

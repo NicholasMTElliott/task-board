@@ -59,6 +59,19 @@ public static class DecisionProof
                 var hit = steps.LastOrDefault(e => StateIs(e.State, state) && e.Outcome is not null && outcomes.Contains(e.Outcome));
                 if (hit is not null && (headline is null || Later(hit, headline))) { headline = hit; from = state; }
             }
+
+        // A gate that failed too often escalates to the NEEDS_INFO column with no structured questions: its "escalated"
+        // gate event is the proof when it is newer than any step result that led here.
+        var escalation = events
+            .Where(e => Is(e.Kind, CardEventKind.Gate) && e.Outcome is not null && Is(e.Outcome, "escalated")
+                && producers.Any(p => p.Outcomes.Contains("NEEDS_INFO") && StateIs(e.State, p.State)))
+            .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id).LastOrDefault();
+        if (escalation is not null && (headline is null || Later(escalation, headline)))
+        {
+            var from2 = producers.First(p => p.Outcomes.Contains("NEEDS_INFO") && StateIs(escalation.State, p.State)).State;
+            var key2 = Primary(from2) is { } p2 ? p2.Section ?? p2.Name : null;
+            return Make("events", [escalation.Id], key2 is not null && sectionKeys.Contains(key2) ? key2 : null);
+        }
         if (headline is null || from is null) return Make("missing");
 
         var ids = new List<long> { headline.Id };

@@ -164,6 +164,34 @@ public class DecisionProofTests
     }
 
     [Fact]
+    public void QuestionsColumn_AfterAGateEscalation_UsesTheEscalatedGateEvent()
+    {
+        // AgentRunner: after the step events, the gate writes kind gate / outcome "escalated" and the card goes to NEEDS_INFO.
+        var design = Ev("step", "Ready for Design", "create_design", "r1", "COMPLETE", 1);
+        var gate = Ev("gate", "Ready for Design", "gate_check", "r1", "escalated", 2);
+        var proof = DecisionProof.Resolve(Steps, "Design Questions", false, [design, gate], Sections("design"));
+        Assert.Equal("events", proof.Status);
+        Assert.Equal([gate.Id], proof.EventIds);
+        Assert.Equal("design", proof.SectionKey);
+
+        // Structured questions still win; an older escalation does not hide a newer step that asked.
+        Assert.Equal("structured", Resolve(Steps, "Design Questions", true, design, gate).Status);
+        var asked = Ev("step", "Ready for Design", "create_design", "r2", "NEEDS_INFO", 5);
+        Assert.Equal([asked.Id], Resolve(Steps, "Design Questions", false, design, gate, asked).EventIds);
+        // A gate that failed but did not escalate is not a questions proof.
+        Assert.Equal("missing", Resolve(Steps, "Design Questions", false, Ev("gate", "Ready for Design", "gate_check", "r1", "ERROR", 2)).Status);
+    }
+
+    [Fact]
+    public void Error_AfterAnUnresolvedMergeConflict_UsesTheRunResultEventTheWorkerWrites()
+    {
+        // MergeRunner: kind run, outcome "result", state = the system_merge state's name.
+        var older = Ev("run", "Ready for Design", null, "r0", "error", 1);
+        var conflict = Ev("run", "Approved", null, "r5", "result", 9, "Merge conflicts between `a` and `main` could not be resolved automatically.");
+        Assert.Equal([conflict.Id], Resolve(Steps, "Error", false, older, conflict).EventIds);
+    }
+
+    [Fact]
     public void Tested_UsesTheCodeReviewResult()
     {
         var review = Ev("step", "Ready for Code Review", "code_review", "r9", "COMPLETE", 4, "Looks right.");
