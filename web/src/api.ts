@@ -11,7 +11,9 @@ export type CardSummary = {
   assignees: string[];
   fields: Record<string, string>;
   parentId: string | null;
+  steps?: StepProgress | null;
 };
+export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
 export type Comment = { author: string; body: string; createdAt: string; isAgent: boolean };
 export type CardRef = { id: string; title: string | null; column?: string | null };
 export type CardDetail = {

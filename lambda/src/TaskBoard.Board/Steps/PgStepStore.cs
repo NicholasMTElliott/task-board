@@ -84,6 +84,30 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             attempts.GetValueOrDefault(s.Id) ?? [], s.Round)).ToList();
     }
 
+    /// <summary>Step progress for every card in a project that has steps (one query, for board lists).</summary>
+    public async Task<IReadOnlyDictionary<long, StepProgress>> GetProgressAsync(string projectId, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT s.card_id,
+                   COUNT(*) FILTER (WHERE s.status = 'accepted')::int AS done,
+                   COUNT(*)::int AS total,
+                   (array_agg(s.label  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
+                   (array_agg(s.title  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
+                   (array_agg(s.status ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1]
+            FROM task_step s JOIN board_card c ON c.card_id = s.card_id
+            WHERE c.project_id = $1 AND NOT s.stale
+            GROUP BY s.card_id
+            """);
+        cmd.Parameters.AddWithValue(projectId);
+        var result = new Dictionary<long, StepProgress>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+            result[r.GetInt64(0)] = new StepProgress(r.GetInt32(1), r.GetInt32(2),
+                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5));
+        return result;
+    }
+
     public async Task<AttemptOwner?> GetAttemptOwnerAsync(long attemptId, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(

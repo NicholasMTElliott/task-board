@@ -53,3 +53,31 @@ test.describe("Home: bottom line first", () => {
     expect(await axe(owner)).toEqual([]);
   });
 });
+
+test.describe("Home: step progress", () => {
+  test("cards with a plan show where they are, in words and as a bar", async ({ owner, seed }) => {
+    const running = await seed.card("Greeting feature", "Running Step");
+    await seed.steps(running, [
+      { title: "Add greet function", status: "accepted" },
+      { title: "Show greeting on home", status: "running" },
+      { title: "Document greeting" },
+    ]);
+    const review = await seed.card("Checkout", "Step Review");
+    await seed.steps(review, [{ title: "Add cart", status: "presented", needsOwner: true }]);
+    const finished = await seed.card("Login", "Ready for Code Review");
+    await seed.steps(finished, [{ title: "Add form", status: "accepted" }, { title: "Add API", status: "accepted" }]);
+    await seed.card("No plan yet", "Backlog");
+
+    await owner.goto(projectUrl(seed));
+    const runningRow = owner.locator(".lane-agents .row", { hasText: "Greeting feature" });
+    await expect(runningRow.locator(".step-meter-text")).toHaveText("Step 2 of 3: Show greeting on home");
+    await expect(runningRow.locator(".seg")).toHaveCount(3);
+    await expect(runningRow.locator(".seg.done")).toHaveCount(1);
+    await expect(runningRow.locator(".seg.now.running")).toHaveCount(1);
+
+    await expect(owner.locator(".decision", { hasText: "Checkout" }).locator(".step-meter-text")).toHaveText("Step 1 of 1: Add cart");
+    await expect(owner.locator(".row", { hasText: "Login" }).locator(".step-meter-text")).toHaveText("All 2 steps accepted");
+    await expect(owner.locator(".row", { hasText: "No plan yet" }).locator(".step-meter")).toHaveCount(0);
+    expect(await axe(owner)).toEqual([]);
+  });
+});

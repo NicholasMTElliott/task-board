@@ -263,3 +263,9 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
   .step-body { padding-left: 0; }
 }
 .step-origin { display: block; font-weight: 400; color: var(--muted); font-size: var(--step--1); }
+.step-meter { display: grid; gap: 0.25rem; font-size: var(--step--1); color: var(--muted); }
+.step-meter-bar { display: flex; gap: 3px; max-width: 16rem; }
+.seg { flex: 1; height: 6px; border-radius: 3px; background: var(--rule); }
+.seg.done { background: var(--done); }
+.seg.now { background: var(--agent); }
+.seg.now.presented, .seg.now.failed { background: var(--you); }

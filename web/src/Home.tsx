@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, rankForOwner, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, rankForOwner, stepLine, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
@@ -29,6 +29,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                     <span className="ref">#{c.id}</span> {c.title}
                   </span>
                   <span className="decision-ask">{askFor(c)}</span>
+                  {stepLine(c) && <StepMeter card={c} />}
                   <span className="decision-where">{kindOf(c)} in {c.column}</span>
                 </a>
               </li>
@@ -83,8 +84,24 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
           <span className={`tag tag-${lane}`}>{lane === "agents" || lane === "other" ? card.column : laneText[lane]}</span>
           <span className="row-kind">{kindOf(card)}</span>
         </span>
+        {lane !== "done" && stepLine(card) && <StepMeter card={card} />}
       </a>
     </li>
+  );
+}
+
+/** Plan position as text plus a segmented bar (one segment per step). The text carries the meaning. */
+function StepMeter({ card }: { card: CardSummary }) {
+  const p = card.steps!;
+  return (
+    <span className="step-meter">
+      <span className="step-meter-text">{stepLine(card)}</span>
+      <span className="step-meter-bar" aria-hidden="true">
+        {Array.from({ length: p.total }, (_, i) => (
+          <span key={i} className={i < p.done ? "seg done" : i === p.done ? `seg now ${p.currentStatus ?? ""}` : "seg"} />
+        ))}
+      </span>
+    </span>
   );
 }
 

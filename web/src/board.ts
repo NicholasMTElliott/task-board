@@ -169,6 +169,14 @@ export function receiptFor(to: string, posted: boolean): string {
   return `${sent}Moved to ${to}.`;
 }
 
+/** "Step 2 of 5: Add the greeting", or "All 5 steps accepted". Empty when the card has no steps. */
+export function stepLine(card: CardSummary): string {
+  const p = card.steps;
+  if (!p || p.total === 0) return "";
+  if (p.done === p.total) return `All ${p.total} steps accepted`;
+  return `Step ${p.done + 1} of ${p.total}: ${p.currentTitle ?? ""}`.trimEnd();
+}
+
 /** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
 export function rankForOwner(cards: CardSummary[]): CardSummary[] {
   // Step reviews block an agent mid-task, so they come before end-of-task approvals.
