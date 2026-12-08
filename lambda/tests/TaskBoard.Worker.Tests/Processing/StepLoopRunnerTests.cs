@@ -46,7 +46,14 @@ public class StepLoopRunnerTests : IAsyncLifetime
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
-        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project, PgCardEvents Events);
+        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project, PgCardEvents Events)
+    {
+        /// <summary>Runs when the (fake) check starts, i.e. mid-attempt.</summary>
+        public Func<Task>? OnCheck { get => Hook!.OnCheck; set => Hook!.OnCheck = value; }
+        public CheckHook? Hook { get; init; }
+    }
+
+    private sealed class CheckHook { public Func<Task>? OnCheck; }
 
     private async Task<Ctx?> TryCreateAsync()
     {
@@ -83,18 +90,20 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var git = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance, Path.Combine(root, "worktrees"));
 
         var commands = new List<string>();
+        var hook = new CheckHook();
         var checks = new StepCheckRunner(new StepLoopOptions(), new FakeTenant(), NullLogger<StepCheckRunner>.Instance)
         {
             // Fake docker: the check is "test -f X"; evaluate it inside the clean checkout (cwd).
-            Run = (exe, args, cwd, timeout, ct) =>
+            Run = async (exe, args, cwd, timeout, ct) =>
             {
+                if (hook.OnCheck is { } onCheck) await onCheck();
                 var command = args[^1];
                 commands.Add(command);
                 if (command.Contains("cancel-me")) throw new OperationCanceledException(); // worker stopped mid-check
                 var file = command.Replace("test -f ", "").Trim();
-                return Task.FromResult(File.Exists(Path.Combine(cwd, file))
+                return File.Exists(Path.Combine(cwd, file))
                     ? (0, "ok", "")
-                    : (1, "", $"missing {file}"));
+                    : (1, "", $"missing {file}");
             },
         };
 
@@ -103,7 +112,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var recorder = new QuestionRecorder(questions, artifactStore, NullLogger<QuestionRecorder>.Instance);
         var events = new PgCardEvents(_ds, Options.Create(new DbBoardOptions { Project = project }));
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
-            steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance, new TaskBoard.Board.Claims.PgCardClaims(_ds),
+            steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance,
             questionRecorder: recorder, cardEvents: events);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
@@ -113,7 +122,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
             stepStore: steps, questionRecorder: recorder, cardEvents: events);
-        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events);
+        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events) { Hook = hook };
     }
 
     [Fact]
@@ -133,9 +142,10 @@ public class StepLoopRunnerTests : IAsyncLifetime
         await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
         await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
 
-        // Step 1: unflagged, check passes → accepted automatically, card back in Steps.
+        // Step 1: unflagged, check passes → accepted automatically; the card stays in Steps and asks to run again.
         var r1 = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
         Assert.Equal(AgentOutcome.COMPLETE, r1.Outcome);
+        Assert.True(r1.RunAgain);
         Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
         var s1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0];
         Assert.Equal(StepStatus.Accepted, s1.Status);
@@ -218,6 +228,14 @@ public class StepLoopRunnerTests : IAsyncLifetime
         return (r.IsDBNull(0) ? null : r.GetString(0), !r.IsDBNull(1) && r.GetBoolean(1));
     }
 
+    private async Task<AgentRunResult> GuardedRunAsync(Ctx ctx, string cardId, CardClaimGuard? guard = null)
+    {
+        var card = await ctx.Board.GetCardAsync(cardId, CancellationToken.None);
+        var state = LoadWorkflow().ResolveState(card);
+        return await (guard ?? Guard(ctx)).RunAsync(card, state,
+            runCt => ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, runCt), CancellationToken.None);
+    }
+
     [Fact]
     public async Task StepLoop_CardClaimedByAnotherWorker_IsLeftAlone()
     {
@@ -225,13 +243,13 @@ public class StepLoopRunnerTests : IAsyncLifetime
         if (ctx is null) return;
         var (cardId, id) = await ReadyCardAsync(ctx);
         await using (var cmd = _ds!.CreateCommand(
-            "UPDATE board_card SET claim_token = 'other-worker', claim_expires_utc = NOW() + interval '5 minutes' WHERE card_id = $1"))
+            "UPDATE board_card SET claim_token = 'other-worker', claim_expires_utc = NOW() + interval '5 minutes', claimed_by = 'Other on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1"))
         {
             cmd.Parameters.AddWithValue(id);
             await cmd.ExecuteNonQueryAsync();
         }
 
-        var r = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, CancellationToken.None);
+        var r = await GuardedRunAsync(ctx, cardId);
 
         Assert.Equal("Claimed by another worker.", r.ErrorDetail);
         Assert.Empty((await ctx.Steps.GetCurrentStepAsync(id, CancellationToken.None))!.Attempts);
@@ -240,26 +258,65 @@ public class StepLoopRunnerTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task StepLoop_ReleasesItsClaimAfterEachPickup()
+    public async Task StepLoop_TheCardStaysInStepsWhileItRuns_AndTheClaimIsReleasedAfterwards()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
+        var ct = CancellationToken.None;
         var (cardId, id) = await ReadyCardAsync(ctx);
-        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, CancellationToken.None);
+        // The check runs mid-attempt: look at the card then.
+        string? columnDuring = null;
+        string? workingBy = null;
+        ctx.OnCheck = async () =>
+        {
+            var c = await ctx.Board.GetCardAsync(cardId, ct);
+            (columnDuring, workingBy) = (c.ColumnId, c.Working?.By);
+        };
+
+        var r = await GuardedRunAsync(ctx, cardId);
+
+        Assert.True(r.RunAgain);
+        Assert.Equal("Steps", columnDuring);
+        Assert.Equal(CardClaimGuardTests.Identity.DisplayName, workingBy);
         Assert.Null((await ClaimAsync(id)).Token);
     }
 
     [Fact]
-    public async Task StepLoop_StoppedDuringTheCheck_RequeuesAndLeavesTheRunningColumn()
+    public async Task StepLoop_ClaimLostMidAttempt_DoesNotFailTheAttemptOrSendTheCardToError()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await ReadyCardAsync(ctx, check: "test -f stub-steps/1.txt");
+        ctx.OnCheck = async () =>
+        {
+            await using var steal = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'successor' WHERE card_id = $1");
+            steal.Parameters.AddWithValue(id);
+            await steal.ExecuteNonQueryAsync();
+            throw new TaskBoard.Board.Claims.ClaimLostException(id);
+        };
+
+        var result = await GuardedRunAsync(ctx, cardId);
+
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var attempt = (await ctx.Steps.GetCurrentStepAsync(id, ct))!.Attempts.Single();
+        Assert.NotEqual(StepStatus.Failed, attempt.Status); // left for the next pickup to requeue
+        Assert.Empty((await ctx.Events.ListAsync(cardId, ct)).Where(e => e.Outcome == "ERROR"));
+        Assert.Equal("successor", (await ClaimAsync(id)).Token); // the successor's claim is untouched
+    }
+
+    [Fact]
+    public async Task StepLoop_StoppedDuringTheCheck_RequeuesAndTheCardStaysInSteps()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
         var ct = CancellationToken.None;
         var (cardId, id) = await ReadyCardAsync(ctx, check: "cancel-me");
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GuardedRunAsync(ctx, cardId));
 
-        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId); // not stuck in Running Step
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
         var step = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
         Assert.Equal(StepStatus.Queued, step.Status);
         Assert.Equal(StepStatus.Failed, step.Attempts.Single().Status);
@@ -267,44 +324,52 @@ public class StepLoopRunnerTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task StepLoop_CardAbandonedInRunningStep_IsRecoveredAndRetried()
+    public async Task StepLoop_ExpiredClaimWithARunningAttempt_IsTakenOver_RequeuedAndRetried()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
         var ct = CancellationToken.None;
         var (cardId, id) = await ReadyCardAsync(ctx);
-        // A worker died mid-attempt: card in Running Step, attempt still running, lease expired.
+        // A worker died mid-attempt: card still in Steps, attempt still running, lease expired.
         var step = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
         var dead = await ctx.Steps.StartAttemptAsync(step.Id, null, ct);
         await using (var cmd = _ds!.CreateCommand(
-            "UPDATE board_card SET column_name = 'Running Step', claim_token = 'dead', claim_expires_utc = NOW() - interval '1 minute' WHERE card_id = $1"))
+            "UPDATE board_card SET claim_token = 'dead', claim_expires_utc = NOW() - interval '1 minute', claimed_by = 'Dead on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1"))
         {
             cmd.Parameters.AddWithValue(id);
             await cmd.ExecuteNonQueryAsync();
         }
-        await Guard(ctx).RecoverAbandonedAsync(ctx.Project, ct);
-        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
 
-        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        await GuardedRunAsync(ctx, cardId);
+
         var attempts = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts;
         Assert.Equal([StepStatus.Failed, StepStatus.Accepted], attempts.Select(a => a.Status));
         Assert.Equal(dead, attempts[0].Id);
+        Assert.Equal(2, attempts[1].N);
     }
 
     [Fact]
-    public async Task StepLoop_LiveClaimInRunningStep_IsNotRecovered()
+    public async Task StepLoop_LiveClaimWithARunningAttempt_IsNotTouched()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
+        var ct = CancellationToken.None;
         var (cardId, id) = await ReadyCardAsync(ctx);
+        var step = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
+        await ctx.Steps.StartAttemptAsync(step.Id, null, ct);
         await using (var cmd = _ds!.CreateCommand(
-            "UPDATE board_card SET column_name = 'Running Step', claim_token = 'alive', claim_expires_utc = NOW() + interval '5 minutes' WHERE card_id = $1"))
+            "UPDATE board_card SET claim_token = 'alive', claim_expires_utc = NOW() + interval '5 minutes', claimed_by = 'Other on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1"))
         {
             cmd.Parameters.AddWithValue(id);
             await cmd.ExecuteNonQueryAsync();
         }
-        await Guard(ctx).RecoverAbandonedAsync(ctx.Project, CancellationToken.None);
-        Assert.Equal("Running Step", (await ctx.Board.GetCardAsync(cardId, CancellationToken.None)).ColumnId);
+
+        var r = await GuardedRunAsync(ctx, cardId);
+
+        Assert.Equal("Claimed by another worker.", r.ErrorDetail);
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var attempt = Assert.Single((await ctx.Steps.GetCurrentStepAsync(id, ct))!.Attempts);
+        Assert.Equal(StepStatus.Running, attempt.Status);
     }
 
     [Fact]
@@ -504,7 +569,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
     // ── helpers ──────────────────────────────────────────────────────────
 
     private CardClaimGuard Guard(Ctx ctx) =>
-        new(new TaskBoard.Board.Claims.PgCardClaims(_ds!), LoadWorkflow(), NullLogger<CardClaimGuard>.Instance);
+        new(new TaskBoard.Board.Claims.PgCardClaims(_ds!), CardClaimGuardTests.Identity, NullLogger<CardClaimGuard>.Instance);
 
     internal static WorkflowConfig LoadWorkflow()
     {

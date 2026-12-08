@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using TaskBoard.Board;
 using TaskBoard.Board.Claims;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
@@ -9,8 +11,9 @@ using TaskBoard.Worker.Processing;
 namespace TaskBoard.Worker.Tests.Processing;
 
 /// <summary>
-/// One worker per card, and no card stranded in a working column, for every agent stage on the DB
-/// board (workflow.steps.json). Real Postgres; skipped (returns early) when the DB is down.
+/// One worker per card for every gate type on the DB board (workflow.steps.json): the card stays in its
+/// stage while claimed, a dead worker's expired claim is taken over, a lost claim cancels the run.
+/// Real Postgres; skipped (returns early) when the DB is down.
 /// </summary>
 public class CardClaimGuardTests : IAsyncLifetime
 {
@@ -47,16 +50,36 @@ public class CardClaimGuardTests : IAsyncLifetime
         return (board, StepLoopRunnerTests.LoadWorkflow());
     }
 
-    private CardClaimGuard Guard(WorkflowConfig config) => new(new PgCardClaims(_ds!), config, NullLogger<CardClaimGuard>.Instance);
+    internal static readonly AgentIdentity Identity = new("Test", "HOST");
 
-    private async Task SetClaimAsync(string cardId, string column, string? token, string expiresIn)
+    private sealed class FakeReaper : IContainerReaper
+    {
+        public List<string> Stopped { get; } = [];
+        public List<DateTime> ClaimTimes { get; } = [];
+        public Task StopCardContainersAsync(string cardId, DateTime claimedAtUtc, CancellationToken ct) { Stopped.Add(cardId); ClaimTimes.Add(claimedAtUtc); return Task.CompletedTask; }
+    }
+
+    private CardClaimGuard Guard(IContainerReaper? reaper = null, TimeSpan? lease = null) =>
+        new(new PgCardClaims(_ds!), Identity, NullLogger<CardClaimGuard>.Instance, reaper, lease);
+
+    private async Task SetClaimAsync(string cardId, string? token, string expiresIn, string? by = null, string? claimedColumn = null)
     {
         await using var cmd = _ds!.CreateCommand(
-            $"UPDATE board_card SET column_name = $2, claim_token = $3, claim_expires_utc = NOW() + interval '{expiresIn}' WHERE card_id = $1");
+            $"UPDATE board_card SET claim_token = $2, claim_expires_utc = NOW() + interval '{expiresIn}', claimed_by = $3, claimed_at_utc = NOW(), claimed_column = COALESCE($4, column_name) WHERE card_id = $1");
         cmd.Parameters.AddWithValue(long.Parse(cardId));
-        cmd.Parameters.AddWithValue(column);
         cmd.Parameters.AddWithValue(token is null ? DBNull.Value : token);
+        cmd.Parameters.AddWithValue(by is null ? DBNull.Value : by);
+        cmd.Parameters.AddWithValue(claimedColumn is null ? DBNull.Value : claimedColumn);
         await cmd.ExecuteNonQueryAsync();
+    }
+
+    private async Task<(object? Token, object? By, object? At, object? Column)> ReadClaimAsync(string cardId)
+    {
+        await using var cmd = _ds!.CreateCommand("SELECT claim_token, claimed_by, claimed_at_utc, claimed_column FROM board_card WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(long.Parse(cardId));
+        await using var r = await cmd.ExecuteReaderAsync();
+        await r.ReadAsync();
+        return (r.GetValue(0), r.GetValue(1), r.GetValue(2), r.GetValue(3));
     }
 
     [Fact]
@@ -70,18 +93,17 @@ public class CardClaimGuardTests : IAsyncLifetime
         var runs = 0;
         var release = new TaskCompletionSource();
 
-        async Task<AgentRunResult> Run()
+        async Task<AgentRunResult> Run(CancellationToken _)
         {
             Interlocked.Increment(ref runs);
-            await board.MoveCardToColumnAsync(cardId, "Reviewing Code", ct); // what AgentRunner does first
             await release.Task;
             await board.MoveCardToColumnAsync(cardId, "Tested", ct);
             return new AgentRunResult(AgentOutcome.COMPLETE, null);
         }
 
         // Both start from the same snapshot (card in Ready for Code Review); whichever claims first runs.
-        var a = Task.Run(() => Guard(config).RunAsync(card, state, Run, ct));
-        var b = Task.Run(() => Guard(config).RunAsync(card, state, Run, ct));
+        var a = Task.Run(() => Guard().RunAsync(card, state, Run, ct));
+        var b = Task.Run(() => Guard().RunAsync(card, state, Run, ct));
         var loser = await await Task.WhenAny(a, b); // the loser returns at once; the winner waits for release
         release.SetResult();
         var results = await Task.WhenAll(a, b);
@@ -92,60 +114,344 @@ public class CardClaimGuardTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RunningCard_IsNotRecovered_AndTheClaimIsReleasedAfterwards()
+    public async Task ClaimShowsWorkingInPlace()
     {
         if (await TryCreateAsync() is not var (board, config)) return;
         var ct = CancellationToken.None;
         var cardId = await board.CreateCardAsync(new CreateCardRequest("Design me", "", TargetColumn: "Ready for Design"), ct);
         var card = await board.GetCardAsync(cardId, ct);
-        string? columnDuringRun = null;
+        BoardCard? during = null;
 
-        await Guard(config).RunAsync(card, config.ResolveState(card), async () =>
+        await Guard().RunAsync(card, config.ResolveState(card), async _ =>
         {
-            await board.MoveCardToColumnAsync(cardId, "Designing", ct);
-            await Guard(config).RecoverAbandonedAsync(_project, ct); // another worker's poll cycle
-            columnDuringRun = (await board.GetCardAsync(cardId, ct)).ColumnId;
+            during = await board.GetCardAsync(cardId, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.Equal("Ready for Design", during!.ColumnId);
+        Assert.Equal(Identity.DisplayName, during.Working!.By);
+        Assert.NotNull(during.ClaimedUntil);
+        var after = await board.GetCardAsync(cardId, ct);
+        Assert.Null(after.Working);
+        Assert.Null(after.ClaimedUntil);
+        var claim = await ReadClaimAsync(cardId);
+        Assert.All(new[] { claim.Token, claim.By, claim.At, claim.Column }, v => Assert.IsType<DBNull>(v));
+    }
+
+    [Fact]
+    public async Task MovedOnDuringRun_IsNotWorking()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Design me", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        BoardCard? during = null;
+
+        await Guard().RunAsync(card, config.ResolveState(card), async _ =>
+        {
+            await board.MoveCardToColumnAsync(cardId, "Designed", ct);
+            during = await board.GetCardAsync(cardId, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.Equal("Designed", during!.ColumnId);
+        Assert.Null(during.Working);          // not working once it left the claimed column
+        Assert.NotNull(during.ClaimedUntil);  // the lock itself is still held until release
+    }
+
+    [Fact]
+    public async Task ExpiredClaim_IsTakenOver_AndTheCardsContainersAreStopped()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Dead worker's card", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        await SetClaimAsync(cardId, "dead", "-1 minute", by: "Dead on HOST");
+        var reaper = new FakeReaper();
+        var runs = 0;
+
+        // An expired claim reads as no claim: not working, not skipped by polling, no wake-up pending.
+        var seen = await board.GetCardAsync(cardId, ct);
+        Assert.Null(seen.Working);
+        Assert.Null(seen.ClaimedUntil);
+        Assert.Null(seen.ClaimRemaining);
+        Assert.Equal("Ready for Design", seen.ColumnId);
+
+        BoardCard? during = null;
+        var result = await Guard(reaper).RunAsync(card, config.ResolveState(card), async _ =>
+        {
+            runs++;
+            during = await board.GetCardAsync(cardId, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.Equal(Identity.DisplayName, during!.Working!.By); // the new holder, not "Dead on HOST"
+        Assert.Equal(1, runs);
+        Assert.NotEqual(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
+        Assert.Equal([cardId], reaper.Stopped);
+    }
+
+    [Fact]
+    public async Task LiveClaim_IsNotTakenOver()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Busy card", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        await SetClaimAsync(cardId, "alive", "5 minutes", by: "Other on HOST");
+        var reaper = new FakeReaper();
+        var runs = 0;
+
+        var result = await Guard(reaper).RunAsync(card, config.ResolveState(card), _ =>
+        {
+            runs++;
+            return Task.FromResult(new AgentRunResult(AgentOutcome.COMPLETE, null));
+        }, ct);
+
+        Assert.Equal(0, runs);
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
+        Assert.Empty(reaper.Stopped);
+        Assert.Equal("alive", (await ReadClaimAsync(cardId)).Token); // the other worker's claim is untouched
+    }
+
+    [Fact]
+    public async Task ReleasedClaim_IsNotATakeover()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Fresh card", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        var reaper = new FakeReaper();
+
+        await Guard(reaper).RunAsync(card, config.ResolveState(card),
+            _ => Task.FromResult(new AgentRunResult(AgentOutcome.COMPLETE, null)), ct);
+
+        Assert.Empty(reaper.Stopped);
+    }
+
+    [Fact]
+    public async Task StepLoopCard_IsClaimedByTheGuard_AndStaysInSteps()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Loop me", "", TargetColumn: "Steps"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        var state = config.ResolveState(card);
+        Assert.Equal(GateTypes.StepLoop, state!.GateType);
+        BoardCard? during = null;
+
+        await Guard().RunAsync(card, state, async _ =>
+        {
+            during = await board.GetCardAsync(cardId, ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.Equal("Steps", during!.ColumnId);
+        Assert.Equal(Identity.DisplayName, during.Working!.By);
+        // A second worker is refused while the first holds it.
+        await SetClaimAsync(cardId, "alive", "5 minutes", by: "Other on HOST");
+        var second = await Guard().RunAsync(card, state, _ => throw new InvalidOperationException("must not run"), ct);
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, second.ErrorDetail);
+    }
+
+    [Fact]
+    public async Task LostClaim_CancelsTheRun_AndSkipsItsTransitions()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Stolen card", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        var reachedTransition = false;
+        var sawCancel = false;
+
+        // 600 ms lease, renewed every 200 ms.
+        var result = await Guard(lease: TimeSpan.FromMilliseconds(600)).RunAsync(card, config.ResolveState(card), async runCt =>
+        {
+            await using (var steal = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'thief' WHERE card_id = $1"))
+            {
+                steal.Parameters.AddWithValue(long.Parse(cardId));
+                await steal.ExecuteNonQueryAsync(ct);
+            }
+            try { await Task.Delay(TimeSpan.FromSeconds(30), runCt); }
+            catch (OperationCanceledException) { sawCancel = true; throw; }
+            reachedTransition = true;
             await board.MoveCardToColumnAsync(cardId, "Designed", ct);
             return new AgentRunResult(AgentOutcome.COMPLETE, null);
         }, ct);
 
-        Assert.Equal("Designing", columnDuringRun);
-        await using var cmd = _ds!.CreateCommand("SELECT claim_token FROM board_card WHERE card_id = $1");
-        cmd.Parameters.AddWithValue(long.Parse(cardId));
-        Assert.IsType<DBNull>(await cmd.ExecuteScalarAsync());
+        Assert.True(sawCancel);
+        Assert.False(reachedTransition);
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
+        Assert.Equal("Ready for Design", (await board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Equal("thief", (await ReadClaimAsync(cardId)).Token); // not released: it is not ours
     }
 
-    [Theory]
-    [InlineData("Designing", "Ready for Design")]
-    [InlineData("Writing Contract", "Ready for Contract")]
-    [InlineData("Reviewing Code", "Ready for Code Review")]
-    [InlineData("Running Step", "Steps")]
-    [InlineData("Merging", "Approved")]
-    public async Task CardLeftInAWorkingColumnByADeadWorker_GoesBack(string working, string trigger)
+    private PgCardEvents Events() =>
+        new(_ds!, Options.Create(new DbBoardOptions { Project = _project }));
+
+    [Fact]
+    public async Task Renew_NeverRevivesAnExpiredLease()
     {
-        if (await TryCreateAsync() is not var (board, config)) return;
+        if (await TryCreateAsync() is not var (board, _)) return;
         var ct = CancellationToken.None;
-        var expired = await board.CreateCardAsync(new CreateCardRequest("Expired lease", ""), ct);
-        var none = await board.CreateCardAsync(new CreateCardRequest("No lease (crashed before this release)", ""), ct);
-        var live = await board.CreateCardAsync(new CreateCardRequest("Live lease", ""), ct);
-        await SetClaimAsync(expired, working, "dead", "-1 minute");
-        await SetClaimAsync(none, working, null, "0 seconds");
-        await SetClaimAsync(live, working, "alive", "5 minutes");
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Lapsed", "", TargetColumn: "Ready for Design"), ct);
+        var claims = new PgCardClaims(_ds!);
+        await SetClaimAsync(cardId, "tok", "-1 second");
+        Assert.False(await claims.RenewAsync(long.Parse(cardId), "tok", TimeSpan.FromMinutes(2), ct));
+        await SetClaimAsync(cardId, "tok", "1 minute");
+        Assert.True(await claims.RenewAsync(long.Parse(cardId), "tok", TimeSpan.FromMinutes(2), ct));
+    }
 
-        await Guard(config).RecoverAbandonedAsync(_project, ct);
-
-        Assert.Equal(trigger, (await board.GetCardAsync(expired, ct)).ColumnId);
-        Assert.Equal(trigger, (await board.GetCardAsync(none, ct)).ColumnId);
-        Assert.Equal(working, (await board.GetCardAsync(live, ct)).ColumnId);
+    private sealed class StuckClaims(Func<CancellationToken, Task<bool>> renew) : PgCardClaims(null!)
+    {
+        public override Task<bool> RenewAsync(long cardId, string token, TimeSpan lease, CancellationToken ct) => renew(ct);
     }
 
     [Fact]
-    public void WorkingColumns_MapEachToTheStageThatLeadsThere()
+    public async Task StuckRenewal_CancelsTheRunBeforeTheLeaseEnds()
     {
-        var config = StepLoopRunnerTests.LoadWorkflow();
-        var map = Guard(config).WorkingColumns();
-        Assert.Equal(["Ready for Design"], map["Designing"]);
-        Assert.Equal(["Steps"], map["Running Step"]);
-        Assert.DoesNotContain("Step Review", map.Keys); // manual columns are never "working"
+        var lost = new TaskCompletionSource<Exception?>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await using var hold = new StuckClaims(ct => Task.Delay(Timeout.Infinite, ct).ContinueWith(_ => true, CancellationToken.None))
+            .Hold(1, "t", TimeSpan.FromMilliseconds(800), e => lost.TrySetResult(e));
+        Assert.Null(await lost.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(800), $"cancelled at {sw.Elapsed}, lease was 800 ms");
+    }
+
+    [Fact]
+    public async Task ThrowingRenewal_CancelsTheRunBeforeTheLeaseEnds()
+    {
+        var lost = new TaskCompletionSource<Exception?>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await using var hold = new StuckClaims(_ => throw new InvalidOperationException("db down"))
+            .Hold(1, "t", TimeSpan.FromMilliseconds(800), e => { if (e is null) lost.TrySetResult(null); });
+        Assert.Null(await lost.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(sw.Elapsed < TimeSpan.FromMilliseconds(800), $"cancelled at {sw.Elapsed}, lease was 800 ms");
+    }
+
+    [Fact]
+    public async Task StaleWorker_CannotMoveOrLogAfterTakeover_ButTheLiveOwnerCan()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Fenced", "", TargetColumn: "Ready for Design"), ct);
+        var other = await board.CreateCardAsync(new CreateCardRequest("Other", "", TargetColumn: "Backlog"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+        var events = Events();
+
+        // The live owner writes: move-free update, event, and a write to ANOTHER card (never fenced).
+        var owner = await Guard().RunAsync(card, config.ResolveState(card), async _ =>
+        {
+            await board.UpdateCardBodyAsync(cardId, "owner body", ct);
+            await events.AddAsync(new CardEvent(cardId, CardEventKind.Run, "owner event"), ct);
+            await board.MoveCardToColumnAsync(other, "Done", ct);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+        Assert.NotEqual(CardClaimGuard.ClaimedElsewhere, owner.ErrorDetail);
+        Assert.Equal("owner body", (await board.GetCardAsync(cardId, ct)).Body);
+        Assert.Single(await events.ListAsync(cardId, ct));
+        Assert.Equal("Done", (await board.GetCardAsync(other, ct)).ColumnId);
+
+        // A worker whose claim was taken over: its move, body edit and event are all refused.
+        card = await board.GetCardAsync(cardId, ct);
+        Exception? moveError = null, bodyError = null, eventError = null;
+        var stale = await Guard().RunAsync(card, config.ResolveState(card), async _ =>
+        {
+            await using (var steal = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'successor' WHERE card_id = $1"))
+            {
+                steal.Parameters.AddWithValue(long.Parse(cardId));
+                await steal.ExecuteNonQueryAsync(ct);
+            }
+            try { await board.MoveCardToColumnAsync(cardId, "Designed", ct); } catch (Exception e) { moveError = e; }
+            try { await board.UpdateCardBodyAsync(cardId, "stale body", ct); } catch (Exception e) { bodyError = e; }
+            try { await events.AddAsync(new CardEvent(cardId, CardEventKind.Run, "stale event"), ct); } catch (Exception e) { eventError = e; }
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.IsType<ClaimLostException>(moveError);
+        Assert.IsType<ClaimLostException>(bodyError);
+        Assert.IsType<ClaimLostException>(eventError);
+        var after = await board.GetCardAsync(cardId, ct);
+        Assert.Equal("Ready for Design", after.ColumnId);
+        Assert.Equal("owner body", after.Body);
+        Assert.Single(await events.ListAsync(cardId, ct));
+        Assert.NotNull(stale);
+    }
+
+    [Fact]
+    public async Task ClaimLostFromAFencedWrite_EndsTheRunAsClaimedElsewhere()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Fenced out", "", TargetColumn: "Ready for Design"), ct);
+        var card = await board.GetCardAsync(cardId, ct);
+
+        var result = await Guard().RunAsync(card, config.ResolveState(card), async _ =>
+        {
+            await using (var steal = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'successor' WHERE card_id = $1"))
+            {
+                steal.Parameters.AddWithValue(long.Parse(cardId));
+                await steal.ExecuteNonQueryAsync(ct);
+            }
+            await board.MoveCardToColumnAsync(cardId, "Designed", ct); // throws ClaimLostException
+            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+        }, ct);
+
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
+        Assert.Equal("Ready for Design", (await board.GetCardAsync(cardId, ct)).ColumnId);
+    }
+
+    [Fact]
+    public async Task OwnerMove_WaitsForARacingClaim_AndThenIsRefusedAsWorking()
+    {
+        if (await TryCreateAsync() is not var (board, _)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Racing", "", TargetColumn: "Step Review"), ct);
+
+        // A worker's claim is in flight (row locked, not yet committed) when the owner's move arrives.
+        await using var conn = await _ds!.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using (var claim = new NpgsqlCommand(
+            "UPDATE board_card SET claim_token = 'w', claim_expires_utc = NOW() + interval '1 minute', claimed_by = 'W', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1", conn, tx))
+        {
+            claim.Parameters.AddWithValue(long.Parse(cardId));
+            await claim.ExecuteNonQueryAsync(ct);
+        }
+
+        var move = board.MoveUnlessWorkingAsync(cardId, "Steps", ct);
+        await Task.Delay(300, ct);
+        Assert.False(move.IsCompleted, "the owner move must wait for the row lock instead of judging a stale row");
+        await tx.CommitAsync(ct);
+
+        Assert.Equal(MoveOutcome.Working, await move);
+        Assert.Equal("Step Review", (await board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Equal(MoveOutcome.NotFound, await board.MoveUnlessWorkingAsync("999999999", "Steps", ct));
+    }
+
+    [Fact]
+    public async Task Takeover_PassesTheNewClaimTimeToTheReaper()
+    {
+        if (await TryCreateAsync() is not var (board, config)) return;
+        var ct = CancellationToken.None;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("Reaped", "", TargetColumn: "Ready for Design"), ct);
+        await SetClaimAsync(cardId, "dead", "-1 minute", by: "Old on HOST");
+        var card = await board.GetCardAsync(cardId, ct);
+        var reaper = new FakeReaper();
+        var before = DateTime.UtcNow.AddSeconds(-5);
+
+        await Guard(reaper).RunAsync(card, config.ResolveState(card), _ => Task.FromResult(new AgentRunResult(AgentOutcome.COMPLETE, null)), ct);
+
+        Assert.Single(reaper.ClaimTimes);
+        Assert.InRange(reaper.ClaimTimes[0], before, DateTime.UtcNow.AddSeconds(5));
+    }
+
+    [Fact]
+    public async Task CardWithoutAState_IsRefused()
+    {
+        if (await TryCreateAsync() is not var (board, _)) return;
+        var cardId = await board.CreateCardAsync(new CreateCardRequest("No state", ""), CancellationToken.None);
+        var card = await board.GetCardAsync(cardId, CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Guard().RunAsync(card, null, _ => Task.FromResult(new AgentRunResult(AgentOutcome.COMPLETE, null)), CancellationToken.None));
     }
 }

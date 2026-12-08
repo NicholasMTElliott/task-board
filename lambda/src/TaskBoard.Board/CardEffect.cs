@@ -21,8 +21,16 @@ public sealed record CardEffect(string? MoveTo = null, string? Comment = null, s
         }
         if (MoveTo is not null)
         {
+            // Lock the row first and judge "working" on the locked row, so a claim or release cannot slip between
+            // the check and the move. Refusal throws: the whole decision's transaction rolls back.
+            await using (var probe = new NpgsqlCommand($"SELECT {CardWorkingRule.Working} FROM board_card WHERE card_id = $1 FOR UPDATE", conn, tx))
+            {
+                probe.Parameters.AddWithValue(cardId);
+                if (await probe.ExecuteScalarAsync(ct) is true) throw new CardWorkingException(cardId);
+            }
+            // The lock stays (claim_token), the working flag goes (claimed_column = NULL), so a stale holder never shows as working.
             await using var cmd = new NpgsqlCommand(
-                "UPDATE board_card SET column_name = $2, updated_at_utc = NOW() WHERE card_id = $1", conn, tx);
+                "UPDATE board_card SET column_name = $2, claimed_column = NULL, updated_at_utc = NOW() WHERE card_id = $1", conn, tx);
             cmd.Parameters.AddWithValue(cardId);
             cmd.Parameters.AddWithValue(MoveTo);
             await cmd.ExecuteNonQueryAsync(ct);

@@ -13,6 +13,8 @@ export type CardSummary = {
   parentId: string | null;
   steps?: StepProgress | null;
   question?: { header: string | null; question: string; count: number } | null;
+  /** A worker holds a live claim and the card is still in the column it claimed it in. */
+  working?: { by: string; since: string; until: string } | null;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;

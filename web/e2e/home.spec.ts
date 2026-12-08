@@ -7,7 +7,8 @@ test.describe("Home: bottom line first", () => {
     const step = await seed.card("Check a step", "Step Review");
     const question = await seed.card("Agent has a question", "Design Questions");
     const failed = await seed.card("Run blew up", "Error");
-    await seed.card("Being built", "Running Step");
+    const building = await seed.card("Being built", "Steps");
+    await seed.claim(building);
     await seed.card("Someday", "Backlog");
 
     await owner.goto(projectUrl(seed));
@@ -23,7 +24,7 @@ test.describe("Home: bottom line first", () => {
     await expect(items.nth(2)).toContainText("A step is ready for you to check.");
 
     await expect(owner.locator(".need-count")).toHaveText("5 need you");
-    await expect(owner.locator(".lane-agents")).toContainText("Being built");
+    await expect(owner.locator(".lane-agents .row", { hasText: "Being built" }).locator(".tag")).toHaveText("Agent working · steps");
     await expect(owner.locator(".lane-backlog")).toContainText("Someday");
   });
 
@@ -56,7 +57,8 @@ test.describe("Home: bottom line first", () => {
 
 test.describe("Home: step progress", () => {
   test("cards with a plan show where they are, in words and as a bar", async ({ owner, seed }) => {
-    const running = await seed.card("Greeting feature", "Running Step");
+    const running = await seed.card("Greeting feature", "Steps");
+    await seed.claim(running);
     await seed.steps(running, [
       { title: "Add greet function", status: "accepted" },
       { title: "Show greeting on home", status: "running" },

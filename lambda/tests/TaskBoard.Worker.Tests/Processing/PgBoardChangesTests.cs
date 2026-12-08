@@ -122,7 +122,7 @@ public class PgBoardChangesTests : IAsyncLifetime
         await ListeningAsync(changes);
 
         await MoveAsync(card, "Ready for Design"); // nobody waiting: the worker is busy
-        await MoveAsync(card, "Designing");
+        await MoveAsync(card, "Designed");
         await Task.Delay(300);
         Assert.True(await changes.WaitAsync(TimeSpan.Zero, CancellationToken.None)); // remembered
         Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None)); // one signal, not a backlog
@@ -140,6 +140,21 @@ public class PgBoardChangesTests : IAsyncLifetime
 
         await ExecAsync("UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL WHERE card_id = $1", card);
         Assert.True(await changes.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ClaimWithNewColumns_StillWakesOnce()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        // The claim UPDATE sets the V35 columns too; it is still one notification.
+        await ExecAsync("UPDATE board_card SET claim_token = 't', claim_expires_utc = NOW() + interval '2 minutes', claimed_by = 'Test on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1", card);
+        Assert.True(await changes.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
     }
 
     [Fact]

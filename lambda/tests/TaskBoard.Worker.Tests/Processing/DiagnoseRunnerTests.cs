@@ -80,13 +80,6 @@ public class DiagnoseRunnerTests
                 TaskPrompt: null,
                 Transitions: new(),
                 Column: "Done"),
-            ["in_progress"] = new WorkflowState(
-                Name: "In progress",
-                Role: null,
-                GateType: GateTypes.InProgress,
-                TaskPrompt: null,
-                Transitions: new(),
-                Column: "In progress"),
         },
         Roles: new());
 
@@ -253,17 +246,37 @@ public class DiagnoseRunnerTests
     }
 
     [Fact]
-    public async Task InProgressColumn_ReportsInProgressNote()
+    public async Task ClaimedCard_ReportsWorking()
     {
+        var now = DateTimeOffset.UtcNow;
         var card = new BoardCard(
-            Id: "13", Title: "Working", Body: "...", ColumnId: "In progress",
-            Metadata: new Dictionary<string, string>(),
-            Assignees: ["agent-bot"]);
+            Id: "13", Title: "Working", Body: "...", ColumnId: "Ready",
+            Metadata: new Dictionary<string, string> { ["Activity"] = "Design" },
+            Assignees: [],
+            Working: new CardWorking("Cairns on HOST", now.AddMinutes(-3), now.AddSeconds(90)),
+            ClaimedUntil: now.AddSeconds(90));
 
         var output = await RunDiagnose(card, BuildSharedColumnWorkflow());
 
-        Assert.Contains("IN PROGRESS", output);
-        Assert.Contains("Resolved state: In progress", output);
+        Assert.Contains("Pickup result: WORKING", output);
+        Assert.Contains("Claimed by Cairns on HOST", output);
+        Assert.Contains("runs again when the lease ends", output);
+        Assert.DoesNotContain("ELIGIBLE", output);
+    }
+
+    [Fact]
+    public async Task ExpiredClaim_ReportsEligible()
+    {
+        // An expired claim reads as no claim: the client returns Working = null.
+        var card = new BoardCard(
+            Id: "14", Title: "Dead worker's card", Body: "...", ColumnId: "Ready",
+            Metadata: new Dictionary<string, string> { ["Activity"] = "Design" },
+            Assignees: []);
+
+        var output = await RunDiagnose(card, BuildSharedColumnWorkflow());
+
+        Assert.Contains("ELIGIBLE", output);
+        Assert.DoesNotContain("WORKING", output);
     }
 
     [Fact]

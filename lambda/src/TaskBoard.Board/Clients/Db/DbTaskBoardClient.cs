@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using TaskBoard.Board;
+using TaskBoard.Board.Claims;
 using NpgsqlTypes;
 
 namespace TaskBoard.Worker.Clients;
@@ -18,8 +20,14 @@ public sealed class DbTaskBoardClient(
     private readonly DbBoardOptions _options = options.Value;
     private int _projectEnsured;
 
+    // Indexes 8-12 are the claim: working-only (by, since, until), then any live lease (until, seconds left). All by DB time.
     private const string CardColumns =
-        "card_id, title, body, column_name, labels, assignees, fields::text, parent_card_id";
+        "card_id, title, body, column_name, labels, assignees, fields::text, parent_card_id, " +
+        "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_by END, " +
+        "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_at_utc END, " +
+        "CASE WHEN " + CardWorkingRule.Working + " THEN claim_expires_utc END, " +
+        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN claim_expires_utc END, " +
+        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END";
 
     public async Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
     {
@@ -59,6 +67,41 @@ public sealed class DbTaskBoardClient(
     {
         await ExecCardUpdateAsync(cardId, "column_name = $3", columnId, cancellationToken);
         logger.LogInformation("Moved card #{CardId} → {Column}", cardId, columnId);
+    }
+
+    /// <summary>
+    /// Owner-side move: refused while a worker is running the card. One conditional UPDATE, so it cannot race a
+    /// claim. The lock stays (<c>claim_token</c>), the working flag goes (<c>claimed_column = NULL</c>). Not on the
+    /// interface; only the API uses it.
+    /// </summary>
+    public async Task<MoveOutcome> MoveUnlessWorkingAsync(string cardId, string column, CancellationToken ct)
+    {
+        var id = ParseId(cardId);
+        // Lock the row, judge "working" on the locked row, then move: no claim or release can slip in between.
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using (var probe = new NpgsqlCommand(
+            $"SELECT {CardWorkingRule.Working} FROM board_card WHERE card_id = $1 AND project_id = $2 FOR UPDATE", conn, tx))
+        {
+            probe.Parameters.AddWithValue(id);
+            probe.Parameters.AddWithValue(_options.Project);
+            switch (await probe.ExecuteScalarAsync(ct))
+            {
+                case null: return MoveOutcome.NotFound;
+                case true: return MoveOutcome.Working;
+            }
+        }
+        await using (var cmd = new NpgsqlCommand(
+            "UPDATE board_card SET column_name = $3, claimed_column = NULL, updated_at_utc = NOW() WHERE card_id = $1 AND project_id = $2", conn, tx))
+        {
+            cmd.Parameters.AddWithValue(id);
+            cmd.Parameters.AddWithValue(_options.Project);
+            cmd.Parameters.AddWithValue(column);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await tx.CommitAsync(ct);
+        logger.LogInformation("Moved card #{CardId} → {Column}", cardId, column);
+        return MoveOutcome.Moved;
     }
 
     /// <summary>
@@ -135,14 +178,17 @@ public sealed class DbTaskBoardClient(
     public async Task SetFieldAsync(string cardId, string fieldName, string value, CancellationToken cancellationToken)
     {
         var id = ParseId(cardId);
+        var fence = ClaimFence.For(id);
         await using var cmd = dataSource.CreateCommand(
-            "UPDATE board_card SET fields = fields || jsonb_build_object($3::text, $4::text), updated_at_utc = NOW() WHERE card_id = $1 AND project_id = $2");
+            "UPDATE board_card SET fields = fields || jsonb_build_object($3::text, $4::text), updated_at_utc = NOW() WHERE card_id = $1 AND project_id = $2" +
+            (fence is null ? "" : " AND claim_token = $5"));
         cmd.Parameters.AddWithValue(id);
         cmd.Parameters.AddWithValue(_options.Project);
         cmd.Parameters.AddWithValue(fieldName);
         cmd.Parameters.AddWithValue(value);
+        if (fence is not null) cmd.Parameters.AddWithValue(fence.Token);
         if (await cmd.ExecuteNonQueryAsync(cancellationToken) == 0)
-            throw NotFound(cardId);
+            throw await NotFoundOrClaimLostAsync(id, cardId, fence, cancellationToken);
     }
 
     public Task ClearFieldAsync(string cardId, string fieldName, CancellationToken cancellationToken) =>
@@ -177,13 +223,30 @@ public sealed class DbTaskBoardClient(
     private async Task ExecCardUpdateAsync(string cardId, string setClause, string? arg, CancellationToken ct)
     {
         var id = ParseId(cardId);
+        var fence = ClaimFence.For(id);
+        var tokenParam = arg is null ? "$3" : "$4";
         await using var cmd = dataSource.CreateCommand(
-            $"UPDATE board_card SET {setClause}, updated_at_utc = NOW() WHERE card_id = $1 AND project_id = $2");
+            $"UPDATE board_card SET {setClause}, updated_at_utc = NOW() WHERE card_id = $1 AND project_id = $2" +
+            (fence is null ? "" : $" AND claim_token = {tokenParam}"));
         cmd.Parameters.AddWithValue(id);
         cmd.Parameters.AddWithValue(_options.Project);
         if (arg is not null) cmd.Parameters.AddWithValue(arg);
+        if (fence is not null) cmd.Parameters.AddWithValue(fence.Token);
         if (await cmd.ExecuteNonQueryAsync(ct) == 0)
-            throw NotFound(cardId);
+            throw await NotFoundOrClaimLostAsync(id, cardId, fence, ct);
+    }
+
+    /// <summary>A 0-row write: the card is missing, or (fenced) the claim is no longer this worker's.</summary>
+    private async Task<Exception> NotFoundOrClaimLostAsync(long id, string cardId, ClaimFence? fence, CancellationToken ct)
+    {
+        if (fence is not null)
+        {
+            await using var chk = dataSource.CreateCommand("SELECT 1 FROM board_card WHERE card_id = $1 AND project_id = $2");
+            chk.Parameters.AddWithValue(id);
+            chk.Parameters.AddWithValue(_options.Project);
+            if (await chk.ExecuteScalarAsync(ct) is not null) return new ClaimLostException(id);
+        }
+        return NotFound(cardId);
     }
 
     private async Task InsertCommentAsync(long cardId, string body, CancellationToken ct)
@@ -216,7 +279,12 @@ public sealed class DbTaskBoardClient(
             metadata[k] = v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();
         if (!r.IsDBNull(7)) metadata["parentCardId"] = r.GetInt64(7).ToString();
 
+        CardWorking? working = r.IsDBNull(8) ? null
+            : new CardWorking(r.GetString(8), r.GetFieldValue<DateTimeOffset>(9), r.GetFieldValue<DateTimeOffset>(10));
+        DateTimeOffset? claimedUntil = r.IsDBNull(11) ? null : r.GetFieldValue<DateTimeOffset>(11);
+        TimeSpan? remaining = r.IsDBNull(12) ? null : TimeSpan.FromSeconds(r.GetDouble(12));
+
         return new BoardCard(id, r.GetString(1), r.GetString(2), r.GetString(3), metadata,
-            r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5));
+            r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining);
     }
 }

@@ -21,7 +21,7 @@ public class CardSelectorTests
                     "Implement it.", new Dictionary<string, TransitionTarget>(), PipelineOrder: implOrder),
                 ["Ready for Test"] = new("Ready for Test", "qa", "agent_run",
                     "Test it.", new Dictionary<string, TransitionTarget>(), PipelineOrder: testOrder),
-                ["Designing"] = new("Designing", null, "in_progress",
+                ["Design Questions"] = new("Design Questions", null, "holding",
                     null, new Dictionary<string, TransitionTarget>()),
                 ["Designed"] = new("Designed", null, "manual_gate",
                     null, new Dictionary<string, TransitionTarget>()),
@@ -48,13 +48,10 @@ public class CardSelectorTests
             ["Accepted"] = new("Accepted", null, "system_merge",
                 null, new Dictionary<string, TransitionTarget>
                 {
-                    ["IN_PROGRESS"] = TransitionTarget.ForColumn("Merging"),
                     ["COMPLETE"]    = TransitionTarget.ForColumn("Done"),
                     ["ERROR"]       = TransitionTarget.ForColumn("Error"),
                 },
                 PipelineOrder: 4),
-            ["Merging"] = new("Merging", null, "in_progress",
-                null, new Dictionary<string, TransitionTarget>()),
             ["Done"] = new("Done", null, "terminal",
                 null, new Dictionary<string, TransitionTarget>()),
         };
@@ -177,7 +174,7 @@ public class CardSelectorTests
     {
         var cards = new List<BoardCard>
         {
-            Card("1", "Designing"),       // in_progress
+            Card("1", "Design Questions"), // holding
             Card("2", "Designed"),        // manual_gate
             Card("3", "Backlog"),         // manual_entry
             Card("4", "Error"),           // holding
@@ -204,7 +201,7 @@ public class CardSelectorTests
     {
         var cards = new List<BoardCard>
         {
-            Card("1", "Designing"),                  // in_progress — skip
+            Card("1", "Design Questions"),           // holding — skip
             Card("2", "Designed"),                   // manual_gate — skip
             Card("3", "Ready for Design"),           // agent_run — eligible
             Card("4", "Backlog"),                    // manual_entry — skip

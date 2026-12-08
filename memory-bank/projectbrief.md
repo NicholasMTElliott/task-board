@@ -25,7 +25,7 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 - Senior Engineer, QA, Implementer, Code Reviewer, Gate Checker, Estimator, and Merge Resolver roles
 - Manual approval gates at Designed and Tested
 - Board abstraction (`ITaskBoardClient`); the Postgres board (`BoardProvider=db`, default) is the only board. GitHub is only a git remote
-- IN_PROGRESS transitions (card moves to "X-ing" column while agent works)
+- Working state is the card's live claim, shown as "Agent working"; the card stays in its stage column (no working columns)
 - Human-in-the-loop via Questions holding columns
 - Direct CLI invocation (`--mode agent --card-id N`) and polling mode (`--mode polling`)
 - Git worktree isolation for agent execution
@@ -43,26 +43,21 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 - Autonomous production deployment
 
 ## Pipelines
-`workflow.steps.json` (API default): Backlog → Ready for Design → Designed → Ready for Contract → Contract Review → Steps ⇄ Step Review → Ready for Code Review → Tested → Approved → Done (+ in-progress and holding columns). See systemPatterns.md → Step loop.
+`workflow.steps.json` (API default): Backlog → Ready for Design → Designed → Ready for Contract → Contract Review → Steps ⇄ Step Review → Ready for Code Review → Tested → Approved → Done (+ holding columns). See systemPatterns.md → Step loop.
 
 `workflow.classic.json`:
 | # | State | Role(s) | Gate Type |
 |---|-------|---------|-----------|
 | 1 | Backlog | — | Manual entry |
 | 2 | Ready for Design | Senior Engineer + Estimator (4 steps + optional specialist reviews) | agent_run |
-| 3 | Designing | — | In-progress |
-| 4 | Design Questions | — | Holding (NEEDS_INFO) |
-| 5 | Designed | — | Manual gate |
-| 6 | Ready for Tasking | Senior Engineer (story decomposition + best-guess estimates) | agent_run |
-| 7 | Tasking | — | In-progress |
-| 8 | Waiting for Tasks | — | holding (event-driven via completeParentIfReady) |
-| 9 | Ready for Implementation | Implementer + Code Reviewer (2 steps + optional specialist reviews) | agent_run |
-| 10 | Implementing | — | In-progress |
-| 11 | Implementation Questions | — | Holding (NEEDS_INFO) |
-| 12 | Ready for Test | QA + Doc Updater (2 steps + optional specialist reviews) | agent_run |
-| 13 | Testing | — | In-progress |
-| 14 | Tested | — | Manual gate |
-| 15 | Approved | — | system_merge |
-| 16 | Merging | — | In-progress |
-| 17 | Done | — | Terminal |
-| 18 | Error | — | Holding |
+| 3 | Design Questions | — | Holding (NEEDS_INFO) |
+| 4 | Designed | — | Manual gate |
+| 5 | Ready for Tasking | Senior Engineer (story decomposition + best-guess estimates) | agent_run |
+| 6 | Waiting for Tasks | — | holding (event-driven via completeParentIfReady) |
+| 7 | Ready for Implementation | Implementer + Code Reviewer (2 steps + optional specialist reviews) | agent_run |
+| 8 | Implementation Questions | — | Holding (NEEDS_INFO) |
+| 9 | Ready for Test | QA + Doc Updater (2 steps + optional specialist reviews) | agent_run |
+| 10 | Tested | — | Manual gate |
+| 11 | Approved | — | system_merge |
+| 12 | Done | — | Terminal |
+| 13 | Error | — | Holding |

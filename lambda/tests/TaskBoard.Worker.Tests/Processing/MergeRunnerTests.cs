@@ -15,7 +15,6 @@ public class MergeRunnerTests : IDisposable
     private const string CardTitle = "Add login feature";
     private const string BoardId = "board-1";
     private const string AcceptedCol = "Accepted";
-    private const string MergingCol = "Merging";
     private const string DoneCol = "Done";
     private const string ErrorCol = "Error";
 
@@ -63,13 +62,12 @@ public class MergeRunnerTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
         Assert.Contains("Merged", result.ErrorDetail);
 
-        // Card should move to Merging (IN_PROGRESS) then Done (COMPLETE)
+        // The card stays in its column while merging; the only move is to Done (COMPLETE)
         var moveCalls = _boardClient.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "MoveCardToColumnAsync")
             .Select(c => (string)c.GetArguments()[1]!)
             .ToList();
-        Assert.Contains(MergingCol, moveCalls);
-        Assert.Contains(DoneCol, moveCalls);
+        Assert.Equal([DoneCol], moveCalls);
 
         // Run event should be written
         Assert.Contains(_events.OfKind(CardEventKind.Run),
@@ -82,6 +80,55 @@ public class MergeRunnerTests : IDisposable
         // Remote work branch should be deleted (best-effort, verify it's gone)
         var remoteBranches = RunGitSyncWithOutput(_bareRepoDir, "branch", "--list");
         Assert.DoesNotContain($"aiboard/{CardId}", remoteBranches);
+    }
+
+    // ── Merge receipt ───────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ExecuteAsync_WritesAMergeReceipt_BeforeTheWorkBranchIsDeleted()
+    {
+        SetupBareRepoWithWorkBranch();
+        SetupBoardCards(AcceptedCol);
+
+        var result = await CreateRunner().ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        var receipt = Assert.Single(_events.Added, e => e.Data?.GetValueOrDefault("merge_receipt") == "true");
+        Assert.Equal(CardEventKind.Run, receipt.Kind);
+        Assert.Equal(RunGitSyncWithOutput(_bareRepoDir, "rev-parse", "main").Trim(), receipt.Data!["merged_sha"]);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_SuccessorWithNoBranchButAVerifiedReceipt_CompletesInsteadOfError()
+    {
+        SetupBareRepoWithWorkBranch();
+        SetupBoardCards(AcceptedCol);
+        await CreateRunner().ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None); // pushed, branch deleted
+        _boardClient.ClearReceivedCalls();
+
+        var again = await CreateRunner().ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, again.Outcome);
+        await _boardClient.Received().MoveCardToColumnAsync(CardId, DoneCol, Arg.Any<CancellationToken>());
+        await _boardClient.DidNotReceive().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoBranchAndAReceiptThatIsNotOnTheDefaultBranch_StillErrors()
+    {
+        SetupBareRepoWithWorkBranch();
+        // The work branch is gone and the receipt names a commit origin/main does not contain.
+        RunGitSync(_workspaceDir, "push", "origin", "--delete", $"aiboard/{CardId}-add-login-feature");
+        RunGitSync(_workspaceDir, "branch", "-D", $"aiboard/{CardId}-add-login-feature");
+        RunGitSync(_workspaceDir, "fetch", "--prune");
+        _events.With(new CardEvent(CardId, CardEventKind.Run, "receipt", Data: new Dictionary<string, string>
+            { ["merge_receipt"] = "true", ["merged_sha"] = new string('a', 40) }));
+        SetupBoardCards(AcceptedCol);
+
+        var result = await CreateRunner().ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        await _boardClient.Received().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
     }
 
     // ── Already merged ──────────────────────────────────────────────────
@@ -333,15 +380,12 @@ public class MergeRunnerTests : IDisposable
                     null,
                     new Dictionary<string, TransitionTarget>
                     {
-                        ["IN_PROGRESS"]    = TransitionTarget.ForColumn(MergingCol),
                         ["COMPLETE"]       = TransitionTarget.ForColumn(DoneCol),
                         ["ERROR"]          = TransitionTarget.ForColumn(ErrorCol),
                         ["MERGE_CONFLICT"] = TransitionTarget.ForColumn(ReadyForImplCol),
                     },
                     ProviderParams: new Dictionary<string, string> { ["maxRetries"] = "3" },
                     PipelineOrder: 4),
-                [MergingCol] = new("Merging", null, "in_progress",
-                    null, new Dictionary<string, TransitionTarget>()),
                 [DoneCol] = new("Done", null, "terminal",
                     null, new Dictionary<string, TransitionTarget>()),
                 [ErrorCol] = new("Error", null, "holding",

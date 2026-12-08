@@ -34,7 +34,6 @@
         "taskPromptFile": "prompts/gates/post_design.md"
       },
       "transitions": {
-        "IN_PROGRESS": "Designing",
         "COMPLETE": [
           { "type": "moveToColumn",    "value": "Designed" },
           { "type": "setField",        "field": "Estimate",  "value": "{{estimation}}" },
@@ -44,11 +43,6 @@
         "ERROR":          "Error",
         "GATE_FAIL":      "Ready for Design"
       }
-    },
-    "Designing": {
-      "name": "Designing",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "Design Questions": {
       "name": "Design Questions",
@@ -83,16 +77,10 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": "Tasking",
         "COMPLETE":    "Waiting for Tasks",
         "NEEDS_INFO":  "Design Questions",
         "ERROR":       "Error"
       }
-    },
-    "Tasking": {
-      "name": "Tasking",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "Waiting for Tasks": {
       "name": "Waiting for Tasks",
@@ -128,18 +116,12 @@
         "taskPromptFile": "prompts/gates/post_implementation.md"
       },
       "transitions": {
-        "IN_PROGRESS":    "Implementing",
         "COMPLETE":       "Ready for Test",
         "NEEDS_INFO":     "Implementation Questions",
         "ERROR":          "Error",
         "GATE_FAIL":      "Ready for Implementation",
         "MERGE_CONFLICT": "Ready for Implementation"
       }
-    },
-    "Implementing": {
-      "name": "Implementing",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "Implementation Questions": {
       "name": "Implementation Questions",
@@ -166,17 +148,11 @@
         "taskPromptFile": "prompts/gates/post_test.md"
       },
       "transitions": {
-        "IN_PROGRESS":    "Testing",
         "COMPLETE":       "Tested",
         "NEEDS_INFO":     "Implementation Questions",
         "ERROR":          "Error",
         "GATE_FAIL":      "Ready for Test"
       }
-    },
-    "Testing": {
-      "name": "Testing",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "Tested": {
       "name": "Tested",
@@ -191,16 +167,10 @@
         { "type": "label", "operator": "exists", "value": "type:task" }
       ],
       "transitions": {
-        "IN_PROGRESS":    "Merging",
         "COMPLETE":       "Done",
         "ERROR":          "Error",
         "MERGE_CONFLICT": "Ready for Implementation"
       }
-    },
-    "Merging": {
-      "name": "Merging",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "Done": {
       "name": "Done",

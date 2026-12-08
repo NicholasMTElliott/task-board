@@ -490,7 +490,6 @@ public class EstimationIntegrationTests : IDisposable
 
         var transitions = new Dictionary<string, TransitionTarget>
         {
-            ["IN_PROGRESS"] = TransitionTarget.ForColumn("Designing"),
             ["NEEDS_INFO"] = TransitionTarget.ForColumn("Design Questions"),
             ["ERROR"] = TransitionTarget.ForColumn("Error"),
         };

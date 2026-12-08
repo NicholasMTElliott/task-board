@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, type CardDetail, type Column, type Question, type StepsInfo } from "./api";
 import { QuestionsDecision } from "./Questions";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
-import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, type Chunk } from "./board";
+import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
 
 type Props = { project: string; cardId: string; columns: Column[]; onChanged: () => void };
 
@@ -41,7 +41,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   }
 
   const card = detail.card;
-  const lane = laneOf(card.column, columns);
+  const lane = laneOf(card, columns);
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
   const latestAgent = [...chunks].reverse().find((c) => c.isAgent);
@@ -56,6 +56,8 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   const asking = questions.length > 0 && lane === "you";
   const planDecision = !asking && card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
   const stepDecision = !asking && card.column === "Step Review" && stepNow && attemptNow && (attemptNow.status === "presented" || attemptNow.status === "failed");
+
+  const showDecide = !!ask && !asking && !planDecision && !stepDecision;
 
   // An answer is required only for the "send it back to the agent" action, not for manual moves.
   const move = async (to: string, needsAnswer = false) => {
@@ -94,14 +96,23 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
       </nav>
 
       <header className="ticket-head">
-        <span className={`tag tag-${lane}`}>{lane === "agents" ? card.column : laneText[lane]}</span>
+        <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : laneText[lane]}</span>
         <h1>
           <span className="ref">#{card.id}</span> {card.title}
         </h1>
         <p className="where">{kindOf(card)} in {card.column}</p>
       </header>
 
+      {card.working && (
+        <p className="working-note">
+          {card.working.by} has been working on this since <time dateTime={card.working.since}>{clock(card.working.since)}</time>.
+          If that worker stops, it runs again after <time dateTime={card.working.until}>{clock(card.working.until)}</time>.
+        </p>
+      )}
+
       {loadErr && <p className="banner error" role="alert">Can't refresh: {loadErr}. Showing the last loaded version.</p>}
+
+      {actionErr && !showDecide && <p className="error" role="alert">{actionErr}</p>}
 
       {receipt && (
         <p className="receipt" role="status">
@@ -115,7 +126,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
       {planDecision && <ContractDecision project={project} cardId={cardId} info={steps!} onDone={decided} />}
       {stepDecision && <StepDecision project={project} step={stepNow!} attempt={attemptNow!} onDone={decided} />}
 
-      {ask && !asking && !planDecision && !stepDecision && (
+      {showDecide && (
         <section className="decide" aria-label="Decision">
           {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
           <p className="ask">{ask}</p>
@@ -177,7 +188,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
       )}
 
       {steps && steps.steps.length > 0 && !planDecision && (
-        <StepTimeline project={project} cardId={cardId} info={steps} onChanged={load}
+        <StepTimeline project={project} cardId={cardId} info={steps} onChanged={load} working={!!card.working}
           decidingStepId={stepDecision ? stepNow!.id : undefined} />
       )}
 
@@ -191,11 +202,15 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
       <details className="details">
         <summary>Details: full card text and manual moves</summary>
         <pre className="agent-text">{detail.body || "(empty)"}</pre>
-        <MoveTo columns={columns} current={card.column} disabled={busy} onMove={move} />
+        {card.working
+          ? <p className="quiet">Moves are off while an agent is working on this card.</p>
+          : <MoveTo columns={columns} current={card.column} disabled={busy} onMove={move} />}
       </details>
     </article>
   );
 }
+
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 function History({ chunks, collapsed }: { chunks: Chunk[]; collapsed: boolean }) {
   const list = chunks.length === 0

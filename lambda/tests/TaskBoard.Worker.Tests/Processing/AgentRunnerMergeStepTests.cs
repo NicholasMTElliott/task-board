@@ -28,7 +28,6 @@ public class AgentRunnerMergeStepTests : IDisposable
     private const string QuestionsCol = "questions-col";
     private const string ErrorCol = "error-col";
     private const string ReadyForImplCol = "ready-impl-col";
-    private const string InProgressCol = "in-progress-col";
 
     private readonly string _bareRepoDir;
     private readonly string _workspaceDir;

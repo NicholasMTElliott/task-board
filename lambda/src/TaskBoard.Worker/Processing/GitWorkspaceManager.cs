@@ -572,6 +572,21 @@ public sealed class GitWorkspaceManager(
         }
     }
 
+    /// <summary>True when commit <paramref name="sha"/> is reachable from <c>origin/{branch}</c> (call after a fetch).</summary>
+    public async Task<bool> IsCommitOnRemoteBranchAsync(
+        string repoPath, string sha, string branch, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RunGitAsync(repoPath, ["merge-base", "--is-ancestor", sha, $"origin/{branch}"], cancellationToken);
+            return true;
+        }
+        catch (GitOperationException)
+        {
+            return false; // exit 1 = not an ancestor; 128 = unknown commit
+        }
+    }
+
     public async Task DeleteRemoteBranchAsync(
         string repoPath, string branchName, CancellationToken cancellationToken)
     {
@@ -1316,6 +1331,7 @@ public sealed class GitWorkspaceManager(
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+            if (cancellationToken.IsCancellationRequested) throw; // the caller cancelled (shutdown, lost claim): not a timeout
             throw new GitOperationException(
                 $"git {string.Join(' ', args)} timed out after {timeoutSeconds}s", -1);
         }

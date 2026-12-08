@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, stepLine, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, stepLine, workingTag, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
 export function Home({ project, columns, cards, onChanged }: Props) {
-  const by = (lane: Lane) => cards.filter((c) => laneOf(c.column, columns) === lane);
+  const by = (lane: Lane) => cards.filter((c) => laneOf(c, columns) === lane);
   const you = rankForOwner(by("you"));
   const working = by("agents");
   const queued = by("queued");
@@ -81,7 +81,7 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
           <span className="ref">#{card.id}</span> {card.title}
         </span>
         <span className="row-meta">
-          <span className={`tag tag-${lane}`}>{lane === "agents" || lane === "other" ? card.column : laneText[lane]}</span>
+          <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : lane === "other" ? card.column : laneText[lane]}</span>
           <span className="row-kind">{kindOf(card)}</span>
         </span>
         {lane !== "done" && stepLine(card) && <StepMeter card={card} />}

@@ -131,7 +131,6 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": "Designing",
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Designed" },
           { "type": "setField", "field": "Estimate", "value": "{{estimation}}" },
@@ -141,14 +140,6 @@
         "ERROR": "Error",
         "GATE_FAIL": "Ready for Design"
       }
-    },
-    "Designing": {
-      "name": "Designing",
-      "role": null,
-      "gateType": "in_progress",
-      "taskPrompt": null,
-      "includeInAgentContext": false,
-      "transitions": {}
     },
     "Design Questions": {
       "name": "Design Questions",
@@ -189,21 +180,12 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": "Tasking",
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Waiting for Tasks" },
           { "type": "setField", "field": "Estimate", "value": "{{estimation}}" }
         ],
         "ERROR": "Error"
       }
-    },
-    "Tasking": {
-      "name": "Tasking",
-      "role": null,
-      "gateType": "in_progress",
-      "taskPrompt": null,
-      "includeInAgentContext": false,
-      "transitions": {}
     },
     "Waiting for Tasks": {
       "name": "Waiting for Tasks",
@@ -343,20 +325,11 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": "Implementing",
         "COMPLETE": "Ready for Test",
         "NEEDS_INFO": "Implementation Questions",
         "ERROR": "Error",
         "GATE_FAIL": "Ready for Implementation"
       }
-    },
-    "Implementing": {
-      "name": "Implementing",
-      "role": null,
-      "gateType": "in_progress",
-      "taskPrompt": null,
-      "includeInAgentContext": true,
-      "transitions": {}
     },
     "Implementation Questions": {
       "name": "Implementation Questions",
@@ -474,21 +447,12 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": "Testing",
         "COMPLETE": "Tested",
         "NEEDS_INFO": "Implementation Questions",
         "ERROR": "Error",
         "GATE_FAIL": "Ready for Test",
         "MERGE_CONFLICT": "Ready for Implementation"
       }
-    },
-    "Testing": {
-      "name": "Testing",
-      "role": null,
-      "gateType": "in_progress",
-      "taskPrompt": null,
-      "includeInAgentContext": true,
-      "transitions": {}
     },
     "Tested": {
       "name": "Tested",
@@ -507,7 +471,6 @@
         "maxRetries": "3"
       },
       "transitions": {
-        "IN_PROGRESS": "Merging",
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Done" },
           { "type": "completeParentIfReady" }
@@ -515,14 +478,6 @@
         "ERROR": "Error",
         "MERGE_CONFLICT": "Ready for Implementation"
       }
-    },
-    "Merging": {
-      "name": "Merging",
-      "role": null,
-      "gateType": "in_progress",
-      "taskPrompt": null,
-      "includeInAgentContext": false,
-      "transitions": {}
     },
     "Done": {
       "name": "Done",

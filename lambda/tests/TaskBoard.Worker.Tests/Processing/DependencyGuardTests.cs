@@ -226,7 +226,7 @@ public class DependencyGuardTests
     }
 
     [Fact]
-    public async Task AgentRunner_BlockedCard_ReturnsNeedsInfoBeforeMovingInProgress()
+    public async Task AgentRunner_BlockedCard_ReturnsNeedsInfoWithoutMoving()
     {
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
@@ -237,9 +237,8 @@ public class DependencyGuardTests
             {
                 ["Ready for Implementation"] = new(
                     "Ready for Implementation", null, GateTypes.AgentRun, null,
-                    new() { ["IN_PROGRESS"] = TransitionTarget.ForColumn("Implementing") },
+                    new(),
                     Steps: [new WorkflowStep("implement", "impl", TaskPrompt: "Do it.")]),
-                ["Implementing"] = new("Implementing", null, GateTypes.InProgress, null, new()),
                 ["Done"] = new("Done", null, GateTypes.Terminal, null, new()),
             },
             Roles: new Dictionary<string, WorkflowRole>
@@ -276,11 +275,11 @@ public class DependencyGuardTests
         var result = await runner.ExecuteAsync("10", "board", Path.GetTempPath(), CancellationToken.None);
 
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
-        await board.DidNotReceive().MoveCardToColumnAsync("10", "Implementing", Arg.Any<CancellationToken>());
+        await board.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
     }
 
     [Fact]
-    public async Task MergeRunner_BlockedCard_ReturnsNeedsInfoBeforeMovingInProgress()
+    public async Task MergeRunner_BlockedCard_ReturnsNeedsInfoWithoutMoving()
     {
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
@@ -291,9 +290,8 @@ public class DependencyGuardTests
             {
                 ["Approved"] = new(
                     "Approved", null, GateTypes.SystemMerge, null,
-                    new() { ["IN_PROGRESS"] = TransitionTarget.ForColumn("Merging") },
+                    new(),
                     PipelineOrder: 4),
-                ["Merging"] = new("Merging", null, GateTypes.InProgress, null, new()),
                 ["Done"] = new("Done", null, GateTypes.Terminal, null, new()),
             },
             Roles: new(),
@@ -322,6 +320,6 @@ public class DependencyGuardTests
         var result = await runner.ExecuteAsync("10", "board", Path.GetTempPath(), CancellationToken.None);
 
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
-        await board.DidNotReceive().MoveCardToColumnAsync("10", "Merging", Arg.Any<CancellationToken>());
+        await board.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
     }
 }

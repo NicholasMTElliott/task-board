@@ -149,8 +149,10 @@ export function StepDecision({ project, step, attempt, onDone }: {
 
 // ── timeline ─────────────────────────────────────────────────────────
 
-export function StepTimeline({ project, cardId, info, onChanged, decidingStepId }: {
+export function StepTimeline({ project, cardId, info, onChanged, decidingStepId, working }: {
   project: string; cardId: string; info: StepsInfo; onChanged: () => void; decidingStepId?: number;
+  /** The card has a live worker claim. A running step without one means the worker stopped. */
+  working: boolean;
 }) {
   const current = currentStep(info.steps);
   const [err, setErr] = useState("");
@@ -189,16 +191,20 @@ export function StepTimeline({ project, cardId, info, onChanged, decidingStepId 
       {err && <p className="error" role="alert">{err}</p>}
       <ol className="steps">
         {info.steps.map((s) => (
-          <StepRow key={s.id} project={project} step={s} open={s.id === current?.id} shownAbove={s.id === decidingStepId} />
+          <StepRow key={s.id} project={project} step={s} open={s.id === current?.id} shownAbove={s.id === decidingStepId} working={working} />
         ))}
       </ol>
     </section>
   );
 }
 
-function StepRow({ project, step, open, shownAbove }: { project: string; step: Step; open: boolean; shownAbove: boolean }) {
+function StepRow({ project, step, open, shownAbove, working }: {
+  project: string; step: Step; open: boolean; shownAbove: boolean; working: boolean;
+}) {
   const a = lastAttempt(step);
-  const status = step.status === "accepted" && a?.autoAccepted ? "Accepted automatically" : statusText[step.status] ?? step.status;
+  const stopped = (step.status === "running" || step.status === "verifying") && !working;
+  const status = stopped ? "Stopped; will retry"
+    : step.status === "accepted" && a?.autoAccepted ? "Accepted automatically" : statusText[step.status] ?? step.status;
   return (
     <li className={`step step-${step.status}`}>
       <details open={open}>
@@ -208,7 +214,7 @@ function StepRow({ project, step, open, shownAbove }: { project: string; step: S
             {step.title}
             {step.kind === "fix" && <span className="step-origin">Fix from code review{step.reworkRound ? `, round ${step.reworkRound}` : ""}</span>}
           </span>
-          <span className={`chip chip-${step.status}`}>{status}</span>
+          <span className={`chip chip-${stopped ? "stopped" : step.status}`}>{status}</span>
           {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
         </summary>
         <div className="step-body">

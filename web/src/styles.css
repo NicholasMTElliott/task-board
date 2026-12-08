@@ -174,6 +174,7 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .evidence-title { font-weight: 700; margin: 0 0 0.3rem; color: var(--agent); }
 .verdict { font-size: var(--step-1); margin: 0 0 0.35rem; overflow-wrap: anywhere; }
 .receipt { background: var(--agent-wash); color: var(--agent); font-weight: 700; padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1rem; }
+.working-note { background: var(--agent-wash); color: var(--agent); padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0 0; overflow-wrap: anywhere; }
 .outcome { font-size: var(--step-1); font-weight: 700; color: var(--done); margin: 1rem 0 0; }
 button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; text-decoration: underline; font-weight: 400; }
 .callout.blocker { background: var(--stop-wash); color: var(--stop); margin: 0 0 1rem; }
@@ -243,6 +244,7 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 .chip-presented, .chip-failed { color: var(--on-you); background: var(--you); padding: 0.1rem 0.55rem; border-radius: 999px; font-weight: 700; }
 .chip-failed { background: var(--stop); color: var(--on-stop); }
 .chip-running, .chip-verifying { color: var(--agent); font-weight: 700; }
+.chip-stopped { color: var(--stop); font-weight: 700; }
 .chip-accepted { color: var(--done); }
 .step-body { padding: 0 0 1rem 3.95rem; }
 .step-verdict { margin: 0 0 0.6rem; font-size: var(--step-1); }

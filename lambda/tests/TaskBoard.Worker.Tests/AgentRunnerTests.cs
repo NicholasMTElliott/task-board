@@ -286,57 +286,14 @@ public class AgentRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_WithInProgressTransition_MovesCardBeforeAgentRuns()
-    {
-        var configWithInProgress = new WorkflowConfig(
-            States: new Dictionary<string, WorkflowState>
-            {
-                [DesignListId] = new("Ready for Design", null, "agent_run",
-                    null,
-                    new Dictionary<string, TransitionTarget>
-                    {
-                        ["IN_PROGRESS"] = TransitionTarget.ForColumn("list-designing"),
-                        ["COMPLETE"] = TransitionTarget.ForColumn("list-designed"),
-                        ["NEEDS_INFO"] = TransitionTarget.ForColumn("list-questions"),
-                        ["ERROR"] = TransitionTarget.ForColumn("list-error"),
-                    },
-                    Steps:
-                    [
-                        new WorkflowStep("senior_engineer", "senior_engineer", TaskPrompt: "Design task {TaskName} ({TaskId})"),
-                    ]),
-            },
-            Roles: new Dictionary<string, WorkflowRole>
-            {
-                ["senior_engineer"] = new("opus-4.6", "You are a Senior Engineer.",
-                    new List<string> { "Technical Design", "Decisions" }),
-            }).Normalised();
-
-        var runner = CreateRunnerWithConfig(configWithInProgress);
-        SetupBoardCards();
-        _agentExecutor.NextOutcome = AgentOutcome.COMPLETE;
-
-        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
-
-        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-
-        // Verify IN_PROGRESS move happened (first call) then COMPLETE move (second call)
-        var moveCalls = _board.ReceivedCalls()
-            .Where(c => c.GetMethodInfo().Name == "MoveCardToColumnAsync")
-            .ToList();
-        Assert.Equal(2, moveCalls.Count);
-        Assert.Equal("list-designing", moveCalls[0].GetArguments()[1]);
-        Assert.Equal("list-designed", moveCalls[1].GetArguments()[1]);
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_WithoutInProgressTransition_SkipsInProgressMove()
+    public async Task ExecuteAsync_DoesNotMoveCardBeforeTheAgentRuns()
     {
         SetupBoardCards();
         _agentExecutor.NextOutcome = AgentOutcome.COMPLETE;
 
         await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
-        // Only one move call (the COMPLETE transition in post-processing)
+        // No move before the agent runs: only the COMPLETE transition in post-processing
         var moveCalls = _board.ReceivedCalls()
             .Where(c => c.GetMethodInfo().Name == "MoveCardToColumnAsync")
             .ToList();

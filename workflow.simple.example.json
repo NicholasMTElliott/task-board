@@ -1,5 +1,5 @@
 {
-  "_comment": "Example workflow demonstrating shared-column state disambiguation using filters. Five SDLC phases (Design, Implementation, Review, Test, Merge) all share a single 'Ready' column, with the active phase tracked via an 'Activity' custom field. The agent self-assigns to claim work and unassigns on completion/error.",
+  "_comment": "Example workflow demonstrating shared-column state disambiguation using filters. Five SDLC phases (Design, Implementation, Review, Test, Merge) all share a single 'Ready' column, with the active phase tracked via an 'Activity' custom field. A worker's claim marks a card as being worked; no assignee lock or working column is needed.",
   "states": {
     "Backlog": {
       "name": "Backlog",
@@ -13,8 +13,7 @@
       "pipelineOrder": 1,
       "gitBehavior": "discard",
       "filters": [
-        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Design" },
-        { "type": "assignee", "operator": "isEmpty" }
+        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Design" }
       ],
       "steps": [
         {
@@ -24,25 +23,17 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": [
-          { "type": "assign",       "value": "{{agent}}" },
-          { "type": "moveToColumn", "value": "In progress" }
-        ],
         "COMPLETE": [
-          { "type": "unassign" },
           { "type": "setField", "field": "Activity", "value": "Implementation" },
           { "type": "moveToColumn", "value": "Ready" }
         ],
         "NEEDS_INFO": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Questions" }
         ],
         "ERROR": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Problems" }
         ],
         "GATE_FAIL": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Ready" }
         ]
       }
@@ -54,8 +45,7 @@
       "pipelineOrder": 2,
       "gitBehavior": "commit_and_push",
       "filters": [
-        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Implementation" },
-        { "type": "assignee", "operator": "isEmpty" }
+        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Implementation" }
       ],
       "steps": [
         {
@@ -65,25 +55,17 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": [
-          { "type": "assign",       "value": "{{agent}}" },
-          { "type": "moveToColumn", "value": "In progress" }
-        ],
         "COMPLETE": [
-          { "type": "unassign" },
           { "type": "setField", "field": "Activity", "value": "Review" },
           { "type": "moveToColumn", "value": "Ready" }
         ],
         "NEEDS_INFO": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Questions" }
         ],
         "ERROR": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Problems" }
         ],
         "GATE_FAIL": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Ready" }
         ]
       }
@@ -95,8 +77,7 @@
       "pipelineOrder": 3,
       "gitBehavior": "discard",
       "filters": [
-        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Review" },
-        { "type": "assignee", "operator": "isEmpty" }
+        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Review" }
       ],
       "steps": [
         {
@@ -106,25 +87,17 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": [
-          { "type": "assign",       "value": "{{agent}}" },
-          { "type": "moveToColumn", "value": "In progress" }
-        ],
         "COMPLETE": [
-          { "type": "unassign" },
           { "type": "setField", "field": "Activity", "value": "Test" },
           { "type": "moveToColumn", "value": "Ready" }
         ],
         "NEEDS_INFO": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Questions" }
         ],
         "ERROR": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Problems" }
         ],
         "GATE_FAIL": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Ready" }
         ]
       }
@@ -136,8 +109,7 @@
       "pipelineOrder": 4,
       "gitBehavior": "discard",
       "filters": [
-        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Test" },
-        { "type": "assignee", "operator": "isEmpty" }
+        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Test" }
       ],
       "steps": [
         {
@@ -147,25 +119,17 @@
         }
       ],
       "transitions": {
-        "IN_PROGRESS": [
-          { "type": "assign",       "value": "{{agent}}" },
-          { "type": "moveToColumn", "value": "In progress" }
-        ],
         "COMPLETE": [
-          { "type": "unassign" },
           { "type": "setField", "field": "Activity", "value": "Merge" },
           { "type": "moveToColumn", "value": "Ready" }
         ],
         "NEEDS_INFO": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Questions" }
         ],
         "ERROR": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Problems" }
         ],
         "GATE_FAIL": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Ready" }
         ]
       }
@@ -176,35 +140,21 @@
       "gateType": "system_merge",
       "pipelineOrder": 5,
       "filters": [
-        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Merge" },
-        { "type": "assignee", "operator": "isEmpty" }
+        { "type": "field",    "operator": "equals",  "field": "Activity", "value": "Merge" }
       ],
       "transitions": {
-        "IN_PROGRESS": [
-          { "type": "assign",       "value": "{{agent}}" },
-          { "type": "moveToColumn", "value": "In progress" }
-        ],
         "COMPLETE": [
-          { "type": "unassign" },
           { "type": "clearField", "field": "Activity" },
           { "type": "moveToColumn", "value": "Done" }
         ],
         "ERROR": [
-          { "type": "unassign" },
           { "type": "moveToColumn", "value": "Problems" }
         ],
         "MERGE_CONFLICT": [
-          { "type": "unassign" },
           { "type": "setField", "field": "Activity", "value": "Implementation" },
           { "type": "moveToColumn", "value": "Ready" }
         ]
       }
-    },
-    "in_progress": {
-      "name": "In progress",
-      "column": "In progress",
-      "gateType": "in_progress",
-      "transitions": {}
     },
     "questions": {
       "name": "Questions",

@@ -84,6 +84,7 @@ public static class TransitionExecutor
                             break;
                     }
                 }
+                catch (TaskBoard.Board.Claims.ClaimLostException) { throw; }
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex,

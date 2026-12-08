@@ -50,10 +50,14 @@ public static class WorkflowConfigValidator
             }
         }
     }
+    // Only used to reject old configs with a clear message.
+    private const string RemovedInProgressTransition = "IN_PROGRESS";
+    private const string RemovedInProgressGate = "in_progress";
+
     private static readonly HashSet<string> KnownGateTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         GateTypes.AgentRun, GateTypes.SystemMerge, GateTypes.ChildrenComplete, GateTypes.StepLoop,
-        GateTypes.InProgress, GateTypes.ManualGate, GateTypes.ManualEntry,
+        GateTypes.ManualGate, GateTypes.ManualEntry,
         GateTypes.Holding, GateTypes.Terminal,
     };
 
@@ -96,8 +100,15 @@ public static class WorkflowConfigValidator
                     errors.Add($"State '{stateId}' step '{step.Name}' sets producesFixes but the state has no REWORK transition.");
             }
 
+            // B4: working columns are gone. Say so instead of reporting a generic unknown gateType.
+            if (string.Equals(state.GateType, RemovedInProgressGate, StringComparison.OrdinalIgnoreCase))
+                errors.Add($"State '{stateId}' ({state.Name}) has gateType 'in_progress'. Working columns were removed; delete this state.");
+            if (state.Transitions.Keys.Any(k => string.Equals(k, RemovedInProgressTransition, StringComparison.OrdinalIgnoreCase)))
+                errors.Add($"State '{stateId}' ({state.Name}) has an IN_PROGRESS transition. A card now stays in its column while a worker runs it; the claim shows it. Remove the IN_PROGRESS transition.");
+
             // gateType enum check
-            if (!string.IsNullOrWhiteSpace(state.GateType) && !KnownGateTypes.Contains(state.GateType))
+            if (!string.IsNullOrWhiteSpace(state.GateType) && !KnownGateTypes.Contains(state.GateType)
+                && !string.Equals(state.GateType, RemovedInProgressGate, StringComparison.OrdinalIgnoreCase))
                 errors.Add($"State '{stateId}' ({state.Name}) has unknown gateType '{state.GateType}'. Expected one of: {string.Join(", ", KnownGateTypes)}.");
 
             // gitBehavior enum check

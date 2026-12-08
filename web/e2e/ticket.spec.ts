@@ -3,7 +3,7 @@ import { test, expect, projectUrl, axe } from "./fixtures";
 test.describe("Ticket: decide in one place", () => {
   test("answering questions needs an answer, then shows a receipt and moves the card", async ({ owner, seed }) => {
     const id = await seed.card("Clarify scope", "Design Questions");
-    await seed.event(id, "step", "senior_engineer in Designing (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.", { step: "create_design" });
+    await seed.event(id, "step", "senior_engineer in Ready for Design (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.", { step: "create_design" });
 
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });

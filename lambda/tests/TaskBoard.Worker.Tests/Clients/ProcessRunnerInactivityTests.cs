@@ -189,4 +189,37 @@ public class ProcessRunnerInactivityTests
         Assert.IsNotType<InactivityTimeoutException>(ex);
         Assert.Contains("timed out", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task RunProcessAsync_CallerCancellation_IsACancellation_NotATimeout()
+    {
+        if (!OperatingSystem.IsWindows()) return; // see remarks
+
+        // A lost claim or shutdown cancels the caller's token mid-run. That must surface as cancellation so runners
+        // stop quietly; as TimeoutException it would be reported as a step failure and move the card to Error.
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var ex = await Record.ExceptionAsync(() =>
+            ProcessRunner.RunProcessAsync(
+                "powershell.exe",
+                ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+                Path.GetTempPath(),
+                timeoutSeconds: 60,
+                cts.Token,
+                agentName: "test",
+                inactivityTimeoutSeconds: 20));
+
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+        Assert.IsNotType<TimeoutException>(ex);
+    }
+
+    [Fact]
+    public async Task RunGitAsync_CallerCancellation_IsACancellation_NotAGitOperationException()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var ex = await Record.ExceptionAsync(() =>
+            TaskBoard.Worker.Processing.GitWorkspaceManager.RunGitAsync(
+                Path.GetTempPath(), ["-c", "alias.slp=!sleep 30", "slp"], cts.Token, timeoutSeconds: 60));
+
+        Assert.IsAssignableFrom<OperationCanceledException>(ex);
+    }
 }

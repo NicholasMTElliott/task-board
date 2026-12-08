@@ -21,13 +21,10 @@ public class ShutdownPollingRunnerTests
                 "Design it.",
                 new Dictionary<string, TransitionTarget>
                 {
-                    ["IN_PROGRESS"] = TransitionTarget.ForColumn("Designing"),
                     ["COMPLETE"]    = TransitionTarget.ForColumn("Designed"),
                     ["ERROR"]       = TransitionTarget.ForColumn("Error"),
                 },
                 PipelineOrder: 1),
-            ["Designing"] = new("Designing", null, "in_progress",
-                null, new Dictionary<string, TransitionTarget>()),
             ["Designed"] = new("Designed", null, "manual_gate",
                 null, new Dictionary<string, TransitionTarget>()),
             ["Error"] = new("Error", null, "holding",
@@ -73,7 +70,8 @@ public class ShutdownPollingRunnerTests
             TestConfig,
             AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
             NullLogger<PollingRunner>.Instance,
-            coordinator);
+            coordinator,
+            claimGuard: new TaskBoard.Worker.Tests.Helpers.PassThroughClaimGuard());
     }
 
     /// <summary>
@@ -98,8 +96,8 @@ public class ShutdownPollingRunnerTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await runner.RunAsync(BoardId, Workspace, TimeSpan.FromMilliseconds(50), cts.Token);
 
-        // No card should have been processed — MoveCardToColumnAsync (IN_PROGRESS) not called
-        await boardClient.DidNotReceive().MoveCardToColumnAsync(Arg.Any<string>(), "Designing", Arg.Any<CancellationToken>());
+        // No card should have been processed — nothing was moved
+        await boardClient.DidNotReceive().MoveCardToColumnAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     /// <summary>

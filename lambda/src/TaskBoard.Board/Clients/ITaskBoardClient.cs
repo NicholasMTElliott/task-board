@@ -70,4 +70,10 @@ public sealed record BoardCard(
     string ColumnId,
     IReadOnlyDictionary<string, string>? Metadata = null,
     IReadOnlyList<string>? Labels = null,
-    IReadOnlyList<string>? Assignees = null);
+    IReadOnlyList<string>? Assignees = null,
+    CardWorking? Working = null,
+    DateTimeOffset? ClaimedUntil = null,
+    TimeSpan? ClaimRemaining = null);
+
+/// <summary>A worker is running this card in place: live claim, card still in the column it was claimed in (V35). Display and 409 only.</summary>
+public sealed record CardWorking(string By, DateTimeOffset Since, DateTimeOffset Until);

@@ -517,7 +517,21 @@ builder.Services.AddSingleton<MetricsRunner>();
 // Steps/attempts/evidence live next to the DB board.
 builder.Services.AddSingleton<PgStepStore>();
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+// After a takeover, stop the dead worker's containers. Only when Docker is there.
+if (detectedProviders.Contains("docker"))
+{
+    builder.Services.AddSingleton<IContainerReaper>(sp => new DockerContainerReaper(
+        sp.GetRequiredService<ITenantIdentifier>(),
+        [
+            sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
+            sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
+            sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
+            sp.GetRequiredService<IOptions<DockerOpenCodeAgentOptions>>().Value.ContainerNamePrefix,
+        ],
+        sp.GetRequiredService<ILogger<DockerContainerReaper>>()));
+}
 builder.Services.AddSingleton<CardClaimGuard>();
+builder.Services.AddSingleton<ICardClaimGuard>(sp => sp.GetRequiredService<CardClaimGuard>());
 // LISTEN holds a connection for the whole run: give it its own non-pooled data source.
 builder.Services.AddSingleton(sp => new TaskBoard.Board.Clients.Db.PgBoardChanges(
     NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(dbConnectionString) { Pooling = false }.ConnectionString),
@@ -797,19 +811,23 @@ if (mode == "agent")
     var cardState = stateOverride is not null
         ? workflowConfigInstance.States.GetValueOrDefault(stateOverride)
         : (targetCard is not null ? workflowConfigInstance.ResolveState(targetCard) : null);
-    // DB board: claim the card like polling does, so a polling worker neither runs it at the same time
-    // nor "recovers" it from its working column while this run is still going.
-    var claimGuard = scope.ServiceProvider.GetService<CardClaimGuard>();
+    // Claim the card like polling does, so a polling worker can't run it at the same time.
+    // A card never runs unclaimed.
+    var claimGuard = scope.ServiceProvider.GetRequiredService<ICardClaimGuard>();
+    if (targetCard is null)
+    {
+        logger.LogError("Card {CardId} was not found on board {BoardId}; nothing to run.", cardId, boardId);
+        Environment.ExitCode = 1;
+        return;
+    }
     try
     {
-        result = claimGuard is not null && targetCard is not null
-            ? await claimGuard.RunAsync(targetCard, cardState, RunDirectAsync, CancellationToken.None)
-            : await RunDirectAsync();
+        result = await claimGuard.RunAsync(targetCard, cardState, RunDirectAsync, CancellationToken.None);
     }
     catch (RateLimitException rateLimitEx)
     {
         logger.LogWarning(rateLimitEx,
-            "Agent rate limited for card {CardId}. Card has been restored to its trigger column. " +
+            "Agent rate limited for card {CardId}. The card stays in its column. " +
             "Retry when the rate-limit window resets.",
             cardId);
         return;
@@ -819,32 +837,32 @@ if (mode == "agent")
         result.Outcome, result.ErrorDetail ?? "(none)");
     return;
 
-    async Task<AgentRunResult> RunDirectAsync()
+    async Task<AgentRunResult> RunDirectAsync(CancellationToken runCt)
     {
         AgentRunResult result;
         if (cardState is not null
             && string.Equals(cardState.GateType, GateTypes.SystemMerge, StringComparison.OrdinalIgnoreCase))
         {
             var mergeRunner = scope.ServiceProvider.GetRequiredService<MergeRunner>();
-            result = await mergeRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
+            result = await mergeRunner.ExecuteAsync(cardId, boardId, workspacePath, runCt);
         }
         else if (cardState is not null
             && string.Equals(cardState.GateType, GateTypes.StepLoop, StringComparison.OrdinalIgnoreCase))
         {
             var stepLoopRunner = scope.ServiceProvider.GetService<StepLoopRunner>()
                 ?? throw new InvalidOperationException("step_loop states need BoardProvider=db with Database:ConnectionString.");
-            result = await stepLoopRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
+            result = await stepLoopRunner.ExecuteAsync(cardId, boardId, workspacePath, runCt);
         }
         else if (cardState is not null
             && string.Equals(cardState.GateType, GateTypes.ChildrenComplete, StringComparison.OrdinalIgnoreCase))
         {
             var completionRunnerInstance = scope.ServiceProvider.GetRequiredService<CompletionRunner>();
-            result = await completionRunnerInstance.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
+            result = await completionRunnerInstance.ExecuteAsync(cardId, boardId, workspacePath, runCt);
         }
         else
         {
             var agentRunner = scope.ServiceProvider.GetRequiredService<AgentRunner>();
-            result = await agentRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
+            result = await agentRunner.ExecuteAsync(cardId, boardId, workspacePath, runCt);
         }
         return result;
     }

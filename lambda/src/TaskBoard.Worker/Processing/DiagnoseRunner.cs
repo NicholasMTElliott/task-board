@@ -92,6 +92,17 @@ public sealed class DiagnoseRunner
 
         if (resolved is not null)
         {
+            if (card.Working is { } working && IsActionable(resolved.GateType))
+            {
+                stdout.WriteLine($"Resolved state: {resolved.Name} (gateType={resolved.GateType})");
+                stdout.WriteLine();
+                stdout.WriteLine("Pickup result: WORKING");
+                stdout.WriteLine();
+                stdout.WriteLine($"  Claimed by {working.By} since {working.Since:u}; lease until {working.Until:u}.");
+                stdout.WriteLine("  If that worker has stopped, the card runs again when the lease ends.");
+                return 0;
+            }
+
             // Dependency policy gates only actionable states, and only when
             // the operator opted in. Surface "blocked by dependencies" before
             // the generic ELIGIBLE verdict so a blocked-but-otherwise-clean
@@ -259,16 +270,6 @@ public sealed class DiagnoseRunner
                 stdout.WriteLine("Pickup result: DONE");
                 stdout.WriteLine();
                 stdout.WriteLine("  This is a terminal column. The card is finished — no further work scheduled.");
-                break;
-
-            case GateTypes.InProgress:
-                stdout.WriteLine("Pickup result: IN PROGRESS");
-                stdout.WriteLine();
-                stdout.WriteLine("  An agent is currently working this card (or a previous run did not unwind cleanly).");
-                stdout.WriteLine("  If no run is actually active, the card may be stuck. Check for:");
-                stdout.WriteLine("    - Running `aiboard` processes on this machine");
-                stdout.WriteLine("    - Orphaned `aiboard-*` Docker containers (`docker ps`)");
-                stdout.WriteLine("    - The card's assignee — if it's the agent username, an active run holds it.");
                 break;
 
             case GateTypes.ManualEntry:
@@ -442,11 +443,8 @@ public sealed class DiagnoseRunner
     private static IReadOnlyList<string> ExtractMoveTargets(WorkflowState state)
     {
         var result = new List<string>();
-        foreach (var (key, target) in state.Transitions)
+        foreach (var (_, target) in state.Transitions)
         {
-            // Skip the same-state IN_PROGRESS hop — it's where the card lives
-            // while a run is active, not where it's heading next.
-            if (string.Equals(key, TransitionKeys.InProgress, StringComparison.Ordinal)) continue;
             foreach (var act in target.Actions)
             {
                 if (string.Equals(act.Type, ActionTypes.MoveToColumn, StringComparison.OrdinalIgnoreCase) &&

@@ -338,7 +338,7 @@ public class WorkflowStateResolutionTests
             States: new Dictionary<string, WorkflowState>
             {
                 ["Ready for Design"]        = MakeState("Ready for Design", "agent_run"),
-                ["Designing"]               = MakeState("Designing", "in_progress"),
+                ["Design Questions"]         = MakeState("Design Questions", "holding"),
                 ["Designed"]                = MakeState("Designed", "manual_gate"),
                 ["Ready for Implementation"] = MakeState("Ready for Implementation", "agent_run"),
                 ["Done"]                    = MakeState("Done", "terminal"),
@@ -411,10 +411,10 @@ public class WorkflowStateResolutionTests
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
-                ["in_prog_a"] = new WorkflowState("In Progress A", null, "in_progress", null,
-                    new Dictionary<string, TransitionTarget>(), Column: "In progress"),
-                ["in_prog_b"] = new WorkflowState("In Progress B", null, "in_progress", null,
-                    new Dictionary<string, TransitionTarget>(), Column: "In progress"),
+                ["questions_a"] = new WorkflowState("Questions A", null, "holding", null,
+                    new Dictionary<string, TransitionTarget>(), Column: "Questions"),
+                ["questions_b"] = new WorkflowState("Questions B", null, "holding", null,
+                    new Dictionary<string, TransitionTarget>(), Column: "Questions"),
             },
             Roles: new Dictionary<string, WorkflowRole>());
 

@@ -16,12 +16,17 @@ namespace TaskBoard.Worker.Processing.Steps;
 /// "Step {label}: {title}" → keep the attempt reachable under refs/aiboard/attempts/… → store the
 /// diff and the agent's evidence → re-run the step's check in a clean, offline container →
 /// present. In checkpoints mode an unflagged step whose check passed (and with no BLOCKER) is
-/// accepted automatically and the card goes back to the step-loop column for the next step;
+/// accepted automatically and the card stays where it is (<c>RunAgain</c>) for the next step;
 /// otherwise the card moves to the review column (the state's NEEDS_INFO target) for the owner.
 /// When every step is accepted the state's COMPLETE transition runs.
 ///
 /// A rejected attempt (CYCLE) re-queues the step: the next attempt starts from the step's
 /// original base commit, with the owner's note in the prompt.
+///
+/// The card never leaves the step-loop column while this runs. <see cref="CardClaimGuard"/> claims it
+/// before <see cref="ExecuteAsync"/> is called; the claim is the "working" flag. A rate limit or a stop
+/// re-queues the attempt and rethrows; the card stays. A dead worker's leftover attempt is re-queued by
+/// the next pickup.
 /// </summary>
 public sealed partial class StepLoopRunner(
     ITaskBoardClient boardClient,
@@ -33,13 +38,10 @@ public sealed partial class StepLoopRunner(
     FileArtifactStore artifacts,
     StepCheckRunner checks,
     ILogger<StepLoopRunner> logger,
-    PgCardClaims claims,
     ICrossReferenceResolver? crossRefs = null,
     QuestionRecorder? questionRecorder = null,
-    TimeSpan? leaseOverride = null,
     ICardEvents? cardEvents = null)
 {
-    private readonly TimeSpan claimLease = leaseOverride ?? PgCardClaims.DefaultLease;
     private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
 
     public const string AutoAcceptedBy = "aiboard (auto)";
@@ -56,27 +58,10 @@ public sealed partial class StepLoopRunner(
         if (!long.TryParse(cardId, out var id))
             return new AgentRunResult(AgentOutcome.ERROR, "Step loops need a numeric card id (DB board).");
         var loopColumn = workflowConfig.GetEffectiveColumn(stateKey!);
-        var runningColumn = RunningColumn(state);
-        if (runningColumn is null)
-            return new AgentRunResult(AgentOutcome.ERROR, $"State {state.Name} needs an IN_PROGRESS transition to a column.");
-
-        // Claim: move the card into the running column and take a lease in one conditional update, so
-        // two workers never run the same card. Everything below runs under the lease.
-        var token = Guid.NewGuid().ToString("N");
-        if (!await claims.TryClaimAsync(id, loopColumn, runningColumn, token, claimLease, ct))
-        {
-            logger.LogInformation("Card {CardId} was claimed by another worker or moved; skipping", cardId);
-            return new AgentRunResult(AgentOutcome.COMPLETE, "Claimed by another worker.");
-        }
-        await using var lease = claims.Hold(id, token, claimLease,
-            e => logger.LogWarning(e, "Could not renew the claim on card {CardId}", cardId));
-        return await RunClaimedAsync(card, cardId, id, state, role, loopColumn, workspacePath, ct);
+        return await RunAsync(card, cardId, id, state, role, loopColumn, workspacePath, ct);
     }
 
-    private static string? RunningColumn(WorkflowState state) =>
-        state.Transitions.TryGetValue(TransitionKeys.InProgress, out var t) ? t.Column : null;
-
-    private async Task<AgentRunResult> RunClaimedAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
+    private async Task<AgentRunResult> RunAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
         string loopColumn, string workspacePath, CancellationToken ct)
     {
         var stepDef = state.Steps![0];
@@ -108,7 +93,7 @@ public sealed partial class StepLoopRunner(
         }
 
         // Everything from here on is one attempt. Whatever fails — git, the agent, the commit, the check —
-        // the attempt is closed and the card leaves the running column, so nothing is left stuck.
+        // the attempt is closed, so nothing is left stuck.
         long? attemptId = null;
         try
         {
@@ -118,14 +103,23 @@ public sealed partial class StepLoopRunner(
         catch (RateLimitException)
         {
             if (attemptId is { } a) await steps.RequeueAsync(a, "Rate limited. Will retry when quota returns.", CancellationToken.None);
-            await RestoreAsync(cardId, loopColumn);
+            throw;
+        }
+        catch (ClaimLostException)
+        {
+            // Another worker owns the card now: no writes from here. Its pickup requeues the unfinished attempt.
             throw;
         }
         catch (OperationCanceledException)
         {
             if (attemptId is { } a) await steps.RequeueAsync(a, "Stopped before finishing. Will retry.", CancellationToken.None);
-            await RestoreAsync(cardId, loopColumn);
             throw;
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            // The run was cancelled (shutdown or a lost claim) and surfaced as another exception type: not a step failure.
+            logger.LogWarning(ex, "Step {Label} on card {CardId} stopped by cancellation", current.Label, cardId);
+            throw new OperationCanceledException("The step was cancelled.", ex, ct);
         }
         catch (Exception ex)
         {
@@ -134,12 +128,6 @@ public sealed partial class StepLoopRunner(
             return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
                 $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
         }
-    }
-
-    private async Task RestoreAsync(string cardId, string loopColumn)
-    {
-        try { await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None); }
-        catch (Exception ex) { logger.LogWarning(ex, "Could not restore card {CardId} to {Column}; recovery will move it", cardId, loopColumn); }
     }
 
     private async Task<AgentRunResult> RunAttemptAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
@@ -280,8 +268,7 @@ public sealed partial class StepLoopRunner(
         if (autoAccept && await steps.AcceptAsync(attemptId, AutoAcceptedBy, auto: true, ct))
         {
             await CommentAsync(cardId, current.Label, $"Step {current.Label} accepted automatically ({checkText}). {verdict}", ct);
-            await boardClient.MoveCardToColumnAsync(cardId, loopColumn, ct);
-            return new AgentRunResult(AgentOutcome.COMPLETE, null);
+            return new AgentRunResult(AgentOutcome.COMPLETE, null, RunAgain: true);
         }
 
         await CommentAsync(cardId, current.Label, $"Step {current.Label} is ready for your review ({checkText}). {verdict}", ct);

@@ -46,6 +46,14 @@ public sealed class WorkflowColumns
             var s = state.Value;
             var name = s.TryGetProperty("column", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()! : state.Name;
             var gate = s.TryGetProperty("gateType", out var g) ? g.GetString() ?? "" : "";
+            // Same rule as the worker's validator (case-insensitive): working columns are gone.
+            if (string.Equals(gate, "in_progress", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"State '{state.Name}' has gateType 'in_progress'. Working columns were removed; delete this state.");
+            if (s.TryGetProperty("transitions", out var tr) && tr.ValueKind == JsonValueKind.Object &&
+                tr.EnumerateObject().Any(t => string.Equals(t.Name, "IN_PROGRESS", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException(
+                    $"State '{state.Name}' has an IN_PROGRESS transition. A card now stays in its column while a worker runs it; remove the IN_PROGRESS transition.");
             if (gate == "step_loop") stepLoop ??= name;
             if (s.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array &&
                 steps.EnumerateArray().Any(st => st.TryGetProperty("producesContract", out var pc) && pc.ValueKind == JsonValueKind.True))

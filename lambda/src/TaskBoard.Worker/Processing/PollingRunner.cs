@@ -14,7 +14,7 @@ public sealed class PollingRunner(
     ShutdownCoordinator? shutdownCoordinator = null,
     DependencyGuard? dependencyGuard = null,
     Steps.StepLoopRunner? stepLoopRunner = null,
-    CardClaimGuard? claimGuard = null,
+    ICardClaimGuard? claimGuard = null,
     TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null,
     Microsoft.Extensions.Options.IOptions<DbBoardOptions>? dbBoardOptions = null)
 {
@@ -49,8 +49,12 @@ public sealed class PollingRunner(
         TimeSpan pollInterval,
         CancellationToken cancellationToken)
     {
-        // The DB board scans DbBoard:Project whatever the board id says; listen and recover for that project.
-        var project = (claimGuard is not null || boardChanges is not null)
+        // A card must never run unclaimed: refuse to start without a claim guard.
+        if (claimGuard is null)
+            throw new InvalidOperationException("PollingRunner needs a claim guard (the DB board's CardClaimGuard).");
+
+        // The DB board scans DbBoard:Project whatever the board id says; listen for that project.
+        var project = boardChanges is not null
             && dbBoardOptions?.Value.Project is { Length: > 0 } configured ? configured : boardId;
 
         if (boardChanges is not null)
@@ -83,22 +87,14 @@ public sealed class PollingRunner(
             totalCycles++;
             try
             {
-                if (claimGuard is not null)
-                {
-                    // Cards a stopped worker left in a working column go back for a retry.
-                    try { await claimGuard.RecoverAbandonedAsync(project, cancellationToken); }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        logger.LogWarning(ex, "Could not recover abandoned cards");
-                    }
-                }
-
                 var cards = await boardClient.GetBoardCardsAsync(boardId, cancellationToken, workflowConfig.GetPollingExcludedColumnNames());
                 var selectionResult = CardSelector.SelectAll(cards, workflowConfig, executorResolver.AvailableProviders);
                 var now = DateTime.UtcNow;
                 foreach (var expired in _deferred.Where(d => d.Value <= now).Select(d => d.Key).ToList())
                     _deferred.Remove(expired);
-                var eligible = selectionResult.Eligible.Where(c => !_deferred.ContainsKey(c.Id)).ToList();
+                // A claimed card is being worked (or a dead worker's lease has not run out yet): leave it alone.
+                var eligible = selectionResult.Eligible
+                    .Where(c => c.ClaimedUntil is null && !_deferred.ContainsKey(c.Id)).ToList();
 
                 foreach (var skipped in selectionResult.SkippedDueToProviders)
                 {
@@ -151,7 +147,7 @@ public sealed class PollingRunner(
                         // Our own board tells us when something moves; no backoff needed.
                         if (consecutiveIdleCycles == 1)
                             logger.LogInformation("No eligible cards (cycle {Cycle}); waiting for a board change", totalCycles);
-                        await boardChanges.WaitAsync(SafetyPollInterval, idleToken);
+                        await boardChanges.WaitAsync(IdleWait(cards), idleToken);
                     }
                     else
                     {
@@ -174,10 +170,8 @@ public sealed class PollingRunner(
                     AgentRunResult result;
                     try
                     {
-                        result = claimGuard is null
-                            ? await DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken)
-                            : await claimGuard.RunAsync(selected, selectedState,
-                                () => DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken), cancellationToken);
+                        result = await claimGuard.RunAsync(selected, selectedState,
+                            runCt => DispatchAsync(selected, selectedState, boardId, workspacePath, runCt), cancellationToken);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitException)
                     {
@@ -195,9 +189,9 @@ public sealed class PollingRunner(
                     else
                         consecutiveErrors = 0;
 
-                    if (await MadeNoProgressAsync(selected, result, cancellationToken))
+                    if (await ShouldDeferAsync(selected, result, cancellationToken))
                     {
-                        logger.LogInformation("Card {CardId} did not leave '{Column}'; skipping it for {Seconds}s",
+                        logger.LogInformation("Card {CardId} is still in '{Column}' with nothing to do; skipping it for {Seconds}s",
                             selected.Id, selected.ColumnId, SafetyPollInterval.TotalSeconds);
                         _deferred[selected.Id] = DateTime.UtcNow + SafetyPollInterval;
                     }
@@ -205,7 +199,8 @@ public sealed class PollingRunner(
                     // After completing work, poll again quickly to pick up any queued cards. With change
                     // notifications the run's own card move has already signalled, so this returns at once;
                     // if nothing moved (e.g. another worker holds the card) it waits instead of spinning.
-                    if (boardChanges is not null) await boardChanges.WaitAsync(pollInterval < SafetyPollInterval ? pollInterval : SafetyPollInterval, idleToken);
+                    if (boardChanges is not null)
+                        await boardChanges.WaitAsync(Min(pollInterval, IdleWait(cards), SafetyPollInterval), idleToken);
                     else await Task.Delay(pollInterval, idleToken);
                 }
             }
@@ -244,22 +239,59 @@ public sealed class PollingRunner(
     }
 
     /// <summary>
-    /// True when another worker holds the card, or it is still in the column it was picked from.
-    /// A failed re-read counts as "moved".
+    /// Re-reads the card after a run. A failed read (or a card that is gone) means "do not defer"; it is logged.
     /// </summary>
-    private async Task<bool> MadeNoProgressAsync(BoardCard picked, AgentRunResult result, CancellationToken ct)
+    private async Task<bool> ShouldDeferAsync(BoardCard picked, AgentRunResult result, CancellationToken ct)
     {
-        if (result.ErrorDetail == CardClaimGuard.ClaimedElsewhere) return true;
-        try
-        {
-            var now = await boardClient.GetCardAsync(picked.Id, ct);
-            return now is not null && string.Equals(now.ColumnId, picked.ColumnId, StringComparison.Ordinal);
-        }
+        BoardCard? now = null;
+        try { now = await boardClient.GetCardAsync(picked.Id, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            logger.LogWarning(ex, "Could not re-read card {CardId} after its run; not deferring it", picked.Id);
+        }
+        return ShouldDefer(workflowConfig, picked, now, result);
+    }
+
+    /// <summary>
+    /// Whether to skip the card for a while after its run, so it cannot busy-loop.
+    /// No when the run asked to go again, or the re-read failed
+    /// (<paramref name="now"/> null). Otherwise yes only if the card still resolves to the state it was picked
+    /// from (also when another worker holds it: that is the case ClaimedElsewhere covers). A card that moved on, or
+    /// that changed state inside a shared column, is not deferred.
+    /// </summary>
+    internal static bool ShouldDefer(WorkflowConfig config, BoardCard picked, BoardCard? now, AgentRunResult result)
+    {
+        if (result.RunAgain) return false;
+        if (now is null) return false;
+        try
+        {
+            var before = config.ResolveState(picked);
+            var after = config.ResolveState(now);
+            return before is not null && ReferenceEquals(before, after);
+        }
+        catch (InvalidOperationException)
+        {
+            return false; // ambiguous now: it has changed
         }
     }
+
+    /// <summary>
+    /// How long an idle worker waits for a board change: the safety poll, or until the earliest live claim on the
+    /// board runs out (plus 2 s), whichever is sooner, but at least 1 s. A dead worker's card is then retried
+    /// just after its lease ends. The remaining time comes from the database clock.
+    /// </summary>
+    internal static TimeSpan IdleWait(IEnumerable<BoardCard> cards)
+    {
+        var wait = SafetyPollInterval;
+        foreach (var remaining in cards.Select(c => c.ClaimRemaining).Where(r => r is not null))
+        {
+            var until = remaining!.Value + TimeSpan.FromSeconds(2);
+            if (until < wait) wait = until;
+        }
+        return wait < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : wait;
+    }
+
+    private static TimeSpan Min(TimeSpan a, TimeSpan b, TimeSpan c) => new[] { a, b, c }.Min();
 
     /// <summary>
     /// Idle delay grows with consecutive idle cycles: base * 1.5^idleStreak, capped at 10 minutes.

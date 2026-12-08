@@ -109,7 +109,6 @@ public class AgentRunnerFailureReasonTests : IDisposable
                     null,
                     new Dictionary<string, TransitionTarget>
                     {
-                        ["IN_PROGRESS"] = TransitionTarget.ForColumn("Designing"),
                         ["COMPLETE"] = TransitionTarget.ForColumn("Designed"),
                         ["NEEDS_INFO"] = TransitionTarget.ForColumn("Design Questions"),
                         ["ERROR"] = TransitionTarget.ForColumn("Error"),

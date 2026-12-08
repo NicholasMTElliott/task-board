@@ -206,6 +206,9 @@ internal static class ProcessRunner
         {
             try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
 
+            // The caller cancelled (shutdown, lost claim): that is a cancellation, never a timeout.
+            if (cancellationToken.IsCancellationRequested) throw;
+
             if (Volatile.Read(ref inactivityFired) == 1)
             {
                 throw new InactivityTimeoutException(

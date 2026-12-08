@@ -57,7 +57,7 @@ export function App() {
     return () => clearInterval(t);
   }, [refresh]);
 
-  const needYou = cards.filter((c) => laneOf(c.column, columns) === "you").length;
+  const needYou = cards.filter((c) => laneOf(c, columns) === "you").length;
 
   return (
     <div className="shell">

@@ -1610,6 +1610,62 @@ public class WorkflowConfigValidatorTests
         throw new InvalidOperationException(
             $"Could not find repo root (no .git directory) starting from {AppContext.BaseDirectory}");
     }
+
+    // ── B4: working columns are gone ─────────────────────────────────────
+
+    [Fact]
+    public void InProgressTransition_IsRejectedWithTheB4Message()
+    {
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Ready"] = new WorkflowState("Ready", null, "agent_run", null,
+                    new Dictionary<string, TransitionTarget> { ["IN_PROGRESS"] = TransitionTarget.ForColumn("Working") },
+                    Steps: [new("work", "se", TaskPrompt: "Do it.")]),
+                ["Working"] = new WorkflowState("Working", null, "holding", null, new Dictionary<string, TransitionTarget>()),
+            },
+            Roles: new Dictionary<string, WorkflowRole> { ["se"] = new("m", "p", new List<string>()) });
+
+        var errors = WorkflowConfigValidator.Validate(config);
+
+        Assert.Contains(errors, e => e.Contains("State 'Ready' (Ready) has an IN_PROGRESS transition")
+            && e.Contains("A card now stays in its column while a worker runs it") && e.Contains("Remove the IN_PROGRESS transition."));
+    }
+
+    [Fact]
+    public void InProgressGateType_IsRejectedWithTheB4MessageOnly()
+    {
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Working"] = new WorkflowState("Working", null, "in_progress", null, new Dictionary<string, TransitionTarget>()),
+            },
+            Roles: new Dictionary<string, WorkflowRole> { ["se"] = new("m", "p", new List<string>()) });
+
+        var errors = WorkflowConfigValidator.Validate(config);
+
+        Assert.Contains(errors, e => e.Contains("has gateType 'in_progress'. Working columns were removed; delete this state."));
+        Assert.DoesNotContain(errors, e => e.Contains("unknown gateType"));
+    }
+
+    [Theory]
+    [InlineData("workflow.classic.json")]
+    [InlineData("workflow.steps.json")]
+    [InlineData("workflow.simple.example.json")]
+    [InlineData("workflow.story-decomposition.example.json")]
+    public void RepoWorkflowFiles_AreValid_AndHaveNoWorkingColumns(string file)
+    {
+        var json = File.ReadAllText(Path.Combine(FindRepoRoot(), file));
+        var config = JsonSerializer.Deserialize<WorkflowConfig>(json, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+        })!;
+
+        Assert.DoesNotContain("IN_PROGRESS", json);
+        Assert.DoesNotContain("in_progress", json);
+        var errors = WorkflowConfigValidator.Validate(config);
+        Assert.True(errors.Count == 0, $"{file} has validation errors:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}");
+    }
 }
 
 // ── AllowedChildren cross-check tests ──────────────────────────────────────────

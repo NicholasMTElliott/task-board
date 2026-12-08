@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
+using TaskBoard.Board.Claims;
 using TaskBoard.Worker.Clients;
 
 namespace TaskBoard.Board.Events;
@@ -18,7 +19,7 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
             """
             INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, attempt, author, body, data, replace_key, created_at_utc)
             SELECT card_id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp()
-            FROM board_card WHERE card_id = $1 AND project_id = $2
+            FROM board_card WHERE card_id = $1 AND project_id = $2 AND ($13::text IS NULL OR claim_token = $13)
             ON CONFLICT (card_id, replace_key) WHERE replace_key IS NOT NULL DO UPDATE SET
                 kind = EXCLUDED.kind, state_name = EXCLUDED.state_name, step_name = EXCLUDED.step_name,
                 run_id = EXCLUDED.run_id, outcome = EXCLUDED.outcome, attempt = EXCLUDED.attempt,
@@ -43,14 +44,22 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
             NpgsqlDbType = NpgsqlDbType.Jsonb,
         });
         cmd.Parameters.AddWithValue((object?)e.ReplaceKey ?? DBNull.Value);
+        // A run holding a claim on this card writes only while the claim is still its own (same statement).
+        var fence = ClaimFence.For(id);
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)fence?.Token ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         if (await cmd.ExecuteNonQueryAsync(ct) == 0)
         {
-            // 0 rows: either the card is not in this project, or a final event kept its slot (not an error).
-            await using var chk = dataSource.CreateCommand("SELECT 1 FROM board_card WHERE card_id = $1 AND project_id = $2");
+            // 0 rows: the card is not in this project, the claim is no longer ours, or a final event kept its slot (not an error).
+            await using var chk = dataSource.CreateCommand(
+                "SELECT ($3::text IS NULL OR claim_token = $3) FROM board_card WHERE card_id = $1 AND project_id = $2");
             chk.Parameters.AddWithValue(id);
             chk.Parameters.AddWithValue(_options.Project);
-            if (await chk.ExecuteScalarAsync(ct) is null)
-                throw new KeyNotFoundException($"Card #{e.CardId} not found in project '{_options.Project}'.");
+            chk.Parameters.Add(new NpgsqlParameter { Value = (object?)fence?.Token ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+            switch (await chk.ExecuteScalarAsync(ct))
+            {
+                case null: throw new KeyNotFoundException($"Card #{e.CardId} not found in project '{_options.Project}'.");
+                case false: throw new ClaimLostException(id);
+            }
         }
     }
 

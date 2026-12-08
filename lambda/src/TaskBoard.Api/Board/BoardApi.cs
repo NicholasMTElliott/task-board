@@ -12,7 +12,10 @@ public sealed record CreateProjectRequest(string Id, string? Name);
 public sealed record CardSummaryDto(string Id, string Title, string Column, IReadOnlyList<string> Labels,
     IReadOnlyList<string> Assignees, IReadOnlyDictionary<string, string> Fields, string? ParentId,
     TaskBoard.Board.Steps.StepProgress? Steps = null,
-    TaskBoard.Board.Questions.OpenQuestionSummary? Question = null);
+    TaskBoard.Board.Questions.OpenQuestionSummary? Question = null,
+    WorkingDto? Working = null);
+/// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
+public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
 public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
@@ -29,11 +32,19 @@ public static partial class BoardApi
     [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,62}$")]
     private static partial Regex ProjectSlug();
 
+    public const string WorkingMessage = "An agent is working on this card. Wait for it to finish.";
+
     private static readonly HashSet<string> MetaKeys = new(StringComparer.OrdinalIgnoreCase) { "issueNumber", "parentCardId" };
 
     public static void Map(WebApplication app)
     {
         var api = app.MapGroup("/api");
+        // An owner decision that would move a card a worker is running (CardEffect) is refused, not applied.
+        api.AddEndpointFilter(async (ctx, next) =>
+        {
+            try { return await next(ctx); }
+            catch (TaskBoard.Board.CardWorkingException) { return Results.Conflict(new { error = WorkingMessage }); }
+        });
 
         api.MapGet("/me", (ClaimsPrincipal user) => Results.Ok(new { name = user.Identity!.Name }));
 
@@ -128,8 +139,12 @@ public static partial class BoardApi
             if (!wf.Contains(req?.Column)) return Results.BadRequest(new { error = $"Unknown column '{req?.Column}'." });
             try
             {
-                await Client(db, project, null).MoveCardToColumnAsync(id, req!.Column, ct);
-                return Results.NoContent();
+                return await Client(db, project, null).MoveUnlessWorkingAsync(id, req!.Column, ct) switch
+                {
+                    TaskBoard.Board.MoveOutcome.Moved => Results.NoContent(),
+                    TaskBoard.Board.MoveOutcome.Working => Results.Conflict(new { error = WorkingMessage }),
+                    _ => Results.NotFound(),
+                };
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {
@@ -204,5 +219,6 @@ public static partial class BoardApi
     private static CardSummaryDto Summary(BoardCard c) => new(
         c.Id, c.Title, c.ColumnId, c.Labels ?? [], c.Assignees ?? [],
         (c.Metadata ?? new Dictionary<string, string>()).Where(kv => !MetaKeys.Contains(kv.Key)).ToDictionary(),
-        c.Metadata?.GetValueOrDefault("parentCardId"));
+        c.Metadata?.GetValueOrDefault("parentCardId"),
+        Working: c.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null);
 }

@@ -1,59 +1,59 @@
+using System.Diagnostics;
 using Npgsql;
 
 namespace TaskBoard.Board.Claims;
 
 /// <summary>
-/// Lease-based worker claims on DB-board cards (V31). Claiming moves the card into its in-progress
-/// column and records a token in one conditional UPDATE, so exactly one worker wins. The holder renews
-/// the lease while working (<see cref="Hold"/>); cards left in an in-progress column with an expired
-/// or missing lease are moved back by <see cref="RecoverAbandonedAsync"/>.
+/// Outcome of <see cref="PgCardClaims.TryClaimAsync"/>. <see cref="TookOverFrom"/> is the previous holder's name when
+/// an expired claim was replaced; <see cref="ClaimedAtUtc"/> is the DB time of this claim (UTC).
 /// </summary>
-public sealed class PgCardClaims(NpgsqlDataSource db)
-{
-    public static readonly TimeSpan DefaultLease = TimeSpan.FromMinutes(10);
+public sealed record ClaimResult(bool Won, string? TookOverFrom, DateTime? ClaimedAtUtc = null);
 
-    /// <summary>Moves the card <paramref name="from"/> → <paramref name="to"/> and claims it. False if it moved or someone holds a live claim.</summary>
-    public async Task<bool> TryClaimAsync(long cardId, string from, string to, string token, TimeSpan lease, CancellationToken ct)
-    {
-        await using var cmd = db.CreateCommand(
-            """
-            UPDATE board_card
-            SET column_name = $3, claim_token = $4, claim_expires_utc = NOW() + $5, updated_at_utc = NOW()
-            WHERE card_id = $1 AND column_name = $2
-              AND (claim_token IS NULL OR claim_expires_utc IS NULL OR claim_expires_utc < NOW())
-            """);
-        cmd.Parameters.AddWithValue(cardId);
-        cmd.Parameters.AddWithValue(from);
-        cmd.Parameters.AddWithValue(to);
-        cmd.Parameters.AddWithValue(token);
-        cmd.Parameters.AddWithValue(lease);
-        return await cmd.ExecuteNonQueryAsync(ct) == 1;
-    }
+/// <summary>
+/// Lease-based worker claims on DB-board cards (V31, V35). A claim does not move the card: the card stays in
+/// its stage column and the live claim (token + lease + <c>claimed_column</c>) is the "working" flag, see
+/// <see cref="CardWorkingRule"/>. The holder renews the lease while working (<see cref="Hold"/>). A dead
+/// worker's lease simply runs out and the next pickup claims the card again; nothing is moved.
+/// </summary>
+public class PgCardClaims(NpgsqlDataSource db)
+{
+    public static readonly TimeSpan DefaultLease = TimeSpan.FromMinutes(2);
+
+    /// <summary>How long before the confirmed lease end a holder stops trusting its claim (capped at a quarter of the lease).</summary>
+    public static readonly TimeSpan SafetyMargin = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// Claims the card where it is (it must still be in <paramref name="column"/>), for runners that move
-    /// the card themselves. False if it moved or someone holds a live claim.
+    /// Claims the card where it is (it must still be in <paramref name="column"/>). Won is false if it moved or
+    /// someone holds a live claim. <see cref="ClaimResult.TookOverFrom"/> is set when an expired claim was replaced.
     /// </summary>
-    public async Task<bool> TryClaimInPlaceAsync(long cardId, string column, string token, TimeSpan lease, CancellationToken ct)
+    public async Task<ClaimResult> TryClaimAsync(long cardId, string column, string token, string claimedBy, TimeSpan lease, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
             """
-            UPDATE board_card SET claim_token = $3, claim_expires_utc = NOW() + $4
-            WHERE card_id = $1 AND column_name = $2
-              AND (claim_token IS NULL OR claim_expires_utc IS NULL OR claim_expires_utc < NOW())
+            UPDATE board_card c SET claim_token = $3, claim_expires_utc = now() + $4, claimed_by = $5,
+                   claimed_at_utc = now(), claimed_column = $2
+            FROM (SELECT card_id, claim_token AS old_token, claimed_by AS old_by FROM board_card WHERE card_id = $1 FOR UPDATE) o
+            WHERE c.card_id = o.card_id AND c.column_name = $2
+              AND (c.claim_token IS NULL OR c.claim_expires_utc IS NULL OR c.claim_expires_utc < now())
+            RETURNING o.old_token, o.old_by, c.claimed_at_utc
             """);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(column);
         cmd.Parameters.AddWithValue(token);
         cmd.Parameters.AddWithValue(lease);
-        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+        cmd.Parameters.AddWithValue(claimedBy);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) return new ClaimResult(false, null);
+        var at = DateTime.SpecifyKind(r.GetDateTime(2), DateTimeKind.Utc);
+        if (r.IsDBNull(0)) return new ClaimResult(true, null, at);
+        return new ClaimResult(true, r.IsDBNull(1) ? "unknown" : r.GetString(1), at);
     }
 
-    /// <summary>Extends the lease. False if the claim is no longer ours.</summary>
-    public async Task<bool> RenewAsync(long cardId, string token, TimeSpan lease, CancellationToken ct)
+    /// <summary>Extends the lease. False if the claim is no longer ours, or its lease already ran out (an expired lease is never revived).</summary>
+    public virtual async Task<bool> RenewAsync(long cardId, string token, TimeSpan lease, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "UPDATE board_card SET claim_expires_utc = NOW() + $3 WHERE card_id = $1 AND claim_token = $2");
+            "UPDATE board_card SET claim_expires_utc = NOW() + $3 WHERE card_id = $1 AND claim_token = $2 AND claim_expires_utc > NOW()");
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(token);
         cmd.Parameters.AddWithValue(lease);
@@ -63,36 +63,22 @@ public sealed class PgCardClaims(NpgsqlDataSource db)
     public async Task ReleaseAsync(long cardId, string token, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL WHERE card_id = $1 AND claim_token = $2");
+            """
+            UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL,
+                   claimed_by = NULL, claimed_at_utc = NULL, claimed_column = NULL
+            WHERE card_id = $1 AND claim_token = $2
+            """);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(token);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
-    /// Moves cards of <paramref name="projectId"/> sitting in <paramref name="inProgress"/> without a live
-    /// claim back to <paramref name="backTo"/>. Returns their ids.
+    /// Renews the lease in the background until disposed, then releases the claim. <paramref name="onLost"/> gets
+    /// <c>null</c> when the claim is gone, or when no renewal was confirmed before the last confirmed lease end
+    /// minus <see cref="SafetyMargin"/> (a stuck or failing renewal counts: another worker may take over at expiry).
+    /// It gets an exception for a transient renewal failure while the lease is still trusted.
     /// </summary>
-    public async Task<IReadOnlyList<long>> RecoverAbandonedAsync(string projectId, string inProgress, string backTo, CancellationToken ct)
-    {
-        await using var cmd = db.CreateCommand(
-            """
-            UPDATE board_card
-            SET column_name = $3, claim_token = NULL, claim_expires_utc = NULL, updated_at_utc = NOW()
-            WHERE project_id = $1 AND column_name = $2
-              AND (claim_token IS NULL OR claim_expires_utc IS NULL OR claim_expires_utc < NOW())
-            RETURNING card_id
-            """);
-        cmd.Parameters.AddWithValue(projectId);
-        cmd.Parameters.AddWithValue(inProgress);
-        cmd.Parameters.AddWithValue(backTo);
-        var ids = new List<long>();
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        while (await r.ReadAsync(ct)) ids.Add(r.GetInt64(0));
-        return ids;
-    }
-
-    /// <summary>Renews the lease in the background until disposed, then releases the claim.</summary>
     public ClaimLease Hold(long cardId, string token, TimeSpan lease, Action<Exception?>? onLost = null) =>
         new(this, cardId, token, lease, onLost);
 
@@ -109,20 +95,43 @@ public sealed class PgCardClaims(NpgsqlDataSource db)
             (_claims, _cardId, _token) = (claims, cardId, token);
             _loop = Task.Run(async () =>
             {
+                var margin = TimeSpan.FromTicks(Math.Min(SafetyMargin.Ticks, lease.Ticks / 4));
                 var every = lease / 3;
+                var clock = Stopwatch.StartNew();   // monotonic; the DB confirmed the lease at (about) time 0
+                var confirmedUntil = lease;         // clock reading at which the last confirmed lease ends
                 while (!_stop.IsCancellationRequested)
                 {
-                    try { await Task.Delay(every, _stop.Token); }
+                    var cutoff = confirmedUntil - margin;
+                    var wait = TimeSpan.FromTicks(Math.Min(every.Ticks, Math.Max(0, (cutoff - clock.Elapsed).Ticks)));
+                    try { await Task.Delay(wait, _stop.Token); }
                     catch (OperationCanceledException) { return; }
+                    var left = cutoff - clock.Elapsed;
+                    if (left <= TimeSpan.Zero) { onLost?.Invoke(null); return; }
+
+                    var started = clock.Elapsed;
+                    var renew = Task.Run(() => claims.RenewAsync(cardId, token, lease, _stop.Token)); // a synchronous throw becomes a faulted task
+                    Task first;
+                    try { first = await Task.WhenAny(renew, Task.Delay(left, _stop.Token)); }
+                    catch (OperationCanceledException) { Observe(renew); return; }
+                    if (first != renew)
+                    {
+                        Observe(renew);
+                        onLost?.Invoke(null); // stuck renewal: the lease may run out under us
+                        return;
+                    }
                     try
                     {
-                        if (!await claims.RenewAsync(cardId, token, lease, _stop.Token)) { onLost?.Invoke(null); return; }
+                        if (!await renew) { onLost?.Invoke(null); return; }
+                        confirmedUntil = started + lease;
                     }
                     catch (OperationCanceledException) { return; }
-                    catch (Exception e) { onLost?.Invoke(e); } // transient DB error: keep trying until the lease runs out
+                    catch (Exception e) { onLost?.Invoke(e); } // transient DB error: keep trying until the cutoff
                 }
             });
         }
+
+        private static void Observe(Task t) =>
+            _ = t.ContinueWith(x => _ = x.Exception, TaskContinuationOptions.OnlyOnFaulted);
 
         public async ValueTask DisposeAsync()
         {

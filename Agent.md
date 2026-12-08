@@ -299,7 +299,6 @@ The workflow file maps board columns to roles, prompts, and transition actions. 
 | `agent_run` | Run the configured `steps[]` (then optional `gateCheck` + requested `optionalSteps[]`). |
 | `manual_gate` | Wait for a human to drag the card forward. |
 | `manual_entry` | Card was placed here by a human (e.g. Backlog). |
-| `in_progress` | Transient column (e.g. "Designing", "Implementing"). Set by the orchestrator's IN_PROGRESS transition. |
 | `holding` | Card sits indefinitely (Questions / Error / Waiting for Tasks). |
 | `terminal` | End of pipeline (Done). |
 | `system_merge` | Orchestrator runs a `git merge --no-ff` instead of an agent (Approved → Done). |
@@ -323,7 +322,7 @@ The workflow file maps board columns to roles, prompts, and transition actions. 
 
 Common patterns:
 - **Activity-discriminated shared columns** — five workflow states all on a `Ready` column, each with `{ "type": "field", "operator": "equals", "field": "Activity", "value": "<phase>" }`. The `Activity` field is updated in COMPLETE transitions to advance the card to the next phase without moving columns.
-- **Assignment-as-WIP-lock** — pair the discriminator filter with `{ "type": "assignee", "operator": "isEmpty" }`, and assign+unassign the agent in IN_PROGRESS / COMPLETE transitions (see §6.5). This prevents two pollers from picking up the same card. The board's filtered view treats "assigned" as in-flight.
+- **Assignee filters** — `{ "type": "assignee", "operator": "isEmpty" }` still works for routing (for example, only pick up unassigned cards, or leave cards a person has taken). It is not a work lock: the orchestrator claims every card it runs in place (2-minute lease, renewed while it works), so two workers never run the same card and no assign/unassign pair is needed.
 - **Label-gated specialist behavior** — `{ "type": "label", "operator": "exists", "value": "needs-security-review" }` on a state that only fires when an operator manually applies the label.
 
 Direct agent mode (`--mode agent --card-id N`) does not apply filters; use the `--state` flag to pick a specific state when multiple share a column.
@@ -396,7 +395,6 @@ A transition value is **either a string** (column name) or an **array of actions
 
 ```json
 "transitions": {
-  "IN_PROGRESS": "Designing",
   "COMPLETE": [
     { "type": "moveToColumn", "value": "Designed" },
     { "type": "setField",     "field": "Estimate",  "value": "{{estimation}}" },
@@ -417,8 +415,8 @@ A transition value is **either a string** (column name) or an **array of actions
 | `moveToColumn` | `value` (column name) | Move the card. **Strict** — failures abort the transition (state-machine integrity). |
 | `setField` | `field`, `value` (supports `{{templateVar}}`) | Set a project field. Skipped with a warning if templates unresolved. |
 | `clearField` | `field` | Clear a project field. |
-| `assign` | `value` (username; supports `{{agent}}`) | Assign the card to a user. Common pattern: `{ "type": "assign", "value": "{{agent}}" }` in IN_PROGRESS to claim the card so other pollers skip it (paired with an `assignee isEmpty` filter — see §6.1). |
-| `unassign` | `value` (optional username; omit to remove all assignees) | Remove an assignee. Typical use: bare `{ "type": "unassign" }` in COMPLETE / ERROR / GATE_FAIL transitions to release the WIP lock. |
+| `assign` | `value` (username; supports `{{agent}}`) | Assign the card to a user. Use it to hand a card to a person or to mark who owns it, for example `{ "type": "assign", "value": "{{agent}}" }`. It does not lock the card; the worker's claim does that (see §6.1). |
+| `unassign` | `value` (optional username; omit to remove all assignees) | Remove an assignee. Typical use: bare `{ "type": "unassign" }` in a COMPLETE / ERROR / GATE_FAIL transition to clear a person's assignment when the card moves on. |
 | `addLabel` | `value` (label name) | Add a label to the card. Labels are created on first use. |
 | `removeLabel` | `value` (label name) | Remove a label. Symmetric with `addLabel`. |
 | `updateParentSum` | `field` | If card has a parent (via `trackedInIssues`), recompute parent's `field` as the sum across `sub_item` children. Used to roll up child estimates to the parent story. |
@@ -430,14 +428,13 @@ All actions except `moveToColumn` are **lenient** — failures are logged as war
 
 | Variable | Resolved to | Available in |
 |---|---|---|
-| `{{agent}}` | The board user the worker acts as (`DbBoard:AgentUser`), resolved once per agent run via the board client. Used to make the WIP-lock pattern portable across operator machines. | All transitions; resolves to empty string if the board client can't fetch the current user. |
+| `{{agent}}` | The board user the worker acts as (`DbBoard:AgentUser`), resolved once per agent run via the board client. Lets one workflow file name the acting user on any operator machine. | All transitions; resolves to empty string if the board client can't fetch the current user. |
 | `{{estimation}}` | The numeric estimate captured from the `estimator` role's structured output (`structured_output.estimate`). | Only in COMPLETE transitions of states that actually ran an `estimator` step. Unresolved → action skipped with a warning. |
 
 When templates resolve to placeholders the action can't use (e.g. unresolved `{{estimation}}` because no estimator step ran), `TransitionExecutor` skips the action with a warning rather than failing the transition.
 
 **Outcome keys** (which transition fires):
 
-- `IN_PROGRESS` — moves the card to the in-progress column at agent pickup
 - `COMPLETE` / `NEEDS_INFO` / `ERROR` — match the agent's `outcome`
 - `GATE_FAIL` — the gate check rejected the result
 - `MERGE_CONFLICT` — `system_merge` couldn't auto-merge
@@ -886,7 +883,7 @@ Facts that hold regardless:
 
 - **Multi-tenant DB partitioning.** Every per-tenant table carries `tenant_id TEXT NOT NULL` (format `db:{project}`). Two projects can share one Postgres without colliding. Resolved fail-fast at startup from `DbBoard:Project`.
 
-- **Graceful shutdown.** Polling mode honors two-phase Ctrl+C. First press finishes the current card; second press force-quits. The runner restores in-progress cards to their trigger column on shutdown.
+- **Graceful shutdown.** Polling mode honors two-phase Ctrl+C. First press finishes the current card; second press force-quits. On shutdown the runner releases its claim and the card stays in its stage; the next pickup retries it in place (no restore move).
 
 - **Worktree paths.** Worktrees are created at `{repo}-worktrees/aiboard/{cardId}` by default. Override with `WorktreeBasePath` in `appsettings.user.json`. Candidate worktrees live at `{repo}-worktrees/aiboard-cand/{cardId}-{groupShort}-{index}-{provider}` (sibling — never nested).
 
@@ -896,7 +893,7 @@ Facts that hold regardless:
 
 - **Run-log events.** Each step writes a `step` event (`card_event`). Rerunning a step adds a new event; status notices (rate limit, dependency blocked) replace their earlier event instead.
 
-- **Failure classification.** `agent_run.failure_reason` enum: `RATE_LIMIT` (CLI rate-limit detected → card restored to trigger column for retry), `INFRASTRUCTURE` (CLI shell-level launch failure or Docker daemon error), `TIMEOUT`, `AGENT_ERROR` (everything else).
+- **Failure classification.** `agent_run.failure_reason` enum: `RATE_LIMIT` (CLI rate-limit detected → claim released, card stays in its stage and retries in place), `INFRASTRUCTURE` (CLI shell-level launch failure or Docker daemon error), `TIMEOUT`, `AGENT_ERROR` (everything else).
 
 - **Codex defensive diagnostics.** When a role uses `provider=codex`, the executor runs in loud-failure mode: startup `codex --version` probe, per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
 
@@ -911,7 +908,7 @@ Facts that hold regardless:
 | `No agent executor registered for provider 'X'` | The provider key in `workflow.json` doesn't match a registered executor, or its prerequisite (Docker / CLI / image) is missing. | `--mode validation` lists what's available. Build the sandbox image; check `AgentExecutor`. |
 | `DbBoard:Project` or `Database:ConnectionString` missing | Required config not in any source. | Set in `.aiboard/appsettings.json` or via env (`DbBoard__Project`). |
 | Flyway migration aborts with "cannot change name of view column" | A `CREATE OR REPLACE VIEW` is reordering columns. | Add `DROP VIEW IF EXISTS <name>;` immediately before it. |
-| Card stuck in "Designing" / "Implementing" after a crash | Orchestrator died between IN_PROGRESS and COMPLETE. | Manually drag back to the "Ready for X" column to retry. |
+| Card shows "Agent working" but nothing runs | The worker died while holding the card. | Nothing to do: the lease ends within 2 minutes and the card runs again from the same column. The board refuses manual moves of a working card until then. |
 | `ApplicationException: rate limited` then retry | Rate limit detected from CLI stderr or stdout (`AgentCli`). | Wait — `PollingRunner` backs off 30 min. |
 | Qwen first request takes 60+ seconds | Cold prefix cache. Normal. | Defaults are `TimeoutSeconds: 7200` hard cap and `InactivityTimeoutSeconds: 1200` stuck detection in DockerAgents:OpenCode / DockerAgents:ClaudeQwen. |
 | Two concurrent candidates against Qwen are slow / time out | `local-llm` server is `--parallel 1`. Concurrent calls bust the prefix cache; the second waits and may hit the inactivity timer. | Configure the `local-llm` resource pool (§10.3) and tag both `docker-opencode` and `docker-claude-qwen` to it. With `MaxConcurrent: 1`, the second candidate waits cleanly on the semaphore. **Required** for any project that pairs both Qwen-target providers in a candidate slot. |

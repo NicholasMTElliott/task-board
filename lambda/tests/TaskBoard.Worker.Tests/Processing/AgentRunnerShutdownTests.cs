@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
@@ -17,6 +18,7 @@ namespace TaskBoard.Worker.Tests.Processing;
 /// </summary>
 public class AgentRunnerShutdownTests : IDisposable
 {
+    private readonly TaskBoard.Worker.Tests.Helpers.FakeCardEvents _events = new();
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
@@ -75,7 +77,6 @@ public class AgentRunnerShutdownTests : IDisposable
                     TaskPrompt: null,
                     Transitions: new Dictionary<string, TransitionTarget>
                     {
-                        ["IN_PROGRESS"] = TransitionTarget.ForColumn("Implementing"),
                         ["COMPLETE"] = TransitionTarget.ForColumn("Ready for Test"),
                         ["NEEDS_INFO"] = TransitionTarget.ForColumn("Implementation Questions"),
                         ["ERROR"] = TransitionTarget.ForColumn("Error"),
@@ -110,12 +111,13 @@ public class AgentRunnerShutdownTests : IDisposable
             config,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
             NullLogger<AgentRunner>.Instance,
-            shutdownCoordinator: coordinator);
+            shutdownCoordinator: coordinator,
+            cardEvents: _events);
     }
 
     private IAgentExecutor MakeCompletingExecutor() =>
@@ -168,8 +170,8 @@ public class AgentRunnerShutdownTests : IDisposable
         var result = await runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-        await _boardClient.Received(1).MoveCardToColumnAsync(
-            CardId, TriggerColumn, Arg.Any<CancellationToken>());
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+        Assert.Contains(_events.All, e => e.Kind == CardEventKind.ShutdownNotice && e.Body.Contains("stays in"));
     }
 
     /// <summary>
@@ -220,8 +222,8 @@ public class AgentRunnerShutdownTests : IDisposable
         var result = await runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-        await _boardClient.Received(1).MoveCardToColumnAsync(
-            CardId, TriggerColumn, Arg.Any<CancellationToken>());
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+        Assert.Contains(_events.All, e => e.Kind == CardEventKind.ShutdownNotice && e.Body.Contains("stays in"));
     }
 
     /// <summary>
@@ -277,36 +279,8 @@ public class AgentRunnerShutdownTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
         // Card restored despite commit failure
-        await _boardClient.Received(1).MoveCardToColumnAsync(
-            CardId, TriggerColumn, Arg.Any<CancellationToken>());
-    }
-
-    // ── Test 5: card restore failure resilience ───────────────────────
-
-    /// <summary>
-    /// When card restore fails (board API down), the runner logs a warning
-    /// and still returns COMPLETE — the outcome is not changed to ERROR.
-    /// </summary>
-    [Fact]
-    public async Task ExecuteAsync_ShutdownAfterStep0_CardRestoreFails_ReturnsComplete()
-    {
-        var executor = Substitute.For<IAgentExecutor>();
-        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
-            .Returns(new AgentResult(AgentOutcome.COMPLETE, "step ok"));
-
-        // Make board client throw when restoring to trigger column
-        _boardClient.MoveCardToColumnAsync(CardId, TriggerColumn, Arg.Any<CancellationToken>())
-            .Returns(Task.FromException(new InvalidOperationException("board API down")));
-
-        using var coordinator = new ShutdownCoordinator();
-        coordinator.RequestShutdown();
-
-        var runner = CreateRunner(executor, "discard", coordinator);
-
-        var result = await runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
-
-        // COMPLETE is returned even when card restore fails (best-effort)
-        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+        Assert.Contains(_events.All, e => e.Kind == CardEventKind.ShutdownNotice && e.Body.Contains("stays in"));
     }
 }
 

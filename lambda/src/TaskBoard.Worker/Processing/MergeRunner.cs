@@ -1,4 +1,5 @@
 using System.Text;
+using TaskBoard.Board.Claims;
 using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
@@ -71,20 +72,21 @@ public sealed class MergeRunner(
 
         var maxRetries = ParseMaxRetries(state.ProviderParams);
 
-        // 2. Move to IN_PROGRESS
-        if (state.Transitions.TryGetValue(TransitionKeys.InProgress, out var inProgressTarget))
-        {
-            await TransitionExecutor.ExecuteAsync(
-                cardId, inProgressTarget, boardClient, logger, cancellationToken,
-                crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
-            logger.LogInformation("Moved card {CardId} to in-progress via {Count} action(s)",
-                cardId, inProgressTarget.Actions.Count);
-        }
+        // 2. (no move: the card stays in its column while the claim marks it as being worked)
 
         // 3. Find the work branch
         var workBranch = await gitWorkspaceManager.FindBranchByPrefixAsync(workspacePath, cardId, cancellationToken);
         if (workBranch is null)
         {
+            // A worker may have died after pushing the merge and deleting the branch, before the transition.
+            if (await FindVerifiedMergeReceiptAsync(cardId, workspacePath, cancellationToken) is { } receipt)
+            {
+                var done = $"The merge of this card was already pushed (merge commit `{receipt.Sha}` is on `{receipt.Branch}`). Finishing the transition.";
+                logger.LogInformation("Card {CardId}: merge receipt {Sha} is on {Branch}; completing", cardId, receipt.Sha, receipt.Branch);
+                await PostComment(cardId, done, card, state, runId, cancellationToken);
+                await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
+                return new AgentRunResult(AgentOutcome.COMPLETE, done);
+            }
             var detail = $"No branch found for card {cardId}. The work branch may have been deleted or the card may not have gone through implementation.";
             logger.LogError("No branch found for card {CardId}", cardId);
             await PostCommentBestEffort(cardId, state, runId, detail, cancellationToken);
@@ -171,8 +173,31 @@ public sealed class MergeRunner(
                     {
                         logger.LogInformation("Successfully merged and pushed {WorkBranch} into {DefaultBranch}",
                             workBranch, defaultBranch);
+                        // The receipt must be durable before the work branch goes: a successor that finds no branch
+                        // uses it to finish the transition instead of reporting an error.
+                        var mergedSha = await gitWorkspaceManager.GetCurrentShaAsync(mergePath, cancellationToken);
+                        var receiptWritten = false;
+                        if (mergedSha is not null)
+                        {
+                            try
+                            {
+                                await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run,
+                                    $"Merge receipt: `{mergedSha}` pushed to `{defaultBranch}`.",
+                                    State: state.Name, RunId: runId, Outcome: "merge_receipt",
+                                    Data: new Dictionary<string, string>
+                                    {
+                                        ["merged_sha"] = mergedSha, ["merge_receipt"] = "true", ["branch"] = defaultBranch,
+                                    }), cancellationToken);
+                                receiptWritten = true;
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch (Exception receiptEx)
+                            {
+                                logger.LogWarning(receiptEx, "Could not record the merge receipt for card {CardId}; keeping the work branch", cardId);
+                            }
+                        }
                         await CleanupMergeWorktreeAsync(workspacePath, mergePath, mergeBranch, cancellationToken);
-                        await CleanupBranchesAsync(workspacePath, workBranch, cancellationToken);
+                        if (receiptWritten) await CleanupBranchesAsync(workspacePath, workBranch, cancellationToken);
 
                         var detail = $"Merged `{workBranch}` into `{defaultBranch}` and pushed to origin.\nRemote branch `{workBranch}` deleted.";
                         await PostComment(cardId, detail, card, state, runId, cancellationToken);
@@ -337,6 +362,32 @@ public sealed class MergeRunner(
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The newest merge receipt on the card whose commit is verifiably on the default branch (after a fetch), or null.
+    /// A receipt that cannot be verified (no fetch, unknown commit, branch moved away) counts as none.
+    /// </summary>
+    private async Task<(string Sha, string Branch)?> FindVerifiedMergeReceiptAsync(
+        string cardId, string workspacePath, CancellationToken ct)
+    {
+        try
+        {
+            var events = await _events.ListAsync(cardId, ct);
+            var receipt = events.LastOrDefault(e => e.Kind == CardEventKind.Run
+                && e.Data.TryGetValue("merge_receipt", out var r) && r == "true" && e.Data.ContainsKey("merged_sha"));
+            if (receipt is null) return null;
+            var sha = receipt.Data["merged_sha"];
+            await gitWorkspaceManager.FetchAsync(workspacePath, ct);
+            var branch = await gitWorkspaceManager.GetDefaultBranchAsync(workspacePath, ct, workflowConfig.Rerun?.DefaultBranch);
+            return await gitWorkspaceManager.IsCommitOnRemoteBranchAsync(workspacePath, sha, branch, ct) ? (sha, branch) : null;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not verify a merge receipt for card {CardId}", cardId);
+            return null;
+        }
+    }
+
     private async Task CleanupMergeWorktreeAsync(
         string repoPath, string mergePath, string mergeBranch,
         CancellationToken cancellationToken)
@@ -404,6 +455,7 @@ public sealed class MergeRunner(
             var comment = $"**system in Merging ({agentIdentity.DisplayName}):**\n\n## Merge Result\n\n{detail}";
             await PostMergeRunCommentAsync(cardId, state, runId, "result", comment, cancellationToken);
         }
+        catch (ClaimLostException) { throw; }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to post merge comment for card {CardId}", cardId);
@@ -438,6 +490,7 @@ public sealed class MergeRunner(
                 crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
             logger.LogInformation("Executed {Outcome} transition actions for card {CardId}", outcome, cardId);
         }
+        catch (ClaimLostException) { throw; }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to execute transition actions for card {CardId} ({Outcome})", cardId, outcome);

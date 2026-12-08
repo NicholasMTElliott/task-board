@@ -5,7 +5,14 @@ import type { CardSummary, Column, HistoryEntry } from "./api";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
 
-export function laneOf(column: string, columns: Column[]): Lane {
+/**
+ * Where a card sits on the home screen. A card a worker is running stays in its stage column, so
+ * "working" comes from the claim (`card.working`), not the column. Unclaimed agent stages and
+ * the merge stage are "queued".
+ */
+export function laneOf(card: CardSummary, columns: Column[]): Lane {
+  if (card.working) return "agents";
+  const column = card.column;
   const c = columns.find((x) => x.name === column);
   if (!c) return "other";
   switch (c.gateType) {
@@ -14,11 +21,9 @@ export function laneOf(column: string, columns: Column[]): Lane {
     case "holding":
       // "Waiting for Tasks" waits on child cards, not on the owner.
       return column.startsWith("Waiting") ? "other" : "you";
-    case "in_progress":
-    case "system_merge":
-      return "agents";
     case "agent_run":
     case "step_loop":
+    case "system_merge":
       return "queued";
     case "manual_entry":
       return "backlog";
@@ -37,6 +42,17 @@ export const laneText: Record<Lane, string> = {
   done: "Done",
   other: "Waiting",
 };
+
+/** Short name of the stage a card is in: "Ready for Design" -> "design", "Approved" -> "merge". */
+export function stageName(column: string): string {
+  if (column.startsWith("Ready for ")) return column.slice("Ready for ".length).toLowerCase();
+  if (column === "Steps") return "steps";
+  if (column === "Approved") return "merge";
+  return column;
+}
+
+/** Tag text for a card an agent is running, e.g. "Agent working · design". */
+export const workingTag = (card: CardSummary) => `Agent working · ${stageName(card.column)}`;
 
 /** Plain-language question the owner answers for a card in their lane. */
 export function askFor(card: CardSummary, columns: Column[] = []): string {

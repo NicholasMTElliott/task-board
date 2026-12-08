@@ -121,15 +121,6 @@ public sealed partial class AgentRunner(
         // Build template context once per run (resolves {{agent}}, etc.)
         var templateContext = await BuildTemplateContextAsync(cancellationToken);
 
-        // 2b. Move card to in-progress state if defined
-        if (state.Transitions.TryGetValue(TransitionKeys.InProgress, out var inProgressTarget))
-        {
-            await TransitionExecutor.ExecuteAsync(
-                cardId, inProgressTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig, _events);
-            logger.LogInformation("Moved card {CardId} to in-progress via {Count} action(s)",
-                cardId, inProgressTarget.Actions.Count);
-        }
-
         // 3. Resolve branch name (slug-based with prefix reuse)
         var (branchName, isExistingBranch) = await ResolveBranchNameAsync(workspacePath, cardId, targetCard.Title, cancellationToken);
         var gitBehavior = state.GitBehavior ?? "discard";
@@ -541,16 +532,15 @@ public sealed partial class AgentRunner(
                         await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
                     }
 
-                    // Restore card to trigger column (best effort — same pattern as rate-limit restore)
+                    // The card never left its column; the claim is released when this run ends.
                     try
                     {
-                        await boardClient.MoveCardToColumnAsync(cardId, targetCard.ColumnId, cancellationToken);
                         var shutdownComment = gitBehavior == "commit_and_push"
                             ? $"{commentPrefix}\n\n**Shutdown requested** — {stepIndex}/{state.Steps.Count} steps completed. " +
                               $"Partial work committed to branch `{branchName}`. " +
-                              $"Card returned to **{targetCard.ColumnId}** for re-processing."
+                              $"Card stays in **{targetCard.ColumnId}** and runs again."
                             : $"{commentPrefix}\n\n**Shutdown requested** — {stepIndex}/{state.Steps.Count} steps completed. " +
-                              $"Card returned to **{targetCard.ColumnId}** for re-processing.";
+                              $"Card stays in **{targetCard.ColumnId}** and runs again.";
                         // kind:shutdown_notice: one per card, moved to the bottom each time.
                         await PostEventAsync(new CardEvent(cardId, CardEventKind.ShutdownNotice, shutdownComment,
                             ReplaceKey: CardEventKind.ShutdownNotice), cancellationToken);
@@ -558,14 +548,13 @@ public sealed partial class AgentRunner(
                     catch (Exception restoreEx)
                     {
                         logger.LogWarning(restoreEx,
-                            "Failed to restore card {CardId} to trigger column during shutdown — card may be stuck in IN_PROGRESS",
-                            cardId);
+                            "Failed to post the shutdown notice for card {CardId}", cardId);
                     }
 
                     await SafeDbCallAsync(() => runStore.CompleteRunAsync(
                         runId, AgentOutcome.COMPLETE, "Shutdown requested — partial work preserved", null, cancellationToken));
                     return new AgentRunResult(AgentOutcome.COMPLETE,
-                        "Shutdown requested — partial work preserved and card returned to trigger column for re-processing");
+                        "Shutdown requested — partial work preserved; card stays in its column for re-processing");
                 }
 
                 var step = state.Steps[stepIndex];
@@ -1334,7 +1323,7 @@ public sealed partial class AgentRunner(
         catch (RateLimitException rateLimitEx)
         {
             logger.LogWarning(rateLimitEx,
-                "Rate limit hit during agent run for card {CardId} — restoring to trigger column {TriggerColumn}",
+                "Rate limit hit during agent run for card {CardId} — releasing the claim; the card stays in {TriggerColumn} and retries in place",
                 cardId, targetCard.ColumnId);
 
             // Increment rate_limit_events counter on agent_run. Best-effort: a DB
@@ -1356,16 +1345,13 @@ public sealed partial class AgentRunner(
                 }
             }
 
-            // Restore card to original trigger column and post informational comment (best effort)
+            // The card never left its column; post an informational notice (best effort)
             try
             {
-                await boardClient.MoveCardToColumnAsync(cardId, targetCard.ColumnId, cancellationToken);
-
                 var rateLimitPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity);
                 var rateLimitComment = $"{rateLimitPrefix}\n\n" +
-                    $"**Rate limited** — card returned to **{targetCard.ColumnId}** for re-processing.\n\n" +
-                    $"This is not a problem with the ticket — the agent's usage limit was reached. " +
-                    $"The card can be picked up again when the limit resets, or by another agent.";
+                    $"**Rate limited**: the card stays in **{targetCard.ColumnId}** and runs again when the limit resets, or on another worker.\n\n" +
+                    $"This is not a problem with the ticket — the agent's usage limit was reached.";
                 // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time.
                 await PostEventAsync(new CardEvent(cardId, CardEventKind.RateLimitNotice, rateLimitComment,
                     ReplaceKey: CardEventKind.RateLimitNotice), cancellationToken);
@@ -1373,8 +1359,7 @@ public sealed partial class AgentRunner(
             catch (Exception restoreEx)
             {
                 logger.LogWarning(restoreEx,
-                    "Failed to restore card {CardId} to trigger column after rate limit — card may be stuck in IN_PROGRESS",
-                    cardId);
+                    "Failed to post the rate-limit notice for card {CardId}", cardId);
             }
 
             await SafeDbCallAsync(() => runStore.CompleteRunAsync(runId, AgentOutcome.ERROR, rateLimitEx.Message, FailureReason.RATE_LIMIT, cancellationToken));
@@ -3581,11 +3566,7 @@ public sealed partial class AgentRunner(
 
     private static string BuildCommentPrefix(WorkflowState state, WorkflowConfig config, AgentIdentity identity, string? roleOverride = null, string? providerKey = null, string? model = null)
     {
-        var activeStateName = state.Transitions.TryGetValue(TransitionKeys.InProgress, out var inProgressTarget)
-            && inProgressTarget.Column is string inProgressCol
-            && config.FindStatesByColumn(inProgressCol).FirstOrDefault() is { } inProgressState
-            ? inProgressState.Name
-            : state.Name;
+        var activeStateName = state.Name;
 
         // For multi-step states, prefer the explicit per-step role; otherwise fall back to
         // the first step's role, then the legacy state-level role.
@@ -3736,4 +3717,5 @@ public sealed partial class AgentRunner(
 public sealed record AgentRunResult(
     AgentOutcome Outcome,
     string? ErrorDetail,
-    IReadOnlyList<AgentQuestion>? Questions = null);
+    IReadOnlyList<AgentQuestion>? Questions = null,
+    bool RunAgain = false); // the card stays where it is on purpose and should run again now

@@ -181,6 +181,78 @@ public class DbBoardClientTests : IAsyncLifetime
         Assert.Empty(await ctx.Deps.GetBlockersAsync(blocked, ct));
     }
 
+    private async Task SetClaimAsync(string cardId, int secondsLeft, string? claimedColumn)
+    {
+        await using var cmd = _ds!.CreateCommand(
+            """
+            UPDATE board_card SET claim_token = 'tok', claim_expires_utc = NOW() + make_interval(secs => $2),
+                claimed_by = 'Cairns on HOST', claimed_at_utc = NOW() - interval '30 seconds', claimed_column = $3
+            WHERE card_id = $1
+            """);
+        cmd.Parameters.AddWithValue(long.Parse(cardId));
+        cmd.Parameters.AddWithValue((double)secondsLeft);
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)claimedColumn ?? DBNull.Value, NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Text });
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
+    public async Task Working_IsLiveClaimInPlaceOnly()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("t", "", TargetColumn: "Ready for Design"), ct);
+
+        async Task<BoardCard[]> ReadAsync() =>
+            [await ctx.Board.GetCardAsync(id, ct), .. (await ctx.Board.GetBoardCardsAsync(ctx.Project, ct)).Where(c => c.Id == id)];
+
+        Assert.All(await ReadAsync(), c => Assert.Null(c.Working));
+
+        await SetClaimAsync(id, 120, "Ready for Design");
+        foreach (var c in await ReadAsync())
+        {
+            Assert.Equal("Cairns on HOST", c.Working!.By);
+            Assert.True(c.Working.Until > c.Working.Since);
+            Assert.NotNull(c.ClaimedUntil);
+        }
+
+        await SetClaimAsync(id, 120, "Designed"); // worker moved on: lock held, not working
+        foreach (var c in await ReadAsync()) { Assert.Null(c.Working); Assert.NotNull(c.ClaimedUntil); }
+
+        await SetClaimAsync(id, 120, null); // NULL claimed_column: not working
+        foreach (var c in await ReadAsync()) Assert.Null(c.Working);
+
+        await SetClaimAsync(id, -5, "Ready for Design"); // expired
+        foreach (var c in await ReadAsync()) { Assert.Null(c.Working); Assert.Null(c.ClaimedUntil); }
+    }
+
+    [Fact]
+    public async Task MoveUnlessWorking_MovesRefusesAndReportsMissing()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("t", "", TargetColumn: "Ready for Design"), ct);
+
+        Assert.Equal(TaskBoard.Board.MoveOutcome.Moved, await ctx.Board.MoveUnlessWorkingAsync(id, "Designed", ct));
+        Assert.Equal("Designed", (await ctx.Board.GetCardAsync(id, ct)).ColumnId);
+
+        await SetClaimAsync(id, 120, "Designed");
+        Assert.Equal(TaskBoard.Board.MoveOutcome.Working, await ctx.Board.MoveUnlessWorkingAsync(id, "Done", ct));
+        Assert.Equal("Designed", (await ctx.Board.GetCardAsync(id, ct)).ColumnId);
+
+        // Live token but NULL claimed_column (plan decision 3): the flag is gone, so the move works.
+        await SetClaimAsync(id, 120, null);
+        Assert.Equal(TaskBoard.Board.MoveOutcome.Moved, await ctx.Board.MoveUnlessWorkingAsync(id, "Done", ct));
+
+        // A move clears the working flag but keeps the lock.
+        await SetClaimAsync(id, 120, "Done");
+        await SetClaimAsync(id, -5, "Done");
+        Assert.Equal(TaskBoard.Board.MoveOutcome.Moved, await ctx.Board.MoveUnlessWorkingAsync(id, "Designed", ct));
+
+        Assert.Equal(TaskBoard.Board.MoveOutcome.NotFound, await ctx.Board.MoveUnlessWorkingAsync("999999999", "Done", ct));
+    }
+
     [Fact]
     public void StartupValidator_Db_RequiresProjectAndConnectionString()
     {

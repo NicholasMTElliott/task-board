@@ -75,7 +75,7 @@ Execution modes (every mode needs DbBoard:Project and Database:ConnectionString;
   --mode diagnose --card-id N                 (explain why a card isn't being picked up)
 
 AgentRunner flow (agent_run states):
-  Fetch card → claim it (10-minute lease) → move to IN_PROGRESS column
+  Fetch card → claim it in place (2-minute lease, renewed while it runs; the card stays in its column)
   → create git worktree, resolve cross-references
   → write task files + comments file
   → [optional] create Docker container session (ISessionableAgentExecutor)
@@ -109,23 +109,18 @@ The web board's columns come from the workflow file. `workflow.steps.json` is th
 |---|--------|---------|-----------|
 | 1 | Backlog | -- | Manual entry |
 | 2 | Ready for Design | Senior Engineer | agent_run |
-| 3 | Designing | -- | In-progress |
-| 4 | Design Questions | -- | Holding (NEEDS_INFO) |
-| 5 | Designed | -- | Manual gate |
-| 6 | Ready for Contract | Senior Engineer (writes the step contract) | agent_run |
-| 7 | Writing Contract | -- | In-progress |
-| 8 | Contract Review | -- | Manual gate |
-| 9 | Steps | Implementer (one step per pickup) | step_loop |
-| 10 | Running Step | -- | In-progress |
-| 11 | Step Review | -- | Manual gate |
-| 12 | Ready for Code Review | Code Reviewer | agent_run |
-| 13 | Reviewing Code | -- | In-progress |
-| 14 | Review Questions | -- | Holding (NEEDS_INFO) |
-| 15 | Tested | -- | Manual gate |
-| 16 | Approved | -- | system_merge |
-| 17 | Merging | -- | In-progress |
-| 18 | Done | -- | Terminal |
-| 19 | Error | -- | Holding |
+| 3 | Design Questions | -- | Holding (NEEDS_INFO) |
+| 4 | Designed | -- | Manual gate |
+| 5 | Ready for Contract | Senior Engineer (writes the step contract) | agent_run |
+| 6 | Contract Review | -- | Manual gate |
+| 7 | Steps | Implementer (one step per pickup) | step_loop |
+| 8 | Step Review | -- | Manual gate |
+| 9 | Ready for Code Review | Code Reviewer | agent_run |
+| 10 | Review Questions | -- | Holding (NEEDS_INFO) |
+| 11 | Tested | -- | Manual gate |
+| 12 | Approved | -- | system_merge |
+| 13 | Done | -- | Terminal |
+| 14 | Error | -- | Holding |
 
 ---
 
@@ -219,7 +214,6 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
         "taskPromptFile": "prompts/gates/post_design.md"
       },
       "transitions": {
-        "IN_PROGRESS": "Designing",
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Designed" },
           { "type": "setField", "field": "Estimate", "value": "{{estimation}}" }
@@ -409,7 +403,7 @@ dotnet run --project lambda/src/TaskBoard.Worker -- --mode metrics --card-id 3
 ### Graceful shutdown (polling mode)
 
 Press **Ctrl+C once** to request a graceful shutdown — the runner finishes the current card and exits cleanly.
-Press **Ctrl+C twice** to force quit immediately (may leave a card stuck in an in-progress column; the next poll recovers it once its lease expires).
+Press **Ctrl+C twice** to force quit immediately (the card stays in its column; it runs again once its 2-minute lease expires).
 
 ---
 

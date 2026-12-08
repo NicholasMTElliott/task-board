@@ -96,7 +96,6 @@ public class AgentRunnerRoleFallbackTests : IDisposable
                     null,
                     new Dictionary<string, TransitionTarget>
                     {
-                        ["IN_PROGRESS"] = TransitionTarget.ForColumn("Designing"),
                         ["COMPLETE"]    = TransitionTarget.ForColumn(CompletedColumn),
                         ["NEEDS_INFO"]  = TransitionTarget.ForColumn("Design Questions"),
                         ["ERROR"]       = TransitionTarget.ForColumn("Error"),
@@ -106,8 +105,6 @@ public class AgentRunnerRoleFallbackTests : IDisposable
                     {
                         new("design", "senior_engineer", TaskPrompt: "Design {TaskName} ({TaskId})"),
                     }),
-                ["Designing"] = new("Designing", null, "in_progress", null,
-                    new Dictionary<string, TransitionTarget>()),
                 [CompletedColumn] = new(CompletedColumn, null, "manual_gate", null,
                     new Dictionary<string, TransitionTarget>()),
                 ["Design Questions"] = new("Design Questions", null, "holding", null,
@@ -354,9 +351,8 @@ public class AgentRunnerRoleFallbackTests : IDisposable
         await Assert.ThrowsAsync<RateLimitException>(
             () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
 
-        // Card was restored to the trigger column (existing rate-limit handler).
-        await _boardClient.Received().MoveCardToColumnAsync(
-            CardId, TriggerColumn, Arg.Any<CancellationToken>());
+        // The card never left the trigger column, so nothing moves it (existing rate-limit handler).
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
     }
 
     [Fact]

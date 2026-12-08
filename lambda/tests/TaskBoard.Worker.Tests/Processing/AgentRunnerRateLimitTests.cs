@@ -105,7 +105,6 @@ public class AgentRunnerRateLimitTests : IDisposable
                     null,
                     new Dictionary<string, TransitionTarget>
                     {
-                        ["IN_PROGRESS"] = TransitionTarget.ForColumn("Designing"),
                         ["COMPLETE"] = TransitionTarget.ForColumn("Designed"),
                         ["NEEDS_INFO"] = TransitionTarget.ForColumn("Design Questions"),
                         ["ERROR"] = TransitionTarget.ForColumn("Error"),
@@ -133,15 +132,14 @@ public class AgentRunnerRateLimitTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_RateLimit_RestoresCardToTriggerColumn()
+    public async Task ExecuteAsync_RateLimit_LeavesTheCardWhereItIs()
     {
         var runner = CreateRunner();
 
         await Assert.ThrowsAsync<RateLimitException>(
             () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
 
-        await _boardClient.Received(1).MoveCardToColumnAsync(
-            CardId, TriggerColumn, Arg.Any<CancellationToken>());
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
     }
 
     [Fact]
@@ -155,6 +153,7 @@ public class AgentRunnerRateLimitTests : IDisposable
         var notice = Assert.Single(_events.OfKind(CardEventKind.RateLimitNotice));
         Assert.Equal(CardId, notice.CardId);
         Assert.Contains("Rate limited", notice.Body);
+        Assert.Contains("stays in", notice.Body);
     }
 
     [Fact]
@@ -184,20 +183,6 @@ public class AgentRunnerRateLimitTests : IDisposable
         // Error column should NOT be called
         await _boardClient.DidNotReceive().MoveCardToColumnAsync(
             CardId, "Error", Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_RateLimit_CardRestorationFails_StillRethrows()
-    {
-        var runner = CreateRunner();
-
-        // Make the board client throw on restore
-        _boardClient.MoveCardToColumnAsync(CardId, TriggerColumn, Arg.Any<CancellationToken>())
-            .Returns(Task.FromException(new InvalidOperationException("board down")));
-
-        // Still rethrows the rate limit exception (not the board failure)
-        await Assert.ThrowsAsync<RateLimitException>(
-            () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
     }
 
     [Fact]

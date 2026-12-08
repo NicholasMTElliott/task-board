@@ -81,6 +81,18 @@ export class Seed {
     );
   }
 
+  /**
+   * A worker's claim on the card, the way PgCardClaims writes it: lease NOW()+secondsLeft (negative = expired),
+   * claimed_column = the card's current column. The card shows as working only while the lease is live.
+   */
+  async claim(cardId: string, o: { by?: string; secondsLeft?: number } = {}) {
+    await this.db.query(
+      `UPDATE board_card SET claim_token = 'e2e', claim_expires_utc = NOW() + make_interval(secs => $2),
+         claimed_by = $3, claimed_at_utc = NOW() - interval '1 minute', claimed_column = column_name WHERE card_id = $1`,
+      [cardId, o.secondsLeft ?? 120, o.by ?? "Cairns on HOST"],
+    );
+  }
+
   async column(cardId: string): Promise<string> {
     return (await this.db.query("SELECT column_name FROM board_card WHERE card_id = $1", [cardId])).rows[0].column_name;
   }
