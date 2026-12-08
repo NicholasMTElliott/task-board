@@ -52,9 +52,19 @@ export function App() {
 
   const project = route.project ?? projects?.[0]?.id;
 
+  // A list response older than the newest one already applied is dropped: a slow poll must not bring back an old queue
+  // (and with it an old "Review next" target).
+  const listStarted = useRef(0);
+  const listApplied = useRef(0);
   const refresh = useCallback(() => {
     if (!project) return;
-    api.cards(project).then((cs) => { setCards(cs); setCardsFor(project); }).catch((e) => setError(e.message));
+    const mine = ++listStarted.current;
+    api.cards(project).then((cs) => {
+      if (mine < listApplied.current) return;
+      listApplied.current = mine;
+      setCards(cs);
+      setCardsFor(project);
+    }).catch((e) => setError(e.message));
   }, [project]);
 
   // Poll while the page is visible so agent progress shows up without a reload.

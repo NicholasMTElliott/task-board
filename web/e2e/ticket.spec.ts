@@ -55,7 +55,7 @@ test.describe("Ticket: decide in one place", () => {
     await seed.receipt(id, { sha: MERGED, expected: tip });
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".outcome")).toHaveText(
-      `Done. Merge recorded on mainline: merge commit ${MERGED.slice(0, 12)} (accepted step tip ${tip.slice(0, 12)}).`);
+      `Done. Merge recorded on mainline: commit ${MERGED.slice(0, 12)} (accepted step tip ${tip.slice(0, 12)}).`);
     await expect(owner.locator("details.history-wrap")).not.toHaveAttribute("open", "");
     await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0);
     await owner.screenshot({ path: "test-results/screens/ux1-done-receipt.png", fullPage: true });
@@ -82,7 +82,7 @@ test.describe("Ticket: decide in one place", () => {
     await owner.screenshot({ path: "test-results/screens/ux1-done-no-receipt.png", fullPage: true });
     await seed.receipt(id, { sha: MERGED });
     await owner.reload();
-    await expect(owner.locator(".outcome")).toHaveText(`Done. Merge recorded on mainline: merge commit ${MERGED.slice(0, 12)}.`);
+    await expect(owner.locator(".outcome")).toHaveText(`Done. Merge recorded on mainline: commit ${MERGED.slice(0, 12)}.`);
     expect(await axe(owner)).toEqual([]);
   });
 

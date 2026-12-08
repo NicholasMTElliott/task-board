@@ -57,7 +57,8 @@ export type QuestionDrafts = {
   /** Drafts for questions that are no longer open (the agent replaced its batch). */
   orphans: Orphan[];
   dismiss: (id: number) => void;
-  clear: () => void;
+  /** Forgets the drafts of these question ids (the ones just answered), not the card's other notes. */
+  clear: (ids: number[]) => void;
 };
 
 /** Question drafts for one card. `questions` is the open batch, or undefined while it isn't known. */
@@ -89,9 +90,14 @@ export function useQuestionDrafts(project: string, cardId: string, questions: Qu
     });
   }, [prefix]);
 
-  const clear = useCallback(() => {
-    for (const k of store.keys(prefix)) store.remove(k);
-    setAll({});
+  // Only the answered questions' drafts go: notes kept for a withdrawn batch stay until the owner dismisses them.
+  const clear = useCallback((ids: number[]) => {
+    for (const id of ids) store.remove(prefix + id);
+    setAll((cur) => {
+      const rest = { ...cur };
+      for (const id of ids) delete rest[id];
+      return rest;
+    });
   }, [prefix]);
 
   const open = new Set((questions ?? []).map((q) => q.id));

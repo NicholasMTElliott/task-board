@@ -27,20 +27,23 @@ export function useResource<T>(fetcher: () => Promise<T>, epoch: MutableRefObjec
     return () => { alive.current = false; };
   }, []);
 
-  const reload = useCallback((): Promise<void> => {
+  /** Resolves true when this request's data was applied as a success; false when it failed or was dropped as stale. */
+  const reload = useCallback((): Promise<boolean> => {
     const mine = ++started.current;
     const myEpoch = epoch.current;
     const stale = () => !alive.current || myEpoch !== epoch.current || mine < applied.current;
     return fetcher().then(
       (data) => {
-        if (stale()) return;
+        if (stale()) return false;
         applied.current = mine;
         setRes({ status: "ok", data });
+        return true;
       },
       (e: Error) => {
-        if (stale()) return;
+        if (stale()) return false;
         applied.current = mine;
         setRes((prev) => ({ status: "failed", error: e.message, last: dataOf(prev) }));
+        return false;
       },
     );
   }, [fetcher, epoch]);

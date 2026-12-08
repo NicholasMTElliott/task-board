@@ -201,7 +201,7 @@ export function outcomeLine(lane: Lane, merge: MergeReceipt | null | undefined):
   if (!merge || merge.reason === "not_merged") return "Done.";
   if (merge.status === "recorded" && merge.mergedSha) {
     const tip = merge.acceptedSha ? ` (accepted step tip ${short(merge.acceptedSha)})` : "";
-    return `Done. Merge recorded on ${merge.branch ?? "the default branch"}: merge commit ${short(merge.mergedSha)}${tip}.`;
+    return `Done. Merge recorded on ${merge.branch ?? "the default branch"}: commit ${short(merge.mergedSha)}${tip}.`;
   }
   const why = merge.reason === "older_tip" ? "the receipt is for older work" : "no receipt recorded";
   return `Done · merge receipt unavailable (${why}).`;
@@ -225,7 +225,7 @@ export function receiptFor(to: string, posted: boolean): string {
 export function stepLine(card: CardSummary): string {
   const p = card.steps;
   if (!p || p.total === 0) return "";
-  if (p.done === p.total) return `All ${p.total} steps accepted`;
+  if (p.done === p.total) return p.total === 1 ? "1 step accepted" : `All ${p.total} steps accepted`;
   return `Step ${p.done + 1} of ${p.total}: ${p.currentTitle ?? ""}`.trimEnd();
 }
 

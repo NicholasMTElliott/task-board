@@ -106,8 +106,11 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
         <span className="row-meta">
           <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : lane === "other" ? card.column : laneText[lane]}</span>
           <Priority card={card} />
-          <span className="row-kind">{kindOf(card)}</span>
-          {(lane === "queued" || lane === "other") && <Waiting card={card} />}
+          {/* One flex child, so "Task · waiting 3 h" reads as one phrase and the row gap doesn't split it. */}
+          <span>
+            <span className="row-kind">{kindOf(card)}</span>
+            {(lane === "queued" || lane === "other") && <Waiting card={card} />}
+          </span>
         </span>
         {lane !== "done" && stepLine(card) && <StepMeter card={card} />}
       </a>

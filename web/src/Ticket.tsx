@@ -29,8 +29,11 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   // A server refusal (the card or plan changed under the owner) stays visible even if its form is replaced.
   const [refusal, setRefusal] = useState("");
   const submitted = useCallback(() => { epoch.current++; setRefusal(""); }, []);
-  // After a decision the old form must not come back while the card is re-read.
+  // After a decision the old form must not come back until a re-read has succeeded (a failed re-read keeps it hidden).
   const [settling, setSettling] = useState(false);
+  const [settleFailed, setSettleFailed] = useState(false);
+  // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
+  const [decisionCount, setDecisionCount] = useState(0);
 
   const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
   const fetchSteps = useCallback(() => api.steps(project, cardId), [project, cardId]);
@@ -46,9 +49,13 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const { reload: reloadCard } = cardRes;
   const { reload: reloadSteps } = stepsRes;
   const { reload: reloadQuestions } = questionsRes;
-  const load = useCallback((): Promise<void> =>
-    Promise.all([reloadSteps(), reloadQuestions(), reloadCard()]).then(() => undefined),
-  [reloadCard, reloadSteps, reloadQuestions]);
+  // True when all three resources were read successfully. Only then is a submitted decision's data replaced, so the form it
+  // came from can show again (or not, if the card has moved on).
+  const load = useCallback(async (): Promise<boolean> => {
+    const ok = (await Promise.all([reloadSteps(), reloadQuestions(), reloadCard()])).every(Boolean);
+    if (ok) { setSettling(false); setSettleFailed(false); }
+    return ok;
+  }, [reloadCard, reloadSteps, reloadQuestions]);
 
   const refused = (message: string) => { setRefusal(message); load(); };
 
@@ -63,8 +70,8 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
 
   // A decision was recorded: keep the receipt and put focus on what to do next.
   useEffect(() => {
-    if (receipt) nextRef.current?.focus();
-  }, [receipt]);
+    if (decisionCount > 0) nextRef.current?.focus();
+  }, [decisionCount]);
 
   useEffect(() => {
     load();
@@ -103,9 +110,13 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const attemptNow = lastAttempt(stepNow);
   // A decision was submitted: show the receipt, re-read everything, then let the right form (if any) appear.
   const decided = (text: string) => {
+    // New epoch: only reads that start now count, so a poll that began before the decision committed can't end the wait.
+    epoch.current++;
     setReceipt(text);
+    setDecisionCount((n) => n + 1);
     setSettling(true);
-    load().then(() => setSettling(false));
+    setSettleFailed(false);
+    load().then((ok) => { if (!ok) setSettleFailed(true); });
     onChanged();
   };
   const planDecision = card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
@@ -118,34 +129,49 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   let decision: ReactNode = null;
   let generic = false;
   let stepShown = false;
-  if (!settling) {
-    const retry = () => { load(); };
-    if (lane === "you" && questions === undefined) {
+  // The last answer was "no open questions" but the latest read failed: that may be out of date, so nothing can be sent yet.
+  const decidable = lane === "you" || lane === "backlog";
+  const unconfirmed = !settling && decidable && questions !== undefined && questions.length === 0 && questionsRes.res.status === "failed";
+  const retry = () => { load(); };
+  if (settling) {
+    if (settleFailed) {
+      decision = (
+        <section className="decide" aria-label="Decision">
+          <p className="error" role="alert">
+            Couldn't refresh this card after your decision. <button onClick={retry}>Try again</button>
+          </p>
+        </section>
+      );
+    }
+  } else {
+    if (decidable && questions === undefined) {
       decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
-    } else if (lane === "you" && questions !== undefined && questions.length > 0) {
+    } else if (decidable && questions !== undefined && questions.length > 0) {
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
           <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
-    } else if (lane === "you" && questionsRes.res.status !== "ok") {
-      // Failed, and the last good answer was "no questions": that may be out of date, so ask again.
-      decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
     } else if (lane === "you" && planOrStepColumn) {
       if (steps === undefined) {
         decision = <Unresolved res={stepsRes.res} onRetry={retry} />;
       } else {
-        const banner = stepsRes.res.status === "failed" && <RefreshBanner what="note" onRetry={retry} />;
+        const banner = (
+          <>
+            {unconfirmed && <UnconfirmedBanner onRetry={retry} />}
+            {stepsRes.res.status === "failed" && <RefreshBanner what="note" onRetry={retry} />}
+          </>
+        );
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blocked={unconfirmed} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
           decision = (
             <>
               {banner}
               <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                heading={stepHeading(steps.steps, stepNow!, attemptNow!)}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blocked={unconfirmed}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
@@ -160,6 +186,8 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       }
     } else if (ask) {
       generic = true;
+      // The note stays on screen; only sending waits for a confirmed read.
+      if (unconfirmed) decision = <UnconfirmedBanner onRetry={retry} />;
     }
   }
   const showDecide = generic;
@@ -178,7 +206,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       // The note and the move are one request: either both happen or neither, and it is refused
       // if the card left the column the owner was looking at.
       const posted = note.trim().length > 0;
-      await api.decide(project, cardId, card.column, to, note.trim());
+      await api.decide(project, cardId, card.column, to, note.trim(), card.waitingSince);
       clearNote();
       decided(receiptFor(to, posted));
     } catch (x) {
@@ -258,7 +286,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={load} />
+        working={!!card.working} user={user} reload={async () => { await load(); }} />
 
       {(decision || showDecide) && dependencyNote}
 
@@ -295,7 +323,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
           {actionErr && <p className="error" role="alert">{actionErr}</p>}
           <div className="actions">
             {actionsFor(card, columns).map((a) => (
-              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy} onClick={() => move(a.to, answering && a.primary)}>
+              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy || unconfirmed} onClick={() => move(a.to, answering && a.primary)}>
                 {answering && a.primary ? "Send answer" : a.label}
               </button>
             ))}
@@ -367,7 +395,7 @@ function DependencyNote({ project, columns, blockers, gate }: { project: string;
     <section className={`callout dependency-note ${gate.enforced ? "blocker" : "notice"}`} aria-label="Prerequisites">
       {gate.enforced
         ? <p><strong>BLOCKER</strong> Agents won't run {gate.holdsAt.join(" or ")} until these are done.</p>
-        : <p><strong>Depends on</strong> Agents don't wait for it on this board.</p>}
+        : <p><strong>Depends on</strong></p>}
       <ul>
         {open.map((b) => (
           <li key={b.id}>
@@ -375,6 +403,7 @@ function DependencyNote({ project, columns, blockers, gate }: { project: string;
           </li>
         ))}
       </ul>
+      {!gate.enforced && <p>Agents don't wait for these prerequisites on this board.</p>}
     </section>
   );
 }
@@ -391,6 +420,15 @@ function Unresolved({ res, onRetry }: { res: Res<unknown>; onRetry: () => void }
         )
         : <p className="quiet">Loading this decision…</p>}
     </section>
+  );
+}
+
+/** The questions read failed after "no open questions": the form stays, but sending waits until the read works. */
+function UnconfirmedBanner({ onRetry }: { onRetry: () => void }) {
+  return (
+    <p className="banner error refresh-failed unconfirmed" role="alert">
+      Couldn't check for open questions. Your note is kept, but you can't send it until this refreshes. <button onClick={onRetry}>Try again</button>
+    </p>
   );
 }
 
@@ -411,7 +449,7 @@ function History({ chunks, collapsed }: { chunks: Chunk[]; collapsed: boolean })
     : <ol className="history">{chunks.map((c, i) => <HistoryItem key={i} chunk={c} />)}</ol>;
   return collapsed ? (
     <details className="history-wrap">
-      <summary>What happened ({chunks.length} entries)</summary>
+      <summary>What happened ({chunks.length} {chunks.length === 1 ? "entry" : "entries"})</summary>
       {list}
     </details>
   ) : (

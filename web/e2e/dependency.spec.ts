@@ -38,8 +38,13 @@ test.describe("Dependency note: one honest statement of what the card waits on",
     await owner.goto(projectUrl(seed, id));
     const note = owner.locator(".dependency-note");
     await expect(note).toHaveCount(1);
-    await expect(note).toContainText("Depends on");
-    await expect(note).toContainText("Agents don't wait for it on this board.");
+    // "Depends on" is a heading line above the list; the caveat is its own paragraph below it.
+    await expect(note.locator("p").first()).toHaveText("Depends on");
+    await expect(note.locator("p").last()).toHaveText("Agents don't wait for these prerequisites on this board.");
+    const [head, list, caveat] = await Promise.all([
+      note.locator("p").first().boundingBox(), note.locator("ul").boundingBox(), note.locator("p").last().boundingBox()]);
+    expect(head!.y).toBeLessThan(list!.y);
+    expect(list!.y).toBeLessThan(caveat!.y);
     await expect(note.locator("li")).toHaveText(`#${blocker} Import DB is in Tested: needs you: Approve and merge?`);
     // Above the decision, not below it.
     const [n, d] = await Promise.all([note.boundingBox(), owner.getByRole("region", { name: "Decision" }).boundingBox()]);

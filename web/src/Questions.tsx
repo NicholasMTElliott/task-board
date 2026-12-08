@@ -33,7 +33,7 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
         questionId: q.id, selected: draft(q).selected, text: draft(q).text.trim() || null,
       }));
       const r = await api.answer(project, cardId, answers);
-      drafts.clear();
+      drafts.clear(questions.map((q) => q.id));
       onDone(r.movedTo
         ? `Answers sent. The card moved to ${r.movedTo}; the agent reads your answers first.`
         : "Answers sent.");
@@ -68,7 +68,7 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
         </section>
       )}
       {questions.map((q) => (
-        <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} onChange={(d) => update(q, d)} />
+        <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} frozen={busy} onChange={(d) => update(q, d)} />
       ))}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
@@ -81,8 +81,8 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
   );
 }
 
-function QuestionBlock({ project, q, d, onChange }: {
-  project: string; q: Question; d: Draft; onChange: (d: Partial<Draft>) => void;
+function QuestionBlock({ project, q, d, frozen, onChange }: {
+  project: string; q: Question; d: Draft; frozen: boolean; onChange: (d: Partial<Draft>) => void;
 }) {
   const name = `q-${q.id}`;
   const toggle = (i: number) => {
@@ -92,7 +92,8 @@ function QuestionBlock({ project, q, d, onChange }: {
   const picked = d.selected.length > 0;
 
   return (
-    <fieldset className="question">
+    // Frozen while the answers are being sent: what is typed now would not be in the request, and a success would erase it.
+    <fieldset className="question" disabled={frozen}>
       <legend>
         {q.header && <span className="q-header">{q.header}</span>}
         <span className="q-text">{q.question}</span>

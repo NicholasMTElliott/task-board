@@ -19,7 +19,7 @@ const statusText: Record<string, string> = {
 export function planPosition(steps: Step[]): string {
   if (steps.length === 0) return "";
   const i = steps.findIndex((s) => s.status !== "accepted");
-  return i < 0 ? `All ${steps.length} steps accepted` : `Step ${i + 1} of ${steps.length}`;
+  return i < 0 ? (steps.length === 1 ? "1 step accepted" : `All ${steps.length} steps accepted`) : `Step ${i + 1} of ${steps.length}`;
 }
 
 /** "Step 2 of 3 · Attempt 2", or "Fix F-1 (code review round 1) · Attempt 1" for a fix step. */
@@ -112,8 +112,10 @@ function ApprovalModeControl({ mode, setMode, visibleLegend }: {
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFailed, onModeChanged }: {
+export function ContractDecision({ project, cardId, info, blocked = false, onSubmit, onDone, onFailed, onModeChanged }: {
   project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Sending waits (open questions couldn't be checked); what is typed stays. */
+  blocked?: boolean;
   /** The server refused or failed: re-read, so what is on screen is the current decision. */
   onFailed: (message: string) => void;
   onModeChanged: () => void;
@@ -180,8 +182,8 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFa
       )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
-        <button className="primary" disabled={busy} onClick={() => act(true)}>Approve plan</button>
-        <RequestChangesButtons reveal={reveal} busy={busy} onSend={() => act(false)} />
+        <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Approve plan</button>
+        <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />
       </div>
     </section>
   );
@@ -218,8 +220,10 @@ function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<ty
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, heading, onSubmit, onDone, onFailed }: {
+export function StepDecision({ project, cardId, step, attempt, heading, blocked = false, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Sending waits (open questions couldn't be checked); what is typed stays. */
+  blocked?: boolean;
   onFailed: (message: string) => void;
 }) {
   const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
@@ -281,10 +285,10 @@ export function StepDecision({ project, cardId, step, attempt, heading, onSubmit
       )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
-        {!failed && <button className="primary" disabled={busy} onClick={() => act(true)}>Accept step {step.label}</button>}
+        {!failed && <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Accept step {step.label}</button>}
         {failed
-          ? <button className="primary" disabled={busy} onClick={() => act(false)}>Retry with this answer</button>
-          : <RequestChangesButtons reveal={reveal} busy={busy} onSend={() => act(false)} />}
+          ? <button className="primary" disabled={busy || blocked} onClick={() => act(false)}>Retry with this answer</button>
+          : <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />}
       </div>
     </section>
   );

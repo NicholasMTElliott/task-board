@@ -159,8 +159,11 @@ export const api = {
   setApprovalMode: (project: string, id: string, mode: StepsInfo["approvalMode"]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/approval-mode`, { mode }),
   /** A decision that is a note and a move, in one transaction; refused (409) if the card left `fromColumn`. */
-  decide: (project: string, id: string, fromColumn: string, to: string, note: string) =>
-    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`, { fromColumn, to, note: note || null }),
+  // fromColumnEnteredAt is the card's waitingSince as displayed, sent back unchanged: a card that left the column and
+  // came back has a newer one, and the decision is refused.
+  decide: (project: string, id: string, fromColumn: string, to: string, note: string, fromColumnEnteredAt?: string | null) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`,
+      { fromColumn, to, note: note || null, fromColumnEnteredAt: fromColumnEnteredAt ?? null }),
   /** `stepIds` = the plan the owner was shown; the server refuses (409) if the plan was replaced since. */
   approveContract: (project: string, id: string, stepIds: number[]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`, { stepIds }),
