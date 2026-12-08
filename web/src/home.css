@@ -41,3 +41,6 @@
 .kind-pick { border: 0; padding: 0; margin: 0 0 0.75rem; }
 .kind-pick legend { font-weight: 700; margin-bottom: 0.3rem; }
 .kind-pick label { font-weight: 400; display: flex; gap: 0.5rem; margin-bottom: 0.2rem; }
+@media (max-width: 40rem) {
+  .kind-pick label { min-height: var(--tap-min); align-items: center; }
+}

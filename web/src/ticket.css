@@ -3,6 +3,9 @@
 .ticket section { margin-top: 2rem; }
 .crumbs { display: flex; gap: 0.5rem; flex-wrap: wrap; color: var(--muted); margin-bottom: 1rem; font-size: var(--step--1); }
 .crumbs a + a::before { content: "/"; margin-right: 0.5rem; color: var(--rule); }
+@media (max-width: 40rem) {
+  .crumbs a, .receipt a { display: inline-flex; align-items: center; min-height: var(--tap-min); min-width: var(--tap-min); }
+}
 .ticket-head h1 { margin-top: 0.5rem; }
 .ticket-head h1:focus { outline: none; } /* focused by script after navigating; not a control */
 .where { color: var(--muted); margin: 0; }

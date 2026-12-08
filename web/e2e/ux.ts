@@ -47,8 +47,8 @@ export type TapFailure = { target: string; width: number; height: number };
 
 /**
  * Every control in `scope` that is smaller than `min` px in either direction.
- * Checked: button, a[href], summary, select, textarea, [role=button], and radios/checkboxes (their wrapping label
- * is the target when there is one). Skipped: hidden elements, `.visually-hidden`, and links that sit inside a run of
+ * Checked: button, a[href], summary, select, textarea, text inputs, [role=button], and radios/checkboxes (their
+ * wrapping label is the target when there is one). Skipped: hidden elements, `.visually-hidden`, and links that sit inside a run of
  * text (an anchor with sibling text in the same block: dependency links, prose links), which are navigation, not buttons.
  */
 export async function tapTargets(scope: Locator | Page, min = 44): Promise<TapFailure[]> {
@@ -79,7 +79,7 @@ export async function tapTargets(scope: Locator | Page, min = 44): Promise<TapFa
       const r = e.getBoundingClientRect();
       if (r.width < minPx - 0.5 || r.height < minPx - 0.5) out.push({ target: name(e), width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 });
     };
-    el.querySelectorAll("button, a[href], summary, select, textarea, [role=button], input[type=radio], input[type=checkbox]").forEach((e) => {
+    el.querySelectorAll("button, a[href], summary, select, textarea, [role=button], input[type=radio], input[type=checkbox], input[type=text], input:not([type])").forEach((e) => {
       if (e instanceof HTMLAnchorElement && proseLink(e)) return;
       if (e instanceof HTMLInputElement) {
         const label = e.closest("label");

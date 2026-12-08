@@ -69,7 +69,12 @@ pre { margin: 0; }
 }
 
 /* ── shell ─────────────────────────────────────────────── */
-.shell { max-width: 72rem; margin: 0 auto; padding: 0 1.25rem 4rem; }
+/* Safe areas (notch, home indicator): env() is 0 where there is none, so desktop is unchanged. A sticky bar adds --bar-h. */
+html { scroll-padding-bottom: calc(var(--bar-h, 0px) + 0.75rem); }
+.shell {
+  max-width: 72rem; margin: 0 auto;
+  padding: 0 max(1.25rem, env(safe-area-inset-right)) calc(4rem + env(safe-area-inset-bottom)) max(1.25rem, env(safe-area-inset-left));
+}
 
 .banner { padding: 0.75rem 1rem; border-radius: 6px; }
 .error { color: var(--stop); }
@@ -115,5 +120,14 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .row-meta { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
 .row-kind { color: var(--muted); font-size: var(--step--1); }
 .prio { font-size: var(--step--1); font-weight: 700; border: 1px solid var(--muted); color: var(--ink); border-radius: 4px; padding: 0 0.4rem; margin-right: 0.5rem; }
+
+/* ── touch targets: 44 px on a phone (WCAG 2.5.5 spirit; the main action is 48) ── */
+@media (max-width: 40rem) {
+  :root { --tap-min: 44px; }
+  button, select, summary, input:not([type]), input[type="text"] { min-height: var(--tap-min); }
+  button { min-width: var(--tap-min); }
+  button.primary { min-height: 48px; }
+  summary { padding-block: 0.6rem; }
+}
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

@@ -186,6 +186,8 @@ npx playwright show-report    # details and traces for failures
 
 Each test seeds its own throwaway project straight into the database and deletes it afterwards. Screenshots for a visual check land in `web/test-results/screens/`.
 
+Three Playwright projects run: `desktop` (1280 wide), `phone` (Pixel 7, 412 wide) and `phone-390` (390 wide, the narrowest common phone). Tests tagged `@phone` also run on desktop; tests tagged `@phone-only` (the phone tour, the touch-target checks) run only on the phone projects. `web/e2e/ux.ts` holds the shared phone checks: `inFirstViewport` (is it on the first screen, above any sticky bar), `tapTargets` (every control at least 44 px), `zoomText` (200% text) and `axeBoth` (accessibility in light and dark). The phone tour (`phone-tour.spec.ts`) writes full-page and first-screen shots plus an `INDEX.md` of where the question, check, blocker and main action sit, to `web/test-results/screens/{PHONE_TOUR_DIR or phone-tour}/{project}/`; set `PHONE_TOUR_DIR` to keep a baseline beside the current run.
+
 ## What's not here yet
 
 - Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).

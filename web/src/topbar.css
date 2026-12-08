@@ -8,3 +8,6 @@
 .need-count { text-decoration: none; color: var(--muted); }
 .need-count.has { color: var(--on-you); background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
 .user { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
+@media (max-width: 40rem) {
+  .wordmark, .need-count { display: inline-flex; align-items: center; min-height: var(--tap-min); }
+}

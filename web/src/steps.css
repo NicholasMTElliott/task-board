@@ -23,6 +23,9 @@
 .steps-head { display: flex; gap: 1rem; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
 .mode { border: 0; margin: 0; padding: 0; display: flex; gap: 1rem; }
 .mode label { font-weight: 400; display: flex; gap: 0.35rem; margin: 0; }
+@media (max-width: 40rem) {
+  .mode label { min-height: var(--tap-min); min-width: var(--tap-min); align-items: center; }
+}
 .steps { list-style: none; margin: 0.5rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
 .step { border-bottom: 1px solid var(--rule); }
 .step > details > summary { display: grid; grid-template-columns: 3.2rem 1fr auto; gap: 0.75rem; align-items: baseline; padding: 0.7rem 0; cursor: pointer; list-style: none; }
