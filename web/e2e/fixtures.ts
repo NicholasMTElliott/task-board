@@ -111,6 +111,11 @@ export class Seed {
     await this.event(cardId, "run", "Merged the work branch and pushed.", { state: "Approved", outcome: "merge_receipt", runId: "r-merge", data });
   }
 
+  /** `blocked` waits for `blocker` (board_card_dependency). */
+  async depend(blocked: string, blocker: string) {
+    await this.db.query("INSERT INTO board_card_dependency (blocked_card_id, blocker_card_id) VALUES ($1, $2)", [blocked, blocker]);
+  }
+
   async commitSha(attemptId: number): Promise<string> {
     return (await this.db.query("SELECT commit_sha FROM step_attempt WHERE attempt_id = $1", [attemptId])).rows[0].commit_sha;
   }

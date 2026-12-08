@@ -23,11 +23,19 @@ public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset 
 public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent,
     long? EventId = null, string? State = null, string? Outcome = null);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
+/// <summary>
+/// A prerequisite of the card. <c>Satisfied</c> uses the worker's rule (<c>DependencySatisfaction</c>) with the workflow's
+/// satisfied columns. <c>Type</c> and <c>Working</c> let the page say what is available on it without the card list.
+/// </summary>
+public sealed record BlockerDto(string Id, string? Title, string? Column, bool Satisfied, string? Type, WorkingDto? Working);
+/// <summary><c>Enforced</c>: the worker refuses to run a blocked card (policy enabled with enforced states). <c>HoldsAt</c>: those columns.</summary>
+public sealed record DependencyGateDto(bool Enforced, IReadOnlyList<string> HoldsAt);
 /// <summary>One agent-written (or owner-edited) section of a card. <c>ContentHash</c> is what an edit must send back as <c>baseHash</c>.</summary>
 public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
-    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy,
-    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null);
+    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<BlockerDto> BlockedBy,
+    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null,
+    DependencyGateDto? DependencyGate = null);
 /// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
@@ -122,6 +130,16 @@ public static partial class BoardApi
                 var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct)).Count > 0;
                 var proof = DecisionProof.Resolve(wf, card.ColumnId, open, events,
                     sections.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                var blockerDtos = new List<BlockerDto>();
+                foreach (var b in blockers)
+                {
+                    BoardCard? other = null;
+                    try { other = await board.GetCardAsync(b.CardId, ct); } catch (KeyNotFoundException) { }
+                    var shown = b with { ColumnId = other?.ColumnId ?? b.ColumnId, Title = b.Title ?? other?.Title };
+                    blockerDtos.Add(new BlockerDto(b.CardId, shown.Title, shown.ColumnId,
+                        DependencySatisfaction.IsSatisfied(shown, wf.SatisfiedColumns), other?.CardType,
+                        other?.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null));
+                }
                 var merge = wf.TerminalColumns.Contains(card.ColumnId)
                     ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct))
                     : null;
@@ -131,8 +149,9 @@ public static partial class BoardApi
                     history,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
-                    blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList(),
-                    sections.Select(ToDto).ToList(), proof, merge));
+                    blockerDtos,
+                    sections.Select(ToDto).ToList(), proof, merge,
+                    new DependencyGateDto(wf.DependenciesEnforced, wf.DependencyHoldsAt)));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {

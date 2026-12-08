@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type CardSummary, type Column } from "./api";
+import { api, type Blocker, type CardSummary, type Column, type DependencyGate } from "./api";
 import { useNoteDraft, useQuestionDrafts } from "./drafts";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
@@ -163,6 +163,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     }
   }
   const showDecide = generic;
+  const dependencyNote = <DependencyNote project={project} columns={columns} blockers={detail.blockedBy} gate={detail.dependencyGate} />;
 
   // An answer is required only for the "send it back to the agent" action, not for manual moves.
   const move = async (to: string, needsAnswer = false) => {
@@ -253,8 +254,13 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
 
       {done && <p className="outcome">{done}</p>}
 
+      {/* One note, directly above whichever decision is shown, or under the header when there is none. */}
+      {!decision && !showDecide && dependencyNote}
+
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
         working={!!card.working} user={user} reload={load} />
+
+      {(decision || showDecide) && dependencyNote}
 
       {decision}
 
@@ -268,19 +274,6 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
             <p className="proof-missing">No agent result is recorded for this decision. Read What happened below before deciding.</p>
           )}
           <p className="ask">{ask}</p>
-
-          {detail.blockedBy.length > 0 && (
-            <p className="callout blocker">
-              <strong>BLOCKER</strong> Waiting on{" "}
-              {detail.blockedBy.map((b, i) => (
-                <span key={b.id}>
-                  {i > 0 && ", "}
-                  <a href={`#/p/${project}/c/${b.id}`}>#{b.id} {b.title}</a> ({b.column})
-                </span>
-              ))}
-              .
-            </p>
-          )}
 
           {headline && verdict?.rest && (
             <div className="evidence">
@@ -308,12 +301,6 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
             ))}
           </div>
         </section>
-      )}
-
-      {!ask && detail.blockedBy.length > 0 && (
-        <p className="callout blocker">
-          <strong>BLOCKER</strong> Waiting on {detail.blockedBy.map((b) => `#${b.id} ${b.title ?? ""} (${b.column})`).join(", ")}.
-        </p>
       )}
 
       {detail.children.length > 0 && (
@@ -351,6 +338,44 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
           : <MoveTo columns={columns} current={card.column} disabled={busy} onMove={manualMove} />}
       </details>
     </article>
+  );
+}
+
+/** What is available on a prerequisite, in the owner's terms ("needs you: Approve and merge?"). */
+function availability(b: Blocker, columns: Column[]): string {
+  const card: CardSummary = {
+    id: b.id, title: b.title ?? "", column: b.column ?? "", labels: [], assignees: [], fields: {}, parentId: null,
+    working: b.working, type: b.type, priority: null, estimate: null,
+  };
+  switch (laneOf(card, columns)) {
+    case "you": return `needs you: ${askFor(card, columns)}`;
+    case "agents": return "an agent is working on it";
+    case "queued": return "waiting for an agent";
+    case "backlog": return "not started";
+    default: return "waiting";
+  }
+}
+
+/**
+ * Prerequisites that aren't done, once. With the worker enforcing the policy it is a BLOCKER (agents won't run the card);
+ * otherwise only a note, because the worker does not wait for them on this board. Satisfied ones are not shown.
+ */
+function DependencyNote({ project, columns, blockers, gate }: { project: string; columns: Column[]; blockers: Blocker[]; gate: DependencyGate }) {
+  const open = blockers.filter((b) => !b.satisfied);
+  if (open.length === 0) return null;
+  return (
+    <section className={`callout dependency-note ${gate.enforced ? "blocker" : "notice"}`} aria-label="Prerequisites">
+      {gate.enforced
+        ? <p><strong>BLOCKER</strong> Agents won't run {gate.holdsAt.join(" or ")} until these are done.</p>
+        : <p><strong>Depends on</strong> Agents don't wait for it on this board.</p>}
+      <ul>
+        {open.map((b) => (
+          <li key={b.id}>
+            <a href={`#/p/${project}/c/${b.id}`}>#{b.id} {b.title}</a> is in {b.column}: {availability(b, columns)}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 

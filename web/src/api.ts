@@ -56,6 +56,13 @@ export type Section = {
   key: string; title: string; content: string; contentHash: string;
   updatedBy: string; updatedKind: "agent" | "owner"; updatedAt: string;
 };
+/** A prerequisite of the card; `satisfied` follows the worker's rule. `type` and `working` say what is available on it. */
+export type Blocker = {
+  id: string; title: string | null; column: string | null; satisfied: boolean;
+  type: string | null; working: { by: string; since: string; until: string } | null;
+};
+/** `enforced`: the worker refuses to run a blocked card. `holdsAt`: the columns where it does. */
+export type DependencyGate = { enforced: boolean; holdsAt: string[] };
 export type CardDetail = {
   card: CardSummary;
   /** The brief: only what people wrote. Agent output is in `sections`. */
@@ -64,7 +71,8 @@ export type CardDetail = {
   history: HistoryEntry[];
   parent: CardRef | null;
   children: CardRef[];
-  blockedBy: CardRef[];
+  blockedBy: Blocker[];
+  dependencyGate: DependencyGate;
   decisionProof: DecisionProof;
   merge: MergeReceipt | null;
 };

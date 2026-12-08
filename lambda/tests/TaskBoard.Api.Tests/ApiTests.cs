@@ -59,6 +59,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public string? DevKey { get; init; }
     public List<string> Logs { get; } = [];
     public string[] Allowed { get; init; } = ["owner@example.com"];
+    /// <summary>A workflow file to use instead of the repo's workflow.steps.json.</summary>
+    public string? WorkflowPath { get; init; }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -69,7 +71,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         if (DevKey is not null) builder.UseSetting("CloudflareAccess:DevKey", DevKey);
         for (var i = 0; i < Allowed.Length; i++) builder.UseSetting($"CloudflareAccess:AllowedEmails:{i}", Allowed[i]);
         builder.UseSetting("Database:ConnectionString", ConnectionString);
-        builder.UseSetting("WorkflowConfigPath", Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../workflow.steps.json")));
+        builder.UseSetting("WorkflowConfigPath", WorkflowPath ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../workflow.steps.json")));
         builder.ConfigureTestServices(s =>
         {
             s.AddSingleton<IAccessSigningKeys, TestKeys>();

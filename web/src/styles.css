@@ -208,6 +208,10 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 .callout.caution { background: var(--stop-wash); color: var(--stop); font-weight: 700; }
 .ticket section.callout.notice { background: var(--you-wash); border: 1px solid var(--you); margin: 0 0 1rem; }
 .callout.notice p { margin: 0 0 0.4rem; }
+.ticket section.dependency-note { margin: 0 0 1rem; }
+.dependency-note p { margin: 0 0 0.4rem; }
+.dependency-note ul { margin: 0; padding-left: 1.25rem; }
+.dependency-note a { color: inherit; font-weight: 700; }
 .orphans { list-style: none; margin: 0.5rem 0 0; padding: 0; display: grid; gap: 0.75rem; }
 .orphan-q { font-weight: 700; }
 .orphan-text { white-space: pre-wrap; overflow-wrap: anywhere; }

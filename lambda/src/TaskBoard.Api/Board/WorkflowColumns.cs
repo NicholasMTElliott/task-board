@@ -15,6 +15,9 @@ public sealed record WorkflowStepInfo(string Name, string? Section, bool Produce
 public sealed record WorkflowStateInfo(string Key, string Name, string Column, string GateType,
     IReadOnlyList<WorkflowStepInfo> Steps, IReadOnlyDictionary<string, string> Transitions);
 
+/// <summary>The worker's <c>dependencyPolicy</c> (the parts the board shows). See <c>DependencyGuard</c>.</summary>
+public sealed record DependencyPolicyInfo(bool Enabled, IReadOnlyList<string> EnforcedStates, IReadOnlyList<string> SatisfiedColumns);
+
 /// <summary>
 /// Board columns from the worker's workflow file (<c>WorkflowConfigPath</c>), in declaration order.
 /// Reads only what the API needs (<c>states.*.{name,column,gateType,pipelineOrder,steps,transitions}</c>, <c>cardTypes</c>);
@@ -43,8 +46,27 @@ public sealed class WorkflowColumns
     /// <summary>Columns whose state is <c>manual_entry</c> (the backlog).</summary>
     public IReadOnlySet<string> ManualEntryColumns { get; }
 
+    /// <summary>The workflow's <c>dependencyPolicy</c>; null when it declares none (nothing is enforced).</summary>
+    public DependencyPolicyInfo? DependencyPolicy { get; }
+
+    /// <summary>
+    /// Columns in which a blocker counts as done: the policy's <c>satisfiedColumns</c>, or the terminal columns when it lists
+    /// none (the worker's <c>DependencyGuard</c> rule). Case-insensitive.
+    /// </summary>
+    public IReadOnlySet<string> SatisfiedColumns { get; }
+
+    /// <summary>The worker refuses a blocked card only when the policy is enabled AND names at least one enforced state.</summary>
+    public bool DependenciesEnforced => DependencyPolicy is { Enabled: true, EnforcedStates.Count: > 0 };
+
+    /// <summary>
+    /// Columns where an unsatisfied blocker holds a card, when enforced. An <c>enforcedStates</c> entry matches a state's
+    /// <c>name</c> or a column name (case-insensitive), as the worker does.
+    /// </summary>
+    public IReadOnlyList<string> DependencyHoldsAt { get; }
+
     public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns, string? stepLoopColumn = null, string? contractColumn = null,
-        IReadOnlyList<string>? cardTypes = null, IReadOnlyList<WorkflowStateInfo>? states = null)
+        IReadOnlyList<string>? cardTypes = null, IReadOnlyList<WorkflowStateInfo>? states = null,
+        DependencyPolicyInfo? dependencyPolicy = null)
     {
         Columns = columns;
         StepLoopColumn = stepLoopColumn;
@@ -53,6 +75,16 @@ public sealed class WorkflowColumns
         States = states ?? [];
         TerminalColumns = States.Where(s => s.GateType == "terminal").Select(s => s.Column).ToHashSet(StringComparer.OrdinalIgnoreCase);
         ManualEntryColumns = States.Where(s => s.GateType == "manual_entry").Select(s => s.Column).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        DependencyPolicy = dependencyPolicy;
+        SatisfiedColumns = dependencyPolicy is { SatisfiedColumns.Count: > 0 }
+            ? dependencyPolicy.SatisfiedColumns.ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : TerminalColumns;
+        DependencyHoldsAt = !DependenciesEnforced
+            ? []
+            : columns.Select(c => c.Name).Where(col =>
+                dependencyPolicy!.EnforcedStates.Any(e => string.Equals(e, col, StringComparison.OrdinalIgnoreCase))
+                || States.Any(s => string.Equals(s.Column, col, StringComparison.OrdinalIgnoreCase)
+                    && dependencyPolicy.EnforcedStates.Any(e => string.Equals(e, s.Name, StringComparison.OrdinalIgnoreCase)))).ToList();
     }
 
     public bool Contains(string? column) =>
@@ -115,7 +147,18 @@ public sealed class WorkflowColumns
         var types = doc.RootElement.TryGetProperty("cardTypes", out var ct) && ct.ValueKind == JsonValueKind.Object
             ? ct.EnumerateObject().Select(t => t.Name.ToLowerInvariant()).ToList()
             : [];
-        return new WorkflowColumns(columns, stepLoop, contract, types, states);
+        DependencyPolicyInfo? policy = null;
+        if (doc.RootElement.TryGetProperty("dependencyPolicy", out var dp) && dp.ValueKind == JsonValueKind.Object)
+        {
+            static List<string> Strings(JsonElement parent, string name) =>
+                parent.TryGetProperty(name, out var arr) && arr.ValueKind == JsonValueKind.Array
+                    ? arr.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+                    : [];
+            policy = new DependencyPolicyInfo(
+                dp.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True,
+                Strings(dp, "enforcedStates"), Strings(dp, "satisfiedColumns"));
+        }
+        return new WorkflowColumns(columns, stepLoop, contract, types, states, policy);
     }
 
     /// <summary>The column a transition moves to: the string itself, or the first <c>moveToColumn</c> of an action array.</summary>
