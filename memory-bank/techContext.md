@@ -8,6 +8,7 @@
 | Language | C# / .NET 10 | Orchestrator and worker |
 | Web API | ASP.NET Core minimal API (`TaskBoard.Api`) | Cloudflare Access JWT validation via `Microsoft.IdentityModel.JsonWebTokens` 8.0.1 |
 | Web UI | React 19 + TypeScript + Vite (`web/`) | Node 22+; build output into API `wwwroot` |
+| UX tests | Playwright 1.65 + `@axe-core/playwright` + `pg` (`web/e2e/`) | `npm run test:e2e`; needs local Postgres |
 | Agent executor (sandboxed Claude) | Claude CLI inside Docker | `DockerClaudeAgentExecutor`; provider key `docker-claude-cli`; image `aiboard-agent-sandbox:latest`; default Claude path |
 | Agent executor (sandboxed Codex) | OpenAI Codex CLI inside Docker | `DockerCodexAgentExecutor`; provider key `docker-codex`; image `aiboard-codex-sandbox:latest`; container is the security boundary so `Yolo=true` by default. Auth uses per-run staged `~/.codex` credential-file RO mounts plus `CODEX_INSTALLATION_ID`. See [docs/CodexSandbox.md](docs/CodexSandbox.md). |
 | Agent executor (local LLM, OpenCode) | OpenCode CLI inside Docker | `DockerOpenCodeAgentExecutor`; provider key `docker-opencode`; image `aiboard-opencode-sandbox:latest`; targets local llama.cpp on `llm-net`; supports `qwen3.6-35b-a3b` and `qwen3.6-35b-a3b-think`; schema path is prompt-engineered parser + retry + optional no-think structurer |
@@ -68,7 +69,7 @@ Requires: `gh` CLI authenticated with `project` + `repo` scopes.
 ### Migration Tooling
 - Flyway via Docker (`redgate/flyway`) for SQL-first schema migrations
 - Scripts in `db/migrations`, applied via `scripts/migrate.ps1`
-- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`) → V27 `board_comment.author_kind`
+- Migration chain: V1 processed_events → V2 pgmq_core → V3 events_queue → V4 card_state → V5 run_log → V6 run_log step_name → V7 pgmq_pings_queue → V8 card_state_claimed_at → V9 agent_run → V10 step_result → V11 drop_run_log → V12 metrics estimate/indexes/views → V13 session timing → V14 failure_reason → V15 multi-tenant table rebuild → V16 tenant-aware metrics views → V17-V22 candidate/slot/usage/reliability/resource metrics → V23 `card_dependency_wait` → V24 rerun-cache columns → V25 `v_cache_hit_rate` → V26 DB board tables (`board_project`, `board_card`, `board_comment`, `board_card_dependency`) → V27 `board_comment.author_kind` → V28 `task_step`/`step_attempt`/`step_evidence` + `board_card.approval_mode`/`contract_status`
 
 ## Decided Architecture Items
 - ✅ Board abstraction: `ITaskBoardClient` with GitHub Projects, Trello, and Stub implementations.

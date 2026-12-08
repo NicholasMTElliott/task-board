@@ -40,3 +40,8 @@ worker/.env.*
 lambda/src/TaskBoard.Api/wwwroot/
 .playwright-mcp/
 lambda/src/TaskBoard.Api/artifacts/
+
+# Playwright e2e output (web/)
+web/.e2e/
+web/test-results/
+web/playwright-report/

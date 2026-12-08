@@ -86,7 +86,31 @@ aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
 
 The API refuses to start in Production without the three `CloudflareAccess` settings, or without a readable workflow file (`WorkflowConfigPath`, relative to the API folder).
 
+## Steps: plan, check, accept
+
+Phase 2 splits a task into small steps, one commit each, so you check small pieces instead of one large change. The workflow file is `workflow.steps.json`.
+
+1. **Plan.** After design, an agent writes a plan: a list of steps, each with "shall …" done criteria, a check command, and the proof it will show. The card waits in **Contract Review**. You approve the plan, or send it back with a note.
+2. **One step at a time.** The worker runs the agent on the next step only. It commits the result as "Step 2: …", saves the diff and the agent's screenshots/notes as evidence, then re-runs the step's check itself in a clean, offline container. The agent's own claim that tests passed is never what you see; the server's result is.
+3. **Accept or send back.** If a step is flagged ("You check this"), its check failed, or the agent raised a BLOCKER, the card waits in **Step Review**. The decision box leads with the agent's one-line verdict, then the check result, then callouts (blockers first), then each criterion with numbered links to the evidence that supports it. Sending a step back needs a note; the next attempt starts from the same commit as the first, with your note in the prompt. Rejected attempts stay reachable under `refs/aiboard/attempts/…`.
+4. **Approval mode.** "Only flagged steps" (default) accepts unflagged steps automatically when their check passes. "Every step" stops after each one. Switch per task from the plan header.
+
+When every step is accepted the task moves on to code review and then your final approval.
+
+## UX tests
+
+The UI has Playwright tests that drive a real browser against the real API and Postgres. They check what matters for this owner: the queue order, that decisions lead with the bottom line, that sending things back requires a note, keyboard use, phone layout, dark mode, and WCAG AA (via axe), including colour contrast.
+
+```powershell
+docker compose up -d          # Postgres
+cd web
+npm run test:e2e              # builds the UI, starts the API on :5099, runs the tests
+npx playwright show-report    # details and traces for failures
+```
+
+Each test seeds its own throwaway project straight into the database and deletes it afterwards. Screenshots for a visual check land in `web/test-results/screens/`.
+
 ## What's not here yet
 
-- Steps, attempts, and evidence (clips, screenshots, diffs) arrive in Phase 2. See [Roadmap.md](Roadmap.md).
-- Decompose buttons, the worker pool, and phone push come in later phases.
+- Code-review rework ("Fix F-1" steps appended from review findings) and the step position on the home screen.
+- Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).

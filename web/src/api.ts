@@ -23,6 +23,25 @@ export type CardDetail = {
   blockedBy: CardRef[];
 };
 
+export type Evidence = {
+  id: number; seq: number; kind: "image" | "video" | "markdown" | "diff" | "log"; caption: string;
+  criterionIndex: number | null; sha256: string; contentType: string; bytes: number;
+};
+export type Callout = { level: "BLOCKER" | "CAUTION" | "NOTE"; text: string };
+export type Attempt = {
+  id: number; n: number; status: string; ownerNote: string | null;
+  baseSha: string | null; commitSha: string | null; verdict: string | null; detail: string | null;
+  callouts: Callout[]; checkStatus: "pass" | "fail" | "error" | "none" | null; checkExitCode: number | null; checkOutput: string | null;
+  filesChanged: number | null; linesAdded: number | null; linesRemoved: number | null;
+  decidedBy: string | null; decidedAt: string | null; rejectNote: string | null; autoAccepted: boolean;
+  startedAt: string; finishedAt: string | null; evidence: Evidence[];
+};
+export type Step = {
+  id: number; seq: number; label: string; title: string; doneCriteria: string[]; checkCommand: string | null;
+  proof: string; needsOwner: boolean; kind: "planned" | "fix"; status: string; stale: boolean; attempts: Attempt[];
+};
+export type StepsInfo = { approvalMode: "checkpoints" | "every_step"; contractStatus: string | null; steps: Step[] };
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -67,4 +86,15 @@ export const api = {
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/move`, { column }),
   comment: (project: string, id: string, body: string) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/comments`, { body }),
+  steps: (project: string, id: string) => call<StepsInfo>("GET", `${p(project)}/cards/${encodeURIComponent(id)}/steps`),
+  setApprovalMode: (project: string, id: string, mode: StepsInfo["approvalMode"]) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/approval-mode`, { mode }),
+  approveContract: (project: string, id: string) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`),
+  rejectContract: (project: string, id: string, note: string) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/reject`, { note }),
+  acceptAttempt: (project: string, attemptId: number) => call<void>("POST", `${p(project)}/attempts/${attemptId}/accept`),
+  rejectAttempt: (project: string, attemptId: number, note: string) =>
+    call<void>("POST", `${p(project)}/attempts/${attemptId}/reject`, { note }),
+  artifactUrl: (project: string, sha: string) => `${p(project)}/artifacts/${sha}`,
 };

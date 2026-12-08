@@ -1,0 +1,59 @@
+import { test, expect, projectUrl, axe, samplePng } from "./fixtures";
+
+test.describe("Theme and layout", () => {
+  test("dark mode follows the OS and keeps AA contrast", async ({ owner, seed }) => {
+    const id = await seed.card("Check a step", "Step Review");
+    const [s] = await seed.steps(id, [{ title: "Show greeting", needsOwner: true, status: "presented" }]);
+    const a = await seed.attempt(s, { status: "presented", verdict: "Greeting shows.", callouts: [{ level: "BLOCKER", text: "Wording?" }] });
+    await seed.evidence(a, "image", "Home", samplePng(), "image/png", 0);
+
+    await owner.emulateMedia({ colorScheme: "dark" });
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator("html")).toHaveCSS("background-color", "rgb(17, 24, 39)");
+    expect(await axe(owner)).toEqual([]);
+    await owner.screenshot({ path: "test-results/screens/home-dark.png", fullPage: true });
+
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".verdict")).toBeVisible();
+    expect(await axe(owner)).toEqual([]);
+    await owner.screenshot({ path: "test-results/screens/step-review-dark.png", fullPage: true });
+  });
+
+  test("light mode screenshots for review", async ({ owner, seed }) => {
+    const id = await seed.card("Check a step", "Step Review");
+    await seed.card("Approve me", "Tested", { priority: "P1" });
+    const [s1, s2] = await seed.steps(id, [{ title: "Add greet", status: "accepted" }, { title: "Show greeting", needsOwner: true, status: "presented" }]);
+    await seed.attempt(s1, { status: "accepted", autoAccepted: true, verdict: "Added greet()." });
+    const a = await seed.attempt(s2, { status: "presented", verdict: "Greeting shows at the top.", callouts: [{ level: "CAUTION", text: "Font unchanged." }] });
+    await seed.evidence(a, "image", "Home with greeting", samplePng(), "image/png", 0);
+
+    await owner.emulateMedia({ colorScheme: "light" });
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".decision.next")).toBeVisible();
+    await owner.screenshot({ path: "test-results/screens/home-light.png", fullPage: true });
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".verdict")).toBeVisible();
+    await owner.screenshot({ path: "test-results/screens/step-review-light.png", fullPage: true });
+  });
+
+  test("phone: no sideways scrolling and the main action is reachable @phone", async ({ owner, seed }) => {
+    const id = await seed.card("A fairly long task title that has to wrap on a small screen", "Step Review");
+    const [s] = await seed.steps(id, [{ title: "Show greeting on the home page for returning visitors", needsOwner: true, status: "presented" }]);
+    const a = await seed.attempt(s, { status: "presented", verdict: "Greeting shows.", checkOutput: "x".repeat(400) });
+    await seed.evidence(a, "image", "Home", samplePng(1200, 700), "image/png", 0);
+    await seed.evidence(a, "log", "Check output", "y".repeat(3000), "text/plain");
+
+    for (const url of [projectUrl(seed), projectUrl(seed, id)]) {
+      await owner.goto(url);
+      await owner.waitForLoadState("networkidle");
+      const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `horizontal overflow on ${url}`).toBeLessThanOrEqual(0);
+    }
+    const accept = owner.getByRole("button", { name: "Accept step 1" });
+    await accept.scrollIntoViewIfNeeded();
+    await expect(accept).toBeInViewport();
+    const box = await accept.boundingBox();
+    expect(box!.height, "touch target height").toBeGreaterThanOrEqual(40);
+    await owner.screenshot({ path: "test-results/screens/step-review-phone.png", fullPage: true });
+  });
+});

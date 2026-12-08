@@ -1,0 +1,186 @@
+import { test as base, expect, type Page } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+import pg from "pg";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { ARTIFACTS, DEV_KEY, PORT } from "../playwright.config";
+
+// Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
+// tests can stage any board state without running agents. Deleted after each test.
+
+const DB = process.env.TASKBOARD_TEST_PG_CONNECTION ?? "postgres://aiboard:aiboard@localhost:5432/aiboard";
+
+export type StepSeed = {
+  title: string;
+  criteria?: string[];
+  check?: string | null;
+  proof?: string;
+  needsOwner?: boolean;
+  status?: "queued" | "running" | "presented" | "accepted" | "failed";
+  kind?: "planned" | "fix";
+};
+
+export type AttemptSeed = {
+  status: "running" | "presented" | "accepted" | "rejected" | "failed";
+  verdict?: string;
+  callouts?: { level: string; text: string }[];
+  check?: "pass" | "fail" | "error" | "none";
+  checkOutput?: string;
+  rejectNote?: string;
+  ownerNote?: string;
+  autoAccepted?: boolean;
+  files?: [number, number, number];
+};
+
+export class Seed {
+  readonly project = "e2e-" + crypto.randomUUID().slice(0, 8);
+  private constructor(private db: pg.Client) {}
+
+  static async open(): Promise<Seed> {
+    const db = new pg.Client({ connectionString: DB });
+    await db.connect();
+    const s = new Seed(db);
+    await db.query("INSERT INTO board_project (project_id, name) VALUES ($1, $2)", [s.project, "E2E " + s.project]);
+    return s;
+  }
+
+  async close() {
+    await this.db.query("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1", [this.project]);
+    await this.db.end();
+  }
+
+  async card(title: string, column: string, opts: { body?: string; labels?: string[]; priority?: string } = {}): Promise<string> {
+    const r = await this.db.query(
+      "INSERT INTO board_card (project_id, title, body, column_name, labels, fields) VALUES ($1, $2, $3, $4, $5, $6) RETURNING card_id",
+      [this.project, title, opts.body ?? "", column, opts.labels ?? ["type:task"], opts.priority ? { priority: opts.priority } : {}],
+    );
+    return String(r.rows[0].card_id);
+  }
+
+  async comment(cardId: string, body: string, kind: "agent" | "human" = "agent", author = "Cairns on HOST") {
+    await this.db.query("INSERT INTO board_comment (card_id, author, body, author_kind) VALUES ($1, $2, $3, $4)", [cardId, author, body, kind]);
+  }
+
+  async column(cardId: string): Promise<string> {
+    return (await this.db.query("SELECT column_name FROM board_card WHERE card_id = $1", [cardId])).rows[0].column_name;
+  }
+
+  async contract(cardId: string, status: "proposed" | "approved" | "rejected" | null) {
+    await this.db.query("UPDATE board_card SET contract_status = $2 WHERE card_id = $1", [cardId, status]);
+  }
+
+  async approvalMode(cardId: string): Promise<string> {
+    return (await this.db.query("SELECT approval_mode FROM board_card WHERE card_id = $1", [cardId])).rows[0].approval_mode;
+  }
+
+  async steps(cardId: string, steps: StepSeed[]): Promise<number[]> {
+    const ids: number[] = [];
+    let planned = 0, fixes = 0;
+    for (const [i, s] of steps.entries()) {
+      const label = s.kind === "fix" ? `F-${++fixes}` : String(++planned);
+      const r = await this.db.query(
+        `INSERT INTO task_step (card_id, seq, label, title, done_criteria, check_command, proof, needs_owner, kind, status)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10) RETURNING step_id`,
+        [cardId, i + 1, label, s.title, JSON.stringify(s.criteria ?? [`shall ${s.title.toLowerCase()}`]),
+          s.check === undefined ? "dotnet test" : s.check, s.proof ?? "", s.needsOwner ?? false, s.kind ?? "planned", s.status ?? "queued"],
+      );
+      ids.push(Number(r.rows[0].step_id));
+    }
+    return ids;
+  }
+
+  async attempt(stepId: number, a: AttemptSeed): Promise<number> {
+    const n = Number((await this.db.query("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM step_attempt WHERE step_id = $1", [stepId])).rows[0].n);
+    const r = await this.db.query(
+      `INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha, commit_sha, verdict, callouts, check_status, check_output,
+         files_changed, lines_added, lines_removed, reject_note, auto_accepted, decided_by, finished_at_utc)
+       VALUES ($1, $2, $3, $4, 'aaaa', $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, NOW()) RETURNING attempt_id`,
+      [stepId, n, a.status, a.ownerNote ?? null, crypto.randomBytes(20).toString("hex"), a.verdict ?? null,
+        JSON.stringify(a.callouts ?? []), a.check ?? "pass", a.checkOutput ?? null,
+        a.files?.[0] ?? 2, a.files?.[1] ?? 10, a.files?.[2] ?? 3, a.rejectNote ?? null, a.autoAccepted ?? false,
+        a.status === "accepted" ? (a.autoAccepted ? "aiboard (auto)" : "owner") : null],
+    );
+    return Number(r.rows[0].attempt_id);
+  }
+
+  /** Writes the file into the artifact store (same layout as FileArtifactStore) and links it as evidence. */
+  async evidence(attemptId: number, kind: string, caption: string, content: Buffer | string, contentType: string, criterion: number | null = null) {
+    const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+    const file = path.join(ARTIFACTS, sha.slice(0, 2), sha);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    await this.db.query(
+      `INSERT INTO step_evidence (attempt_id, seq, kind, caption, criterion_index, artifact_sha256, content_type, bytes)
+       SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, $5, $6, $7 FROM step_evidence WHERE attempt_id = $1`,
+      [attemptId, kind, caption, criterion, sha, contentType, bytes.length],
+    );
+  }
+
+  async attemptStatus(attemptId: number): Promise<{ status: string; reject_note: string | null }> {
+    return (await this.db.query("SELECT status, reject_note FROM step_attempt WHERE attempt_id = $1", [attemptId])).rows[0];
+  }
+}
+
+/** A real PNG (solid colour with a darker band) so an <img> has pixels to show. */
+export function samplePng(width = 160, height = 90, rgb: [number, number, number] = [11, 107, 106]): Buffer {
+  const row = (y: number) => {
+    const r = Buffer.alloc(1 + width * 3);
+    for (let x = 0; x < width; x++) {
+      const band = y > height * 0.4 && y < height * 0.6;
+      r[1 + x * 3] = band ? rgb[0] >> 1 : rgb[0];
+      r[2 + x * 3] = band ? rgb[1] >> 1 : rgb[1];
+      r[3 + x * 3] = band ? rgb[2] >> 1 : rgb[2];
+    }
+    return r;
+  };
+  const raw = Buffer.concat(Array.from({ length: height }, (_, y) => row(y)));
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+type Fixtures = { seed: Seed; owner: Page };
+
+export const test = base.extend<Fixtures>({
+  seed: async ({}, use) => {
+    const s = await Seed.open();
+    await use(s);
+    await s.close();
+  },
+  // A signed-in owner: the dev-login cookie the API accepts only on loopback in Development.
+  owner: async ({ page, context }, use) => {
+    await context.addCookies([{ name: "aiboard_dev", value: DEV_KEY, domain: "127.0.0.1", path: "/", sameSite: "Strict", httpOnly: true }]);
+    await use(page);
+  },
+});
+
+export { expect };
+
+export const projectUrl = (s: Seed, card?: string) => `/#/p/${s.project}` + (card ? `/c/${card}` : "");
+
+/** Accessibility scan (WCAG 2.1 AA, including colour contrast). Returns readable violations. */
+export async function axe(page: Page): Promise<string[]> {
+  const r = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+  return r.violations.map((v) => `${v.id}: ${v.help} → ${v.nodes.slice(0, 3).map((n) => n.target.join(" ")).join(" | ")}`);
+}
+
+export const apiBase = `http://127.0.0.1:${PORT}`;

@@ -18,6 +18,7 @@ export function laneOf(column: string, columns: Column[]): Lane {
     case "system_merge":
       return "agents";
     case "agent_run":
+    case "step_loop":
       return "queued";
     case "manual_entry":
       return "backlog";
@@ -42,6 +43,8 @@ export function askFor(card: CardSummary): string {
   const c = card.column;
   if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design and start building?";
   if (c === "Tested") return "Approve and merge?";
+  if (c === "Contract Review") return "Approve the plan for this task?";
+  if (c === "Step Review") return "A step is ready for you to check.";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
   if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
   if (c === "Backlog") return "Ready for an agent to design?";
@@ -114,6 +117,7 @@ export function toChunk(c: Comment): Chunk {
     run: "Run note",
     cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
     dependency_blocked: "Blocked by another card",
+    step_loop: step === "done" ? "All steps accepted" : step === "halt" ? "Step stopped" : step ? `Step ${step}` : "Step",
     log: "Agent note",
   };
   return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: c.author, when, isAgent: true };
@@ -160,8 +164,9 @@ export function receiptFor(to: string, posted: boolean): string {
 
 /** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
 export function rankForOwner(cards: CardSummary[]): CardSummary[] {
+  // Step reviews block an agent mid-task, so they come before end-of-task approvals.
   const urgency = (c: CardSummary) =>
-    c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : 2;
+    c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
   const prio = (c: CardSummary) => {
     const v = Object.entries(c.fields).find(([k]) => k.toLowerCase() === "priority")?.[1] ?? "";
     const m = /^P(\d)$/i.exec(v);

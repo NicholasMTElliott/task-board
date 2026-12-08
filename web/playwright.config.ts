@@ -1,0 +1,44 @@
+import { defineConfig, devices } from "@playwright/test";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// UX tests run the real API (dev-login, Development) against the local Postgres, serving the
+// built UI from wwwroot. Each spec seeds its own throwaway project and deletes it afterwards.
+// Run: npm run test:e2e   (needs `docker compose up -d` for Postgres)
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const PORT = 5099;
+export const DEV_KEY = "e2e-dev-key";
+export const DEV_USER = "owner@example.com";
+export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
+
+export default defineConfig({
+  testDir: "./e2e",
+  fullyParallel: false,
+  workers: 1,
+  retries: 0,
+  reporter: [["list"], ["html", { open: "never" }]],
+  use: {
+    baseURL: `http://127.0.0.1:${PORT}`,
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+  },
+  projects: [
+    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } } },
+    { name: "phone", use: { ...devices["Pixel 7"] }, grep: /@phone/ },
+  ],
+  webServer: {
+    command: "dotnet run --project ../lambda/src/TaskBoard.Api --no-launch-profile",
+    url: `http://127.0.0.1:${PORT}/healthz`,
+    reuseExistingServer: false,
+    timeout: 180_000,
+    env: {
+      ASPNETCORE_ENVIRONMENT: "Development",
+      Urls: `http://127.0.0.1:${PORT}`,
+      CloudflareAccess__DevUser: DEV_USER,
+      CloudflareAccess__DevKey: DEV_KEY,
+      WorkflowConfigPath: "../../../workflow.steps.json",
+      Artifacts__Root: ARTIFACTS,
+    },
+  },
+});

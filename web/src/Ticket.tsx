@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type CardDetail, type Column } from "./api";
+import { api, type CardDetail, type Column, type StepsInfo } from "./api";
+import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
 import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, type Chunk } from "./board";
 
 type Props = { project: string; cardId: string; columns: Column[]; onChanged: () => void };
@@ -11,15 +12,18 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   const [receipt, setReceipt] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
+  const [steps, setSteps] = useState<StepsInfo | null>(null);
 
   const load = useCallback(() => {
     api.card(project, cardId)
       .then((d) => { setDetail(d); setLoadErr(""); })
       .catch((e) => setLoadErr(e.message)); // keep showing what we have; polling retries
+    api.steps(project, cardId).then(setSteps).catch(() => { /* no step data for this card */ });
   }, [project, cardId]);
 
   useEffect(() => {
     setDetail(null);
+    setSteps(null);
     setReceipt("");
     load();
     const t = setInterval(() => document.visibilityState === "visible" && load(), 10_000);
@@ -40,6 +44,12 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   const answering = card.column.endsWith("Questions");
   const verdict = latestAgent ? splitVerdict(latestAgent.text) : null;
   const done = outcomeLine(card, chunks, lane);
+  const stepNow = steps ? currentStep(steps.steps) : null;
+  const attemptNow = lastAttempt(stepNow);
+  const decided = (text: string) => { setReceipt(text); load(); onChanged(); };
+  // Plan and step decisions have their own boxes; the generic move box covers everything else.
+  const planDecision = card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
+  const stepDecision = card.column === "Step Review" && stepNow && attemptNow && (attemptNow.status === "presented" || attemptNow.status === "failed");
 
   const move = async (to: string) => {
     if (answering && !note.trim()) {
@@ -94,7 +104,10 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
 
       {done && <p className="outcome">{done}</p>}
 
-      {ask && (
+      {planDecision && <ContractDecision project={project} cardId={cardId} info={steps!} onDone={decided} />}
+      {stepDecision && <StepDecision project={project} step={stepNow!} attempt={attemptNow!} onDone={decided} />}
+
+      {ask && !planDecision && !stepDecision && (
         <section className="decide" aria-label="Decision">
           {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
           <p className="ask">{ask}</p>
@@ -153,6 +166,11 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
             ))}
           </ul>
         </section>
+      )}
+
+      {steps && steps.steps.length > 0 && !planDecision && (
+        <StepTimeline project={project} cardId={cardId} info={steps} onChanged={load}
+          decidingStepId={stepDecision ? stepNow!.id : undefined} />
       )}
 
       <History chunks={chunks} collapsed={lane === "done"} />

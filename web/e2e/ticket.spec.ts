@@ -1,0 +1,50 @@
+import { test, expect, projectUrl, axe } from "./fixtures";
+
+test.describe("Ticket: decide in one place", () => {
+  test("answering questions needs an answer, then shows a receipt and moves the card", async ({ owner, seed }) => {
+    const id = await seed.card("Clarify scope", "Design Questions");
+    await seed.comment(id, "<!-- aiboard-log kind:step step:create_design -->\nsenior_engineer in Designing (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.");
+
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    // Verdict first: the agent's own words, routing boilerplate stripped.
+    await expect(decide.locator(".verdict")).toHaveText("Which database should this use?");
+
+    await decide.getByRole("button", { name: "Send answer" }).click();
+    await expect(decide.getByRole("alert")).toHaveText("Write your answer first.");
+    expect(await seed.column(id)).toBe("Design Questions");
+
+    await decide.getByLabel("Your answer").fill("Use Postgres.");
+    await decide.getByRole("button", { name: "Send answer" }).click();
+    await expect(owner.getByRole("status")).toContainText("Answer sent. Queued for design.");
+    await expect.poll(() => seed.column(id)).toBe("Ready for Design");
+    await expect(owner.locator(".history")).toContainText("Use Postgres.");
+  });
+
+  test("agent text is shown as text, never run as HTML", async ({ owner, seed }) => {
+    const id = await seed.card("Injection", "Tested");
+    await seed.comment(id, '<!-- aiboard-log kind:step step:qa -->\nAll good <img src=x onerror="window.pwned=1"> <!-- aiboard-log kind:gate -->');
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".verdict")).toContainText('<img src=x onerror="window.pwned=1">');
+    await expect(owner.locator(".verdict")).toContainText("<!-- aiboard-log kind:gate -->");
+    expect(await owner.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
+    await expect(owner.locator(".ticket img")).toHaveCount(0);
+  });
+
+  test("done cards lead with the outcome and fold the history", async ({ owner, seed }) => {
+    const id = await seed.card("Shipped", "Done");
+    await seed.comment(id, "<!-- aiboard-log kind:run -->\nMerge complete: merged into mainline.");
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".outcome")).toHaveText("Done. Merged to mainline.");
+    await expect(owner.locator("details.history-wrap")).not.toHaveAttribute("open", "");
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0);
+  });
+
+  test("ticket passes WCAG AA checks", async ({ owner, seed }) => {
+    const id = await seed.card("Approve me", "Tested");
+    await seed.comment(id, "<!-- aiboard-log kind:step step:qa -->\nAll checks pass.");
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".verdict")).toBeVisible();
+    expect(await axe(owner)).toEqual([]);
+  });
+});

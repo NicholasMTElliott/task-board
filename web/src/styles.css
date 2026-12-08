@@ -12,7 +12,7 @@
   --agent-wash: #ddf1ef;
   --stop: #b42318;     /* blocked / error */
   --stop-wash: #fbe7e5;
-  --done: #3f7d3a;
+  --done: #2f6a2b;     /* 5.6:1 on paper */
   --on-you: #ffffff;   /* text on filled cobalt */
   --on-stop: #ffffff;
   color-scheme: light dark;
@@ -208,3 +208,57 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 .details .agent-text { margin: 0.75rem 0; padding: 1rem; background: var(--surface); border-radius: 6px; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ── Phase 2: plan and steps ─────────────────────────────── */
+.plan-sum { margin: 0 0 1rem; }
+.plan { margin: 0 0 1.25rem; padding-left: 1.4rem; display: grid; gap: 0.9rem; }
+.plan-title { font-weight: 700; margin: 0 0 0.2rem; }
+.plan-meta { color: var(--muted); font-size: var(--step--1); margin: 0.2rem 0 0; }
+.criteria { margin: 0.3rem 0 0.9rem; padding-left: 1.2rem; }
+.criteria li { margin-bottom: 0.25rem; }
+.refs { color: var(--agent); font-size: var(--step--1); }
+.refs.none { color: var(--muted); }
+.check-line { display: flex; gap: 0.75rem; align-items: baseline; flex-wrap: wrap; margin: 0 0 0.9rem; }
+.check { font-weight: 700; font-size: var(--step--1); padding: 0.1rem 0.55rem; border-radius: 999px; border: 1px solid currentColor; }
+.check-pass { color: var(--done); }
+.check-fail, .check-error { color: var(--stop); }
+.check-none { color: var(--muted); }
+.change-size { color: var(--muted); font-size: var(--step--1); font-variant-numeric: tabular-nums; }
+.callouts { list-style: none; margin: 0 0 0.9rem; padding: 0; display: grid; gap: 0.4rem; }
+.callout { padding: 0.5rem 0.75rem; border-radius: 6px; }
+.callout-blocker { background: var(--stop-wash); color: var(--stop); }
+.callout-caution { background: var(--you-wash); }
+.callout-note { border: 1px solid var(--rule); color: var(--muted); }
+.steps-head { display: flex; gap: 1rem; align-items: baseline; justify-content: space-between; flex-wrap: wrap; }
+.mode { border: 0; margin: 0; padding: 0; display: flex; gap: 1rem; }
+.mode label { font-weight: 400; display: flex; gap: 0.35rem; margin: 0; }
+.steps { list-style: none; margin: 0.5rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
+.step { border-bottom: 1px solid var(--rule); }
+.step > details > summary { display: grid; grid-template-columns: 3.2rem 1fr auto auto; gap: 0.75rem; align-items: baseline; padding: 0.7rem 0; cursor: pointer; list-style: none; }
+.step > details > summary::-webkit-details-marker { display: none; }
+.step-label { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 700; }
+.step-title { font-weight: 700; }
+.step-accepted .step-title { font-weight: 400; }
+.chip { font-size: var(--step--1); color: var(--muted); }
+.chip-presented, .chip-failed { color: var(--on-you); background: var(--you); padding: 0.1rem 0.55rem; border-radius: 999px; font-weight: 700; }
+.chip-failed { background: var(--stop); color: var(--on-stop); }
+.chip-running, .chip-verifying { color: var(--agent); font-weight: 700; }
+.chip-accepted { color: var(--done); }
+.step-body { padding: 0 0 1rem 3.95rem; }
+.step-verdict { margin: 0 0 0.6rem; font-size: var(--step-1); }
+.evidence-list { list-style: none; margin: 0 0 0.9rem; padding: 0; display: grid; gap: 0.75rem; }
+.evidence-list figure { margin: 0; }
+.evidence-list img, .evidence-list video { max-width: 100%; max-height: 24rem; border: 1px solid var(--rule); border-radius: 6px; display: block; }
+.ev-n { display: inline-block; min-width: 1.5rem; text-align: center; font-weight: 700; color: var(--agent); border: 1px solid var(--agent); border-radius: 999px; margin-right: 0.35rem; font-size: var(--step--1); }
+.ev-text > summary { cursor: pointer; }
+.ev-text pre { max-height: 24rem; overflow: auto; margin-top: 0.4rem; }
+.attempts { color: var(--muted); font-size: var(--step--1); }
+.attempts-title { font-weight: 700; margin: 0 0 0.2rem; }
+.attempts ol { margin: 0; padding-left: 1.2rem; }
+.reject-note { color: var(--ink); }
+.evidence-list > li:focus { outline: 3px solid var(--you); outline-offset: 4px; border-radius: 4px; }
+.ev-ref { font-weight: 700; color: var(--agent); padding: 0 0.15rem; }
+@media (max-width: 40rem) {
+  .step > details > summary { grid-template-columns: 2.4rem 1fr; }
+  .step-body { padding-left: 0; }
+}
