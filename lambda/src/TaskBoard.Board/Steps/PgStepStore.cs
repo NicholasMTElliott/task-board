@@ -105,7 +105,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
                    COUNT(*)::int AS total,
                    (array_agg(s.label  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
                    (array_agg(s.title  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
-                   (array_agg(s.status ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1]
+                   (array_agg(s.status ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
+                   (SELECT MAX(a.n)::int FROM step_attempt a
+                    WHERE a.step_id = (array_agg(s.step_id ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1])
             FROM task_step s JOIN board_card c ON c.card_id = s.card_id
             WHERE c.project_id = $1 AND NOT s.stale
             GROUP BY s.card_id
@@ -115,7 +117,8 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
             result[r.GetInt64(0)] = new StepProgress(r.GetInt32(1), r.GetInt32(2),
-                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5));
+                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5),
+                r.IsDBNull(6) ? null : r.GetInt32(6));
         return result;
     }
 

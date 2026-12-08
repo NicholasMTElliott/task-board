@@ -20,6 +20,10 @@ export type CardSummary = {
   /** "P0".."P9", or null. */
   priority: string | null;
   estimate: number | null;
+  /** When the card entered its current column (moves only). */
+  waitingSince?: string | null;
+  /** Open cards that depend on this one (counted whether or not the workflow enforces dependencies). */
+  unblocks?: number;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
@@ -31,7 +35,11 @@ export type Question = {
   evidence: { sha256: string; contentType: string; kind: Evidence["kind"]; caption: string; bytes: number }[];
 };
 export type Answer = { questionId: number; selected: number[]; text: string | null };
-export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
+export type StepProgress = {
+  done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null;
+  /** The newest attempt number of the current step; null before the first attempt. */
+  currentAttempt?: number | null;
+};
 /** One history line: kind "comment" is a person; any other kind is the worker's run log (card_event). */
 export type HistoryEntry = {
   kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean;

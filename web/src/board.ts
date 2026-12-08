@@ -61,7 +61,13 @@ export function askFor(card: CardSummary, columns: Column[] = []): string {
   if (c === "Designed") return isStory(card) && canSplit ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
-  if (c === "Step Review") return "A step is ready for you to check.";
+  if (c === "Step Review") {
+    const p = card.steps;
+    if (p?.currentLabel) {
+      return `Step ${p.currentLabel}${p.currentAttempt ? `, attempt ${p.currentAttempt}` : ""} is ready for you to check.`;
+    }
+    return "A step is ready for you to check.";
+  }
   if (c === "Review Questions") return "Code review keeps finding problems. Send it back with guidance, or accept it as is.";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
   if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
@@ -229,14 +235,68 @@ export function questionLine(q: NonNullable<CardSummary["question"]>): string {
   return `${q.header ? `${q.header}: ` : ""}${q.question}${more}`;
 }
 
-/** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
+// Step reviews block an agent mid-task, so they come before end-of-task approvals.
+const urgency = (c: CardSummary) =>
+  c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
+const prio = (c: CardSummary) => {
+  const m = /^P(\d)$/i.exec(c.priority ?? "");
+  return m ? Number(m[1]) : 9;
+};
+/** Milliseconds since the epoch the card entered its column; cards with no value sort as newest. */
+const enteredAt = (c: CardSummary) => (c.waitingSince ? Date.parse(c.waitingSince) : Number.MAX_SAFE_INTEGER);
+const dependents = (c: CardSummary) => c.unblocks ?? 0;
+
+/**
+ * Owner-queue order: urgency (failures, agent questions, step reviews, approvals), then priority, then the cards that
+ * the most open tasks depend on, then whoever has waited longest, then card number.
+ */
 export function rankForOwner(cards: CardSummary[]): CardSummary[] {
-  // Step reviews block an agent mid-task, so they come before end-of-task approvals.
-  const urgency = (c: CardSummary) =>
-    c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
-  const prio = (c: CardSummary) => {
-    const m = /^P(\d)$/i.exec(c.priority ?? "");
-    return m ? Number(m[1]) : 9;
-  };
-  return [...cards].sort((a, b) => urgency(a) - urgency(b) || prio(a) - prio(b) || Number(a.id) - Number(b.id));
+  return [...cards].sort((a, b) =>
+    urgency(a) - urgency(b) || prio(a) - prio(b) || dependents(b) - dependents(a)
+    || enteredAt(a) - enteredAt(b) || Number(a.id) - Number(b.id));
+}
+
+/** "09:14" for today, "Tue 09:14" for another day. */
+function stamp(ms: number, now: Date): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  return d.toDateString() === now.toDateString() ? time : `${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+}
+
+/** How long a card has been in its column: "10 min", "3 h", "2 d". Null when the server gave no time. */
+export function waited(card: CardSummary, now: Date = new Date()): { ago: string; since: string } | null {
+  if (!card.waitingSince) return null;
+  const ms = Date.parse(card.waitingSince);
+  if (Number.isNaN(ms)) return null;
+  const minutes = Math.max(0, Math.floor((now.getTime() - ms) / 60_000));
+  const ago = minutes < 1 ? "under a minute" : minutes < 60 ? `${minutes} min` : minutes < 48 * 60 ? `${Math.floor(minutes / 60)} h` : `${Math.floor(minutes / 1440)} d`;
+  return { ago, since: stamp(ms, now) };
+}
+
+/**
+ * The one reason the first card is first: the factor that separates it from the second, in the order the queue is sorted by.
+ * `sorted` is already in `rankForOwner` order. A single card has no rival, so it says how long it has waited.
+ */
+export function rankReason(sorted: CardSummary[], now: Date = new Date()): string {
+  const [a, b] = sorted;
+  if (!a) return "";
+  if (!b) {
+    const w = waited(a, now);
+    return w ? `Waiting since ${w.since} (${w.ago}).` : "";
+  }
+  if (urgency(a) !== urgency(b)) {
+    if (urgency(a) === 0) return "First: a failed run stops this card until you act.";
+    if (urgency(a) === 1) return "First: an agent is waiting for your answer.";
+    if (urgency(a) === 2) return "First: an agent is paused mid-task until you check this step.";
+  }
+  if (prio(a) !== prio(b)) return `First: priority ${a.priority}.`;
+  if (dependents(a) !== dependents(b)) {
+    const n = dependents(a);
+    return `First: ${n} open ${n === 1 ? "task depends" : "tasks depend"} on this.`;
+  }
+  if (enteredAt(a) !== enteredAt(b)) {
+    const w = waited(a, now);
+    return w ? `First: waiting longest, since ${w.since}.` : "";
+  }
+  return "First by card number.";
 }

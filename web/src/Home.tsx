@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, stepLine, workingTag, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
 export function Home({ project, columns, cards, onChanged }: Props) {
   const by = (lane: Lane) => cards.filter((c) => laneOf(c, columns) === lane);
   const you = rankForOwner(by("you"));
+  const reason = rankReason(you);
   const working = by("agents");
   const queued = by("queued");
   const backlog = by("backlog");
@@ -30,7 +31,8 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                   </span>
                   <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c, columns)}</span>
                   {stepLine(c) && <StepMeter card={c} />}
-                  <span className="decision-where"><Priority card={c} />{kindOf(c)} in {c.column}</span>
+                  <span className="decision-where"><Priority card={c} />{kindOf(c)} in {c.column}<Waiting card={c} /></span>
+                  {i === 0 && reason && <span className="decision-reason">{reason}</span>}
                 </a>
               </li>
             ))}
@@ -85,6 +87,12 @@ function Priority({ card }: { card: CardSummary }) {
   return card.priority ? <span className="prio"><span className="visually-hidden">Priority </span>{card.priority}</span> : null;
 }
 
+/** " · waiting 3 h", from when the card entered its column; nothing when the server has no time. */
+function Waiting({ card }: { card: CardSummary }) {
+  const w = waited(card);
+  return w ? <span className="waiting"> · waiting {w.ago}</span> : null;
+}
+
 /** More than this many backlog cards collapse behind a summary, so New card and the lanes above stay in reach. */
 const BACKLOG_SHOWN = 5;
 
@@ -99,6 +107,7 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
           <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : lane === "other" ? card.column : laneText[lane]}</span>
           <Priority card={card} />
           <span className="row-kind">{kindOf(card)}</span>
+          {(lane === "queued" || lane === "other") && <Waiting card={card} />}
         </span>
         {lane !== "done" && stepLine(card) && <StepMeter card={card} />}
       </a>

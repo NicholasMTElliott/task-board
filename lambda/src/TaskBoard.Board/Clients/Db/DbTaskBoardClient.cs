@@ -27,7 +27,9 @@ public sealed class DbTaskBoardClient(
         "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_at_utc END, " +
         "CASE WHEN " + CardWorkingRule.Working + " THEN claim_expires_utc END, " +
         "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN claim_expires_utc END, " +
-        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END";
+        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END, " +
+        // Index 16: when the card entered its column (V38 trigger; moves only).
+        "column_entered_utc";
 
     public async Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
     {
@@ -358,6 +360,6 @@ public sealed class DbTaskBoardClient(
 
         return new BoardCard(id, r.GetString(1), r.GetString(2), r.GetString(3), metadata,
             r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining,
-            cardType, priority, estimate);
+            cardType, priority, estimate, r.GetFieldValue<DateTimeOffset>(16));
     }
 }

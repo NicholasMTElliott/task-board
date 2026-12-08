@@ -15,7 +15,8 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
     TaskBoard.Board.Steps.StepProgress? Steps = null,
     TaskBoard.Board.Questions.OpenQuestionSummary? Question = null,
     WorkingDto? Working = null,
-    string? Type = null, string? Priority = null, decimal? Estimate = null);
+    string? Type = null, string? Priority = null, decimal? Estimate = null,
+    DateTimeOffset? WaitingSince = null, int Unblocks = 0);
 /// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
 public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
@@ -100,7 +101,7 @@ public static partial class BoardApi
 
         var cards = api.MapGroup("/projects/{project}/cards");
 
-        cards.MapGet("", async (string project, NpgsqlDataSource db, TaskBoard.Board.Steps.PgStepStore steps,
+        cards.MapGet("", async (string project, NpgsqlDataSource db, WorkflowColumns wf, TaskBoard.Board.Steps.PgStepStore steps,
             TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
@@ -108,8 +109,15 @@ public static partial class BoardApi
             var all = await board.GetBoardCardsAsync(project, ct);
             var progress = await steps.GetProgressAsync(project, ct);
             var asked = await questions.GetOpenSummariesAsync(project, ct);
+            // Open dependents of each card: not closed, not done (terminal or satisfied column), not in the backlog.
+            var finished = wf.TerminalColumns.Concat(wf.SatisfiedColumns).Concat(wf.ManualEntryColumns).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var unblocks = await new DbCardDependencyClient(db, Opts(project, null)).GetOpenDependentCountsAsync(finished, ct);
             return Results.Ok(all.Select(c => long.TryParse(c.Id, out var n)
-                ? Summary(c) with { Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n) }
+                ? Summary(c) with
+                {
+                    Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n),
+                    Unblocks = unblocks.GetValueOrDefault(n),
+                }
                 : Summary(c)));
         });
 
@@ -361,5 +369,5 @@ public static partial class BoardApi
             .Where(kv => !MetaKeys.Contains(kv.Key) && !TypedKeys.Contains(kv.Key)).ToDictionary(),
         c.Metadata?.GetValueOrDefault("parentCardId"),
         Working: c.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null,
-        Type: c.CardType, Priority: c.Priority, Estimate: c.Estimate);
+        Type: c.CardType, Priority: c.Priority, Estimate: c.Estimate, WaitingSince: c.ColumnEnteredAt);
 }

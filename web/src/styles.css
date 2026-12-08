@@ -139,6 +139,8 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .decision-title { font-weight: 700; font-size: var(--step-1); }
 .decision-ask { font-size: var(--step-0); }
 .decision-where { color: var(--muted); font-size: var(--step--1); }
+.decision-reason { font-size: var(--step--1); font-weight: 700; }
+.waiting { color: var(--muted); }
 
 .run-list { list-style: none; margin: 0.5rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
 .row {

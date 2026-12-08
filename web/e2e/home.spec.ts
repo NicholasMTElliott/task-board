@@ -1,4 +1,5 @@
-import { test, expect, projectUrl, axe } from "./fixtures";
+import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import type { Page } from "@playwright/test";
 
 test.describe("Home: bottom line first", () => {
   test("ranks what needs the owner: failures, questions, step reviews, then approvals by priority", async ({ owner, seed }) => {
@@ -64,6 +65,155 @@ test.describe("Home: bottom line first", () => {
     await owner.goto(projectUrl(seed));
     await expect(owner.locator(".decision.next")).toBeVisible();
     expect(await axe(owner)).toEqual([]);
+  });
+});
+
+// A fixed "now" (a Tuesday), time zone and locale, so the times in the copy are exact.
+const NOW = new Date("2026-12-08T12:00:00Z");
+const ago = (ms: number) => new Date(NOW.getTime() - ms);
+const MIN = 60_000, HOUR = 3_600_000;
+
+test.describe("Home: inbox ranking and the reason line", () => {
+  test.use({ timezoneId: "UTC", locale: "en-GB" });
+
+  const faked = new WeakSet<Page>();
+  async function open(owner: Page, seed: Seed) {
+    // Before the first navigation, so the page's own "now" is the fixed one.
+    if (faked.has(owner)) await owner.reload(); // same URL, new cards: re-read them
+    else { await owner.clock.install({ time: NOW }); faked.add(owner); }
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".decision-list")).toBeVisible();
+  }
+  const refs = (owner: Page) => owner.locator(".decision-list .decision .ref");
+  const reason = (owner: Page) => owner.locator(".decision-reason");
+
+  test("equal priority: the card others depend on first, then the longest wait, then the card number", async ({ owner, seed }) => {
+    const recent = await seed.card("Recent", "Tested", { priority: "P1" });
+    const older = await seed.card("Older", "Tested", { priority: "P1" });
+    const popular = await seed.card("Popular", "Tested", { priority: "P1" });
+    const first = await seed.card("Same wait, lower number", "Tested", { priority: "P1" });
+    const second = await seed.card("Same wait, higher number", "Tested", { priority: "P1" });
+    await seed.waiting(recent, ago(10 * MIN));
+    await seed.waiting(older, ago(3 * HOUR));
+    await seed.waiting(popular, ago(10 * MIN));
+    await seed.waiting(first, ago(5 * MIN));
+    await seed.waiting(second, ago(5 * MIN));
+    for (const dependent of [await seed.card("Waits A", "Ready for Design"), await seed.card("Waits B", "Steps")]) await seed.depend(dependent, popular);
+    // A dependent that is done, closed or in the backlog does not count.
+    await seed.depend(await seed.card("Finished", "Done"), older);
+    await seed.depend(await seed.card("Idea", "Backlog"), older);
+
+    await open(owner, seed);
+    await expect(refs(owner)).toHaveText([`#${popular}`, `#${older}`, `#${recent}`, `#${first}`, `#${second}`]);
+    await expect(reason(owner)).toHaveText("First: 2 open tasks depend on this.");
+    const tiles = owner.locator(".decision");
+    await expect(tiles.nth(0).locator(".decision-where")).toContainText("waiting 10 min");
+    await expect(tiles.nth(1).locator(".decision-where")).toContainText("waiting 3 h");
+    await owner.screenshot({ path: "test-results/screens/ux1-home-ranking.png", fullPage: true });
+  });
+
+  test("the reason line names the factor that separates the first card from the second", async ({ owner, seed }) => {
+    const cases: { name: string; make: () => Promise<void>; text: string }[] = [
+      {
+        name: "failed run",
+        make: async () => { await seed.card("Failed", "Error"); await seed.card("Approve", "Tested"); },
+        text: "First: a failed run stops this card until you act.",
+      },
+      {
+        name: "question",
+        make: async () => { await seed.card("Asking", "Design Questions"); await seed.card("Approve", "Tested"); },
+        text: "First: an agent is waiting for your answer.",
+      },
+      {
+        name: "step",
+        make: async () => { await seed.card("Step", "Step Review"); await seed.card("Approve", "Tested"); },
+        text: "First: an agent is paused mid-task until you check this step.",
+      },
+      {
+        name: "priority",
+        make: async () => { await seed.card("Urgent", "Tested", { priority: "P1" }); await seed.card("Plain", "Tested", { priority: "P3" }); },
+        text: "First: priority P1.",
+      },
+      {
+        name: "one dependent",
+        make: async () => {
+          const a = await seed.card("Needed", "Tested");
+          await seed.card("Not needed", "Tested");
+          await seed.depend(await seed.card("Waits", "Ready for Design"), a);
+        },
+        text: "First: 1 open task depends on this.",
+      },
+      {
+        name: "waiting longest",
+        make: async () => {
+          await seed.waiting(await seed.card("Long wait", "Tested"), ago(27 * HOUR));
+          await seed.waiting(await seed.card("Short wait", "Tested"), ago(1 * HOUR));
+        },
+        text: "First: waiting longest, since Mon 09:00.",
+      },
+      {
+        name: "waiting longest, today",
+        make: async () => {
+          await seed.waiting(await seed.card("Long wait", "Tested"), ago(3 * HOUR));
+          await seed.waiting(await seed.card("Short wait", "Tested"), ago(1 * HOUR));
+        },
+        text: "First: waiting longest, since 09:00.",
+      },
+      {
+        name: "card number",
+        make: async () => {
+          for (const t of ["One", "Two"]) await seed.waiting(await seed.card(t, "Tested"), ago(1 * HOUR));
+        },
+        text: "First by card number.",
+      },
+      {
+        name: "a single card",
+        make: async () => { await seed.waiting(await seed.card("Alone", "Tested"), ago(3 * HOUR)); },
+        text: "Waiting since 09:00 (3 h).",
+      },
+    ];
+    for (const c of cases) {
+      await seed.reset();
+      await c.make();
+      await open(owner, seed);
+      await expect(reason(owner), c.name).toHaveText(c.text);
+      await expect(reason(owner), c.name).toHaveCount(1);
+      await owner.reload();
+    }
+  });
+
+  test("the Step Review tile names the step and attempt", async ({ owner, seed }) => {
+    const id = await seed.card("Checkout", "Step Review");
+    const [s1, s2] = await seed.steps(id, [{ title: "Add cart", status: "accepted" }, { title: "Add checkout", status: "presented" }]);
+    await seed.attempt(s1, { status: "accepted" });
+    await seed.attempt(s2, { status: "rejected", rejectNote: "no" });
+    await seed.attempt(s2, { status: "presented" });
+    await open(owner, seed);
+    await expect(owner.locator(".decision-ask")).toHaveText("Step 2, attempt 2 is ready for you to check.");
+  });
+
+  test("a priority tag shows on tiles and the ranking passes WCAG AA in light and dark", async ({ owner, seed }) => {
+    await seed.waiting(await seed.card("Approve me", "Tested", { priority: "P1" }), ago(3 * HOUR));
+    await seed.waiting(await seed.card("Approve me too", "Tested", { priority: "P2" }), ago(2 * HOUR));
+    await seed.waiting(await seed.card("Queued", "Ready for Design"), ago(20 * MIN));
+    for (const scheme of ["light", "dark"] as const) {
+      await owner.emulateMedia({ colorScheme: scheme });
+      await open(owner, seed);
+      await expect(owner.locator(".decision.next .prio")).toHaveText("Priority P1");
+      await expect(owner.locator(".row", { hasText: "Queued" }).locator(".waiting")).toContainText("waiting 20 min");
+      expect(await axe(owner)).toEqual([]);
+      await owner.reload();
+    }
+  });
+
+  test("phone: the ranked tile and its reason fit the screen @phone", async ({ owner, seed }) => {
+    await seed.waiting(await seed.card("A card with a long title that has to wrap on a narrow screen", "Tested", { priority: "P1" }), ago(3 * HOUR));
+    await seed.waiting(await seed.card("Second", "Tested", { priority: "P2" }), ago(3 * HOUR));
+    await open(owner, seed);
+    await expect(reason(owner)).toBeVisible();
+    await owner.waitForLoadState("networkidle");
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await owner.screenshot({ path: "test-results/screens/ux1-home-ranking-phone.png", fullPage: true });
   });
 });
 

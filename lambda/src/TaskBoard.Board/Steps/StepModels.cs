@@ -107,7 +107,8 @@ public static class StepChain
 }
 
 /// <summary>Plan position for board lists: done of total, and the first step not yet accepted.</summary>
-public sealed record StepProgress(int Done, int Total, string? CurrentLabel, string? CurrentTitle, string? CurrentStatus);
+public sealed record StepProgress(int Done, int Total, string? CurrentLabel, string? CurrentTitle, string? CurrentStatus,
+    int? CurrentAttempt = null);
 
 /// <summary>Where an attempt lives, for authorisation checks (attempt → card → project).</summary>
 public sealed record AttemptOwner(long AttemptId, long StepId, long CardId, string ProjectId, string AttemptStatus,

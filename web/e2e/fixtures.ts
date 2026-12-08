@@ -111,6 +111,16 @@ export class Seed {
     await this.event(cardId, "run", "Merged the work branch and pushed.", { state: "Approved", outcome: "merge_receipt", runId: "r-merge", data });
   }
 
+  /** Removes every card in the project (between scenarios inside one test). */
+  async reset() {
+    await this.db.query("DELETE FROM board_card WHERE project_id = $1", [this.project]);
+  }
+
+  /** When the card entered its column. The V38 trigger sets it on a move; tests set a time directly (no move). */
+  async waiting(cardId: string, since: Date) {
+    await this.db.query("UPDATE board_card SET column_entered_utc = $2 WHERE card_id = $1", [cardId, since.toISOString()]);
+  }
+
   /** `blocked` waits for `blocker` (board_card_dependency). */
   async depend(blocked: string, blocker: string) {
     await this.db.query("INSERT INTO board_card_dependency (blocked_card_id, blocker_card_id) VALUES ($1, $2)", [blocked, blocker]);

@@ -304,6 +304,33 @@ public class DbBoardClientTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ColumnEnteredAt_MovesWithAMove_NotWithFieldLabelOrCommentChanges()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("Wait", "", CardType: "task"), ct);
+        var entered = (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt;
+        Assert.NotNull(entered);
+
+        await Task.Delay(30);
+        await ctx.Board.SetFieldAsync(id, "Estimate", "4", ct);
+        await ctx.Board.SetFieldAsync(id, "area", "web", ct);
+        await ctx.Board.AddLabelAsync(id, "ui", ct);
+        await ctx.Board.AssignAsync(id, "agent-a", ct);
+        await ctx.Board.AddCommentAsync(id, "a note", ct);
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
+        // Moving to the column it is already in is not entering it.
+        await ctx.Board.MoveCardToColumnAsync(id, "Backlog", ct);
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
+        await ctx.Board.MoveCardToColumnAsync(id, "Designed", ct);
+        var moved = (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt;
+        Assert.True(moved > entered, $"{moved} should be after {entered}");
+    }
+
+    [Fact]
     public void StartupValidator_Db_RequiresProjectAndConnectionString()
     {
         var config = new ConfigurationBuilder()
