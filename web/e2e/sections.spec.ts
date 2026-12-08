@@ -1,4 +1,5 @@
 import { test, expect, projectUrl, axe, DEV_USER_NAME } from "./fixtures";
+import { axeBoth, tapTargets } from "./ux";
 
 // B5: card sections. What agents wrote (the design, reviews) shows above the decision and the
 // owner can edit it. Section text is untrusted agent output: plain text, never markup.
@@ -61,20 +62,84 @@ test.describe("Card sections", () => {
     await owner.screenshot({ path: "test-results/screens/sections-edited.png", fullPage: true });
   });
 
-  test("a section changed behind your back conflicts; your text stays in the box", async ({ owner, seed }) => {
+  test("a section changed behind your back shows the latest next to your draft; saving needs a second look", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
     await owner.goto(projectUrl(seed, id));
 
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My careful rewrite.");
-    await seed.changeSection(id, "design", "Someone else's rewrite.");
-    await owner.getByRole("button", { name: "Save" }).click();
+    await seed.changeSection(id, "design", DESIGN + "\nSomeone else added this.");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
 
-    await expect(owner.getByRole("alert")).toHaveText("This section changed since you opened it. Reload to see the latest text.");
+    // The compare: latest saved text with the change marked in words, then the draft, still editable.
+    await expect(owner.getByRole("alert")).toContainText("saved by someone else");
+    const latest = owner.getByRole("group", { name: "Latest saved" });
+    await expect(latest).toBeVisible();
+    await expect(latest.locator(".diff-add .diff-word")).toHaveText("Added");
+    await expect(latest.locator(".diff-add ins")).toHaveText("Someone else added this.");
+    await expect(owner.getByRole("heading", { name: "Your draft" })).toBeVisible();
     await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue("My careful rewrite.");
-    expect((await seed.sectionRow(id, "design"))!.content).toBe("Someone else's rewrite.");
-    await owner.screenshot({ path: "test-results/screens/sections-conflict.png", fullPage: true });
+    expect((await seed.sectionRow(id, "design"))!.content).toContain("Someone else added this.");
+
+    // Another change while the compare is open: saving over the old latest conflicts again and the compare refreshes.
+    await seed.changeSection(id, "design", DESIGN + "\nSomeone else added this.\nAnd a third line.");
+    await owner.getByRole("button", { name: "Save my draft" }).click();
+    await expect(latest.locator(".diff-add ins")).toHaveText("Someone else added this.\nAnd a third line.");
+    expect((await seed.sectionRow(id, "design"))!.content).toContain("third line");
+
+    // Reviewed: now it saves.
+    await owner.getByRole("button", { name: "Save my draft" }).click();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveCount(0);
+    await expect(owner.locator(".section-text")).toHaveText("My careful rewrite.\n");
+    expect((await seed.sectionRow(id, "design"))!.content.trim()).toBe("My careful rewrite.");
+    expect(await owner.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("aiboard:s:")))).toEqual([]);
+  });
+
+  test("Discard my draft drops the draft and keeps the latest text", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Mine.");
+    await seed.changeSection(id, "design", "Theirs.");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await owner.getByRole("button", { name: "Discard my draft" }).click();
+    await expect(owner.locator(".section-text")).toHaveText("Theirs.\n");
+    await expect(owner.getByRole("button", { name: "Edit Design" })).toBeFocused();
+    expect(await owner.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("aiboard:s:")))).toEqual([]);
+  });
+
+  test("an unsaved edit survives a reload; opening the editor alone stores nothing", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    expect(await owner.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("aiboard:s:")))).toEqual([]);
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Half-written rewrite.");
+
+    await owner.reload();
+    await expect(owner.getByText("Your unsaved edit is restored.")).toBeVisible();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue("Half-written rewrite.");
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toHaveCount(0);
+
+    // Typing back to the original is not an edit any more: nothing is kept.
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill(DESIGN);
+    await owner.reload();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveCount(0);
+  });
+
+  test("a draft restored after the section changed opens the compare", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Kept draft.");
+    await seed.changeSection(id, "design", "Changed while away.");
+    await owner.reload();
+    await expect(owner.getByText("This section changed since you started this draft.")).toBeVisible();
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toContainText("Changed while away.");
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue("Kept draft.");
   });
 
   test("empty text is refused with a message in an alert and nothing changes", async ({ owner, seed }) => {
@@ -183,9 +248,9 @@ test.describe("Card sections", () => {
 
       await seed.changeSection(id, "design", "Changed elsewhere.");
       await owner.getByRole("button", { name: "Save" }).click();
-      await expect(owner.getByRole("alert")).toContainText("changed since you opened it");
+      await expect(owner.getByRole("group", { name: "Latest saved" })).toBeVisible();
       expect(await axe(owner)).toEqual([]);
-      await owner.screenshot({ path: `test-results/screens/sections-conflict-${scheme}.png`, fullPage: true });
+      await owner.screenshot({ path: `test-results/screens/ux2-section-conflict-${scheme}.png`, fullPage: true });
     });
   }
 
@@ -206,5 +271,20 @@ test.describe("Card sections", () => {
     await expect(owner.locator(".section-meta")).toContainText("Edited by you");
     expect((await seed.sectionRow(id, "design"))!.updated_kind).toBe("owner");
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  });
+
+  test("phone: the conflict compare fits, buttons are 44 px, and it passes axe in both themes @phone @phone-only", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("My careful rewrite on a phone.");
+    await seed.changeSection(id, "design", DESIGN + "\n" + "y".repeat(300));
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toBeVisible();
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    expect(await tapTargets(owner.locator(".sections"))).toEqual([]);
+    expect(await axeBoth(owner)).toEqual([]);
+    await owner.screenshot({ path: "test-results/screens/ux2-section-conflict-phone.png", fullPage: true });
   });
 });

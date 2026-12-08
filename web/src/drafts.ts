@@ -128,3 +128,35 @@ export function useNoteDraft(project: string, cardId: string, kind: string): [st
   }, [key]);
   return [value, set, clear];
 }
+
+// ── section drafts ──────────────────────────────────────────────────────
+// An open section edit is saved per tab so a reload or an Access round trip brings it back.
+// Key: aiboard:s:{project}:{card}:{sectionKey}. `baseHash`/`baseContent` are what the editor opened with, so a
+// restored draft can tell whether the section changed in the meantime. Storage can fail (blocked, or full:
+// sections hold up to 100,000 characters); the write reports it instead of pretending.
+
+export type SectionDraft = { text: string; baseHash: string; baseContent: string };
+
+const sectionKey = (project: string, cardId: string, key: string) => `aiboard:s:${project}:${cardId}:${key}`;
+
+export function readSectionDraft(project: string, cardId: string, key: string): SectionDraft | null {
+  try {
+    const v = JSON.parse(store.get(sectionKey(project, cardId, key)) ?? "null") as SectionDraft | null;
+    if (v && typeof v.text === "string" && typeof v.baseHash === "string" && typeof v.baseContent === "string") return v;
+  } catch { /* ignore a corrupt entry */ }
+  return null;
+}
+
+/** True when the draft was stored. */
+export function writeSectionDraft(project: string, cardId: string, key: string, draft: SectionDraft): boolean {
+  try {
+    sessionStorage.setItem(sectionKey(project, cardId, key), JSON.stringify(draft));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearSectionDraft(project: string, cardId: string, key: string) {
+  store.remove(sectionKey(project, cardId, key));
+}
