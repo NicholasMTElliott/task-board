@@ -109,11 +109,13 @@ public sealed class DbTaskBoardClient(
     /// (<see cref="CardMovedException"/>), has open questions (<see cref="OpenQuestionsException"/>), or a worker is
     /// running it (<see cref="CardWorkingException"/>); then nothing is written. Not on the interface; only the API uses it.
     /// </summary>
-    public async Task DecideAsync(string cardId, string fromColumn, string toColumn, string? note, CancellationToken ct)
+    public async Task DecideAsync(string cardId, string fromColumn, string toColumn, string? note, CancellationToken ct,
+        DateTimeOffset? fromColumnEnteredAt = null)
     {
         var id = ParseId(cardId);
         var effect = new CardEffect(MoveTo: toColumn, Comment: string.IsNullOrWhiteSpace(note) ? null : note.Trim(),
-            CommentAuthor: _options.AgentUser, ExpectColumn: fromColumn, RefuseOpenQuestions: true, Project: _options.Project);
+            CommentAuthor: _options.AgentUser, ExpectColumn: fromColumn, RefuseOpenQuestions: true, Project: _options.Project,
+            ExpectColumnEnteredAt: fromColumnEnteredAt);
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
         await effect.ApplyAsync(conn, tx, id, ct);

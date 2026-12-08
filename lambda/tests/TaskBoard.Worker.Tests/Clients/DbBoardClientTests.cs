@@ -325,9 +325,22 @@ public class DbBoardClientTests : IAsyncLifetime
         await ctx.Board.MoveCardToColumnAsync(id, "Backlog", ct);
         Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
 
+        // Plain SQL that names the column but does not change it (the trigger fires on UPDATE OF column_name) keeps it too.
+        await using (var same = _ds!.CreateCommand("UPDATE board_card SET column_name = column_name, updated_at_utc = NOW() WHERE card_id = $1"))
+        {
+            same.Parameters.AddWithValue(long.Parse(id));
+            await same.ExecuteNonQueryAsync(ct);
+        }
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
         await ctx.Board.MoveCardToColumnAsync(id, "Designed", ct);
         var moved = (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt;
         Assert.True(moved > entered, $"{moved} should be after {entered}");
+
+        // Leaving and coming back is a new entry: the revision a decision is checked against changes.
+        await ctx.Board.MoveCardToColumnAsync(id, "Backlog", ct);
+        await ctx.Board.MoveCardToColumnAsync(id, "Designed", ct);
+        Assert.True((await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt > moved);
     }
 
     [Fact]

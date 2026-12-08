@@ -28,14 +28,14 @@ public static partial class BoardApi
         p.MapGet("", async (string project, string id, NpgsqlDataSource db, PgQuestionStore questions, CancellationToken ct) =>
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
-            return Results.Ok(await questions.GetOpenAsync(cardId, ct));
+            return Results.Ok(await questions.GetOpenAsync(cardId, ct, project));
         });
 
         p.MapPost("/answers", async (string project, string id, AnswersBody req, NpgsqlDataSource db,
             PgQuestionStore questions, PgStepStore steps, WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
-            var open = await questions.GetOpenAsync(cardId, ct);
+            var open = await questions.GetOpenAsync(cardId, ct, project);
             if (open.Count == 0) return Results.Conflict(new { error = "There are no open questions on this card." });
 
             var given = (req?.Answers ?? []).GroupBy(a => a.QuestionId).ToDictionary(g => g.Key, g => g.First());
@@ -75,7 +75,7 @@ public static partial class BoardApi
                     .FirstOrDefault(m => m is not null) ?? open[0].ReturnColumn;
             if (target is not null && !wf.Contains(target)) target = null;
 
-            var then = new CardEffect(MoveTo: target, Comment: note, CommentAuthor: by);
+            var then = new CardEffect(MoveTo: target, Comment: note, CommentAuthor: by, Project: project);
             if (!await questions.AnswerAllAsync(cardId, answers, by, ct, then, attemptId, note))
                 return Results.Conflict(new { error = "The questions changed since you opened them. Reload and answer again." });
             return Results.Ok(new AnsweredDto(target));

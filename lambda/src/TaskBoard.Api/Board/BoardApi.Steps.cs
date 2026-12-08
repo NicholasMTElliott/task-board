@@ -32,9 +32,9 @@ public static partial class BoardApi
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             return Results.Ok(new StepsDto(
-                await steps.GetApprovalModeAsync(cardId, ct),
-                await steps.GetContractStatusAsync(cardId, ct),
-                await steps.GetStepsAsync(cardId, includeStale ?? false, ct)));
+                await steps.GetApprovalModeAsync(cardId, ct, project),
+                await steps.GetContractStatusAsync(cardId, ct, project),
+                await steps.GetStepsAsync(cardId, includeStale ?? false, ct, project)));
         });
 
         p.MapPost("/cards/{id}/approval-mode", async (string project, string id, ApprovalModeBody req,
@@ -53,14 +53,16 @@ public static partial class BoardApi
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             if (wf.StepLoopColumn is null) return Results.Problem("Workflow has no step_loop state.");
             ApproveContractBody? req = null;
-            if (http.ContentLength > 0 || http.Headers.TransferEncoding.Count > 0)
+            if (HasRequestBody(http))
             {
+                if (!http.HasJsonContentType())
+                    return Results.Json(new { error = "The body must be JSON like {\"stepIds\": [1, 2]}." }, statusCode: StatusCodes.Status415UnsupportedMediaType);
                 try { req = await http.ReadFromJsonAsync<ApproveContractBody>(ct); }
                 catch (System.Text.Json.JsonException) { return Results.BadRequest(new { error = "The body must be JSON like {\"stepIds\": [1, 2]}." }); }
             }
             try
             {
-                if (!await steps.DecideContractAsync(cardId, approve: true, new CardEffect(MoveTo: wf.StepLoopColumn), ct, req?.StepIds))
+                if (!await steps.DecideContractAsync(cardId, approve: true, new CardEffect(MoveTo: wf.StepLoopColumn, Project: project), ct, req?.StepIds, project))
                     return Results.Conflict(new { error = "There is no proposed contract to approve." });
             }
             catch (TaskBoard.Board.PlanChangedException)
@@ -77,8 +79,8 @@ public static partial class BoardApi
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
             if (wf.ContractColumn is null) return Results.Problem("Workflow has no contract step.");
             var then = new CardEffect(MoveTo: wf.ContractColumn, Comment: "Contract change request: " + req.Note.Trim(),
-                CommentAuthor: user.Identity!.Name);
-            if (!await steps.DecideContractAsync(cardId, approve: false, then, ct))
+                CommentAuthor: user.Identity!.Name, Project: project);
+            if (!await steps.DecideContractAsync(cardId, approve: false, then, ct, project: project))
                 return Results.Conflict(new { error = "There is no proposed contract to reject." });
             return Results.NoContent();
         });
@@ -87,7 +89,7 @@ public static partial class BoardApi
             PgStepStore steps, WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await OwnedAttemptAsync(steps, project, attemptId, ct) is not { } owner) return Results.NotFound();
-            if (!await steps.AcceptAsync(attemptId, user.Identity!.Name!, auto: false, ct, new CardEffect(MoveTo: wf.StepLoopColumn)))
+            if (!await steps.AcceptAsync(attemptId, user.Identity!.Name!, auto: false, ct, new CardEffect(MoveTo: wf.StepLoopColumn, RefuseOpenQuestions: true, Project: project)))
                 return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
             return Results.NoContent();
         });
@@ -99,7 +101,8 @@ public static partial class BoardApi
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
             // The note is also a card comment: later agents (code review, fix steps) read comments, not
             // attempt rows, and must know the owner asked for this change.
-            var then = new CardEffect(MoveTo: wf.StepLoopColumn, CommentAuthor: user.Identity!.Name,
+            // Open questions have their own form (their answers reject the attempt); a stale page must not skip them.
+            var then = new CardEffect(MoveTo: wf.StepLoopColumn, CommentAuthor: user.Identity!.Name, RefuseOpenQuestions: true, Project: project,
                 Comment: $"Change request for step {owner.StepLabel} ({owner.StepTitle}): {req.Note.Trim()}");
             if (!await steps.RejectAsync(attemptId, user.Identity!.Name!, req.Note.Trim(), ct, then))
                 return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
@@ -121,6 +124,15 @@ public static partial class BoardApi
                 : Results.Stream(stream, "text/plain; charset=utf-8");
         });
     }
+
+    /// <summary>
+    /// Whether the request carries a body. Asks the server (HTTP/2 and chunked bodies have no Content-Length);
+    /// falls back to the headers where the server does not say.
+    /// </summary>
+    private static bool HasRequestBody(HttpRequest http) =>
+        http.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>() is { } f
+            ? f.CanHaveBody
+            : http.ContentLength > 0 || http.Headers.TransferEncoding.Count > 0;
 
     private static async Task<long?> RequireCardAsync(NpgsqlDataSource db, string project, string id, CancellationToken ct)
     {

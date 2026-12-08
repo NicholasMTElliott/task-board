@@ -43,7 +43,8 @@ public sealed record CreateCardBody(string Title, string? Body, string? Column, 
 public sealed record EditSectionBody(string Content, string BaseHash);
 public sealed record MoveCardBody(string Column);
 /// <summary>An owner decision from the column they saw (<c>FromColumn</c>) to <c>To</c>, with an optional note posted as their comment.</summary>
-public sealed record DecideBody(string FromColumn, string To, string? Note);
+/// <param name="FromColumnEnteredAt">When the card entered <c>FromColumn</c> as the owner saw it (the card's <c>waitingSince</c>, sent back unchanged). Old clients omit it and get the column-only check.</param>
+public sealed record DecideBody(string FromColumn, string To, string? Note, DateTimeOffset? FromColumnEnteredAt = null);
 public sealed record CommentBody(string Body);
 
 /// <summary>Minimal-API endpoints for the web board. All routes require an authenticated Access user.</summary>
@@ -135,7 +136,7 @@ public static partial class BoardApi
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
                 var sections = await Sections(db, project).ListAsync(card.Id, ct);
-                var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct)).Count > 0;
+                var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct, project)).Count > 0;
                 var proof = DecisionProof.Resolve(wf, card.ColumnId, open, events,
                     sections.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 var blockerDtos = new List<BlockerDto>();
@@ -149,7 +150,7 @@ public static partial class BoardApi
                         other?.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null));
                 }
                 var merge = wf.TerminalColumns.Contains(card.ColumnId)
-                    ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct))
+                    ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct, project))
                     : null;
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
@@ -254,7 +255,7 @@ public static partial class BoardApi
             if (req.Note is { Length: > MaxNoteLength }) return Results.BadRequest(new { error = $"The note is longer than {MaxNoteLength} characters." });
             try
             {
-                await Client(db, project, user).DecideAsync(id, req.FromColumn, req.To, req.Note, ct);
+                await Client(db, project, user).DecideAsync(id, req.FromColumn, req.To, req.Note, ct, req.FromColumnEnteredAt);
                 return Results.NoContent();
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
