@@ -30,6 +30,7 @@ export type AttemptSeed = {
   callouts?: { level: string; text: string }[];
   check?: "pass" | "fail" | "error" | "none";
   checkOutput?: string;
+  checkExitCode?: number;
   rejectNote?: string;
   ownerNote?: string;
   autoAccepted?: boolean;
@@ -95,11 +96,38 @@ export class Seed {
   }
 
   /** A run-log entry the way the worker writes it (card_event); the UI titles it from kind + step. */
-  async event(cardId: string, kind: string, body: string, o: { step?: string; state?: string; outcome?: string } = {}) {
+  async event(cardId: string, kind: string, body: string,
+    o: { step?: string; state?: string; outcome?: string; runId?: string; data?: Record<string, string> } = {}) {
     await this.db.query(
-      "INSERT INTO card_event (card_id, kind, state_name, step_name, outcome, author, body, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
-      [cardId, kind, o.state ?? null, o.step ?? null, o.outcome ?? null, "aiboard-agent", body],
+      "INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, author, body, data, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, clock_timestamp())",
+      [cardId, kind, o.state ?? null, o.step ?? null, o.runId ?? null, o.outcome ?? null, "aiboard-agent", body, JSON.stringify(o.data ?? {})],
     );
+  }
+
+  /** The merge receipt MergeRunner writes after the push (a run event); `expected` is the accepted step tip it covers. */
+  async receipt(cardId: string, o: { sha: string; expected?: string; branch?: string }) {
+    const data: Record<string, string> = { merged_sha: o.sha, merge_receipt: "true", branch: o.branch ?? "mainline" };
+    if (o.expected) data.expected_sha = o.expected;
+    await this.event(cardId, "run", "Merged the work branch and pushed.", { state: "Approved", outcome: "merge_receipt", runId: "r-merge", data });
+  }
+
+  /** Removes every card in the project (between scenarios inside one test). */
+  async reset() {
+    await this.db.query("DELETE FROM board_card WHERE project_id = $1", [this.project]);
+  }
+
+  /** When the card entered its column. The V38 trigger sets it on a move; tests set a time directly (no move). */
+  async waiting(cardId: string, since: Date) {
+    await this.db.query("UPDATE board_card SET column_entered_utc = $2 WHERE card_id = $1", [cardId, since.toISOString()]);
+  }
+
+  /** `blocked` waits for `blocker` (board_card_dependency). */
+  async depend(blocked: string, blocker: string) {
+    await this.db.query("INSERT INTO board_card_dependency (blocked_card_id, blocker_card_id) VALUES ($1, $2)", [blocked, blocker]);
+  }
+
+  async commitSha(attemptId: number): Promise<string> {
+    return (await this.db.query("SELECT commit_sha FROM step_attempt WHERE attempt_id = $1", [attemptId])).rows[0].commit_sha;
   }
 
   /**
@@ -116,6 +144,11 @@ export class Seed {
 
   async column(cardId: string): Promise<string> {
     return (await this.db.query("SELECT column_name FROM board_card WHERE card_id = $1", [cardId])).rows[0].column_name;
+  }
+
+  /** Another tab or an agent moves the card behind the page's back. */
+  async moveCard(cardId: string, column: string) {
+    await this.db.query("UPDATE board_card SET column_name = $2 WHERE card_id = $1", [cardId, column]);
   }
 
   async contract(cardId: string, status: "proposed" | "approved" | "rejected" | null) {
@@ -166,6 +199,17 @@ export class Seed {
     return ids;
   }
 
+  /** The agent withdraws its open questions (it is about to ask a new batch). */
+  async withdrawQuestions(cardId: string) {
+    await this.db.query("UPDATE card_question SET status = 'withdrawn' WHERE card_id = $1 AND status = 'open'", [cardId]);
+  }
+
+  /** The agent re-proposes the plan: the old steps are replaced by new rows (new ids), as ProposeContractAsync does. */
+  async replaceSteps(cardId: string, steps: StepSeed[]): Promise<number[]> {
+    await this.db.query("DELETE FROM task_step WHERE card_id = $1", [cardId]);
+    return this.steps(cardId, steps);
+  }
+
   async questionState(id: number): Promise<{ status: string; answer: { selected: number[]; text?: string } | null }> {
     return (await this.db.query("SELECT status, answer FROM card_question WHERE question_id = $1", [id])).rows[0];
   }
@@ -181,13 +225,13 @@ export class Seed {
   async attempt(stepId: number, a: AttemptSeed): Promise<number> {
     const n = Number((await this.db.query("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM step_attempt WHERE step_id = $1", [stepId])).rows[0].n);
     const r = await this.db.query(
-      `INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha, commit_sha, verdict, callouts, check_status, check_output,
+      `INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha, commit_sha, verdict, callouts, check_status, check_output, check_exit_code,
          files_changed, lines_added, lines_removed, reject_note, auto_accepted, decided_by, finished_at_utc)
-       VALUES ($1, $2, $3, $4, 'aaaa', $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, NOW()) RETURNING attempt_id`,
+       VALUES ($1, $2, $3, $4, 'aaaa', $5, $6, $7::jsonb, $8, $9, $16, $10, $11, $12, $13, $14, $15, NOW()) RETURNING attempt_id`,
       [stepId, n, a.status, a.ownerNote ?? null, crypto.randomBytes(20).toString("hex"), a.verdict ?? null,
         JSON.stringify(a.callouts ?? []), a.check ?? "pass", a.checkOutput ?? null,
         a.files?.[0] ?? 2, a.files?.[1] ?? 10, a.files?.[2] ?? 3, a.rejectNote ?? null, a.autoAccepted ?? false,
-        a.status === "accepted" ? (a.autoAccepted ? "aiboard (auto)" : "owner") : null],
+        a.status === "accepted" ? (a.autoAccepted ? "aiboard (auto)" : "owner") : null, a.checkExitCode ?? null],
     );
     return Number(r.rows[0].attempt_id);
   }

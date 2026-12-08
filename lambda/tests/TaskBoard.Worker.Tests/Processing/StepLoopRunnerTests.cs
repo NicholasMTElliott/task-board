@@ -157,6 +157,13 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Equal(1, a1.FilesChanged);
         Assert.Equal(["diff", "image", "markdown", "log"], a1.Evidence.Select(e => e.Kind));
         Assert.Equal(0, a1.Evidence.Single(e => e.Kind == "image").CriterionIndex);
+        // The worker stores the check output as a log of exactly those bytes; the API recognises it as a duplicate of
+        // the database column (UX1 slice 3) but never calls it "server".
+        Assert.Equal("ok", a1.CheckOutput);
+        var checkLog = a1.Evidence.Single(e => e.Kind == "log");
+        Assert.True(checkLog.DuplicatesCheckOutput);
+        Assert.Equal("agent", checkLog.Source);
+        Assert.Equal("server", a1.Evidence.Single(e => e.Kind == "diff").Source);
         Assert.Contains(a1.Callouts, c => c.Text.Contains("Stub agent"));
 
         // Step 2: flagged → presented, card waits in Step Review.

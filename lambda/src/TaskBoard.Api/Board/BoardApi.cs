@@ -15,28 +15,46 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
     TaskBoard.Board.Steps.StepProgress? Steps = null,
     TaskBoard.Board.Questions.OpenQuestionSummary? Question = null,
     WorkingDto? Working = null,
-    string? Type = null, string? Priority = null, decimal? Estimate = null);
+    string? Type = null, string? Priority = null, decimal? Estimate = null,
+    DateTimeOffset? WaitingSince = null, int Unblocks = 0);
 /// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
 public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
-public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
+/// <summary><c>EventId</c> is the <c>card_event</c> id (null for a comment); <c>State</c> and <c>Outcome</c> are what the worker recorded.</summary>
+public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent,
+    long? EventId = null, string? State = null, string? Outcome = null);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
+/// <summary>
+/// A prerequisite of the card. <c>Satisfied</c> uses the worker's rule (<c>DependencySatisfaction</c>) with the workflow's
+/// satisfied columns. <c>Type</c> and <c>Working</c> let the page say what is available on it without the card list.
+/// </summary>
+public sealed record BlockerDto(string Id, string? Title, string? Column, bool Satisfied, string? Type, WorkingDto? Working);
+/// <summary><c>Enforced</c>: the worker refuses to run a blocked card (policy enabled with enforced states). <c>HoldsAt</c>: those columns.</summary>
+public sealed record DependencyGateDto(bool Enforced, IReadOnlyList<string> HoldsAt);
 /// <summary>One agent-written (or owner-edited) section of a card. <c>ContentHash</c> is what an edit must send back as <c>baseHash</c>.</summary>
 public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
-    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy,
-    IReadOnlyList<SectionDto> Sections);
+    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<BlockerDto> BlockedBy,
+    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null,
+    DependencyGateDto? DependencyGate = null);
 /// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
 public sealed record EditSectionBody(string Content, string BaseHash);
 public sealed record MoveCardBody(string Column);
+/// <summary>An owner decision from the column they saw (<c>FromColumn</c>) to <c>To</c>, with an optional note posted as their comment.</summary>
+/// <param name="FromColumnEnteredAt">When the card entered <c>FromColumn</c> as the owner saw it (the card's <c>waitingSince</c>, sent back unchanged). Old clients omit it and get the column-only check.</param>
+public sealed record DecideBody(string FromColumn, string To, string? Note, DateTimeOffset? FromColumnEnteredAt = null);
 public sealed record CommentBody(string Body);
 
 /// <summary>Minimal-API endpoints for the web board. All routes require an authenticated Access user.</summary>
 public static partial class BoardApi
 {
     public const string WorkingMessage = "An agent is working on this card. Wait for it to finish.";
+    public const string MovedMessage = "This card moved since you opened it. Its current decision is shown now.";
+    public const string OpenQuestionsMessage = "This card has open questions. Answer them in the questions form.";
+    public const string PlanChangedMessage = "The plan changed since you opened it. The new plan is shown now.";
+    public const int MaxNoteLength = 4000;
     public const string StaleSectionMessage = "This section changed since you opened it. Reload to see the latest text.";
 
     private static readonly HashSet<string> TypedKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -52,6 +70,8 @@ public static partial class BoardApi
         {
             try { return await next(ctx); }
             catch (TaskBoard.Board.CardWorkingException) { return Results.Conflict(new { error = WorkingMessage }); }
+            catch (TaskBoard.Board.CardMovedException) { return Results.Conflict(new { error = MovedMessage }); }
+            catch (TaskBoard.Board.OpenQuestionsException) { return Results.Conflict(new { error = OpenQuestionsMessage }); }
         });
 
         api.MapGet("/me", (ClaimsPrincipal user) => Results.Ok(new { name = user.Identity!.Name }));
@@ -82,7 +102,7 @@ public static partial class BoardApi
 
         var cards = api.MapGroup("/projects/{project}/cards");
 
-        cards.MapGet("", async (string project, NpgsqlDataSource db, TaskBoard.Board.Steps.PgStepStore steps,
+        cards.MapGet("", async (string project, NpgsqlDataSource db, WorkflowColumns wf, TaskBoard.Board.Steps.PgStepStore steps,
             TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
@@ -90,12 +110,20 @@ public static partial class BoardApi
             var all = await board.GetBoardCardsAsync(project, ct);
             var progress = await steps.GetProgressAsync(project, ct);
             var asked = await questions.GetOpenSummariesAsync(project, ct);
+            // Open dependents of each card: not closed, not done (terminal or satisfied column), not in the backlog.
+            var finished = wf.TerminalColumns.Concat(wf.SatisfiedColumns).Concat(wf.ManualEntryColumns).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var unblocks = await new DbCardDependencyClient(db, Opts(project, null)).GetOpenDependentCountsAsync(finished, ct);
             return Results.Ok(all.Select(c => long.TryParse(c.Id, out var n)
-                ? Summary(c) with { Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n) }
+                ? Summary(c) with
+                {
+                    Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n),
+                    Unblocks = unblocks.GetValueOrDefault(n),
+                }
                 : Summary(c)));
         });
 
-        cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, CancellationToken ct) =>
+        cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
+            TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -104,18 +132,35 @@ public static partial class BoardApi
             try
             {
                 var card = await board.GetCardAsync(id, ct); // project-scoped; throws if not ours
-                var history = await HistoryAsync(db, project, card.Id, ct);
+                var (history, events) = await HistoryAsync(db, project, card.Id, ct);
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
                 var sections = await Sections(db, project).ListAsync(card.Id, ct);
+                var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct, project)).Count > 0;
+                var proof = DecisionProof.Resolve(wf, card.ColumnId, open, events,
+                    sections.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                var blockerDtos = new List<BlockerDto>();
+                foreach (var b in blockers)
+                {
+                    BoardCard? other = null;
+                    try { other = await board.GetCardAsync(b.CardId, ct); } catch (KeyNotFoundException) { }
+                    var shown = b with { ColumnId = other?.ColumnId ?? b.ColumnId, Title = b.Title ?? other?.Title };
+                    blockerDtos.Add(new BlockerDto(b.CardId, shown.Title, shown.ColumnId,
+                        DependencySatisfaction.IsSatisfied(shown, wf.SatisfiedColumns), other?.CardType,
+                        other?.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null));
+                }
+                var merge = wf.TerminalColumns.Contains(card.ColumnId)
+                    ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct, project))
+                    : null;
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
                     history,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
-                    blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList(),
-                    sections.Select(ToDto).ToList()));
+                    blockerDtos,
+                    sections.Select(ToDto).ToList(), proof, merge,
+                    new DependencyGateDto(wf.DependenciesEnforced, wf.DependencyHoldsAt)));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {
@@ -199,6 +244,26 @@ public static partial class BoardApi
             }
         });
 
+        // Decisions that are a note and a move (approve, send back, accept as is, park): one transaction,
+        // refused if the card moved since the owner opened it. "Move to…" stays on /move.
+        cards.MapPost("/{id}/decide", async (string project, string id, DecideBody req, NpgsqlDataSource db,
+            WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
+        {
+            if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
+            if (string.IsNullOrWhiteSpace(req?.FromColumn)) return Results.BadRequest(new { error = "Say which column you were looking at." });
+            if (!wf.Contains(req.To)) return Results.BadRequest(new { error = $"Unknown column '{req.To}'." });
+            if (req.Note is { Length: > MaxNoteLength }) return Results.BadRequest(new { error = $"The note is longer than {MaxNoteLength} characters." });
+            try
+            {
+                await Client(db, project, user).DecideAsync(id, req.FromColumn, req.To, req.Note, ct, req.FromColumnEnteredAt);
+                return Results.NoContent();
+            }
+            catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
+            {
+                return Results.NotFound();
+            }
+        });
+
         MapSteps(api);
         MapQuestions(api);
 
@@ -265,7 +330,8 @@ public static partial class BoardApi
     /// Which table a row came from decides <c>IsAgent</c>, never its text. Ties: events before comments, then id.
     /// <paramref name="cardId"/> must already be project-checked.
     /// </summary>
-    private static async Task<List<HistoryEntryDto>> HistoryAsync(NpgsqlDataSource db, string project, string cardId, CancellationToken ct)
+    private static async Task<(List<HistoryEntryDto> Entries, IReadOnlyList<TaskBoard.Board.Events.CardEventRecord> Events)> HistoryAsync(
+        NpgsqlDataSource db, string project, string cardId, CancellationToken ct)
     {
         var rows = new List<(DateTimeOffset At, int Source, long Id, HistoryEntryDto Entry)>();
         await using (var cmd = db.CreateCommand(
@@ -280,9 +346,10 @@ public static partial class BoardApi
             }
         }
         var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
-        foreach (var e in await events.ListAsync(cardId, ct))
-            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true)));
-        return rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList();
+        var records = await events.ListAsync(cardId, ct);
+        foreach (var e in records)
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome)));
+        return (rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList(), records);
     }
 
     /// <summary>Per-request client: scoped to the route's project; writes are attributed to the signed-in user.</summary>
@@ -303,5 +370,5 @@ public static partial class BoardApi
             .Where(kv => !MetaKeys.Contains(kv.Key) && !TypedKeys.Contains(kv.Key)).ToDictionary(),
         c.Metadata?.GetValueOrDefault("parentCardId"),
         Working: c.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null,
-        Type: c.CardType, Priority: c.Priority, Estimate: c.Estimate);
+        Type: c.CardType, Priority: c.Priority, Estimate: c.Estimate, WaitingSince: c.ColumnEnteredAt);
 }

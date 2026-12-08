@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
+import { useNoteDraft } from "./drafts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -18,21 +19,113 @@ const statusText: Record<string, string> = {
 export function planPosition(steps: Step[]): string {
   if (steps.length === 0) return "";
   const i = steps.findIndex((s) => s.status !== "accepted");
-  return i < 0 ? `All ${steps.length} steps accepted` : `Step ${i + 1} of ${steps.length}`;
+  return i < 0 ? (steps.length === 1 ? "1 step accepted" : `All ${steps.length} steps accepted`) : `Step ${i + 1} of ${steps.length}`;
+}
+
+/** "Step 2 of 3 · Attempt 2", or "Fix F-1 (code review round 1) · Attempt 1" for a fix step. */
+export function stepHeading(steps: Step[], step: Step, attempt: Attempt): string {
+  const where = step.kind === "fix"
+    ? `Fix ${step.label}${step.reworkRound ? ` (code review round ${step.reworkRound})` : ""}`
+    : `Step ${steps.findIndex((s) => s.id === step.id) + 1} of ${steps.length}`;
+  return `${where} · Attempt ${attempt.n}`;
 }
 
 export const currentStep = (steps: Step[]) => steps.find((s) => s.status !== "accepted") ?? null;
 export const lastAttempt = (step: Step | null) => step?.attempts.at(-1) ?? null;
 
+export type StopReason = "marked" | "no-check" | "every";
+/** `reasons[i]` = why step i stops for the owner, or null if it is accepted when its check passes. */
+export type PlanStops = { total: number; stops: number; marked: number; noCheck: number; reasons: (StopReason | null)[] };
+
+/**
+ * How many steps will stop for the owner. Mirrors the worker (StepLoopRunner): a step is accepted automatically
+ * only in checkpoints mode, when it is not marked for the owner and its check passes; a step with no check
+ * never passes one. A whitespace-only check counts as none; a marked step with no check counts once, as marked.
+ * (A failed check or a BLOCKER stops any step too, but that is only known after it runs.)
+ */
+export function planStops(steps: Pick<Step, "needsOwner" | "checkCommand">[], mode: StepsInfo["approvalMode"]): PlanStops {
+  const reasons = steps.map<StopReason | null>((s) =>
+    mode === "every_step" ? "every" : s.needsOwner ? "marked" : !s.checkCommand?.trim() ? "no-check" : null);
+  return {
+    total: steps.length,
+    stops: reasons.filter((r) => r !== null).length,
+    marked: reasons.filter((r) => r === "marked").length,
+    noCheck: reasons.filter((r) => r === "no-check").length,
+    reasons,
+  };
+}
+
+function stopSummary(p: PlanStops, mode: StepsInfo["approvalMode"]): string {
+  if (mode === "every_step") return p.total === 1 ? "You review the one step." : `You review all ${p.total} steps, one at a time.`;
+  if (p.stops === 0) {
+    return "No planned stops: each step is accepted when the server check passes. A failed check or a BLOCKER still stops for you.";
+  }
+  const parts = [p.marked > 0 && `${p.marked} marked by the plan`, p.noCheck > 0 && `${p.noCheck} with no automatic check`].filter(Boolean);
+  return `You review ${p.stops} of ${p.total} ${p.total === 1 ? "step" : "steps"}: ${parts.join(", ")}. `
+    + "The rest are accepted when the server check passes. A failed check or a BLOCKER also stops for you.";
+}
+
+const stopTag: Record<StopReason, string> = {
+  marked: "Stops for you: marked",
+  "no-check": "Stops for you: no automatic check",
+  every: "Stops for you: every step",
+};
+
+/** The approval mode, shown at once and reverted (with an alert) if the server refuses. */
+function useApprovalMode(project: string, cardId: string, saved: StepsInfo["approvalMode"], onChanged: () => void) {
+  const [mode, setShown] = useState(saved);
+  const [err, setErr] = useState("");
+  useEffect(() => setShown(saved), [saved]);
+  const setMode = async (next: StepsInfo["approvalMode"]) => {
+    const prev = mode;
+    setShown(next);
+    try {
+      setErr("");
+      await api.setApprovalMode(project, cardId, next);
+      onChanged();
+    } catch (x) {
+      setShown(prev);
+      setErr(`Could not change when you check steps: ${(x as Error).message}`);
+    }
+  };
+  return { mode, setMode, err };
+}
+
+function ApprovalModeControl({ mode, setMode, visibleLegend }: {
+  mode: StepsInfo["approvalMode"]; setMode: (m: StepsInfo["approvalMode"]) => void; visibleLegend: boolean;
+}) {
+  const name = useId();
+  return (
+    <fieldset className="mode">
+      <legend className={visibleLegend ? undefined : "visually-hidden"}>When do you check steps?</legend>
+      <label>
+        <input type="radio" name={name} checked={mode === "checkpoints"} onChange={() => setMode("checkpoints")} />
+        Only planned stops
+      </label>
+      <label>
+        <input type="radio" name={name} checked={mode === "every_step"} onChange={() => setMode("every_step")} />
+        Every step
+      </label>
+    </fieldset>
+  );
+}
+
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, onDone }: {
-  project: string; cardId: string; info: StepsInfo; onDone: (receipt: string) => void;
+export function ContractDecision({ project, cardId, info, blocked = false, onSubmit, onDone, onFailed, onModeChanged }: {
+  project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Sending waits (open questions couldn't be checked); what is typed stays. */
+  blocked?: boolean;
+  /** The server refused or failed: re-read, so what is on screen is the current decision. */
+  onFailed: (message: string) => void;
+  onModeChanged: () => void;
 }) {
-  const [note, setNote] = useState("");
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const flagged = info.steps.filter((s) => s.needsOwner).length;
+  const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
+  const stops = planStops(info.steps, mode);
+  const reveal = useReveal(note.trim() !== "");
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
@@ -41,14 +134,17 @@ export function ContractDecision({ project, cardId, info, onDone }: {
     }
     setBusy(true);
     setErr("");
+    onSubmit();
     try {
-      if (approve) await api.approveContract(project, cardId);
+      if (approve) await api.approveContract(project, cardId, info.steps.map((s) => s.id));
       else await api.rejectContract(project, cardId, note.trim());
+      clearNote();
       onDone(approve
         ? "Plan approved. The agent starts step 1; you'll see each step as it finishes."
         : "Sent back. The agent will rewrite the plan using your note.");
     } catch (x) {
       setErr((x as Error).message);
+      onFailed((x as Error).message);
     } finally {
       setBusy(false);
     }
@@ -57,17 +153,18 @@ export function ContractDecision({ project, cardId, info, onDone }: {
   return (
     <section className="decide" aria-label="Decision">
       <p className="ask">Approve this plan?</p>
+      <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend />
+      {modeErr && <p className="error" role="alert">{modeErr}</p>}
       <p className="plan-sum">
         {info.steps.length} {info.steps.length === 1 ? "step" : "steps"}, one commit each.{" "}
-        {flagged === 0
-          ? "No step waits for you; each is accepted when its check passes."
-          : `${flagged} ${flagged === 1 ? "step waits" : "steps wait"} for you; the rest are accepted when their check passes.`}
+        <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
+        Code review may add fix steps.
       </p>
       <ol className="plan">
-        {info.steps.map((s) => (
+        {info.steps.map((s, i) => (
           <li key={s.id}>
             <p className="plan-title">
-              {s.title} {s.needsOwner && <span className="tag tag-you">You check this</span>}
+              {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
             </p>
             <ul className="criteria">
               {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
@@ -77,28 +174,64 @@ export function ContractDecision({ project, cardId, info, onDone }: {
           </li>
         ))}
       </ol>
-      <label className="note">
-        What to change (needed to send it back)
-        <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-      </label>
+      {reveal.open && (
+        <label className="note">
+          What to change (needed to send it back)
+          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
+        </label>
+      )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
-        <button className="primary" disabled={busy} onClick={() => act(true)}>Approve plan</button>
-        <button disabled={busy} onClick={() => act(false)}>Send back with changes</button>
+        <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Approve plan</button>
+        <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />
       </div>
     </section>
   );
 }
 
+/** "Request changes" reveals the note box (focused); the text is kept if the owner cancels and comes back. */
+function useReveal(startOpen: boolean) {
+  const [open, setOpen] = useState(startOpen);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const requestRef = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<"text" | "request" | null>(null);
+  useEffect(() => {
+    if (focusNext.current === "text") textRef.current?.focus();
+    else if (focusNext.current === "request") requestRef.current?.focus();
+    focusNext.current = null;
+  }, [open]);
+  return {
+    open, textRef, requestRef,
+    show: () => { focusNext.current = "text"; setOpen(true); },
+    hide: () => { focusNext.current = "request"; setOpen(false); },
+  };
+}
+
+function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<typeof useReveal>; busy: boolean; onSend: () => void }) {
+  return reveal.open
+    ? (
+      <>
+        <button disabled={busy} onClick={onSend}>Send back with changes</button>
+        <button type="button" disabled={busy} onClick={reveal.hide}>Cancel</button>
+      </>
+    )
+    : <button ref={reveal.requestRef} type="button" disabled={busy} onClick={reveal.show}>Request changes</button>;
+}
+
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, step, attempt, onDone }: {
-  project: string; step: Step; attempt: Attempt; onDone: (receipt: string) => void;
+export function StepDecision({ project, cardId, step, attempt, heading, blocked = false, onSubmit, onDone, onFailed }: {
+  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Sending waits (open questions couldn't be checked); what is typed stays. */
+  blocked?: boolean;
+  onFailed: (message: string) => void;
 }) {
-  const [note, setNote] = useState("");
+  const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
+  const reveal = useReveal(note.trim() !== "");
 
   const act = async (accept: boolean) => {
     if (!accept && !note.trim()) {
@@ -107,14 +240,17 @@ export function StepDecision({ project, step, attempt, onDone }: {
     }
     setBusy(true);
     setErr("");
+    onSubmit();
     try {
       if (accept) await api.acceptAttempt(project, attempt.id);
       else await api.rejectAttempt(project, attempt.id, note.trim());
+      clearNote();
       onDone(accept
         ? `Step ${step.label} accepted. The agent moves on to the next step.`
         : `Sent back. The agent redoes step ${step.label} from the same starting point, with your note.`);
     } catch (x) {
       setErr((x as Error).message);
+      onFailed((x as Error).message);
     } finally {
       setBusy(false);
     }
@@ -122,26 +258,37 @@ export function StepDecision({ project, step, attempt, onDone }: {
 
   return (
     <section className="decide" aria-label="Decision">
+      <p className="step-pos">{heading}</p>
+      {attempt.ownerNote && <OwnerAsk text={attempt.ownerNote} />}
       {attempt.verdict && <p className="verdict">{attempt.verdict}</p>}
       <p className="ask">
         {failed ? `Step ${step.label} stopped. What should the agent do?` : `Accept step ${step.label}: ${step.title}?`}
       </p>
       <p className="check-line">
-        <CheckBadge attempt={attempt} /> {attempt.filesChanged !== null && <ChangeSize attempt={attempt} />}
+        <CheckBadge attempt={attempt} withExit /> {attempt.filesChanged !== null && <ChangeSize attempt={attempt} />}
       </p>
+      <ServerCheck attempt={attempt} />
       <Callouts callouts={attempt.callouts} />
-      <Criteria project={project} step={step} attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} />
-      <label className="note">
-        {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
-        <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-      </label>
+      <Criteria step={step} attempt={attempt} />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />
+      {previous && (
+        <LazyDisclosure className="compare" summary={`Compare with previous attempt (${previous.n})`}>
+          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+        </LazyDisclosure>
+      )}
+      {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
+      {(failed || reveal.open) && (
+        <label className="note">
+          {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
+          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
+        </label>
+      )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
-        {!failed && <button className="primary" disabled={busy} onClick={() => act(true)}>Accept step {step.label}</button>}
-        <button className={failed ? "primary" : ""} disabled={busy} onClick={() => act(false)}>
-          {failed ? "Retry with this answer" : "Send back with changes"}
-        </button>
+        {!failed && <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Accept step {step.label}</button>}
+        {failed
+          ? <button className="primary" disabled={busy || blocked} onClick={() => act(false)}>Retry with this answer</button>
+          : <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />}
       </div>
     </section>
   );
@@ -155,38 +302,13 @@ export function StepTimeline({ project, cardId, info, onChanged, decidingStepId,
   working: boolean;
 }) {
   const current = currentStep(info.steps);
-  const [err, setErr] = useState("");
-  // Shown immediately; reverted if the server refuses.
-  const [mode, setModeShown] = useState(info.approvalMode);
-  useEffect(() => setModeShown(info.approvalMode), [info.approvalMode]);
-  const setMode = async (next: StepsInfo["approvalMode"]) => {
-    const prev = mode;
-    setModeShown(next);
-    try {
-      setErr("");
-      await api.setApprovalMode(project, cardId, next);
-      onChanged();
-    } catch (x) {
-      setModeShown(prev);
-      setErr(`Could not change when you check steps: ${(x as Error).message}`);
-    }
-  };
+  const { mode, setMode, err } = useApprovalMode(project, cardId, info.approvalMode, onChanged);
 
   return (
     <section aria-labelledby="steps-h">
       <div className="steps-head">
         <h2 id="steps-h">Plan: {planPosition(info.steps)}</h2>
-        <fieldset className="mode">
-          <legend className="visually-hidden">When do you check steps?</legend>
-          <label>
-            <input type="radio" name="mode" checked={mode === "checkpoints"} onChange={() => setMode("checkpoints")} />
-            Only flagged steps
-          </label>
-          <label>
-            <input type="radio" name="mode" checked={mode === "every_step"} onChange={() => setMode("every_step")} />
-            Every step
-          </label>
-        </fieldset>
+        <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />
       </div>
       {err && <p className="error" role="alert">{err}</p>}
       <ol className="steps">
@@ -214,8 +336,10 @@ function StepRow({ project, step, open, shownAbove, working }: {
             {step.title}
             {step.kind === "fix" && <span className="step-origin">Fix from code review{step.reworkRound ? `, round ${step.reworkRound}` : ""}</span>}
           </span>
-          <span className={`chip chip-${stopped ? "stopped" : step.status}`}>{status}</span>
-          {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
+          <span className="step-status">
+            <span className={`chip chip-${stopped ? "stopped" : step.status}`}>{status}</span>
+            {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
+          </span>
         </summary>
         <div className="step-body">
           {shownAbove && <p className="quiet">Details are in the decision above.</p>}
@@ -227,9 +351,10 @@ function StepRow({ project, step, open, shownAbove, working }: {
           )}
           {a && !shownAbove && (
             <>
+              <ServerCheck attempt={a} />
               <Callouts callouts={a.callouts} />
-              <Criteria project={project} step={step} attempt={a} />
-              <EvidenceList project={project} evidence={a.evidence} />
+              <Criteria step={step} attempt={a} />
+              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion />
             </>
           )}
           {step.attempts.length > 1 && (
@@ -238,8 +363,11 @@ function StepRow({ project, step, open, shownAbove, working }: {
               <ol>
                 {step.attempts.slice(0, -1).map((x) => (
                   <li key={x.id}>
-                    Attempt {x.n}: {x.verdict ?? "(no result)"}
-                    {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}
+                    <LazyDisclosure
+                      summary={<>Attempt {x.n}: {x.verdict ?? "(no result)"}
+                        {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}</>}>
+                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false} />
+                    </LazyDisclosure>
                   </li>
                 ))}
               </ol>
@@ -253,10 +381,64 @@ function StepRow({ project, step, open, shownAbove, working }: {
 
 // ── shared pieces ────────────────────────────────────────────────────
 
-function CheckBadge({ attempt }: { attempt: Attempt }) {
+function CheckBadge({ attempt, withExit = false }: { attempt: Attempt; withExit?: boolean }) {
   const s = attempt.checkStatus ?? "none";
   const text = { pass: "Check passed", fail: "Check failed", error: "Check could not run", none: "No automatic check" }[s];
-  return <span className={`check check-${s}`}>{text}</span>;
+  const exit = withExit && s !== "none" && attempt.checkExitCode !== null ? ` · exit ${attempt.checkExitCode}` : "";
+  return <span className={`check check-${s}`}>{text}{exit}</span>;
+}
+
+/** The server's own check output, read from the database column (never from an evidence caption), as plain text. */
+function ServerCheck({ attempt }: { attempt: Attempt }) {
+  if (!attempt.checkOutput?.trim()) return null;
+  return (
+    <details className="server-check">
+      <summary>Server check output <span className="src src-server">From the server</span></summary>
+      <pre className="agent-text">{attempt.checkOutput}</pre>
+    </details>
+  );
+}
+
+/** The owner's own change request that started this attempt; long ones collapse after 6 lines. Plain text. */
+function OwnerAsk({ text }: { text: string }) {
+  const lines = text.split("\n");
+  const rest = lines.slice(6).join("\n");
+  return (
+    <div className="you-asked">
+      <p className="you-asked-title">You asked:</p>
+      <pre className="agent-text">{lines.slice(0, 6).join("\n")}</pre>
+      {rest.trim() && (
+        <details>
+          <summary>Show the rest of your request</summary>
+          <pre className="agent-text">{rest}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+/** Content is built only once opened, so evidence images of a past attempt are not fetched until then. */
+function LazyDisclosure({ summary, className, children }: { summary: ReactNode; className?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={className} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary>{summary}</summary>
+      {open && children}
+    </details>
+  );
+}
+
+/** What one earlier attempt showed: what the agent said, how the check went, and its evidence. */
+function AttemptProof({ project, attempt, idPrefix, lead = true }: { project: string; attempt: Attempt; idPrefix: string; lead?: boolean }) {
+  return (
+    <div className="attempt-proof">
+      {lead && attempt.verdict && <p className="step-verdict">{attempt.verdict}</p>}
+      {lead && attempt.rejectNote && <p className="reject-note">Sent back: “{attempt.rejectNote}”</p>}
+      <p className="check-line"><CheckBadge attempt={attempt} withExit /></p>
+      <ServerCheck attempt={attempt} />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled />
+    </div>
+  );
 }
 
 function ChangeSize({ attempt }: { attempt: Attempt }) {
@@ -284,17 +466,18 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
 }
 
 /** Done criteria, each with the numbers of the evidence that supports it. */
-function Criteria({ step, attempt }: { project: string; step: Step; attempt: Attempt }) {
+function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
   return (
     <ul className="criteria">
       {step.doneCriteria.map((c, i) => {
-        const refs = attempt.evidence.filter((e) => e.criterionIndex === i);
+        // A log that only repeats the server check output is not listed, so it is not linked either.
+        const refs = attempt.evidence.filter((e) => e.criterionIndex === i && !e.duplicatesCheckOutput);
         return (
           <li key={i}>
             {c}
             {refs.length > 0
               ? <span className="refs"> Evidence {refs.map((e) => (
-                  <button key={e.id} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(e.id)}>
+                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(`ev-s-${e.id}`)}>
                     {e.seq}
                   </button>
                 )).reduce<ReactNode[]>((acc, x, j) => j ? [...acc, ", ", x] : [x], [])}</span>
@@ -307,20 +490,43 @@ function Criteria({ step, attempt }: { project: string; step: Step; attempt: Att
 }
 
 // Not an <a href="#…">: the app routes on the URL hash, so an anchor would navigate away.
-function showEvidence(id: number) {
-  const el = document.getElementById(`ev-${id}`);
+function showEvidence(elementId: string) {
+  const el = document.getElementById(elementId);
   if (!el) return;
   el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
   el.focus({ preventScroll: true });
 }
 
-export function EvidenceList({ project, evidence }: { project: string; evidence: Evidence[] }) {
-  if (evidence.length === 0) return <p className="quiet">No evidence attached.</p>;
+function backToCriterion(evidenceId: number) {
+  const el = document.getElementById(`ref-${evidenceId}`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+  el.focus({ preventScroll: true });
+}
+
+/**
+ * `idPrefix` keeps element ids unique where the same attempt's evidence can appear twice on a page
+ * (ev-s = the decision, ev-s-cmp = Compare, ev-s-tl = timeline, ev-q = a question). `labelled` shows where each item
+ * came from: the server (a diff) or the agent. Logs that only repeat the server check output are left out.
+ */
+export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false }: {
+  project: string; evidence: Evidence[]; idPrefix: string; labelled?: boolean; backToCriterion?: boolean;
+}) {
+  const shown = evidence.filter((e) => !e.duplicatesCheckOutput);
+  if (shown.length === 0) return <p className="quiet">No evidence attached.</p>;
   return (
     <ol className="evidence-list">
-      {evidence.map((e) => (
-        <li key={e.id} id={`ev-${e.id}`} tabIndex={-1}>
+      {shown.map((e) => (
+        <li key={e.id} id={`${idPrefix}-${e.id}`} tabIndex={-1}>
+          {labelled && (
+            <span className={`src src-${e.source === "server" ? "server" : "agent"}`}>
+              {e.source === "server" ? "From the server" : "Attached by the agent"}
+            </span>
+          )}
           <EvidenceItem project={project} e={e} />
+          {backable && e.criterionIndex !== null && (
+            <button type="button" className="link back-to-criterion" onClick={() => backToCriterion(e.id)}>Back to criterion</button>
+          )}
         </li>
       ))}
     </ol>

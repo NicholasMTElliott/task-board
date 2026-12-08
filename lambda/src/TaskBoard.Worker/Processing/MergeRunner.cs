@@ -233,7 +233,8 @@ public sealed class MergeRunner(
                                 : TransitionKeys.Error;
 
                             var detail = $"Merge conflicts between `{workBranch}` and `{defaultBranch}` could not be resolved automatically.";
-                            await PostComment(cardId, detail, card, state, runId, cancellationToken);
+                            // A failure is a "result" event like every other merge refusal, so the page's Error headline finds it.
+                            await PostCommentBestEffort(cardId, state, runId, detail, cancellationToken);
                             await TransitionBestEffort(cardId, state, transitionKey, cancellationToken);
                             return new AgentRunResult(AgentOutcome.ERROR, detail);
                         }

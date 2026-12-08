@@ -193,14 +193,10 @@ public sealed class DependencyGuard(
             ColumnId = string.IsNullOrWhiteSpace(card.ColumnId) ? blocker.ColumnId : card.ColumnId,
         };
 
-    private static bool IsClosedSatisfied(CardDependency blocker) =>
-        blocker.IsClosed == true
-        && (blocker.StateReason is null
-            || string.Equals(blocker.StateReason, "completed", StringComparison.OrdinalIgnoreCase));
+    private static bool IsClosedSatisfied(CardDependency blocker) => DependencySatisfaction.IsClosedSatisfied(blocker);
 
     private static bool IsSatisfied(CardDependency blocker, HashSet<string> satisfiedColumns) =>
-        (blocker.ColumnId is not null && satisfiedColumns.Contains(blocker.ColumnId))
-        || IsClosedSatisfied(blocker);
+        DependencySatisfaction.IsSatisfied(blocker, satisfiedColumns);
 
     private static string BuildBlockedComment(IReadOnlyList<CardDependency> unresolved)
     {

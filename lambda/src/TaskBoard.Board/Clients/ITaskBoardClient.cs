@@ -78,7 +78,9 @@ public sealed record BoardCard(
     TimeSpan? ClaimRemaining = null,
     string? CardType = null,
     string? Priority = null,
-    decimal? Estimate = null);
+    decimal? Estimate = null,
+    // When the card entered its current column; set by a database trigger on moves only (V38).
+    DateTimeOffset? ColumnEnteredAt = null);
 
 /// <summary>A worker is running this card in place: live claim, card still in the column it was claimed in (V35). Display and 409 only.</summary>
 public sealed record CardWorking(string By, DateTimeOffset Since, DateTimeOffset Until);

@@ -304,6 +304,46 @@ public class DbBoardClientTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ColumnEnteredAt_MovesWithAMove_NotWithFieldLabelOrCommentChanges()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("Wait", "", CardType: "task"), ct);
+        var entered = (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt;
+        Assert.NotNull(entered);
+
+        await Task.Delay(30);
+        await ctx.Board.SetFieldAsync(id, "Estimate", "4", ct);
+        await ctx.Board.SetFieldAsync(id, "area", "web", ct);
+        await ctx.Board.AddLabelAsync(id, "ui", ct);
+        await ctx.Board.AssignAsync(id, "agent-a", ct);
+        await ctx.Board.AddCommentAsync(id, "a note", ct);
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
+        // Moving to the column it is already in is not entering it.
+        await ctx.Board.MoveCardToColumnAsync(id, "Backlog", ct);
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
+        // Plain SQL that names the column but does not change it (the trigger fires on UPDATE OF column_name) keeps it too.
+        await using (var same = _ds!.CreateCommand("UPDATE board_card SET column_name = column_name, updated_at_utc = NOW() WHERE card_id = $1"))
+        {
+            same.Parameters.AddWithValue(long.Parse(id));
+            await same.ExecuteNonQueryAsync(ct);
+        }
+        Assert.Equal(entered, (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt);
+
+        await ctx.Board.MoveCardToColumnAsync(id, "Designed", ct);
+        var moved = (await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt;
+        Assert.True(moved > entered, $"{moved} should be after {entered}");
+
+        // Leaving and coming back is a new entry: the revision a decision is checked against changes.
+        await ctx.Board.MoveCardToColumnAsync(id, "Backlog", ct);
+        await ctx.Board.MoveCardToColumnAsync(id, "Designed", ct);
+        Assert.True((await ctx.Board.GetCardAsync(id, ct)).ColumnEnteredAt > moved);
+    }
+
+    [Fact]
     public void StartupValidator_Db_RequiresProjectAndConnectionString()
     {
         var config = new ConfigurationBuilder()

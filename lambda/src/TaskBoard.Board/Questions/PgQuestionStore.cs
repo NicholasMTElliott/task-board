@@ -51,6 +51,10 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
         var batch = Guid.NewGuid();
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Lock the card first (the order owner decisions use): a decision that already checked "no open questions"
+        // and moved the card commits before this insert, and a worker that lost its claim in the meantime
+        // (lease over, or the owner moved the card) writes nothing.
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         await using (var cmd = new NpgsqlCommand("UPDATE card_question SET status = 'withdrawn' WHERE card_id = $1 AND status = 'open'", conn, tx))
         {
             cmd.Parameters.AddWithValue(cardId);
@@ -84,12 +88,13 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
     }
 
     /// <summary>Open questions on a card, in the order asked.</summary>
-    public async Task<IReadOnlyList<QuestionView>> GetOpenAsync(long cardId, CancellationToken ct) =>
-        await QueryAsync("WHERE card_id = $1 AND status = 'open' ORDER BY seq", cardId, ct);
+    /// <param name="project">When set, the card must belong to this project in the same statement (else nothing is returned).</param>
+    public async Task<IReadOnlyList<QuestionView>> GetOpenAsync(long cardId, CancellationToken ct, string? project = null) =>
+        await QueryAsync("open", "seq", cardId, project, ct);
 
     /// <summary>Answered questions on a card, newest batch first (for history).</summary>
-    public async Task<IReadOnlyList<QuestionView>> GetAnsweredAsync(long cardId, CancellationToken ct) =>
-        await QueryAsync("WHERE card_id = $1 AND status = 'answered' ORDER BY answered_at_utc DESC, seq", cardId, ct);
+    public async Task<IReadOnlyList<QuestionView>> GetAnsweredAsync(long cardId, CancellationToken ct, string? project = null) =>
+        await QueryAsync("answered", "answered_at_utc DESC, seq", cardId, project, ct);
 
     /// <summary>First open question per card in a project, for board lists.</summary>
     public async Task<IReadOnlyDictionary<long, OpenQuestionSummary>> GetOpenSummariesAsync(string projectId, CancellationToken ct)
@@ -127,6 +132,14 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Card first, like AskAsync and owner decisions, so the three can never wait on each other in a circle.
+        await using (var lockCard = new NpgsqlCommand(
+            "SELECT 1 FROM board_card WHERE card_id = $1 AND ($2::text IS NULL OR project_id = $2) FOR UPDATE", conn, tx))
+        {
+            lockCard.Parameters.AddWithValue(cardId);
+            lockCard.Parameters.Add(Text(then?.Project));
+            if (await lockCard.ExecuteScalarAsync(ct) is null) throw new KeyNotFoundException($"Card #{cardId} not found.");
+        }
         var open = new HashSet<long>();
         await using (var cmd = new NpgsqlCommand("SELECT question_id FROM card_question WHERE card_id = $1 AND status = 'open' FOR UPDATE", conn, tx))
         {
@@ -170,15 +183,20 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
-    private async Task<IReadOnlyList<QuestionView>> QueryAsync(string where, long cardId, CancellationToken ct)
+    private async Task<IReadOnlyList<QuestionView>> QueryAsync(string status, string order, long cardId, string? project, CancellationToken ct)
     {
+        // $2 = project: scoped in this statement, not by an earlier check that a reassignment could outlive.
         await using var cmd = db.CreateCommand(
             $"""
             SELECT question_id, batch_id, seq, asked_in, return_column, attempt_id, header, question, context, multi_select,
                    options::text, evidence::text, status, answer::text, answered_by, answered_at_utc, created_at_utc
-            FROM card_question {where}
+            FROM card_question
+            WHERE card_id = $1 AND status = '{status}'
+              AND ($2::text IS NULL OR EXISTS (SELECT 1 FROM board_card c WHERE c.card_id = card_question.card_id AND c.project_id = $2))
+            ORDER BY {order}
             """);
         cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.Add(Text(project));
         var list = new List<QuestionView>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))

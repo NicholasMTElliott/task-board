@@ -20,6 +20,10 @@ export type CardSummary = {
   /** "P0".."P9", or null. */
   priority: string | null;
   estimate: number | null;
+  /** When the card entered its current column (moves only). */
+  waitingSince?: string | null;
+  /** Open cards that depend on this one (counted whether or not the workflow enforces dependencies). */
+  unblocks?: number;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
@@ -31,15 +35,42 @@ export type Question = {
   evidence: { sha256: string; contentType: string; kind: Evidence["kind"]; caption: string; bytes: number }[];
 };
 export type Answer = { questionId: number; selected: number[]; text: string | null };
-export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
+export type StepProgress = {
+  done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null;
+  /** The newest attempt number of the current step; null before the first attempt. */
+  currentAttempt?: number | null;
+};
 /** One history line: kind "comment" is a person; any other kind is the worker's run log (card_event). */
-export type HistoryEntry = { kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean };
+export type HistoryEntry = {
+  kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean;
+  /** The run-log event id; null for a person's comment. */
+  eventId: number | null; state: string | null; outcome: string | null;
+};
+/**
+ * Which events are the proof for the decision the card waits on, resolved by the server from the workflow.
+ * `events`: `eventIds` (headline first, then gate events of the same run); `structured`: plan, step and question decisions
+ * carry their own proof; `missing`: nothing recorded matches; `none`: the column asks nothing of the owner.
+ */
+/** The merge of a finished card, resolved by the server. Null unless the card is in a terminal column. */
+export type MergeReceipt = {
+  status: "recorded" | "unavailable";
+  reason: "no_receipt" | "older_tip" | "not_merged" | null;
+  branch: string | null; mergedSha: string | null; acceptedSha: string | null; recordedAt: string | null;
+};
+export type DecisionProof ={ status: "events" | "structured" | "missing" | "none"; eventIds: number[]; sectionKey: string | null };
 export type CardRef = { id: string; title: string | null; column?: string | null };
 /** One agent-written (or owner-edited) part of a card. `contentHash` is sent back as `baseHash` when editing. */
 export type Section = {
   key: string; title: string; content: string; contentHash: string;
   updatedBy: string; updatedKind: "agent" | "owner"; updatedAt: string;
 };
+/** A prerequisite of the card; `satisfied` follows the worker's rule. `type` and `working` say what is available on it. */
+export type Blocker = {
+  id: string; title: string | null; column: string | null; satisfied: boolean;
+  type: string | null; working: { by: string; since: string; until: string } | null;
+};
+/** `enforced`: the worker refuses to run a blocked card. `holdsAt`: the columns where it does. */
+export type DependencyGate = { enforced: boolean; holdsAt: string[] };
 export type CardDetail = {
   card: CardSummary;
   /** The brief: only what people wrote. Agent output is in `sections`. */
@@ -48,12 +79,19 @@ export type CardDetail = {
   history: HistoryEntry[];
   parent: CardRef | null;
   children: CardRef[];
-  blockedBy: CardRef[];
+  blockedBy: Blocker[];
+  dependencyGate: DependencyGate;
+  decisionProof: DecisionProof;
+  merge: MergeReceipt | null;
 };
 
 export type Evidence = {
   id: number; seq: number; kind: "image" | "video" | "markdown" | "diff" | "log"; caption: string;
   criterionIndex: number | null; sha256: string; contentType: string; bytes: number;
+  /** Computed by the server. "server" only for a diff; every log, image and note is "agent", whatever its caption says. */
+  source?: "agent" | "server";
+  /** A log whose bytes equal the attempt's recorded check output: shown once, from `checkOutput`. */
+  duplicatesCheckOutput?: boolean;
 };
 export type Callout = { level: "BLOCKER" | "CAUTION" | "NOTE"; text: string };
 export type Attempt = {
@@ -120,8 +158,15 @@ export const api = {
   steps: (project: string, id: string) => call<StepsInfo>("GET", `${p(project)}/cards/${encodeURIComponent(id)}/steps`),
   setApprovalMode: (project: string, id: string, mode: StepsInfo["approvalMode"]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/approval-mode`, { mode }),
-  approveContract: (project: string, id: string) =>
-    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`),
+  /** A decision that is a note and a move, in one transaction; refused (409) if the card left `fromColumn`. */
+  // fromColumnEnteredAt is the card's waitingSince as displayed, sent back unchanged: a card that left the column and
+  // came back has a newer one, and the decision is refused.
+  decide: (project: string, id: string, fromColumn: string, to: string, note: string, fromColumnEnteredAt?: string | null) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`,
+      { fromColumn, to, note: note || null, fromColumnEnteredAt: fromColumnEnteredAt ?? null }),
+  /** `stepIds` = the plan the owner was shown; the server refuses (409) if the plan was replaced since. */
+  approveContract: (project: string, id: string, stepIds: number[]) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`, { stepIds }),
   rejectContract: (project: string, id: string, note: string) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/reject`, { note }),
   acceptAttempt: (project: string, attemptId: number) => call<void>("POST", `${p(project)}/attempts/${attemptId}/accept`),

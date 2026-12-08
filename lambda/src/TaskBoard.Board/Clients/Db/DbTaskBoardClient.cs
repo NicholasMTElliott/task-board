@@ -27,7 +27,9 @@ public sealed class DbTaskBoardClient(
         "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_at_utc END, " +
         "CASE WHEN " + CardWorkingRule.Working + " THEN claim_expires_utc END, " +
         "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN claim_expires_utc END, " +
-        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END";
+        "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END, " +
+        // Index 16: when the card entered its column (V38 trigger; moves only).
+        "column_entered_utc";
 
     public async Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
     {
@@ -47,7 +49,7 @@ public sealed class DbTaskBoardClient(
     {
         if (!string.IsNullOrEmpty(boardId) && boardId != _options.Project)
             logger.LogWarning("Board id '{BoardId}' differs from DbBoard:Project '{Project}'; using the configured project.",
-                boardId, _options.Project);
+                LogText.Safe(boardId), _options.Project);
 
         await using var cmd = dataSource.CreateCommand(
             $"SELECT {CardColumns} FROM board_card WHERE project_id = $1 AND NOT (column_name = ANY($2)) ORDER BY card_id");
@@ -63,7 +65,7 @@ public sealed class DbTaskBoardClient(
     public async Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken)
     {
         await ExecCardUpdateAsync(cardId, "column_name = $3", columnId, cancellationToken);
-        logger.LogInformation("Moved card #{CardId} → {Column}", cardId, columnId);
+        logger.LogInformation("Moved card #{CardId} → {Column}", LogText.Safe(cardId), LogText.Safe(columnId));
     }
 
     /// <summary>
@@ -97,8 +99,28 @@ public sealed class DbTaskBoardClient(
             await cmd.ExecuteNonQueryAsync(ct);
         }
         await tx.CommitAsync(ct);
-        logger.LogInformation("Moved card #{CardId} → {Column}", cardId, column);
+        logger.LogInformation("Moved card #{CardId} → {Column}", id, LogText.Safe(column));
         return MoveOutcome.Moved;
+    }
+
+    /// <summary>
+    /// An owner decision with a note: the optional comment (author = <c>DbBoard:AgentUser</c>, the signed-in user for
+    /// the API) and the move in one transaction. Refused if the card is no longer in <paramref name="fromColumn"/>
+    /// (<see cref="CardMovedException"/>), has open questions (<see cref="OpenQuestionsException"/>), or a worker is
+    /// running it (<see cref="CardWorkingException"/>); then nothing is written. Not on the interface; only the API uses it.
+    /// </summary>
+    public async Task DecideAsync(string cardId, string fromColumn, string toColumn, string? note, CancellationToken ct,
+        DateTimeOffset? fromColumnEnteredAt = null)
+    {
+        var id = ParseId(cardId);
+        var effect = new CardEffect(MoveTo: toColumn, Comment: string.IsNullOrWhiteSpace(note) ? null : note.Trim(),
+            CommentAuthor: _options.AgentUser, ExpectColumn: fromColumn, RefuseOpenQuestions: true, Project: _options.Project,
+            ExpectColumnEnteredAt: fromColumnEnteredAt);
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await effect.ApplyAsync(conn, tx, id, ct);
+        await tx.CommitAsync(ct);
+        logger.LogInformation("Decided card #{CardId}: {From} → {To}", id, LogText.Safe(fromColumn), LogText.Safe(toColumn));
     }
 
     /// <summary>
@@ -177,7 +199,7 @@ public sealed class DbTaskBoardClient(
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)priority ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)estimate ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
         var newId = (long)(await cmd.ExecuteScalarAsync(cancellationToken))!;
-        logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, request.Title, request.TargetColumn ?? _options.DefaultColumn);
+        logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, LogText.Safe(request.Title), LogText.Safe(request.TargetColumn ?? _options.DefaultColumn));
         return newId.ToString();
     }
 
@@ -340,6 +362,6 @@ public sealed class DbTaskBoardClient(
 
         return new BoardCard(id, r.GetString(1), r.GetString(2), r.GetString(3), metadata,
             r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining,
-            cardType, priority, estimate);
+            cardType, priority, estimate, r.GetFieldValue<DateTimeOffset>(16));
     }
 }

@@ -10,9 +10,15 @@ public sealed record StepSpec(
 
 public sealed record Callout(string Level, string Text);
 
+/// <summary>
+/// <see cref="Source"/> is "server" only for a diff (the worker computes it; an agent cannot produce that kind) and
+/// "agent" for everything else. <see cref="DuplicatesCheckOutput"/>: a log whose bytes equal the attempt's recorded server
+/// check output (shown once, from the database column), never a claim that the log itself is trustworthy.
+/// </summary>
 public sealed record EvidenceView(
     long Id, int Seq, string Kind, string Caption, int? CriterionIndex,
-    string Sha256, string ContentType, long Bytes);
+    string Sha256, string ContentType, long Bytes,
+    string Source = "agent", bool DuplicatesCheckOutput = false);
 
 public sealed record AttemptView(
     long Id, int N, string Status, string? OwnerNote,
@@ -101,7 +107,8 @@ public static class StepChain
 }
 
 /// <summary>Plan position for board lists: done of total, and the first step not yet accepted.</summary>
-public sealed record StepProgress(int Done, int Total, string? CurrentLabel, string? CurrentTitle, string? CurrentStatus);
+public sealed record StepProgress(int Done, int Total, string? CurrentLabel, string? CurrentTitle, string? CurrentStatus,
+    int? CurrentAttempt = null);
 
 /// <summary>Where an attempt lives, for authorisation checks (attempt → card → project).</summary>
 public sealed record AttemptOwner(long AttemptId, long StepId, long CardId, string ProjectId, string AttemptStatus,

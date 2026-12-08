@@ -237,7 +237,23 @@ The worker still treats our board like GitHub: it polls with long backoff, keeps
 
 **Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers. **Done 2026-12-08:** a stub-agent card ran Backlog → Done (steps, a rework round, and a guarded merge to a real origin) in about 15 s; owner moves were picked up in about 0.1 s; the grep over `lambda/src`, `web/src` and `scripts` is empty.
 
-**Next:** stage UX1 (D15), from [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md).
+### Stage UX1: Trustworthy decisions and quick wins (D15)
+
+From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md). Plan: [plans/UX1-decision-trust-quick-wins.md](plans/UX1-decision-trust-quick-wins.md). Detail: [WebBoard.md](WebBoard.md).
+
+| # | Slice | Proof |
+|---|---|---|
+| 1a/1b | **Decisions load honestly.** Loading and retry states, kept drafts, no wrong form; generic decisions and plan approval are atomic and refused if the card or plan changed (`/decide`, `stepIds`). **Done.** | A failed refresh keeps typed answers and never shows the generic form. |
+| 2 | **Receipt stays, Review next focused.** **Done.** | Accept a step; focus lands on the next card's link. |
+| 3 | **Step Review proof.** Attempt header, "You asked", server check output from the database, server/agent evidence labels, compare with the previous attempt. **Done.** | A spoofed log caption is labelled as the agent's. |
+| 4 | **Plan review states the real stop count** and offers the approval mode. **Done.** | A plan with a no-check step says it stops for you. |
+| 5 | **Phone and intake polish.** Request changes behind a button, ticket head metadata, Card type legend, priority tag, backlog fold. **Done.** | Accept and the check line are on screen on a phone. |
+| 6 | **Server-resolved decision proof.** The verdict is the result that produced the decision; missing proof is explicit. **Done.** | A later cache hit never becomes the verdict. |
+| 7 | **Merge receipt on Done.** **Done.** | A receipt for older work reads "unavailable", not "merged". |
+| 8 | **Dependency state with the worker's policy.** One shared satisfaction rule; BLOCKER only when the workflow enforces it. **Done.** | A satisfied prerequisite is hidden; the steps workflow shows "Depends on". |
+| 9 | **Inbox ranking with a real wait and one reason line.** Migration V38. **Done.** | The top card says why it is first. |
+
+**Status: Done 2026-12-08** (UX1 tests green: API, web e2e desktop and phone). Next: stage UX2 (focus view, section conflict compare).
 
 ### Phase 3: Safe by default
 

@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, stepLine, workingTag, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
 export function Home({ project, columns, cards, onChanged }: Props) {
   const by = (lane: Lane) => cards.filter((c) => laneOf(c, columns) === lane);
   const you = rankForOwner(by("you"));
+  const reason = rankReason(you);
   const working = by("agents");
   const queued = by("queued");
   const backlog = by("backlog");
@@ -30,7 +31,8 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                   </span>
                   <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c, columns)}</span>
                   {stepLine(c) && <StepMeter card={c} />}
-                  <span className="decision-where">{kindOf(c)} in {c.column}</span>
+                  <span className="decision-where"><Priority card={c} />{kindOf(c)} in {c.column}<Waiting card={c} /></span>
+                  {i === 0 && reason && <span className="decision-reason">{reason}</span>}
                 </a>
               </li>
             ))}
@@ -54,7 +56,14 @@ export function Home({ project, columns, cards, onChanged }: Props) {
       <section className="lane-backlog" aria-labelledby="backlog-h">
         <h2 id="backlog-h">Backlog</h2>
         <NewCard project={project} onCreated={onChanged} />
-        {backlog.length > 0 && (
+        {backlog.length > BACKLOG_SHOWN ? (
+          <details className="backlog-more">
+            <summary>Backlog cards ({backlog.length})</summary>
+            <ul className="run-list">
+              {backlog.map((c) => <Row key={c.id} project={project} card={c} lane="backlog" />)}
+            </ul>
+          </details>
+        ) : backlog.length > 0 && (
           <ul className="run-list">
             {backlog.map((c) => <Row key={c.id} project={project} card={c} lane="backlog" />)}
           </ul>
@@ -73,6 +82,20 @@ export function Home({ project, columns, cards, onChanged }: Props) {
   );
 }
 
+/** The card's priority as a small tag; nothing when it has none. Words and a border, never colour alone. */
+function Priority({ card }: { card: CardSummary }) {
+  return card.priority ? <span className="prio"><span className="visually-hidden">Priority </span>{card.priority}</span> : null;
+}
+
+/** " · waiting 3 h", from when the card entered its column; nothing when the server has no time. */
+function Waiting({ card }: { card: CardSummary }) {
+  const w = waited(card);
+  return w ? <span className="waiting"> · waiting {w.ago}</span> : null;
+}
+
+/** More than this many backlog cards collapse behind a summary, so New card and the lanes above stay in reach. */
+const BACKLOG_SHOWN = 5;
+
 function Row({ project, card, lane }: { project: string; card: CardSummary; lane: Lane }) {
   return (
     <li>
@@ -82,7 +105,12 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
         </span>
         <span className="row-meta">
           <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : lane === "other" ? card.column : laneText[lane]}</span>
-          <span className="row-kind">{kindOf(card)}</span>
+          <Priority card={card} />
+          {/* One flex child, so "Task · waiting 3 h" reads as one phrase and the row gap doesn't split it. */}
+          <span>
+            <span className="row-kind">{kindOf(card)}</span>
+            {(lane === "queued" || lane === "other") && <Waiting card={card} />}
+          </span>
         </span>
         {lane !== "done" && stepLine(card) && <StepMeter card={card} />}
       </a>
@@ -139,7 +167,7 @@ function NewCard({ project, onCreated }: { project: string; onCreated: () => voi
         <input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus maxLength={200} />
       </label>
       <fieldset className="kind-pick">
-        <legend>Size</legend>
+        <legend>Card type</legend>
         {(["task", "story", "epic"] as const).map((k) => (
           <label key={k}>
             <input type="radio" name="kind" checked={kind === k} onChange={() => setKind(k)} />

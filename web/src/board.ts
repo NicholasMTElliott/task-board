@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, HistoryEntry } from "./api";
+import type { CardSummary, Column, HistoryEntry, MergeReceipt } from "./api";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
 
@@ -61,7 +61,13 @@ export function askFor(card: CardSummary, columns: Column[] = []): string {
   if (c === "Designed") return isStory(card) && canSplit ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
-  if (c === "Step Review") return "A step is ready for you to check.";
+  if (c === "Step Review") {
+    const p = card.steps;
+    if (p?.currentLabel) {
+      return `Step ${p.currentLabel}${p.currentAttempt ? `, attempt ${p.currentAttempt}` : ""} is ready for you to check.`;
+    }
+    return "A step is ready for you to check.";
+  }
   if (c === "Review Questions") return "Code review keeps finding problems. Send it back with guidance, or accept it as is.";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
   if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
@@ -126,14 +132,23 @@ export function kindOf(card: CardSummary): string {
   return "Task";
 }
 
-export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
+/** "Task · P1 · Estimate 3 · in Step Review" (priority and estimate only when set); "Task in Tested" with neither. */
+export function whereLine(card: CardSummary): string {
+  const extra = [card.priority, card.estimate !== null && card.estimate !== undefined ? `Estimate ${card.estimate}` : null]
+    .filter((x): x is string => !!x);
+  return extra.length === 0
+    ? `${kindOf(card)} in ${card.column}`
+    : `${[kindOf(card), ...extra].join(" · ")} · in ${card.column}`;
+}
+
+export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null };
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
 export function toChunk(e: HistoryEntry): Chunk {
   const when = new Date(e.createdAt);
   // Plain text only (agent output is untrusted, HTML comments and all); drop markdown bold markers that read as noise.
   const raw = e.body.replaceAll("**", "").trim();
-  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false };
+  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false, eventId: null };
 
   const kind = e.kind;
   const step = (e.step ?? "").replaceAll("_", " ");
@@ -152,7 +167,7 @@ export function toChunk(e: HistoryEntry): Chunk {
     rate_limit_notice: "Rate limited",
     cross_card_notification: "Note from another card",
   };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null };
 }
 
 // Agent comments open with routing lines the owner never needs ("implementer in Implementing
@@ -175,12 +190,21 @@ export function splitVerdict(text: string): { verdict: string; rest: string } {
   return { verdict: lines[0], rest: lines.slice(1).join("\n") };
 }
 
-/** Bottom line for finished cards, e.g. "Merged to mainline." */
-export function outcomeLine(card: CardSummary, chunks: Chunk[], lane: Lane): string {
+const short = (sha: string) => sha.slice(0, 12);
+
+/**
+ * Bottom line for finished cards, from the merge the server resolved (the worker's receipt, matched to the accepted tip),
+ * never from text. "not_merged" (no merge ever ran) is plain "Done.".
+ */
+export function outcomeLine(lane: Lane, merge: MergeReceipt | null | undefined): string {
   if (lane !== "done") return "";
-  // Only the worker's own events count; a person writing "merged into mainline" in a comment must not set the banner.
-  const merge = [...chunks].reverse().find((c) => c.isAgent && /merge complete|merged into/i.test(c.text));
-  return merge ? "Done. Merged to mainline." : `Done (${card.column}).`;
+  if (!merge || merge.reason === "not_merged") return "Done.";
+  if (merge.status === "recorded" && merge.mergedSha) {
+    const tip = merge.acceptedSha ? ` (accepted step tip ${short(merge.acceptedSha)})` : "";
+    return `Done. Merge recorded on ${merge.branch ?? "the default branch"}: commit ${short(merge.mergedSha)}${tip}.`;
+  }
+  const why = merge.reason === "older_tip" ? "the receipt is for older work" : "no receipt recorded";
+  return `Done · merge receipt unavailable (${why}).`;
 }
 
 /** What the owner sees after a move, so they never have to infer whether it worked. */
@@ -201,7 +225,7 @@ export function receiptFor(to: string, posted: boolean): string {
 export function stepLine(card: CardSummary): string {
   const p = card.steps;
   if (!p || p.total === 0) return "";
-  if (p.done === p.total) return `All ${p.total} steps accepted`;
+  if (p.done === p.total) return p.total === 1 ? "1 step accepted" : `All ${p.total} steps accepted`;
   return `Step ${p.done + 1} of ${p.total}: ${p.currentTitle ?? ""}`.trimEnd();
 }
 
@@ -211,14 +235,68 @@ export function questionLine(q: NonNullable<CardSummary["question"]>): string {
   return `${q.header ? `${q.header}: ` : ""}${q.question}${more}`;
 }
 
-/** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
+// Step reviews block an agent mid-task, so they come before end-of-task approvals.
+const urgency = (c: CardSummary) =>
+  c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
+const prio = (c: CardSummary) => {
+  const m = /^P(\d)$/i.exec(c.priority ?? "");
+  return m ? Number(m[1]) : 9;
+};
+/** Milliseconds since the epoch the card entered its column; cards with no value sort as newest. */
+const enteredAt = (c: CardSummary) => (c.waitingSince ? Date.parse(c.waitingSince) : Number.MAX_SAFE_INTEGER);
+const dependents = (c: CardSummary) => c.unblocks ?? 0;
+
+/**
+ * Owner-queue order: urgency (failures, agent questions, step reviews, approvals), then priority, then the cards that
+ * the most open tasks depend on, then whoever has waited longest, then card number.
+ */
 export function rankForOwner(cards: CardSummary[]): CardSummary[] {
-  // Step reviews block an agent mid-task, so they come before end-of-task approvals.
-  const urgency = (c: CardSummary) =>
-    c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
-  const prio = (c: CardSummary) => {
-    const m = /^P(\d)$/i.exec(c.priority ?? "");
-    return m ? Number(m[1]) : 9;
-  };
-  return [...cards].sort((a, b) => urgency(a) - urgency(b) || prio(a) - prio(b) || Number(a.id) - Number(b.id));
+  return [...cards].sort((a, b) =>
+    urgency(a) - urgency(b) || prio(a) - prio(b) || dependents(b) - dependents(a)
+    || enteredAt(a) - enteredAt(b) || Number(a.id) - Number(b.id));
+}
+
+/** "09:14" for today, "Tue 09:14" for another day. */
+function stamp(ms: number, now: Date): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  return d.toDateString() === now.toDateString() ? time : `${d.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+}
+
+/** How long a card has been in its column: "10 min", "3 h", "2 d". Null when the server gave no time. */
+export function waited(card: CardSummary, now: Date = new Date()): { ago: string; since: string } | null {
+  if (!card.waitingSince) return null;
+  const ms = Date.parse(card.waitingSince);
+  if (Number.isNaN(ms)) return null;
+  const minutes = Math.max(0, Math.floor((now.getTime() - ms) / 60_000));
+  const ago = minutes < 1 ? "under a minute" : minutes < 60 ? `${minutes} min` : minutes < 48 * 60 ? `${Math.floor(minutes / 60)} h` : `${Math.floor(minutes / 1440)} d`;
+  return { ago, since: stamp(ms, now) };
+}
+
+/**
+ * The one reason the first card is first: the factor that separates it from the second, in the order the queue is sorted by.
+ * `sorted` is already in `rankForOwner` order. A single card has no rival, so it says how long it has waited.
+ */
+export function rankReason(sorted: CardSummary[], now: Date = new Date()): string {
+  const [a, b] = sorted;
+  if (!a) return "";
+  if (!b) {
+    const w = waited(a, now);
+    return w ? `Waiting since ${w.since} (${w.ago}).` : "";
+  }
+  if (urgency(a) !== urgency(b)) {
+    if (urgency(a) === 0) return "First: a failed run stops this card until you act.";
+    if (urgency(a) === 1) return "First: an agent is waiting for your answer.";
+    if (urgency(a) === 2) return "First: an agent is paused mid-task until you check this step.";
+  }
+  if (prio(a) !== prio(b)) return `First: priority ${a.priority}.`;
+  if (dependents(a) !== dependents(b)) {
+    const n = dependents(a);
+    return `First: ${n} open ${n === 1 ? "task depends" : "tasks depend"} on this.`;
+  }
+  if (enteredAt(a) !== enteredAt(b)) {
+    const w = waited(a, now);
+    return w ? `First: waiting longest, since ${w.since}.` : "";
+  }
+  return "First by card number.";
 }

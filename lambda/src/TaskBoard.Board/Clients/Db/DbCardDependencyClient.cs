@@ -48,6 +48,33 @@ public sealed class DbCardDependencyClient(
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// For every card that others wait on: how many distinct open dependent cards there are. A dependent is open when it is not
+    /// closed and its column is not in <paramref name="excludedColumns"/> (terminal, satisfied and backlog columns; compared
+    /// case-insensitively). One query for the whole project. Counted whether or not the workflow enforces the policy.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<long, int>> GetOpenDependentCountsAsync(
+        IReadOnlyCollection<string> excludedColumns, CancellationToken ct)
+    {
+        await using var cmd = dataSource.CreateCommand(
+            """
+            SELECT d.blocker_card_id, COUNT(DISTINCT d.blocked_card_id)::int
+            FROM board_card_dependency d JOIN board_card b ON b.card_id = d.blocked_card_id
+            WHERE b.project_id = $1 AND NOT b.is_closed AND NOT (lower(b.column_name) = ANY($2))
+            GROUP BY d.blocker_card_id
+            """);
+        cmd.Parameters.AddWithValue(_project);
+        cmd.Parameters.Add(new NpgsqlParameter
+        {
+            Value = excludedColumns.Select(c => c.ToLowerInvariant()).ToArray(),
+            NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text,
+        });
+        var result = new Dictionary<long, int>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) result[r.GetInt64(0)] = r.GetInt32(1);
+        return result;
+    }
+
     private async Task<IReadOnlyList<CardDependency>> QueryAsync(
         string where, string otherCol, string cardId, CancellationToken ct)
     {

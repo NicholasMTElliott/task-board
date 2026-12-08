@@ -15,18 +15,22 @@ public sealed class PgStepStore(NpgsqlDataSource db)
 
     // ── reads ─────────────────────────────────────────────────────────────
 
-    public async Task<IReadOnlyList<StepView>> GetStepsAsync(long cardId, bool includeStale, CancellationToken ct)
+    /// <param name="project">When set, the card must belong to this project in the same statement (else no steps).</param>
+    public async Task<IReadOnlyList<StepView>> GetStepsAsync(long cardId, bool includeStale, CancellationToken ct, string? project = null)
     {
         var steps = new List<(long Id, int Seq, string Label, string Title, string Criteria, string? Check, string Proof,
             bool NeedsOwner, string Kind, string Status, bool Stale, int? Round)>();
         await using (var cmd = db.CreateCommand(
             """
             SELECT step_id, seq, label, title, done_criteria::text, check_command, proof, needs_owner, kind, status, stale, rework_round
-            FROM task_step WHERE card_id = $1 AND ($2 OR NOT stale) ORDER BY seq
+            FROM task_step WHERE card_id = $1 AND ($2 OR NOT stale)
+              AND ($3::text IS NULL OR EXISTS (SELECT 1 FROM board_card c WHERE c.card_id = task_step.card_id AND c.project_id = $3))
+            ORDER BY seq
             """))
         {
             cmd.Parameters.AddWithValue(cardId);
             cmd.Parameters.AddWithValue(includeStale);
+            cmd.Parameters.Add(Text(project));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
                 steps.Add((r.GetInt64(0), r.GetInt32(1), r.GetString(2), r.GetString(3), r.GetString(4),
@@ -41,10 +45,12 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             """
             SELECT e.attempt_id, e.evidence_id, e.seq, e.kind, e.caption, e.criterion_index, e.artifact_sha256, e.content_type, e.bytes
             FROM step_evidence e JOIN step_attempt a ON a.attempt_id = e.attempt_id
-            WHERE a.step_id = ANY($1) ORDER BY e.attempt_id, e.seq
+            JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
+            WHERE a.step_id = ANY($1) AND ($2::text IS NULL OR c.project_id = $2) ORDER BY e.attempt_id, e.seq
             """))
         {
             cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            cmd.Parameters.Add(Text(project));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
@@ -57,25 +63,38 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         var attempts = new Dictionary<long, List<AttemptView>>();
         await using (var cmd = db.CreateCommand(
             """
-            SELECT step_id, attempt_id, n, status, owner_note, base_sha, commit_sha, verdict, detail, callouts::text,
-                   check_status, check_exit_code, check_output, files_changed, lines_added, lines_removed,
-                   decided_by, decided_at_utc, reject_note, auto_accepted, started_at_utc, finished_at_utc
-            FROM step_attempt WHERE step_id = ANY($1) ORDER BY step_id, n
+            SELECT a.step_id, a.attempt_id, a.n, a.status, a.owner_note, a.base_sha, a.commit_sha, a.verdict, a.detail, a.callouts::text,
+                   a.check_status, a.check_exit_code, a.check_output, a.files_changed, a.lines_added, a.lines_removed,
+                   a.decided_by, a.decided_at_utc, a.reject_note, a.auto_accepted, a.started_at_utc, a.finished_at_utc
+            FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
+            WHERE a.step_id = ANY($1) AND ($2::text IS NULL OR c.project_id = $2) ORDER BY a.step_id, a.n
             """))
         {
             cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            cmd.Parameters.Add(Text(project));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
                 var stepId = r.GetInt64(0);
                 var attemptId = r.GetInt64(1);
                 if (!attempts.TryGetValue(stepId, out var list)) attempts[stepId] = list = [];
+                var checkOutput = Str(r, 12);
+                // Same bytes the worker hashes when it stores the check output as a log (StepLoopRunner).
+                var outputSha = string.IsNullOrEmpty(checkOutput)
+                    ? null
+                    : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(checkOutput))).ToLowerInvariant();
+                var marked = (evidence.GetValueOrDefault(attemptId) ?? []).Select(e => e with
+                {
+                    Source = e.Kind == "diff" ? "server" : "agent",
+                    DuplicatesCheckOutput = e.Kind == "log" && outputSha is not null
+                        && string.Equals(e.Sha256, outputSha, StringComparison.OrdinalIgnoreCase),
+                }).ToList();
                 list.Add(new AttemptView(
                     attemptId, r.GetInt32(2), r.GetString(3), Str(r, 4), Str(r, 5), Str(r, 6), Str(r, 7), Str(r, 8),
                     JsonSerializer.Deserialize<List<Callout>>(r.GetString(9), Json) ?? [],
                     Str(r, 10), Int(r, 11), Str(r, 12), Int(r, 13), Int(r, 14), Int(r, 15),
                     Str(r, 16), Time(r, 17), Str(r, 18), r.GetBoolean(19), Time(r, 20)!.Value, Time(r, 21),
-                    evidence.GetValueOrDefault(attemptId) ?? []));
+                    marked));
             }
         }
 
@@ -94,7 +113,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
                    COUNT(*)::int AS total,
                    (array_agg(s.label  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
                    (array_agg(s.title  ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
-                   (array_agg(s.status ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1]
+                   (array_agg(s.status ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1],
+                   (SELECT MAX(a.n)::int FROM step_attempt a
+                    WHERE a.step_id = (array_agg(s.step_id ORDER BY s.seq) FILTER (WHERE s.status <> 'accepted'))[1])
             FROM task_step s JOIN board_card c ON c.card_id = s.card_id
             WHERE c.project_id = $1 AND NOT s.stale
             GROUP BY s.card_id
@@ -104,7 +125,8 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
             result[r.GetInt64(0)] = new StepProgress(r.GetInt32(1), r.GetInt32(2),
-                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5));
+                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5),
+                r.IsDBNull(6) ? null : r.GetInt32(6));
         return result;
     }
 
@@ -138,17 +160,19 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
-    public async Task<string> GetApprovalModeAsync(long cardId, CancellationToken ct)
+    public async Task<string> GetApprovalModeAsync(long cardId, CancellationToken ct, string? project = null)
     {
-        await using var cmd = db.CreateCommand("SELECT approval_mode FROM board_card WHERE card_id = $1");
+        await using var cmd = db.CreateCommand("SELECT approval_mode FROM board_card WHERE card_id = $1 AND ($2::text IS NULL OR project_id = $2)");
         cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.Add(Text(project));
         return await cmd.ExecuteScalarAsync(ct) as string ?? ApprovalModes.Checkpoints;
     }
 
-    public async Task<string?> GetContractStatusAsync(long cardId, CancellationToken ct)
+    public async Task<string?> GetContractStatusAsync(long cardId, CancellationToken ct, string? project = null)
     {
-        await using var cmd = db.CreateCommand("SELECT contract_status FROM board_card WHERE card_id = $1");
+        await using var cmd = db.CreateCommand("SELECT contract_status FROM board_card WHERE card_id = $1 AND ($2::text IS NULL OR project_id = $2)");
         cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.Add(Text(project));
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
@@ -159,6 +183,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Lock the card before touching its steps: approval locks the card first too, so a proposal cannot hold
+        // step rows (and a share lock on the card) while an approval waits on it.
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         await Exec(conn, tx, ct, "DELETE FROM task_step WHERE card_id = $1 AND kind = 'planned' AND NOT EXISTS (SELECT 1 FROM step_attempt a WHERE a.step_id = task_step.step_id)", cardId);
         var start = await NextSeqAsync(conn, tx, cardId, ct);
         var planned = await CountAsync(conn, tx, cardId, "planned", ct);
@@ -193,6 +220,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Card first (a re-proposal and approvals do the same); otherwise reserving the next (card_id, seq) takes a
+        // share lock on the card that an overlapping re-proposal can be waiting behind. A worker without a live claim writes nothing.
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         int round;
         await using (var cmd = new NpgsqlCommand("SELECT COALESCE(MAX(rework_round), 0) + 1 FROM task_step WHERE card_id = $1", conn, tx))
         {
@@ -228,8 +258,8 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// Merge guard input: the verified step chain (see <see cref="StepChain"/>). Expected tip = the last link;
     /// a step with no commit leaves its first-attempt base as the link.
     /// </summary>
-    public async Task<MergeExpectation> GetMergeExpectationAsync(long cardId, CancellationToken ct) =>
-        StepChain.Evaluate(await GetStepsAsync(cardId, includeStale: true, ct));
+    public async Task<MergeExpectation> GetMergeExpectationAsync(long cardId, CancellationToken ct, string? project = null) =>
+        StepChain.Evaluate(await GetStepsAsync(cardId, includeStale: true, ct, project));
 
     // ── attempt lifecycle (worker) ───────────────────────────────────────
 
@@ -403,6 +433,16 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     private static async Task<long?> DecideAttemptAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long attemptId, string set,
         string fromStatuses, string stepStatus, CancellationToken ct, params object[] args)
     {
+        // Card row first: the order every other decision path (contract, answers, proposals) takes, so none can wait on another in a circle.
+        await using (var lockCard = new NpgsqlCommand(
+            """
+            SELECT 1 FROM board_card WHERE card_id = (SELECT s.card_id FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE a.attempt_id = $1)
+            FOR UPDATE
+            """, conn, tx))
+        {
+            lockCard.Parameters.AddWithValue(attemptId);
+            if (await lockCard.ExecuteScalarAsync(ct) is null) return null;
+        }
         long stepId;
         await using (var cmd = new NpgsqlCommand(
             $"UPDATE step_attempt SET {set} WHERE attempt_id = $1 AND status IN ({fromStatuses}) RETURNING step_id", conn, tx))
@@ -422,16 +462,42 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// Approves or rejects a proposed contract, applying <paramref name="then"/> in the same transaction.
     /// False (nothing changed) if there is no proposed contract — e.g. another tab decided first.
     /// </summary>
-    public async Task<bool> DecideContractAsync(long cardId, bool approve, CardEffect then, CancellationToken ct)
+    /// <param name="expectedStepIds">
+    /// The steps the owner was shown. When given, they must equal the card's non-stale steps, else
+    /// <see cref="PlanChangedException"/> (a re-proposal replaced the plan after the owner opened it). The check runs
+    /// after the conditional update, in the same transaction, so a refusal rolls the decision back.
+    /// </param>
+    public async Task<bool> DecideContractAsync(long cardId, bool approve, CardEffect then, CancellationToken ct,
+        IReadOnlyCollection<long>? expectedStepIds = null, string? project = null)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Lock the card first (a re-proposal does the same), then decide on the locked row. The project is part of the statement.
         await using (var cmd = new NpgsqlCommand(
-            "UPDATE board_card SET contract_status = $2 WHERE card_id = $1 AND contract_status = 'proposed'", conn, tx))
+            "SELECT 1 FROM board_card WHERE card_id = $1 AND ($2::text IS NULL OR project_id = $2) FOR UPDATE", conn, tx))
+        {
+            cmd.Parameters.AddWithValue(cardId);
+            cmd.Parameters.Add(Text(project));
+            if (await cmd.ExecuteScalarAsync(ct) is null) return false;
+        }
+        await using (var cmd = new NpgsqlCommand(
+            "UPDATE board_card SET contract_status = $2 WHERE card_id = $1 AND ($3::text IS NULL OR project_id = $3) AND contract_status = 'proposed'", conn, tx))
         {
             cmd.Parameters.AddWithValue(cardId);
             cmd.Parameters.AddWithValue(approve ? "approved" : "rejected");
+            cmd.Parameters.Add(Text(project));
             if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
+        }
+        if (expectedStepIds is not null)
+        {
+            var current = new HashSet<long>();
+            await using (var cmd = new NpgsqlCommand("SELECT step_id FROM task_step WHERE card_id = $1 AND NOT stale", conn, tx))
+            {
+                cmd.Parameters.AddWithValue(cardId);
+                await using var r = await cmd.ExecuteReaderAsync(ct);
+                while (await r.ReadAsync(ct)) current.Add(r.GetInt64(0));
+            }
+            if (!current.SetEquals(expectedStepIds)) throw new PlanChangedException(cardId);
         }
         await then.ApplyAsync(conn, tx, cardId, ct);
         await tx.CommitAsync(ct);
