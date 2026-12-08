@@ -1,0 +1,124 @@
+import { useCallback, useState } from "react";
+import type { Question } from "./api";
+
+// Typed answers and notes live in sessionStorage so a failed refresh, a reload, or a trip to
+// another ticket and back never loses them. Keys: aiboard:q:{project}:{card}:{questionId} and
+// aiboard:n:{project}:{card}:{kind} (kind: step-{stepId} | plan | generic). Cleared after a
+// successful send. Storage can be blocked or full; every access is best-effort.
+
+export type Draft = { selected: number[]; text: string };
+/** What is stored: the draft plus enough of the question to show it later if the batch changes. */
+type Stored = Draft & { header: string | null; question: string; labels: string[] };
+export type Orphan = { id: number; header: string | null; question: string; chosen: string[]; text: string };
+
+const store = {
+  get(key: string): string | null {
+    try { return sessionStorage.getItem(key); } catch { return null; }
+  },
+  set(key: string, value: string) {
+    try { sessionStorage.setItem(key, value); } catch { /* storage unavailable */ }
+  },
+  remove(key: string) {
+    try { sessionStorage.removeItem(key); } catch { /* storage unavailable */ }
+  },
+  keys(prefix: string): string[] {
+    try {
+      const out: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k?.startsWith(prefix)) out.push(k);
+      }
+      return out;
+    } catch { return []; }
+  },
+};
+
+const qPrefix = (project: string, cardId: string) => `aiboard:q:${project}:${cardId}:`;
+const noteKey = (project: string, cardId: string, kind: string) => `aiboard:n:${project}:${cardId}:${kind}`;
+
+function readAll(project: string, cardId: string): Record<number, Stored> {
+  const prefix = qPrefix(project, cardId);
+  const all: Record<number, Stored> = {};
+  for (const k of store.keys(prefix)) {
+    const id = Number(k.slice(prefix.length));
+    try {
+      const v = JSON.parse(store.get(k) ?? "null") as Stored | null;
+      if (Number.isFinite(id) && v && Array.isArray(v.selected) && typeof v.text === "string") all[id] = v;
+    } catch { /* ignore a corrupt entry */ }
+  }
+  return all;
+}
+
+const hasContent = (d: Draft) => d.selected.length > 0 || d.text.trim().length > 0;
+
+export type QuestionDrafts = {
+  get: (q: Question) => Draft;
+  set: (q: Question, change: Partial<Draft>) => void;
+  /** Drafts for questions that are no longer open (the agent replaced its batch). */
+  orphans: Orphan[];
+  dismiss: (id: number) => void;
+  clear: () => void;
+};
+
+/** Question drafts for one card. `questions` is the open batch, or undefined while it isn't known. */
+export function useQuestionDrafts(project: string, cardId: string, questions: Question[] | undefined): QuestionDrafts {
+  const [all, setAll] = useState(() => readAll(project, cardId));
+  const prefix = qPrefix(project, cardId);
+
+  const get = useCallback((q: Question): Draft => all[q.id] ?? { selected: [], text: "" }, [all]);
+
+  const set = useCallback((q: Question, change: Partial<Draft>) => {
+    setAll((cur) => {
+      const base = cur[q.id] ?? { selected: [], text: "" };
+      const next: Draft = { selected: change.selected ?? base.selected, text: change.text ?? base.text };
+      const stored: Stored = {
+        ...next, header: q.header, question: q.question,
+        labels: q.options.map((o) => o.label),
+      };
+      if (hasContent(next)) store.set(prefix + q.id, JSON.stringify(stored));
+      else store.remove(prefix + q.id);
+      return { ...cur, [q.id]: stored };
+    });
+  }, [prefix]);
+
+  const dismiss = useCallback((id: number) => {
+    store.remove(prefix + id);
+    setAll((cur) => {
+      const { [id]: _gone, ...rest } = cur;
+      return rest;
+    });
+  }, [prefix]);
+
+  const clear = useCallback(() => {
+    for (const k of store.keys(prefix)) store.remove(k);
+    setAll({});
+  }, [prefix]);
+
+  const open = new Set((questions ?? []).map((q) => q.id));
+  const orphans: Orphan[] = !questions || questions.length === 0
+    ? []
+    : Object.entries(all)
+      .filter(([id, d]) => !open.has(Number(id)) && hasContent(d))
+      .map(([id, d]) => ({
+        id: Number(id), header: d.header, question: d.question, text: d.text.trim(),
+        chosen: d.selected.map((i) => d.labels[i]).filter((l): l is string => !!l),
+      }));
+
+  return { get, set, orphans, dismiss, clear };
+}
+
+/** One note (step or plan send-back note, generic decision note) kept per card. */
+export function useNoteDraft(project: string, cardId: string, kind: string): [string, (v: string) => void, () => void] {
+  const key = noteKey(project, cardId, kind);
+  const [value, setValue] = useState(() => store.get(key) ?? "");
+  const set = useCallback((v: string) => {
+    setValue(v);
+    if (v) store.set(key, v);
+    else store.remove(key);
+  }, [key]);
+  const clear = useCallback(() => {
+    store.remove(key);
+    setValue("");
+  }, [key]);
+  return [value, set, clear];
+}

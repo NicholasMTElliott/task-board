@@ -166,6 +166,17 @@ export class Seed {
     return ids;
   }
 
+  /** The agent withdraws its open questions (it is about to ask a new batch). */
+  async withdrawQuestions(cardId: string) {
+    await this.db.query("UPDATE card_question SET status = 'withdrawn' WHERE card_id = $1 AND status = 'open'", [cardId]);
+  }
+
+  /** The agent re-proposes the plan: the old steps are replaced by new rows (new ids), as ProposeContractAsync does. */
+  async replaceSteps(cardId: string, steps: StepSeed[]): Promise<number[]> {
+    await this.db.query("DELETE FROM task_step WHERE card_id = $1", [cardId]);
+    return this.steps(cardId, steps);
+  }
+
   async questionState(id: number): Promise<{ status: string; answer: { selected: number[]; text?: string } | null }> {
     return (await this.db.query("SELECT status, answer FROM card_question WHERE question_id = $1", [id])).rows[0];
   }

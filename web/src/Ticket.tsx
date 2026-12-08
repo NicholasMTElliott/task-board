@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, type CardDetail, type Column, type Question, type StepsInfo } from "./api";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { api, type Column } from "./api";
+import { useNoteDraft, useQuestionDrafts } from "./drafts";
 import { QuestionsDecision } from "./Questions";
+import { dataOf, useResource, type Res } from "./resource";
 import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
 import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
@@ -8,38 +10,50 @@ import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, 
 type Props = { project: string; cardId: string; columns: Column[]; user: string; onChanged: () => void };
 
 export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
-  const [detail, setDetail] = useState<CardDetail | null>(null);
-  const [loadErr, setLoadErr] = useState("");
   const [actionErr, setActionErr] = useState("");
   const [receipt, setReceipt] = useState("");
   const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState("");
-  const [steps, setSteps] = useState<StepsInfo | null>(null);
-  const [questions, setQuestions] = useState<Question[]>([]);
+  // Bumped when the owner submits a decision: responses to requests made before it are dropped.
+  const epoch = useRef(0);
+  const bump = useCallback(() => { epoch.current++; }, []);
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "generic");
+  // After a decision the old form must not come back while the card is re-read.
+  const [settling, setSettling] = useState(false);
 
-  const load = useCallback((): Promise<void> => {
-    api.steps(project, cardId).then(setSteps).catch(() => { /* no step data for this card */ });
-    api.questions(project, cardId).then(setQuestions).catch(() => setQuestions([]));
-    return api.card(project, cardId)
-      .then((d) => { setDetail(d); setLoadErr(""); })
-      .catch((e) => setLoadErr(e.message)); // keep showing what we have; polling retries
-  }, [project, cardId]);
+  const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
+  const fetchSteps = useCallback(() => api.steps(project, cardId), [project, cardId]);
+  const fetchQuestions = useCallback(() => api.questions(project, cardId), [project, cardId]);
+  const cardRes = useResource(fetchCard, epoch);
+  const stepsRes = useResource(fetchSteps, epoch);
+  const questionsRes = useResource(fetchQuestions, epoch);
+  const detail = dataOf(cardRes.res);
+  const steps = dataOf(stepsRes.res);
+  const questions = dataOf(questionsRes.res);
+  const drafts = useQuestionDrafts(project, cardId, questions);
+
+  const { reload: reloadCard } = cardRes;
+  const { reload: reloadSteps } = stepsRes;
+  const { reload: reloadQuestions } = questionsRes;
+  const load = useCallback((): Promise<void> =>
+    Promise.all([reloadSteps(), reloadQuestions(), reloadCard()]).then(() => undefined),
+  [reloadCard, reloadSteps, reloadQuestions]);
 
   useEffect(() => {
-    setDetail(null);
-    setSteps(null);
-    setQuestions([]);
-    setReceipt("");
     load();
     const t = setInterval(() => document.visibilityState === "visible" && load(), 10_000);
     return () => clearInterval(t);
   }, [load]);
 
   if (!detail) {
-    return loadErr
-      ? <p className="error" role="alert">{loadErr} <a href={`#/p/${project}`}>Back to board</a></p>
+    return cardRes.res.status === "failed"
+      ? (
+        <p className="error" role="alert">
+          {cardRes.res.error} <button onClick={() => load()}>Try again</button> <a href={`#/p/${project}`}>Back to board</a>
+        </p>
+      )
       : <p className="quiet">Loading…</p>;
   }
+  const loadErr = cardRes.res.status === "failed" ? cardRes.res.error : "";
 
   const card = detail.card;
   const lane = laneOf(card, columns);
@@ -51,14 +65,67 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const done = outcomeLine(card, chunks, lane);
   const stepNow = steps ? currentStep(steps.steps) : null;
   const attemptNow = lastAttempt(stepNow);
-  const decided = (text: string) => { setReceipt(text); load(); onChanged(); };
-  // Plan and step decisions have their own boxes; the generic move box covers everything else.
-  // Structured questions take over the decision box wherever the card waits on the owner.
-  const asking = questions.length > 0 && lane === "you";
-  const planDecision = !asking && card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
-  const stepDecision = !asking && card.column === "Step Review" && stepNow && attemptNow && (attemptNow.status === "presented" || attemptNow.status === "failed");
+  // A decision was submitted: show the receipt, re-read everything, then let the right form (if any) appear.
+  const decided = (text: string) => {
+    setReceipt(text);
+    setSettling(true);
+    load().then(() => setSettling(false));
+    onChanged();
+  };
+  const planDecision = card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
+  const stepDecision = card.column === "Step Review" && !!stepNow && !!attemptNow && (attemptNow.status === "presented" || attemptNow.status === "failed");
+  const planOrStepColumn = card.column === "Contract Review" || card.column === "Step Review";
 
-  const showDecide = !!ask && !asking && !planDecision && !stepDecision;
+  // Which decision form shows is decided only from resolved data. While something needed is loading
+  // or failed with nothing to show, the owner sees that, never a guess. The generic move form needs
+  // questions that are confirmed empty and never shows in the plan and step review columns.
+  let decision: ReactNode = null;
+  let generic = false;
+  let stepShown = false;
+  if (!settling) {
+    const retry = () => { load(); };
+    if (lane === "you" && questions === undefined) {
+      decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
+    } else if (lane === "you" && questions !== undefined && questions.length > 0) {
+      decision = (
+        <>
+          {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
+          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={bump} onDone={decided} />
+        </>
+      );
+    } else if (lane === "you" && questionsRes.res.status !== "ok") {
+      // Failed, and the last good answer was "no questions": that may be out of date, so ask again.
+      decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
+    } else if (lane === "you" && planOrStepColumn) {
+      if (steps === undefined) {
+        decision = <Unresolved res={stepsRes.res} onRetry={retry} />;
+      } else {
+        const banner = stepsRes.res.status === "failed" && <RefreshBanner what="note" onRetry={retry} />;
+        if (planDecision) {
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={bump} onDone={decided} /></>;
+        } else if (stepDecision) {
+          stepShown = true;
+          decision = (
+            <>
+              {banner}
+              <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
+                onSubmit={bump} onDone={decided} />
+            </>
+          );
+        } else {
+          decision = (
+            <section className="decide" aria-label="Decision">
+              <p className="ask">{ask}</p>
+              <p className="quiet">Nothing is waiting for your decision on this card right now.</p>
+            </section>
+          );
+        }
+      }
+    } else if (ask) {
+      generic = true;
+    }
+  }
+  const showDecide = generic;
 
   // An answer is required only for the "send it back to the agent" action, not for manual moves.
   const move = async (to: string, needsAnswer = false) => {
@@ -68,20 +135,34 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
     }
     setBusy(true);
     setActionErr("");
+    bump();
     let posted = false;
     try {
       if (note.trim()) {
         await api.comment(project, cardId, note.trim());
-        setNote(""); // posted; a failed move below must not post it again on retry
+        clearNote(); // posted; a failed move below must not post it again on retry
         posted = true;
       }
       await api.move(project, cardId, to);
-      setReceipt(receiptFor(to, posted));
-      load();
-      onChanged();
+      decided(receiptFor(to, posted));
     } catch (x) {
       const msg = (x as Error).message;
       setActionErr(posted ? `Answer saved, but moving the card failed: ${msg} Retry the button to move it.` : msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Manual "Move to…" only moves; it never posts the decision note.
+  const manualMove = async (to: string) => {
+    setBusy(true);
+    setActionErr("");
+    bump();
+    try {
+      await api.move(project, cardId, to);
+      decided(receiptFor(to, false));
+    } catch (x) {
+      setActionErr((x as Error).message);
     } finally {
       setBusy(false);
     }
@@ -126,9 +207,7 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
         working={!!card.working} user={user} reload={load} />
 
-      {asking && <QuestionsDecision project={project} cardId={cardId} questions={questions} onDone={decided} />}
-      {planDecision && <ContractDecision project={project} cardId={cardId} info={steps!} onDone={decided} />}
-      {stepDecision && <StepDecision project={project} step={stepNow!} attempt={attemptNow!} onDone={decided} />}
+      {decision}
 
       {showDecide && (
         <section className="decide" aria-label="Decision">
@@ -192,8 +271,8 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       )}
 
       {steps && steps.steps.length > 0 && !planDecision && (
-        <StepTimeline project={project} cardId={cardId} info={steps} onChanged={load} working={!!card.working}
-          decidingStepId={stepDecision ? stepNow!.id : undefined} />
+        <StepTimeline project={project} cardId={cardId} info={steps} onChanged={reloadSteps} working={!!card.working}
+          decidingStepId={stepShown ? stepNow!.id : undefined} />
       )}
 
       <History chunks={chunks} collapsed={lane === "done"} />
@@ -208,9 +287,33 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
         <pre className="agent-text">{detail.body || "(empty)"}</pre>
         {card.working
           ? <p className="quiet">Moves are off while an agent is working on this card.</p>
-          : <MoveTo columns={columns} current={card.column} disabled={busy} onMove={move} />}
+          : <MoveTo columns={columns} current={card.column} disabled={busy} onMove={manualMove} />}
       </details>
     </article>
+  );
+}
+
+/** A decision whose data isn't there yet: loading, or the first load failed. Never a guessed form. */
+function Unresolved({ res, onRetry }: { res: Res<unknown>; onRetry: () => void }) {
+  return (
+    <section className="decide" aria-label="Decision" aria-busy={res.status === "loading"}>
+      {res.status === "failed"
+        ? (
+          <p className="error" role="alert">
+            Couldn't load this decision: {res.error} <button onClick={onRetry}>Try again</button>
+          </p>
+        )
+        : <p className="quiet">Loading this decision…</p>}
+    </section>
+  );
+}
+
+/** The decision on screen is the last one loaded; what the owner typed is kept. */
+function RefreshBanner({ what, onRetry }: { what: "answers" | "note"; onRetry: () => void }) {
+  return (
+    <p className="banner error refresh-failed" role="alert">
+      Couldn't refresh. Your {what === "answers" ? "answers are" : "note is"} kept. <button onClick={onRetry}>Try again</button>
+    </p>
   );
 }
 

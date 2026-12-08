@@ -1,22 +1,22 @@
 import { useState } from "react";
 import { api, type Answer, type Question } from "./api";
 import { EvidenceList } from "./Steps";
+import type { Draft, QuestionDrafts } from "./drafts";
 
 // Agent questions as decisions: what is being decided, the situation, the evidence, then a few
 // options with pros, cons and what happens next. The owner can always type their own answer.
 // All agent text renders as plain text.
 
-type Draft = { selected: number[]; text: string };
-
-export function QuestionsDecision({ project, cardId, questions, onDone }: {
-  project: string; cardId: string; questions: Question[]; onDone: (receipt: string) => void;
+export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit, onDone }: {
+  project: string; cardId: string; questions: Question[]; drafts: QuestionDrafts;
+  /** Called when a send starts: the page drops responses to requests made before it. */
+  onSubmit: () => void; onDone: (receipt: string) => void;
 }) {
-  const [drafts, setDrafts] = useState<Record<number, Draft>>({});
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
-  const draft = (q: Question): Draft => drafts[q.id] ?? { selected: [], text: "" };
-  const update = (q: Question, d: Partial<Draft>) => setDrafts((all) => ({ ...all, [q.id]: { ...draft(q), ...d } }));
+  const draft = (q: Question): Draft => drafts.get(q);
+  const update = (q: Question, d: Partial<Draft>) => drafts.set(q, d);
   const answered = (q: Question) => draft(q).selected.length > 0 || draft(q).text.trim().length > 0;
   const missing = questions.filter((q) => !answered(q));
 
@@ -27,11 +27,13 @@ export function QuestionsDecision({ project, cardId, questions, onDone }: {
     }
     setBusy(true);
     setErr("");
+    onSubmit();
     try {
       const answers: Answer[] = questions.map((q) => ({
         questionId: q.id, selected: draft(q).selected, text: draft(q).text.trim() || null,
       }));
       const r = await api.answer(project, cardId, answers);
+      drafts.clear();
       onDone(r.movedTo
         ? `Answers sent. The card moved to ${r.movedTo}; the agent reads your answers first.`
         : "Answers sent.");
@@ -47,6 +49,23 @@ export function QuestionsDecision({ project, cardId, questions, onDone }: {
       <p className="ask">
         {questions.length === 1 ? "The agent needs one answer to continue." : `The agent needs ${questions.length} answers to continue.`}
       </p>
+      {drafts.orphans.length > 0 && (
+        <section className="callout notice" aria-label="Questions changed">
+          <p><strong>The agent changed its questions.</strong> Your earlier notes are kept here as text. Copy anything you still need.</p>
+          <ul className="orphans">
+            {drafts.orphans.map((o) => (
+              <li key={o.id}>
+                <p className="orphan-q">{o.header ? `${o.header}: ` : ""}{o.question}</p>
+                {o.chosen.length > 0 && <p>You chose: {o.chosen.join(", ")}</p>}
+                {o.text && <p className="orphan-text">{o.text}</p>}
+                <button type="button" className="link" onClick={() => drafts.dismiss(o.id)}>
+                  Dismiss earlier notes{o.header ? ` for ${o.header}` : ""}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {questions.map((q) => (
         <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} onChange={(d) => update(q, d)} />
       ))}

@@ -188,6 +188,13 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 
 .callout { padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1.5rem; }
 .callout.caution { background: var(--stop-wash); color: var(--stop); font-weight: 700; }
+.ticket section.callout.notice { background: var(--you-wash); border: 1px solid var(--you); margin: 0 0 1rem; }
+.callout.notice p { margin: 0 0 0.4rem; }
+.orphans { list-style: none; margin: 0.5rem 0 0; padding: 0; display: grid; gap: 0.75rem; }
+.orphan-q { font-weight: 700; }
+.orphan-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.refresh-failed { margin: 1.5rem 0 0; }
+.refresh-failed + .decide { margin-top: 0.75rem; }
 
 .history { list-style: none; padding: 0; margin: 0; }
 .history li { padding: 0.8rem 0 0.8rem 1rem; border-left: 3px solid var(--rule); }

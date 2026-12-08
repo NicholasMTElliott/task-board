@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
+import { useNoteDraft } from "./drafts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -26,10 +27,10 @@ export const lastAttempt = (step: Step | null) => step?.attempts.at(-1) ?? null;
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, onDone }: {
-  project: string; cardId: string; info: StepsInfo; onDone: (receipt: string) => void;
+export function ContractDecision({ project, cardId, info, onSubmit, onDone }: {
+  project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
 }) {
-  const [note, setNote] = useState("");
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const flagged = info.steps.filter((s) => s.needsOwner).length;
@@ -41,9 +42,11 @@ export function ContractDecision({ project, cardId, info, onDone }: {
     }
     setBusy(true);
     setErr("");
+    onSubmit();
     try {
       if (approve) await api.approveContract(project, cardId);
       else await api.rejectContract(project, cardId, note.trim());
+      clearNote();
       onDone(approve
         ? "Plan approved. The agent starts step 1; you'll see each step as it finishes."
         : "Sent back. The agent will rewrite the plan using your note.");
@@ -92,10 +95,10 @@ export function ContractDecision({ project, cardId, info, onDone }: {
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, step, attempt, onDone }: {
-  project: string; step: Step; attempt: Attempt; onDone: (receipt: string) => void;
+export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone }: {
+  project: string; cardId: string; step: Step; attempt: Attempt; onSubmit: () => void; onDone: (receipt: string) => void;
 }) {
-  const [note, setNote] = useState("");
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
@@ -107,9 +110,11 @@ export function StepDecision({ project, step, attempt, onDone }: {
     }
     setBusy(true);
     setErr("");
+    onSubmit();
     try {
       if (accept) await api.acceptAttempt(project, attempt.id);
       else await api.rejectAttempt(project, attempt.id, note.trim());
+      clearNote();
       onDone(accept
         ? `Step ${step.label} accepted. The agent moves on to the next step.`
         : `Sent back. The agent redoes step ${step.label} from the same starting point, with your note.`);
