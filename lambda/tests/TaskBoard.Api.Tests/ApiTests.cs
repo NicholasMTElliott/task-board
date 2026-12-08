@@ -244,7 +244,8 @@ public class DevKeyLoggingTests
     {
         const string key = "configured-key-0123456789abcdef";
         await using var f = new ApiFactory { HostEnvironment = "Development", DevUser = "dev@local", DevKey = key };
-        using var c = f.CreateClient();
+        // Don't follow the redirect to "/": the static UI isn't built in every CI job, so "/" can 404.
+        using var c = f.CreateClient(new() { AllowAutoRedirect = false });
         string[] logs;
         lock (f.Logs) logs = f.Logs.ToArray();
         Assert.Contains(logs, l => l.Contains("Dev login enabled"));
