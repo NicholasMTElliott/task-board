@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import "./sections.css";
-import { api, type Section } from "./api";
+import { ApiError, api, type Section } from "./api";
+import { clearSectionDraft, readSectionDraft, writeSectionDraft } from "./drafts";
+import { SectionConflict, type LatestSection } from "./SectionConflict";
 
 // Card sections: what agents wrote about a card (the design, reviews). The brief is separate and
 // only people write it. Section text is untrusted agent output, so it renders as plain text
 // (pre-wrap): never HTML, never markdown. The owner may edit an existing section; the server
 // refuses the save when the text changed since the editor opened (409) or while an agent works.
+//
+// An open edit is kept per tab (drafts.ts) and comes back after a reload. When the section changed
+// under the owner, the page shows the latest saved text next to the draft instead of just an error.
 
 type Props = {
   project: string;
@@ -14,11 +19,54 @@ type Props = {
   column: string;
   working: boolean;
   user: string;
-  /** Reload the card; resolves when the new text is on screen. */
-  reload: () => Promise<void>;
+  /** Reload the card; resolves when the new text is on screen. Resolve `false` when the re-read failed. */
+  reload: () => Promise<void | boolean>;
   /** A section's editor has (true) or no longer has (false) text that differs from what it opened with. */
   onDirtyChange?: (key: string, dirty: boolean) => void;
 };
+
+// ── what a decision screen needs ───────────────────────────────────────
+
+/**
+ * Tracks which section editors hold unsaved text. Pass `onDirtyChange` to `<Sections>`; `reason` is set while any
+ * editor is dirty (use it as the block reason of generic, plan and step decisions); `goToEdit` is for the
+ * "Go to your edit" button.
+ */
+export function useDirtySections(sections: Section[] | undefined) {
+  const [dirtyKeys, setDirtyKeys] = useState<string[]>([]);
+  const onDirtyChange = useCallback((key: string, dirty: boolean) => {
+    setDirtyKeys((cur) => (dirty ? (cur.includes(key) ? cur : [...cur, key]) : cur.includes(key) ? cur.filter((k) => k !== key) : cur));
+  }, []);
+  const names = dirtyKeys.map((k) => sections?.find((s) => s.key === k)?.title ?? k);
+  const reason = dirtyKeys.length === 0
+    ? undefined
+    : `Save or discard your edit to ${names.join(" and ")} first. Approving now would use the saved text.`;
+  const goToEdit = useCallback(() => goToSectionEdit(dirtyKeys[0]), [dirtyKeys]);
+  return { onDirtyChange, dirtyKeys, reason, goToEdit };
+}
+
+/** Opens the section's (collapsed) panel and moves focus to its editor. */
+export function goToSectionEdit(key: string | undefined) {
+  if (!key) return;
+  const panel = document.querySelector<HTMLDetailsElement>(`details.section[data-section-key="${CSS.escape(key)}"]`);
+  if (!panel) return;
+  panel.open = true;
+  const target = panel.querySelector<HTMLElement>("textarea");
+  target?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  target?.focus({ preventScroll: true });
+}
+
+/** "Save or discard your edit to Design first…" with the button that jumps to it. Renders nothing without a reason. */
+export function DirtyEditNotice({ reason, onGo }: { reason: string | undefined; onGo: () => void }) {
+  if (!reason) return null;
+  return (
+    <p className="dirty-notice" id="dirty-edit-reason">
+      {reason} <button type="button" onClick={onGo}>Go to your edit</button>
+    </p>
+  );
+}
+
+// ── the panel ───────────────────────────────────────────────────────────
 
 export function Sections({ project, cardId, sections, column, working, user, reload, onDirtyChange }: Props) {
   // No sections, no panel: an empty heading would promise content that isn't there.
@@ -35,15 +83,48 @@ export function Sections({ project, cardId, sections, column, working, user, rel
   );
 }
 
+const normalise = (text: string) => text.replace(/\n$/, "");
+const latestOf = (s: Section): LatestSection => ({ content: s.content, hash: s.contentHash, updatedBy: s.updatedBy, updatedKind: s.updatedKind, updatedAt: s.updatedAt });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type Editor = { editing: boolean; draft: string; baseText: string; baseHash: string; restored: boolean; conflict: LatestSection | null };
+
+/** A draft kept from before a reload reopens the editor; one whose section changed since opens the compare. */
+function initialEditor(project: string, cardId: string, section: Section): Editor {
+  const stored = readSectionDraft(project, cardId, section.key);
+  if (stored && stored.text !== stored.baseContent) {
+    return {
+      editing: true, draft: stored.text, baseText: stored.baseContent, baseHash: stored.baseHash, restored: true,
+      conflict: stored.baseHash !== section.contentHash ? latestOf(section) : null,
+    };
+  }
+  if (stored) clearSectionDraft(project, cardId, section.key);
+  return { editing: false, draft: "", baseText: "", baseHash: "", restored: false, conflict: null };
+}
+
 function SectionView({ project, cardId, section, open, working, user, reload, onDirtyChange }: {
-  project: string; cardId: string; section: Section; open: boolean; working: boolean; user: string; reload: () => Promise<void>;
+  project: string; cardId: string; section: Section; open: boolean; working: boolean; user: string; reload: Props["reload"];
   onDirtyChange?: (key: string, dirty: boolean) => void;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [baseText, setBaseText] = useState("");
-  const [baseHash, setBaseHash] = useState("");
+  const [init] = useState(() => initialEditor(project, cardId, section));
+  const [editing, setEditing] = useState(init.editing);
+  const [draft, setDraft] = useState(init.draft);
+  const [baseText, setBaseText] = useState(init.baseText);
+  const [baseHash, setBaseHash] = useState(init.baseHash);
+  const [restored, setRestored] = useState(init.restored);
+  // Set when the section changed under the owner: the saved text the owner has seen and can save over.
+  const [conflict, setConflict] = useState<LatestSection | null>(init.conflict);
+  const [notice, setNotice] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
   const key = section.key;
+  const editButton = useRef<HTMLButtonElement>(null);
+  const conflictHead = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+  const focusEditor = useRef(false);
+  const focusConflict = useRef(false);
+  const latest = useRef(section);
+  latest.current = section;
 
   // Dirty = the editor is open and its text differs from what it opened with (same trailing-newline rule as startEdit).
   const dirty = editing && draft !== baseText;
@@ -51,10 +132,13 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
     onDirtyChange?.(key, dirty);
     return () => onDirtyChange?.(key, false);
   }, [key, dirty, onDirtyChange]);
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
-  const editButton = useRef<HTMLButtonElement>(null);
-  const restoreFocus = useRef(false);
+
+  // Keep the draft while it differs; nothing is stored for an editor that was only opened. Unmounting keeps it (reload).
+  useEffect(() => {
+    if (!editing) return;
+    if (draft !== baseText) writeSectionDraft(project, cardId, key, { text: draft, baseHash, baseContent: baseText });
+    else clearSectionDraft(project, cardId, key);
+  }, [editing, draft, baseText, baseHash, project, cardId, key]);
 
   // After leaving the editor, focus goes back to the button that opened it.
   useEffect(() => {
@@ -64,54 +148,110 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
     }
   }, [editing]);
 
+  useEffect(() => {
+    if (conflict && focusConflict.current) {
+      focusConflict.current = false;
+      conflictHead.current?.focus();
+    }
+  }, [conflict]);
+
   const startEdit = () => {
     // The hash is taken now, not at save time: a change made by someone else while this is open must conflict.
-    const text = section.content.replace(/\n$/, "");
+    const text = normalise(section.content);
+    focusEditor.current = true;
     setDraft(text);
     setBaseText(text);
     setBaseHash(section.contentHash);
+    setConflict(null);
+    setRestored(false);
+    setNotice("");
     setErr("");
     setEditing(true);
   };
   const leave = () => {
+    clearSectionDraft(project, cardId, key);
     restoreFocus.current = true;
+    setConflict(null);
+    setRestored(false);
+    setNotice("");
+    setErr("");
     setEditing(false);
   };
+
   const save = async () => {
     setBusy(true);
     setErr("");
+    // In the compare, the draft goes over the text the owner has just reviewed.
+    const sentHash = conflict ? conflict.hash : baseHash;
     try {
-      await api.editSection(project, cardId, section.key, draft, baseHash);
+      await api.editSection(project, cardId, key, draft, sentHash);
       await reload();
       leave();
     } catch (x) {
-      setErr((x as Error).message); // the typed text stays in the box
+      if (x instanceof ApiError && x.status === 409) await afterRefusal(x.message, sentHash);
+      else setErr((x as Error).message); // the typed text stays in the box
     } finally {
       setBusy(false);
     }
   };
 
-  const when = new Date(section.updatedAt);
+  // The server said 409. If the saved text changed, show it next to the draft; if not (an agent started working,
+  // or the re-read failed) the server's own message stands and Save tries again.
+  const afterRefusal = async (message: string, sentHash: string) => {
+    const read = await reload().then((ok) => ok !== false, () => false);
+    for (let i = 0; read && i < 12 && latest.current.contentHash === sentHash; i++) await sleep(25);
+    const now = latest.current;
+    if (!read || now.contentHash === sentHash) {
+      setErr(message);
+      return;
+    }
+    focusConflict.current = true;
+    setNotice("This section was saved by someone else while you were editing. Compare it with your draft below.");
+    setConflict(latestOf(now));
+  };
+
   const by = section.updatedKind === "owner"
     ? `Edited by ${section.updatedBy === user ? "you" : section.updatedBy}`
     : `Written by ${section.updatedBy}`;
+  const when = new Date(section.updatedAt);
 
   return (
-    <details className="section" open={open || undefined}>
+    <details className="section" data-section-key={key} open={open || init.editing || undefined}>
       <summary>{section.title}</summary>
       <p className="section-meta">
         {by} · <time dateTime={section.updatedAt}>{when.toLocaleString()}</time>
       </p>
       {editing ? (
         <div className="section-edit">
+          {restored && <p className="quiet">Your unsaved edit is restored.</p>}
+          {conflict && (
+            <div className="conflict" ref={conflictHead} tabIndex={-1}>
+              {notice
+                ? <p className="error" role="alert">{notice}</p>
+                : <p className="error">This section changed since you started this draft.</p>}
+              <SectionConflict title={section.title} latest={conflict} baseContent={baseText} user={user} />
+              <h3>Your draft</h3>
+            </div>
+          )}
           <label>
             Edit {section.title}
-            <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={12} autoFocus />
+            <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={12} autoFocus={focusEditor.current} />
           </label>
           {err && <p className="error" role="alert">{err}</p>}
           <div className="actions">
-            <button className="primary" disabled={busy} onClick={save}>Save</button>
-            <button disabled={busy} onClick={leave}>Cancel</button>
+            {conflict
+              ? (
+                <>
+                  <button className="primary" disabled={busy} onClick={save}>Save my draft</button>
+                  <button disabled={busy} onClick={leave}>Discard my draft</button>
+                </>
+              )
+              : (
+                <>
+                  <button className="primary" disabled={busy} onClick={save}>Save</button>
+                  <button disabled={busy} onClick={leave}>Cancel</button>
+                </>
+              )}
           </div>
         </div>
       ) : (

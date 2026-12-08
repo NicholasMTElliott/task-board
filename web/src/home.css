@@ -44,3 +44,19 @@
 @media (max-width: 40rem) {
   .kind-pick label { min-height: var(--tap-min); align-items: center; }
 }
+
+/* Phone and tablet: the first decision stays the loud tile; the rest are compact (UX2 slice 7). */
+.flash { background: var(--agent-wash); color: var(--agent); font-weight: 700; margin: 0 0 1rem; }
+.new-card-page { max-width: 36rem; }
+.new-card-page h1:focus { outline: none; }
+@media (max-width: 52rem) {
+  .decision-list { gap: 0.5rem; }
+  .decision:not(.next) { padding: 0.55rem 0.8rem 0.6rem; gap: 0.1rem; }
+  .decision:not(.next) .decision-title {
+    font-size: var(--step-0); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  }
+  .decision:not(.next) .decision-ask {
+    font-size: var(--step--1); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; line-clamp: 1; overflow: hidden;
+  }
+  .decision:not(.next) .where-in, .decision:not(.next) .step-meter-bar { display: none; }
+}

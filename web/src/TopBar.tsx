@@ -1,14 +1,32 @@
+import { useSyncExternalStore } from "react";
 import "./topbar.css";
 import type { Project } from "./api";
 import { go } from "./route";
 
-/** The wordmark, project picker, "N need you" link and the signed-in user. `needYou` is null until the project's cards have loaded. */
+const PHONE = "(max-width: 40rem)";
+function usePhone() {
+  return useSyncExternalStore(
+    (notify) => {
+      const m = matchMedia(PHONE);
+      m.addEventListener("change", notify);
+      return () => m.removeEventListener("change", notify);
+    },
+    () => matchMedia(PHONE).matches,
+  );
+}
+
+/**
+ * The wordmark, project picker, "N need you" link and the signed-in user. `needYou` is null until the project's cards have loaded.
+ * On a phone it is one row: the picker (shortened to fit), the count, "+ Card" (the New card page) and an Account
+ * disclosure that holds the email; the wordmark is left out (the count links to the inbox).
+ */
 export function TopBar({ projects, project, needYou, user }: {
   projects: Project[] | null; project: string | undefined; needYou: number | null; user: string;
 }) {
+  const phone = usePhone();
   return (
     <header className="topbar">
-      <a className="wordmark" href="#/">aiboard</a>
+      {!phone && <a className="wordmark" href="#/">aiboard</a>}
       {projects && projects.length > 0 && (
         <label className="project-pick">
           <span className="visually-hidden">Project</span>
@@ -24,7 +42,15 @@ export function TopBar({ projects, project, needYou, user }: {
           {needYou === 0 ? "Nothing needs you" : needYou === 1 ? "1 needs you" : `${needYou} need you`}
         </a>
       )}
-      <span className="user">{user}</span>
+      {phone && project && <a className="add-card" href={`#/p/${encodeURIComponent(project)}/new`}>+ Card</a>}
+      {phone
+        ? (
+          <details className="account">
+            <summary>Account</summary>
+            <p className="account-panel">{user}</p>
+          </details>
+        )
+        : <span className="user">{user}</span>}
     </header>
   );
 }
