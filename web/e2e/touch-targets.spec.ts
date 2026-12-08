@@ -176,11 +176,11 @@ test.describe("Touch targets and safe areas @phone-only", () => {
   test("helpers: inFirstViewport accepts what is on the first screen and rejects what is not", async ({ owner, seed }) => {
     const id = await stepReview(seed);
     await open(owner, projectUrl(seed, id));
-    await inFirstViewport(owner.locator(".wordmark"), "wordmark");
+    await inFirstViewport(owner.locator(".need-count"), "need-count"); // the wordmark is not shown on a phone (one-row top bar)
     await expect(inFirstViewport(owner.locator(".comment-box button"), "Post comment")).rejects.toThrow(/Post comment/);
     // Scrolled pages are never "first viewport".
     await owner.locator(".comment-box button").scrollIntoViewIfNeeded();
-    await expect(inFirstViewport(owner.locator(".wordmark"), "wordmark after scrolling")).rejects.toThrow(/at the top/);
+    await expect(inFirstViewport(owner.locator(".need-count"), "need-count after scrolling")).rejects.toThrow(/at the top/);
   });
 
   test("helpers: tapTargets reports a small control and ignores a link inside a sentence", async ({ owner, seed }) => {

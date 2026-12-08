@@ -9,5 +9,20 @@
 .need-count.has { color: var(--on-you); background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
 .user { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
 @media (max-width: 40rem) {
-  .wordmark, .need-count { display: inline-flex; align-items: center; min-height: var(--tap-min); }
+  /* One row while it fits: picker (takes what is left, text cut with an ellipsis), count, + Card, Account. Large text wraps instead of crushing the picker. */
+  .topbar { flex-wrap: wrap; gap: 0.25rem 0.5rem; padding: 0.5rem 0; margin-bottom: 1rem; position: relative; }
+  .project-pick { flex: 1 1 3rem; min-width: 0; }
+  .project-pick select { width: 100%; min-width: 0; max-width: 100%; text-overflow: ellipsis; font-size: var(--step--1); }
+  .need-count, .add-card, .account > summary { display: inline-flex; align-items: center; min-height: var(--tap-min); font-size: var(--step--1); white-space: nowrap; flex: none; }
+  .need-count.has { padding: 0.2rem 0.6rem; }
+  .add-card { text-decoration: none; font-weight: 700; padding: 0 0.6rem; border: 1px solid var(--control); border-radius: 6px; background: var(--surface); min-width: var(--tap-min); justify-content: center; }
+  .account { flex: none; }
+  .account > summary { cursor: pointer; padding: 0 0.3rem; color: var(--muted); }
+  .account-panel {
+    position: absolute; right: 0; top: 100%; z-index: 5; margin: 0.25rem 0 0; padding: 0.6rem 0.8rem; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--control); border-radius: 6px; overflow-wrap: anywhere; font-size: var(--step--1);
+  }
+}
+@media (min-width: 40.0625rem) {
+  .add-card, .account { display: none; }
 }
