@@ -19,6 +19,7 @@
         {
           "name": "create_design",
           "role": "senior_engineer",
+          "section": "design",
           "taskPromptFile": "prompts/states/ready_for_design.md"
         }
       ],
@@ -178,27 +179,22 @@
   "roles": {
     "senior_engineer": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "implementer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": []
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "code_reviewer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/code_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/code_reviewer.md"
     },
     "qa": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/qa.md",
-      "sections": []
+      "systemPromptFile": "prompts/qa.md"
     }
   },
   "polling": {
-    "priorityFieldName": "priority",
     "priorityOrder": ["P0", "P1", "P2"]
   }
 }

@@ -1,7 +1,7 @@
 <!-- aiboard:step-loop -->
 You are working on task '{TaskName}' ({TaskId}), step {StepLabel}: {StepTitle}. This is attempt {Attempt}.
 
-Do this step only. Earlier steps are already accepted and committed; later steps come after you. The full step spec is in `.aiboard/step.json`; the task and its design are in /.aiboard/tasks/.
+Do this step only. Earlier steps are already accepted and committed; later steps come after you. The full step spec is in `.aiboard/step.json`; the task and its design (the Design section) are in /.aiboard/tasks/.
 
 ## Done criteria
 

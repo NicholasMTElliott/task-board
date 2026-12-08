@@ -68,26 +68,27 @@ public class DbBoardClientTests : IAsyncLifetime
         var ct = CancellationToken.None;
 
         var id = await ctx.Board.CreateCardAsync(new CreateCardRequest(
-            "Add login", "# Requirements\n→ unicode ✓", CardType: "type:task", Labels: ["ui"],
-            FieldValues: new Dictionary<string, string> { ["priority"] = "P1" }), ct);
+            "Add login", "# Requirements\n→ unicode ✓", CardType: "task", Labels: ["ui"],
+            FieldValues: new Dictionary<string, string> { ["priority"] = "P1", ["area"] = "web" }), ct);
 
         var card = await ctx.Board.GetCardAsync(id, ct);
         Assert.Equal("Add login", card.Title);
         Assert.Equal("# Requirements\n→ unicode ✓", card.Body);
         Assert.Equal("Backlog", card.ColumnId);
-        Assert.Equal(["type:task", "ui"], card.Labels);
+        Assert.Equal(["ui"], card.Labels); // type is a column, not a label
+        Assert.Equal(("task", "P1", null), (card.CardType, card.Priority, card.Estimate));
         Assert.Equal("P1", card.Metadata!["Priority"]); // case-insensitive like filters expect
+        Assert.Equal("task", card.Metadata["type"]);
+        Assert.Equal("web", card.Metadata["area"]);
 
         await ctx.Board.MoveCardToColumnAsync(id, "Ready for Design", ct);
-        await ctx.Board.UpdateCardBodyAsync(id, "new body", ct);
         await ctx.Board.SetFieldAsync(id, "Estimate", "4", ct);
         await ctx.Board.AddLabelAsync(id, "ui", ct); // idempotent
-        await ctx.Board.RemoveLabelAsync(id, "type:task", ct);
         await ctx.Board.AssignAsync(id, "agent-a", ct);
 
         card = await ctx.Board.GetCardAsync(id, ct);
         Assert.Equal("Ready for Design", card.ColumnId);
-        Assert.Equal("new body", card.Body);
+        Assert.Equal(4m, card.Estimate);
         Assert.Equal("4", card.Metadata!["Estimate"]);
         Assert.Equal(["ui"], card.Labels);
         Assert.Equal(["agent-a"], card.Assignees);
@@ -95,8 +96,56 @@ public class DbBoardClientTests : IAsyncLifetime
         await ctx.Board.ClearFieldAsync(id, "Estimate", ct);
         await ctx.Board.UnassignAsync(id, null, ct);
         card = await ctx.Board.GetCardAsync(id, ct);
+        Assert.Null(card.Estimate);
         Assert.False(card.Metadata!.ContainsKey("Estimate"));
         Assert.Empty(card.Assignees!);
+    }
+
+    [Fact]
+    public async Task TypedFields_RouteToColumns_AndTypeLabelsAreRefused()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        // CardType wins over a "type" key; typed keys never land in the fields json; others do.
+        var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("Typed", "", CardType: "Story",
+            FieldValues: new Dictionary<string, string> { ["Type"] = "task", ["Estimate"] = "2.50", ["Priority"] = "p0", ["area"] = "web" }), ct);
+        var card = await ctx.Board.GetCardAsync(id, ct);
+        Assert.Equal(("story", "P0", 2.5m), (card.CardType, card.Priority, card.Estimate));
+        Assert.Equal("2.5", card.Metadata!["estimate"]);
+        await using (var cmd = _ds!.CreateCommand("SELECT fields::text FROM board_card WHERE card_id = $1"))
+        {
+            cmd.Parameters.AddWithValue(long.Parse(id));
+            Assert.Equal("{\"area\": \"web\"}", (string)(await cmd.ExecuteScalarAsync())!);
+        }
+
+        // SetField / ClearField on a typed name (any case) hit the column.
+        await ctx.Board.SetFieldAsync(id, "Estimate", "3", ct);
+        await ctx.Board.SetFieldAsync(id, "PRIORITY", "p2", ct);
+        await ctx.Board.SetFieldAsync(id, "Type", "Task", ct);
+        card = await ctx.Board.GetCardAsync(id, ct);
+        Assert.Equal(("task", "P2", 3m), (card.CardType, card.Priority, card.Estimate));
+        await ctx.Board.ClearFieldAsync(id, "type", ct);
+        await ctx.Board.ClearFieldAsync(id, "priority", ct);
+        card = await ctx.Board.GetCardAsync(id, ct);
+        Assert.Null(card.CardType); // untyped, not "task"
+        Assert.Null(card.Priority);
+        Assert.False(card.Metadata!.ContainsKey("type"));
+
+        // Bad values are refused with a plain message and change nothing.
+        await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.SetFieldAsync(id, "Priority", "urgent", ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.SetFieldAsync(id, "Estimate", "-1", ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.SetFieldAsync(id, "Type", "Not A Key!", ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.CreateCardAsync(
+            new CreateCardRequest("Bad", "", FieldValues: new Dictionary<string, string> { ["priority"] = "P12" }), ct));
+        Assert.Equal(3m, (await ctx.Board.GetCardAsync(id, ct)).Estimate);
+
+        // type:* labels are a field now.
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.AddLabelAsync(id, "type:story", ct));
+        Assert.Contains("Card type is a field now", refused.Message);
+        await Assert.ThrowsAsync<ArgumentException>(() => ctx.Board.CreateCardAsync(
+            new CreateCardRequest("Bad", "", Labels: ["Type:Task"]), ct));
     }
 
     [Fact]

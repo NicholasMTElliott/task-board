@@ -937,19 +937,15 @@ public sealed class CandidateExecutor(
 
     /// <summary>
     /// File-based winner promotion for <c>discard</c>-mode states: copies the
-    /// winner's <c>.aiboard/tasks/</c> and <c>.aiboard/updates/</c> contents
-    /// onto the canonical worktree so AgentRunner's post-step processors read
-    /// the winner's outputs the same way they would for a single-agent step.
+    /// winner's <c>.aiboard/updates/</c> contents onto the canonical worktree so
+    /// AgentRunner's post-step processors read the winner's outputs the same way
+    /// they would for a single-agent step.
     /// </summary>
     /// <remarks>
-    /// Why these two subdirs only:
-    /// <list type="bullet">
-    ///   <item><c>tasks/</c> holds the card body the agent may have edited
-    ///         (e.g. design steps write the design into the task body via
-    ///         markdown sections).</item>
-    ///   <item><c>updates/</c> holds <c>new-*.md</c> child-card requests the
-    ///         agent wrote (consumed by <c>UpdateFileProcessor</c>).</item>
-    /// </list>
+    /// Only <c>updates/</c>: it holds <c>new-*.md</c> child-card requests the
+    /// agent wrote (consumed by <c>UpdateFileProcessor</c>). <c>tasks/</c> is not
+    /// mirrored: task files are read-only, and the winner's card section comes
+    /// from its <c>section_update</c>, which AgentRunner writes.
     /// <c>comments/</c> and <c>images/</c> are inputs (refreshed from the board
     /// before each run) — overwriting them would just clobber the canonical
     /// copies with stale candidate copies. <c>commit.md</c> is irrelevant in
@@ -958,7 +954,7 @@ public sealed class CandidateExecutor(
     internal static void PromoteDiscardWinnerArtifacts(
         string winnerWorktree, string canonicalWorktree)
     {
-        foreach (var subdir in new[] { "tasks", "updates" })
+        foreach (var subdir in new[] { "updates" })
         {
             var src = Path.Combine(winnerWorktree, ".aiboard", subdir);
             if (!Directory.Exists(src)) continue;
@@ -998,32 +994,27 @@ public sealed class CandidateExecutor(
     /// block when the state is discard-mode and there are no commits to diff.
     /// </summary>
     private static void AppendDiscardCandidateOutputs(
-        StringBuilder sb, string candidateWorktree, string cardId, string? cardTitle)
+        StringBuilder sb, string candidateWorktree, AgentResult candidate)
     {
-        const int TaskBodyCap = 8_000;       // headroom for design docs without blowing the prompt
+        const int SectionCap = 8_000;        // headroom for design docs without blowing the prompt
         const int UpdateFileCap = 2_000;     // each new-*.md is small, but cap to be safe
         const int MaxUpdateFiles = 20;
 
-        // The orchestrator writes the task file via TaskFileManager, which slugs
-        // the title into the filename ({cardId}-{slug}.md). Building a plain
-        // {cardId}.md path here would silently miss the file for any card with
-        // a non-empty title and force the evaluator to score on candidates'
-        // self-reported claims rather than actual outputs.
-        var fileName = TaskFileManager.GetTaskFileName(cardId, cardTitle);
-        var taskFile = Path.Combine(candidateWorktree, ".aiboard", "tasks", fileName);
-        if (File.Exists(taskFile))
+        // A candidate's output is its section_update (the text the step would write to its card section).
+        // Its task file is read-only, so it holds nothing the candidate produced.
+        var sectionText = SectionContent.Build(candidate.Section);
+        if (sectionText is not null)
         {
-            sb.AppendLine($"**Card body (`.aiboard/tasks/{fileName}`):**");
+            sb.AppendLine("**Section content (what this candidate would write to the card):**");
             sb.AppendLine();
             sb.AppendLine("```markdown");
-            try { sb.AppendLine(Truncate(File.ReadAllText(taskFile), TaskBodyCap)); }
-            catch (Exception ex) { sb.AppendLine($"(unreadable: {ex.Message})"); }
+            sb.AppendLine(Truncate(sectionText, SectionCap));
             sb.AppendLine("```");
             sb.AppendLine();
         }
         else
         {
-            sb.AppendLine("_(candidate did not write a card body)_");
+            sb.AppendLine("_(candidate did not write a card section)_");
             sb.AppendLine();
         }
 
@@ -1357,7 +1348,7 @@ public sealed class CandidateExecutor(
             // appropriate so the evaluator has real material to compare on.
             if (IsDiscardMode(request.GitBehavior))
             {
-                AppendDiscardCandidateOutputs(sb, e.WorktreePath, request.CardId, request.CardTitle);
+                AppendDiscardCandidateOutputs(sb, e.WorktreePath, e.AgentResult);
             }
             else
             {

@@ -9,7 +9,7 @@
       "pipelineOrder": 1,
       "providerParams": { "effort": "high" },
       "steps": [
-        { "name": "create_design", "role": "senior_engineer", "taskPromptFile": "prompts/states/ready_for_design.md" }
+        { "name": "create_design", "role": "senior_engineer", "section": "design", "taskPromptFile": "prompts/states/ready_for_design.md" }
       ],
       "transitions": {
         "COMPLETE": "Designed",
@@ -90,33 +90,29 @@
     "senior_engineer": {
       "provider": "docker-claude-cli",
       "model": "claude-opus-5-5",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "implementer": {
       "provider": "docker-claude-cli",
       "model": "claude-sonnet-5-5",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": []
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "code_reviewer": {
       "provider": "docker-claude-cli",
       "model": "claude-sonnet-5-5",
-      "systemPromptFile": "prompts/code_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/code_reviewer.md"
     },
     "merge_resolver": {
       "provider": "docker-claude-cli",
       "model": "claude-sonnet-5-5",
-      "systemPromptFile": "prompts/merge_resolver.md",
-      "sections": []
+      "systemPromptFile": "prompts/merge_resolver.md"
     }
   },
   "mergeResolution": { "role": "merge_resolver", "providerParams": { "effort": "medium" } },
-  "polling": { "priorityFieldName": "priority", "priorityOrder": ["P0", "P1", "P2", "P3"] },
+  "polling": { "priorityOrder": ["P0", "P1", "P2", "P3"] },
   "cardTypes": {
-    "epic": { "name": "Epic", "labelPrefix": "type", "allowedChildren": ["story"] },
-    "story": { "name": "Story", "labelPrefix": "type", "allowedChildren": ["task"] },
-    "task": { "name": "Task", "labelPrefix": "type", "allowedChildren": [] }
+    "epic": { "name": "Epic", "allowedChildren": ["story"] },
+    "story": { "name": "Story", "allowedChildren": ["task"] },
+    "task": { "name": "Task", "allowedChildren": [] }
   }
 }

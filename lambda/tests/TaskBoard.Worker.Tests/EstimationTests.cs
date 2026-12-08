@@ -166,13 +166,6 @@ public class EstimationTests
     // ── WorkflowConfig: EstimationConfig ──────────────────────────────────────
 
     [Fact]
-    public void EstimationConfig_DefaultFieldName_IsEstimate()
-    {
-        var config = new EstimationConfig("34", 1);
-        Assert.Equal("Estimate", config.FieldName);
-    }
-
-    [Fact]
     public void EstimationConfig_DefaultScale_IsNull()
     {
         var config = new EstimationConfig("34", 1);
@@ -186,7 +179,6 @@ public class EstimationTests
             {
               "calibrationTicketId": "34",
               "calibrationSize": 1,
-              "fieldName": "Estimate",
               "scale": [1, 2, 4, 8]
             }
             """;
@@ -197,7 +189,6 @@ public class EstimationTests
         Assert.NotNull(config);
         Assert.Equal("34", config!.CalibrationTicketId);
         Assert.Equal(1, config.CalibrationSize);
-        Assert.Equal("Estimate", config.FieldName);
         Assert.Equal(new List<int> { 1, 2, 4, 8 }, config.Scale);
     }
 }
@@ -526,7 +517,7 @@ public class EstimationIntegrationTests : IDisposable
             States: new Dictionary<string, WorkflowState> { [DesignListId] = state },
             Roles: roles,
             Estimation: withEstimation
-                ? new EstimationConfig(CalibrationCardId, 1, "Estimate", [1, 2, 4, 8])
+                ? new EstimationConfig(CalibrationCardId, 1, [1, 2, 4, 8])
                 : null)
         {
             ConfigDirectory = _tempDir
@@ -569,19 +560,12 @@ internal sealed class EstimateCapturingExecutor : IAgentExecutor
 
     public EstimateCapturingExecutor(double? estimate) => _estimate = estimate;
 
-    public async Task<AgentResult> ExecuteAsync(
+    public Task<AgentResult> ExecuteAsync(
         AgentExecutionContext context, CancellationToken cancellationToken)
     {
-        var taskFilePath = TaskBoard.Worker.Processing.TaskFileManager.GetTaskFilePath(
-            context.WorkspacePath, context.TargetCardId, context.TargetCardTitle);
-
-        if (File.Exists(taskFilePath))
-        {
-            var existing = await File.ReadAllTextAsync(taskFilePath, cancellationToken);
-            await File.WriteAllTextAsync(taskFilePath, existing + "\n\n## Design\n\nStub content.", cancellationToken);
-        }
-
-        return new AgentResult(AgentOutcome.COMPLETE, "Stub complete", Estimate: _estimate);
+        // Task files are read-only: the agent's output goes through section_update.
+        return Task.FromResult(new AgentResult(AgentOutcome.COMPLETE, "Stub complete", Estimate: _estimate,
+            Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Stub content.")));
     }
 }
 

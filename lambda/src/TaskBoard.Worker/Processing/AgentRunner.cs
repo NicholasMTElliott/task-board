@@ -1,4 +1,6 @@
+using TaskBoard.Board.Claims;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Sections;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -34,7 +36,9 @@ public sealed partial class AgentRunner(
     // tests can construct AgentRunner directly; null drops the entries.
     ICardEvents? cardEvents = null,
     TaskBoard.Board.Steps.PgStepStore? stepStore = null,
-    Steps.QuestionRecorder? questionRecorder = null)
+    Steps.QuestionRecorder? questionRecorder = null,
+    // Agent output about the card lives in card sections, not in the description. Null (tests only) = no sections.
+    ICardSections? cardSections = null)
 {
     private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
     private const string GateCheckStepName = "gate_check";
@@ -238,9 +242,14 @@ public sealed partial class AgentRunner(
             var comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
             var runStartEvents = await _events.ListAsync(cardId, cancellationToken);
 
-            // 5.1 Resolve cross-references for target card
+            // 5.0 Card sections: agent output about the card. The target's live set is tracked in-process
+            // for the rest of the run (each section write updates it).
+            var runSections = new RunSections(
+                cardSections is null ? [] : await cardSections.ListAsync(cardId, cancellationToken));
+
+            // 5.1 Resolve cross-references for target card (the brief and the sections both mention tickets)
             var referenceContext = await ResolveCrossReferencesAsync(
-                targetCard, cards, comments, runStartEvents, cancellationToken);
+                targetCard, cards, comments, runStartEvents, runSections.Ordered, cancellationToken);
 
             // 5.2 Write filtered task files into the worktree (with reference annotations)
             var referencedCardIds = referenceContext?.References
@@ -320,11 +329,33 @@ public sealed partial class AgentRunner(
             var imageMapping = await imageDownloader.DownloadImagesAsync(
                 cardId, targetCard.Body, worktreePath, cancellationToken);
 
+            // The target's sections are the run's live set; context cards show whatever they have.
+            var sectionsByCard = new Dictionary<string, IReadOnlyList<CardSection>>();
+            if (cardSections is not null)
+            {
+                var otherIds = contextCards.Select(c => c.Id).Where(id => id != cardId).Distinct().ToList();
+                if (otherIds.Count > 0)
+                {
+                    foreach (var (otherId, list) in await cardSections.ListForCardsAsync(otherIds, cancellationToken))
+                        sectionsByCard[otherId] = list;
+                }
+            }
+            sectionsByCard[cardId] = runSections.Ordered;
+
             await taskFileManager.WriteAllTaskFilesAsync(
-                worktreePath, contextCards, workflowConfig, referenceContext,
+                worktreePath, contextCards, sectionsByCard, workflowConfig, referenceContext,
                 imageMapping.Count > 0 ? imageMapping : null,
                 imageMapping.Count > 0 ? cardId : null,
                 cancellationToken);
+
+            // Rewrites the target's task file with the given sections and returns the text written.
+            // Task files are read-only for agents: the next rewrite replaces whatever they did to it.
+            Task<string> RewriteTaskFileAsync(IReadOnlyList<CardSection> visible) =>
+                taskFileManager.WriteTaskFileAsync(
+                    worktreePath, targetCard, state.Name, visible, referenceContext,
+                    imageMapping.Count > 0 ? imageMapping : null,
+                    imageMapping.Count > 0 ? cardId : null,
+                    cancellationToken);
 
             // 5.3 Write comments file for the active card
             string? commentsFilePath = null;
@@ -452,19 +483,11 @@ public sealed partial class AgentRunner(
                     ["CalibrationTicketId"] = estConfig.CalibrationTicketId,
                     ["CalibrationSize"] = estConfig.CalibrationSize.ToString(),
                     ["EstimationScale"] = string.Join(", ", estConfig.Scale ?? [1, 2, 4, 8]),
-                    ["EstimationFieldName"] = estConfig.FieldName,
+                    ["EstimationFieldName"] = CardFields.Estimate,
                 };
             }
 
             double? capturedEstimate = null;
-
-            // Rerun redesign: track the card body in-process so the cache gate
-            // (Problem 1) can hash it without re-fetching, and so the
-            // DescriptionWriter (Problem 2) can apply incremental section
-            // updates step-by-step without round-tripping the board body each
-            // time. Updated in lockstep with every UpdateCardBodyAsync we issue
-            // from inside the step loop.
-            var currentBody = targetCard.Body ?? "";
 
             // Accumulator for tickets created across all steps. Forwarded to the
             // gate check as {CreatedTickets} so the gate sees what was actually
@@ -565,6 +588,9 @@ public sealed partial class AgentRunner(
 
                 var stepStartedAt = DateTimeOffset.UtcNow;
 
+                // Which sections this step sees (task file) and depends on (cache hash).
+                var stepView = SectionReads.Resolve(state, stepIndex);
+
                 // 6a. Resolve system prompt file path for this step's role
                 var systemPromptFilePath = await ResolveSystemPromptFileAsync(
                     stepRole, step.Role, worktreePath, workflowConfig.ConfigDirectory, cancellationToken);
@@ -630,41 +656,28 @@ public sealed partial class AgentRunner(
                     var stepConfigJson = RerunCacheGate.SerializeStepConfig(
                         step, stepRole, state.ProviderParams);
 
-                    // Prior section hashes from the CURRENT body in visitation
-                    // order. Earlier steps' sections may have been written by
-                    // prior runs OR by earlier iterations of this run; either
-                    // way, the body is the source of truth.
-                    var priorSectionHashes = new List<string>();
-                    for (var prevIdx = 0; prevIdx < stepIndex; prevIdx++)
-                    {
-                        var prevHash = RerunHashBuilder.ComputeSectionHash(
-                            currentBody, state.Steps[prevIdx].Name);
-                        if (prevHash is not null)
-                            priorSectionHashes.Add(prevHash);
-                    }
+                    // The sections this step reads (own section excluded), as they are now: earlier steps'
+                    // sections may have been written by prior runs, by earlier iterations of this run, or
+                    // edited by the owner. Declared keys with no row hash as absent.
+                    var hashedSections = stepView.Hashed(runSections.Ordered);
 
                     try
                     {
+                        var cacheInputs = new InputHashInputs(
+                            RerunHashBuilder.BuildBrief(targetCard.Title, targetCard.CardType, targetCard.Body),
+                            comments.Select(c => c.Body).ToList(),
+                            hashedSections,
+                            stepConfigJson, systemPromptContents, cacheKeyPrompt);
                         cacheResult = await cacheGate.EvaluateAsync(
-                            cardId, currentBody, state, step, stepRole,
-                            stepConfigJson, systemPromptContents, cacheKeyPrompt,
-                            comments, priorSectionHashes, cancellationToken);
+                            cardId, cacheInputs,
+                            step.SectionKey is { } own ? runSections.Get(own) : null,
+                            state, step, cancellationToken);
                     }
                     catch (Exception ex)
                     {
                         logger.LogWarning(ex,
                             "Cache gate failed for step '{Step}' on card {CardId}; proceeding with executor",
                             step.Name, cardId);
-                    }
-
-                    // Surface any malformed-section diagnostics from the cache
-                    // decision as an operator-visible comment (Finding 5). The
-                    // diagnostic explains why the cache treated this step as
-                    // drifted and how to fix the markup.
-                    if (cacheResult?.Diagnostic is not null)
-                    {
-                        await SurfaceSectionDiagnosticAsync(
-                            cardId, state.Name, runId, cacheResult.Diagnostic, cancellationToken);
                     }
 
                     if (cacheResult is not null && cacheResult.IsHit)
@@ -696,6 +709,12 @@ public sealed partial class AgentRunner(
                         }
                     }
                 }
+
+                // 6b-vi. On a miss, the agent's task file shows exactly the sections this step reads. Candidate
+                //        worktrees copy .aiboard/tasks/ from here, so this happens before they are created.
+                string? taskFileWritten = null;
+                if (!cacheHit)
+                    taskFileWritten = await RewriteTaskFileAsync(stepView.Visible(runSections.Ordered));
 
                 // 6c. Execute agent for this step.
                 // Two paths: slot-driven (parallel candidates per slot, sequential
@@ -868,89 +887,42 @@ public sealed partial class AgentRunner(
                         runStore.UpdateRunEstimateAsync(runId, capturedEstimate.Value, cancellationToken));
                 }
 
-                // 6d. Update card body. Three paths:
+                // 6d. Card sections (agent output about the card). The description is the owner's brief and is
+                //     never written here. Three paths:
                 //
-                //   1. Cache hit — body untouched. The cached prior result is
-                //      already reflected in the card body (no executor ran;
-                //      task file wasn't modified; managed section already
-                //      present from the prior run).
+                //   1. Cache hit: nothing ran. The step's own section is whatever it is now (an owner edit
+                //      does not re-run the writer), and its hash is carried into the new step_result row.
                 //
-                //   2. Section update path (rerun redesign Problem 2) — agent
-                //      returned a structured section_update directive. Apply
-                //      via DescriptionWriter to the in-process body, write to
-                //      the board, and track currentBody for the next step's
-                //      cache hash + section update.
+                //   2. section_update: the agent returned a directive; write it to this step's section
+                //      (key = step.SectionKey, default the step name) and track the result for later steps.
                 //
-                //   3. Legacy task-file path — agent wrote to the worktree's
-                //      task file; sync that content to the board body (the
-                //      pre-rerun-redesign behaviour).
+                //   3. Nothing: the agent returned no directive. Task-file edits are not read back.
                 string? sectionOutputHash = null;
-                // WritesDescriptionSection: default true (null treated as true).
-                // Explicit false suppresses application of section_update at
-                // this site so role-misconfigured runs (e.g. a gate-style step
-                // wired into the main pipeline) can't leak into the managed
-                // description. Hashing of the same field in
-                // RerunCacheGate.SerializeStepConfig means changing this flag
-                // also invalidates the cache for the step.
-                var stepWritesSection = step.WritesDescriptionSection != false;
-                if (cacheHit)
+                // A failed section write leaves the step uncacheable (its input_hash is not persisted).
+                var sectionWriteFailed = false;
+                // writesDescriptionSection=false suppresses section_update at this site, so a misconfigured
+                // step (e.g. a gate-style step wired into the main pipeline) can't write a section.
+                var ownSectionKey = step.SectionKey;
+                if (!cacheHit)
                 {
-                    // Cache hit: section_output_hash carries forward from the
-                    // source row (we already verified it matches the current
-                    // body in the cache decision).
-                    sectionOutputHash = cacheResult!.Source!.SectionOutputHash;
-                }
-                else if (lastResult.Section is not null && stepWritesSection)
-                {
-                    var newBody = DescriptionWriter.ApplySectionUpdate(
-                        currentBody, step.Name, lastResult.Section);
-                    if (!ReferenceEquals(newBody, currentBody) && newBody != currentBody)
+                    if (lastResult.Section is not null && ownSectionKey is not null)
                     {
-                        try
-                        {
-                            await boardClient.UpdateCardBodyAsync(cardId, newBody, cancellationToken);
-                            currentBody = newBody;
-                            logger.LogInformation(
-                                "Applied section_update (strategy={Strategy}) for step '{Step}' on card {CardId}",
-                                lastResult.Section.Strategy, step.Name, cardId);
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogWarning(ex,
-                                "Failed to write section_update for step '{Step}' on card {CardId}; description unchanged for this step",
-                                step.Name, cardId);
-                        }
+                        sectionWriteFailed = !await WriteSectionAsync(cardId, ownSectionKey, lastResult.Section, step.Name, runId,
+                            runSections, cancellationToken);
                     }
-                    sectionOutputHash = RerunHashBuilder.ComputeSectionHash(
-                        currentBody, step.Name, out var sectionDiagnostic);
-                    if (sectionDiagnostic is not null)
+                    else if (lastResult.Section is not null)
                     {
-                        await SurfaceSectionDiagnosticAsync(
-                            cardId, state.Name, runId, sectionDiagnostic, cancellationToken);
+                        // The directive is still captured raw in step_result.section_update_json for replay.
+                        logger.LogInformation(
+                            "Suppressed section_update for step '{Step}' on card {CardId}: writesDescriptionSection=false",
+                            step.Name, cardId);
                     }
+
+                    // The task file is read-only. Say so when an agent changed it (the change is dropped).
+                    await WarnIfTaskFileEditedAsync(
+                        worktreePath, targetCard, cardId, state, runId, step.Name, taskFileWritten, cancellationToken);
                 }
-                else if (lastResult.Section is not null && !stepWritesSection)
-                {
-                    // Step explicitly opts out of writing description sections
-                    // (e.g. gate-style steps wired into the main pipeline). The
-                    // agent returned a section_update but we suppress it: don't
-                    // touch the body, don't fall back to the legacy task-file
-                    // sync, don't compute a section_output_hash. The detail is
-                    // still posted as a comment downstream and the directive is
-                    // captured raw in step_result.section_update_json for replay.
-                    logger.LogInformation(
-                        "Suppressed section_update for step '{Step}' on card {CardId}: writesDescriptionSection=false",
-                        step.Name, cardId);
-                }
-                else
-                {
-                    // Legacy flow: pull body from task file. Skipped on cache
-                    // hit because nothing wrote to the task file (executor
-                    // didn't run); skipped when Section is provided because
-                    // the new flow takes over body management for that step.
-                    await UpdateCardBodyFromTaskFileAsync(targetCard, worktreePath, cancellationToken,
-                        trimForBoard: runStore is not NullRunStore);
-                }
+                sectionOutputHash = ownSectionKey is null ? null : runSections.Get(ownSectionKey)?.ContentHash;
 
                 // 6d-ii. Process update files (.aiboard/updates/) — handles both generation steps
                 //        (step.GenerationConfig set) and ad-hoc ticket creation (no config).
@@ -1077,13 +1049,11 @@ public sealed partial class AgentRunner(
                 {
                     var stepCompletedAt = DateTimeOffset.UtcNow;
 
-                    string? taskFileSnapshot = null;
-                    var taskFilePath = TaskFileManager.GetTaskFilePath(worktreePath, cardId, targetCard.Title);
-                    if (File.Exists(taskFilePath))
-                    {
-                        var rawContent = await File.ReadAllTextAsync(taskFilePath, cancellationToken);
-                        taskFileSnapshot = TaskFileManager.ExtractBodyFromTaskFile(rawContent);
-                    }
+                    // The worker-rendered task file text (never what an agent may have left on disk); a cache hit
+                    // reuses the cached step's own stored snapshot.
+                    string? taskFileSnapshot = cacheHit
+                        ? cacheResult!.Source!.Detail
+                        : taskFileWritten is null ? null : TaskFileManager.ExtractBodyFromTaskFile(taskFileWritten);
 
                     var referenceContent = updateResult.ReferenceContent;
                     if (referenceContent is not null && referenceContent.Length > MaxReferenceContentLength)
@@ -1124,7 +1094,7 @@ public sealed partial class AgentRunner(
                         // runs can match against this row. section_output_hash
                         // is set on Section-using steps and on cache hits;
                         // legacy steps that don't manage sections leave it null.
-                        InputHash: cacheResult?.CurrentInputHash,
+                        InputHash: sectionWriteFailed ? null : cacheResult?.CurrentInputHash,
                         SectionOutputHash: sectionOutputHash,
                         ExecutionKind: cacheHit ? "cache_hit" : "full_run",
                         SourceRunId: cacheHit ? cacheResult!.Source!.RunId : null,
@@ -1233,7 +1203,7 @@ public sealed partial class AgentRunner(
             // only if resolution failed entirely (DB unavailable, etc.).
             var gateDiffBase = stateEntrySha ?? runStartCanonicalSha;
             var gateCheckResult = await RunGateCheckAsync(
-                session, state, lastResult!, worktreePath, targetCard, currentBody, cardId, runId,
+                session, state, lastResult!, worktreePath, targetCard, runSections, RewriteTaskFileAsync, cardId, runId,
                 gateDiffBase, allCreatedTickets, allUnrecognizedFiles,
                 allAppliedDependencyLinks, allFailedDependencyLinks, cancellationToken);
 
@@ -1254,7 +1224,7 @@ public sealed partial class AgentRunner(
             {
                 var optionalResult = await ExecuteOptionalStepsAsync(
                     session, gateCheckResult.RequestedSteps, state, worktreePath, targetCard, cardId,
-                    runId, commentsFilePath, currentBody, cancellationToken);
+                    runId, commentsFilePath, runSections, RewriteTaskFileAsync, cancellationToken);
 
                 if (optionalResult is not null)
                 {
@@ -1709,7 +1679,8 @@ public sealed partial class AgentRunner(
         AgentResult lastStepResult,
         string worktreePath,
         BoardCard targetCard,
-        string currentBody,
+        RunSections runSections,
+        Func<IReadOnlyList<CardSection>, Task<string>> rewriteTaskFile,
         string cardId,
         string runId,
         string? runStartCanonicalSha,
@@ -1730,6 +1701,12 @@ public sealed partial class AgentRunner(
             logger.LogError("Gate check role '{Role}' not found in workflow config — skipping gate", gateCheck.Role);
             return new GateCheckResult(null, null);
         }
+
+        // The gate (and any optional step it requests) sees the full card: every section except this state's
+        // optional-step sections, which a re-run gate must not see differently from the first one.
+        // The on-disk task file is the full view; only the inline {TaskBody} (below) and the cache inputs use the gate view.
+        var gateSections = SectionReads.GateView(state).Visible(runSections.Ordered);
+        var gateTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
 
         // Capture diff based on git behavior
         var gitBehavior = state.GitBehavior ?? "discard";
@@ -1775,12 +1752,9 @@ public sealed partial class AgentRunner(
         }
         else
         {
-            // For discard stages, the agent output is the task file content
-            var taskFilePath = TaskFileManager.GetTaskFilePath(
-                worktreePath, targetCard.Id, targetCard.Title);
-            changes = File.Exists(taskFilePath)
-                ? await File.ReadAllTextAsync(taskFilePath, cancellationToken)
-                : "";
+            // For discard stages, the agent output is the task file content: the brief and every section. The
+            // gate view leaves out this state's optional-step sections, so a re-run gate sees the same text.
+            changes = gateTaskFile;
         }
 
         // Skip gate check if no changes AND no tickets created AND no
@@ -1913,17 +1887,15 @@ public sealed partial class AgentRunner(
         var stepHistoryBlock = await BuildStepHistoryBlockAsync(cardId, runId, cancellationToken);
         var cacheStepHistoryBlock = await BuildStepHistoryBlockAsync(
             cardId, runId, cancellationToken, includeExecutionKind: false);
-        // Use currentBody for {TaskBody}, not targetCard.Body. The latter is the
-        // body as of the initial card fetch — stale by the time the gate runs
-        // because section_update writes through the run advance currentBody but
-        // do NOT mutate targetCard. Without this, the gate sees the
-        // pre-step description and can't reason about the managed sections that
-        // the just-completed steps wrote (rerun redesign Problem 2 / Problem 3).
+        // {TaskBody} is the brief plus the card's sections as they are now (the run's live set; the sections
+        // the just-completed steps wrote are not on targetCard). This state's optional-step sections are left
+        // out, so a re-run gate sees the same text as the first one.
+        var gateTaskBody = CardDocument.Render(targetCard, gateSections);
         string BuildGatePrompt(string historyBlock)
         {
             var prompt = ResolvePromptPlaceholders(gatePromptTemplate, targetCard);
             prompt = prompt
-                .Replace("{TaskBody}", currentBody ?? "")
+                .Replace("{TaskBody}", gateTaskBody)
                 .Replace("{Diff}", changes)
                 .Replace("{AgentReport}", agentReport)
                 .Replace("{CreatedTickets}", createdTicketsBlock)
@@ -2026,18 +1998,15 @@ public sealed partial class AgentRunner(
             var gateConfigJson = RerunCacheGate.SerializeGateConfig(
                 gateCheck, gateRole, state.ProviderParams, diffThresholdForCache);
 
-            // Upstream section hashes: every main step in this state that has
-            // a managed section currently on the body. Visitation order is the
-            // step list order — same convention as the per-step cache check.
-            var bodyForHash = currentBody ?? "";
-            var upstreamSectionHashes = new List<string>();
-            if (state.Steps is { Count: > 0 })
+            // Sections the gate depends on: every section it sees (gate view), plus this state's main-step
+            // keys that don't exist yet (hashed as absent, so a later write invalidates).
+            var gateHashed = gateSections
+                .Select(s => (s.Key, (string?)SectionView.HashToken(s)))
+                .ToList();
+            foreach (var s in state.Steps ?? [])
             {
-                foreach (var s in state.Steps)
-                {
-                    var h = RerunHashBuilder.ComputeSectionHash(bodyForHash, s.Name);
-                    if (h is not null) upstreamSectionHashes.Add(h);
-                }
+                if (s.SectionKey is { } k && gateHashed.All(h => h.Key != k))
+                    gateHashed.Add((k, null));
             }
 
             // Refresh comments: gate runs after every main step's comment was
@@ -2062,9 +2031,12 @@ public sealed partial class AgentRunner(
             try
             {
                 gateCacheResult = await cacheGate.EvaluateGateAsync(
-                    cardId, bodyForHash, state,
-                    gateConfigJson, gateSystemPromptContents, gatePromptForCache,
-                    commentsForGateCache, upstreamSectionHashes,
+                    cardId, state,
+                    new InputHashInputs(
+                        RerunHashBuilder.BuildBrief(targetCard.Title, targetCard.CardType, targetCard.Body),
+                        commentsForGateCache.Select(c => c.Body).ToList(),
+                        gateHashed,
+                        gateConfigJson, gateSystemPromptContents, gatePromptForCache),
                     cancellationToken);
                 gateInputHash = gateCacheResult.CurrentInputHash;
             }
@@ -2216,7 +2188,9 @@ public sealed partial class AgentRunner(
                 FastPathHit: gateFastPathHit,
                 StructurerFallbackUsed: gateResult.StructurerFallbackUsed,
                 SectionUpdateJson: gateResult.SectionUpdateJson,
-                InputHash: gateInputHash,
+                // A verdict that requested optional reviews is not reusable: the reviews may not have completed, and a
+                // cache hit replays nothing. The re-run asks the gate again (and so runs the reviews again).
+                InputHash: gateResult.RequestedSteps is { Count: > 0 } ? null : gateInputHash,
                 ExecutionKind: "full_run",
                 OutputSummary: BuildOutputSummary(gateResult));
             await SafeDbCallAsync(() => runStore.SaveStepResultAsync(gateRecord, cancellationToken));
@@ -2356,13 +2330,10 @@ public sealed partial class AgentRunner(
         string cardId,
         string runId,
         string? commentsFilePath,
-        string currentBody,
+        RunSections runSections,
+        Func<IReadOnlyList<CardSection>, Task<string>> rewriteTaskFile,
         CancellationToken cancellationToken)
     {
-        // Track in-process body so DescriptionWriter section updates from
-        // optional reviewers compose cleanly across multiple optional steps.
-        var optionalCurrentBody = currentBody;
-
         // Build lookup of available optional steps
         var catalog = state.OptionalSteps!
             .ToDictionary(s => s.Name, StringComparer.OrdinalIgnoreCase);
@@ -2415,6 +2386,9 @@ public sealed partial class AgentRunner(
 
             var resolvedPrompt = await ResolveTaskPromptFromFileOrInlineAsync(
                 step.TaskPromptFile, step.TaskPrompt, step.Name, worktreePath, targetCard, cancellationToken);
+            // The optional reviewer sees the full card inline too: brief plus every section, including earlier optional ones.
+            resolvedPrompt = resolvedPrompt.Replace(
+                "{TaskBody}", CardDocument.Render(targetCard, SectionReads.FullView.Visible(runSections.Ordered)));
 
             var effectiveParams = MergeProviderParams(state.ProviderParams, step.ProviderParams);
 
@@ -2428,6 +2402,9 @@ public sealed partial class AgentRunner(
                 ProviderParams: effectiveParams,
                 CommentsFilePath: commentsFilePath);
 
+            // The optional reviewer sees the full card: every section, including earlier optional ones.
+            var optionalTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
+
             var optionalStepStartedAt = DateTimeOffset.UtcNow;
             var (result, optionalSessionExecMs, optionalActualProvider, optionalActualModel) =
                 await ExecuteWithSessionAndRoleFallbackAsync(
@@ -2439,55 +2416,26 @@ public sealed partial class AgentRunner(
             int optionalAttempt = await ResolveStepAttemptAsync(
                 cardId, state.Name, $"optional:{step.Name}", cancellationToken);
 
-            // Update card body. Mirrors the regular-step path: when the agent
-            // returned a structured section_update directive (rerun redesign
-            // Problem 2), apply it via DescriptionWriter — optional reviewers
-            // ARE allowed to write description sections per spec, unless the
-            // operator explicitly set writesDescriptionSection=false on the
-            // optional definition (review-only specialists whose verdict
-            // belongs in comments). Otherwise sync from the worktree task file.
-            string? optionalSectionOutputHash = null;
-            var optionalWritesSection = step.WritesDescriptionSection != false;
-            if (result.Section is not null && optionalWritesSection)
+            // Card section: an optional reviewer writes `optional:{name}` through section_update, unless the
+            // operator set writesDescriptionSection=false on its definition (review-only specialists whose
+            // verdict belongs in comments).
+            var optionalKey = SectionReads.OptionalKey(step);
+            if (result.Section is not null && step.WritesDescriptionSection != false)
             {
-                var newBody = DescriptionWriter.ApplySectionUpdate(
-                    optionalCurrentBody, $"optional:{step.Name}", result.Section);
-                if (!ReferenceEquals(newBody, optionalCurrentBody) && newBody != optionalCurrentBody)
-                {
-                    try
-                    {
-                        await boardClient.UpdateCardBodyAsync(cardId, newBody, cancellationToken);
-                        optionalCurrentBody = newBody;
-                        logger.LogInformation(
-                            "Applied section_update (strategy={Strategy}) for optional step '{Step}' on card {CardId}",
-                            result.Section.Strategy, step.Name, cardId);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(ex,
-                            "Failed to write section_update for optional step '{Step}' on card {CardId}; description unchanged",
-                            step.Name, cardId);
-                    }
-                }
-                optionalSectionOutputHash = RerunHashBuilder.ComputeSectionHash(
-                    optionalCurrentBody, $"optional:{step.Name}", out var optDiagnostic);
-                if (optDiagnostic is not null)
-                {
-                    await SurfaceSectionDiagnosticAsync(
-                        cardId, state.Name, runId, optDiagnostic, cancellationToken);
-                }
+                await WriteSectionAsync(cardId, optionalKey, result.Section, $"optional:{step.Name}", runId,
+                    runSections, cancellationToken);
             }
-            else if (result.Section is not null && !optionalWritesSection)
+            else if (result.Section is not null)
             {
                 logger.LogInformation(
                     "Suppressed section_update for optional step '{Step}' on card {CardId}: writesDescriptionSection=false",
                     step.Name, cardId);
             }
-            else
-            {
-                await UpdateCardBodyFromTaskFileAsync(targetCard, worktreePath, cancellationToken,
-                    trimForBoard: runStore is not NullRunStore);
-            }
+            await WarnIfTaskFileEditedAsync(
+                worktreePath, targetCard, cardId, state, runId, $"optional:{step.Name}", optionalTaskFile, cancellationToken);
+            var optionalSectionOutputHash = step.WritesDescriptionSection == false
+                ? null
+                : runSections.Get(optionalKey)?.ContentHash;
 
             // Save optional step result to DB.
             // Optional steps come after main steps + gate; base index on Steps.Count,
@@ -3115,51 +3063,6 @@ public sealed partial class AgentRunner(
         return sb.ToString();
     }
 
-    private async Task PostProcessAsync(
-        BoardCard originalCard,
-        WorkflowState state,
-        AgentResult agentResult,
-        string worktreePath,
-        string branchName,
-        string? gitNote,
-        string commentPrefix,
-        string runId,
-        CancellationToken cancellationToken)
-    {
-        // 9a. Read back the task file to detect agent changes to card content
-        var taskFilePath = TaskFileManager.GetTaskFilePath(worktreePath, originalCard.Id, originalCard.Title);
-        if (File.Exists(taskFilePath))
-        {
-            var taskFileContent = await File.ReadAllTextAsync(taskFilePath, cancellationToken);
-            var bodyFromFile = TaskFileManager.ExtractBodyFromTaskFile(taskFileContent);
-            var cleanBody = TaskFileManager.StripAnnotations(bodyFromFile);
-
-            if (!string.Equals(cleanBody, originalCard.Body, StringComparison.Ordinal))
-            {
-                await boardClient.UpdateCardBodyAsync(originalCard.Id, cleanBody, cancellationToken);
-                logger.LogInformation("Updated card body for {CardId}", originalCard.Id);
-            }
-        }
-
-        // 9b. Format and post comment (with optional git note and role/state prefix)
-        var comment = $"{commentPrefix}\n\n{FormatComment(agentResult, gitNote, includeConversationLog: runStore is NullRunStore)}";
-        await PostRunCommentAsync(originalCard.Id, state, runId, "postprocess", comment, cancellationToken);
-        logger.LogInformation("Posted agent comment for {CardId}", originalCard.Id);
-
-        // 9c. Execute transition actions for outcome
-        var outcomeKey = agentResult.Outcome.ToString();
-        if (state.Transitions.TryGetValue(outcomeKey, out var outcomeTarget))
-        {
-            await TransitionExecutor.ExecuteAsync(
-                originalCard.Id, outcomeTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
-            logger.LogInformation("Executed {Outcome} transition for card {CardId}", outcomeKey, originalCard.Id);
-        }
-        else
-        {
-            logger.LogWarning("No transition for {Outcome} in state {State}", outcomeKey, state.Name);
-        }
-    }
-
     private static IReadOnlyList<BoardCard> GetContextCards(
         IReadOnlyList<BoardCard> allCards,
         string activeCardId,
@@ -3178,11 +3081,12 @@ public sealed partial class AgentRunner(
         IReadOnlyList<BoardCard> allCards,
         IReadOnlyList<CardComment> comments,
         IReadOnlyList<CardEventRecord> events,
+        IReadOnlyList<CardSection> sections,
         CancellationToken cancellationToken)
     {
-        // Parse body for text references
+        // Parse the brief and the sections for text references (a design mentions the tickets it touches)
         var bodyRefs = await crossReferenceResolver.ParseTextReferencesAsync(
-            targetCard.Body, cancellationToken);
+            CardDocument.Render(targetCard, sections), cancellationToken);
 
         // Parse comments for text references, then tag them for the cross-references section
         // Agent output (events) is scanned too, so #N mentions in earlier steps still resolve.
@@ -3237,29 +3141,6 @@ public sealed partial class AgentRunner(
         }
 
         return new ReferenceAnnotationContext(targetCard.Id, allReferences, cardIdToFilePath);
-    }
-
-    private async Task UpdateCardBodyFromTaskFileAsync(
-        BoardCard originalCard, string worktreePath, CancellationToken cancellationToken,
-        bool trimForBoard = false)
-    {
-        var taskFilePath = TaskFileManager.GetTaskFilePath(worktreePath, originalCard.Id, originalCard.Title);
-        if (!File.Exists(taskFilePath))
-            return;
-
-        var taskFileContent = await File.ReadAllTextAsync(taskFilePath, cancellationToken);
-        var bodyFromFile = TaskFileManager.ExtractBodyFromTaskFile(taskFileContent);
-        var cleanBody = TaskFileManager.StripAnnotations(bodyFromFile);
-
-        if (trimForBoard)
-            cleanBody = TaskFileManager.TrimToSummary(cleanBody);
-
-        if (!string.Equals(cleanBody, originalCard.Body, StringComparison.Ordinal))
-        {
-            await boardClient.UpdateCardBodyAsync(originalCard.Id, cleanBody, cancellationToken);
-            logger.LogInformation("Updated card body for {CardId}{Trimmed}",
-                originalCard.Id, trimForBoard ? " (trimmed for board)" : "");
-        }
     }
 
     /// <summary>
@@ -3396,46 +3277,93 @@ public sealed partial class AgentRunner(
     }
 
     /// <summary>
-    /// Surfaces a malformed-section diagnostic to the operator as a gate event
-    /// so the issue is visible on the card history as well
-    /// as in logs. Best-effort: a post failure is logged but does not
-    /// break the run. Logs are always emitted regardless of success.
+    /// Writes an agent's <c>section_update</c> to card section <paramref name="key"/> and tracks the result in
+    /// <paramref name="runSections"/>. <c>leave</c> and blank content write nothing. A failed write is logged and the
+    /// run continues without it; a lost claim propagates.
     /// </summary>
-    private async Task SurfaceSectionDiagnosticAsync(
-        string cardId,
-        string stateName,
-        string runId,
-        SectionHashDiagnostic diagnostic,
-        CancellationToken cancellationToken)
+    /// <returns>False when the write was attempted and failed (the step's result must not be cached); true otherwise, including an intentional <c>leave</c>.</returns>
+    private async Task<bool> WriteSectionAsync(
+        string cardId, string key, SectionUpdate update, string stepName, string runId,
+        RunSections runSections, CancellationToken cancellationToken)
     {
-        logger.LogWarning(
-            "Section markers for step '{Step}' on card {CardId} are malformed: {Kind} (count={Count}). "
-            + "Cache will treat this step as drifted on the next run. Operator should re-run this step "
-            + "to rewrite the section cleanly.",
-            diagnostic.StepName, cardId, diagnostic.Kind, diagnostic.Count);
-
-        var body =
-            $"## ⚠️ Malformed Step Section Detected\n\n"
-            + $"The managed step section `{diagnostic.StepName}` in this card's description "
-            + $"is structurally broken: **{diagnostic.Kind}** (count={diagnostic.Count}).\n\n"
-            + $"The deterministic-skip cache will treat this step as drifted, forcing a re-run "
-            + $"on the next pickup. To clear, either let the next run rewrite the section, or "
-            + $"manually fix the `<!-- step-section:{diagnostic.StepName} -->` / "
-            + $"`<!-- /step-section:{diagnostic.StepName} -->` markers in the description.";
+        if (cardSections is null)
+        {
+            logger.LogWarning("No section store is registered; section_update for step '{Step}' on card {CardId} was dropped", stepName, cardId);
+            return true;
+        }
+        var content = SectionContent.Build(update);
+        if (content is null)
+            return true;
 
         try
         {
-            await PostEventAsync(new CardEvent(cardId, CardEventKind.Gate, body,
-                State: stateName, Step: diagnostic.StepName, RunId: runId, Outcome: "section_diagnostic",
-                Data: new Dictionary<string, string> { ["kind_detail"] = diagnostic.Kind.ToString() }),
-                cancellationToken);
+            var written = await cardSections.WriteAgentAsync(
+                cardId, key, content, agentIdentity.DisplayName, stepName, runId, cancellationToken);
+            if (written is not null)
+            {
+                runSections.Set(written);
+                logger.LogInformation(
+                    "Applied section_update (strategy={Strategy}) to section '{Key}' for step '{Step}' on card {CardId}",
+                    update.Strategy, key, stepName, cardId);
+            }
+            return true;
+        }
+        catch (ClaimLostException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex,
-                "Failed to post section diagnostic event for card {CardId} step {Step}",
-                cardId, diagnostic.StepName);
+                "Failed to write section '{Key}' for step '{Step}' on card {CardId}; the section is unchanged",
+                key, stepName, cardId);
+            return false;
         }
+    }
+
+    /// <summary>
+    /// The task file is read-only: its text is whatever the worker last wrote. When an agent changed it, the change is
+    /// dropped (the next rewrite replaces it); log a warning and add a <c>run</c> event so the owner can see why.
+    /// </summary>
+    private async Task WarnIfTaskFileEditedAsync(
+        string worktreePath, BoardCard card, string cardId, WorkflowState state, string runId, string stepName,
+        string? written, CancellationToken cancellationToken)
+    {
+        if (written is null)
+            return;
+        try
+        {
+            var path = TaskFileManager.GetTaskFilePath(worktreePath, card.Id, card.Title);
+            if (!File.Exists(path))
+                return;
+            var now = await File.ReadAllTextAsync(path, cancellationToken);
+            if (string.Equals(now, written, StringComparison.Ordinal))
+                return;
+
+            logger.LogWarning(
+                "Step '{Step}' on card {CardId} edited its task file; the change was dropped", stepName, cardId);
+            await PostRunCommentAsync(cardId, state, runId, "warning",
+                $"Step `{stepName}`: The agent edited its task file; that file is read-only and the change was dropped. " +
+                "Sections change only through section_update.",
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not ClaimLostException)
+        {
+            logger.LogWarning(ex, "Could not check the task file of card {CardId} after step '{Step}'", cardId, stepName);
+        }
+    }
+
+    /// <summary>The target card's sections during a run, by key. Each section write replaces the entry.</summary>
+    private sealed class RunSections(IEnumerable<CardSection> initial)
+    {
+        private readonly Dictionary<string, CardSection> _byKey = initial.ToDictionary(s => s.Key, StringComparer.Ordinal);
+
+        internal IReadOnlyList<CardSection> Ordered =>
+            _byKey.Values.OrderBy(s => s.Position).ThenBy(s => s.Key, StringComparer.Ordinal).ToList();
+
+        internal CardSection? Get(string key) => _byKey.GetValueOrDefault(key);
+
+        internal void Set(CardSection section) => _byKey[section.Key] = section;
     }
 
     /// <summary>

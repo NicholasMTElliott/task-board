@@ -4,6 +4,9 @@ namespace TaskBoard.Worker.Clients;
 /// Request object for creating a new card on the board.
 /// Used by both ad-hoc creation and structured generation (generationConfig on steps).
 /// Config-specified values take precedence over agent-specified front matter values.
+/// <c>CardType</c> is the type key (<c>story</c>, lower-cased), not a label.
+/// Keys <c>type</c>, <c>priority</c>, <c>estimate</c> in <c>FieldValues</c> (any case) go to their columns; <c>CardType</c> wins over a <c>type</c> key.
+/// A label starting <c>type:</c> is refused.
 /// </summary>
 public sealed record CreateCardRequest(
     string Title,
@@ -22,7 +25,6 @@ public interface ITaskBoardClient
 {
     Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken);
     Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null);
-    Task UpdateCardBodyAsync(string cardId, string body, CancellationToken cancellationToken);
     Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken);
 
     /// <summary>
@@ -73,7 +75,10 @@ public sealed record BoardCard(
     IReadOnlyList<string>? Assignees = null,
     CardWorking? Working = null,
     DateTimeOffset? ClaimedUntil = null,
-    TimeSpan? ClaimRemaining = null);
+    TimeSpan? ClaimRemaining = null,
+    string? CardType = null,
+    string? Priority = null,
+    decimal? Estimate = null);
 
 /// <summary>A worker is running this card in place: live claim, card still in the column it was claimed in (V35). Display and 409 only.</summary>
 public sealed record CardWorking(string By, DateTimeOffset Since, DateTimeOffset Until);

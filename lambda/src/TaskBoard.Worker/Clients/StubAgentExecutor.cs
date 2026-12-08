@@ -3,7 +3,7 @@ namespace TaskBoard.Worker.Clients;
 public sealed class StubAgentExecutor(ILogger<StubAgentExecutor> logger) : IAgentExecutor
 {
     public AgentOutcome NextOutcome { get; set; } = AgentOutcome.COMPLETE;
-    public string DesignContent { get; set; } = "## Technical Design\n\nStub technical design produced by agent.";
+    public string DesignContent { get; set; } = "Stub technical design produced by agent.";
     public AgentExecutionContext? LastContext { get; private set; }
     public Action<AgentExecutionContext, CancellationToken>? OnExecute { get; set; }
 
@@ -28,25 +28,6 @@ public sealed class StubAgentExecutor(ILogger<StubAgentExecutor> logger) : IAgen
         if (NextOutcome == AgentOutcome.COMPLETE && context.TaskPrompt.Contains(StepLoopPromptMarker))
             return await WriteStubStepAsync(context.WorkspacePath, cancellationToken);
 
-        // Simulate agent modifying the target task file
-        var taskFilePath = Processing.TaskFileManager.GetTaskFilePath(
-            context.WorkspacePath, context.TargetCardId, context.TargetCardTitle);
-
-        if (File.Exists(taskFilePath))
-        {
-            var existing = await File.ReadAllTextAsync(taskFilePath, cancellationToken);
-
-            var appendContent = NextOutcome switch
-            {
-                AgentOutcome.COMPLETE => $"\n\n{DesignContent}",
-                AgentOutcome.NEEDS_INFO => "\n\n## Questions\n\n- What is the expected scale?\n- Are there existing patterns to follow?",
-                AgentOutcome.ERROR => "\n\n## Error\n\nStub error: simulated failure during agent execution.",
-                _ => ""
-            };
-
-            await File.WriteAllTextAsync(taskFilePath, existing + appendContent, cancellationToken);
-        }
-
         logger.LogInformation("[Stub] Agent complete, outcome={Outcome}", NextOutcome);
 
         return NextOutcome switch
@@ -56,7 +37,9 @@ public sealed class StubAgentExecutor(ILogger<StubAgentExecutor> logger) : IAgen
                 new AgentQuestion("Are there existing patterns to follow?"),
             ]),
             AgentOutcome.ERROR => new AgentResult(NextOutcome, "Stub error: simulated failure"),
-            _ => new AgentResult(NextOutcome, "Stub completed successfully"),
+            // The step's card section (the stub's design). Agents never edit the task file; it is read-only.
+            _ => new AgentResult(NextOutcome, "Stub completed successfully",
+                Section: new SectionUpdate(SectionUpdateStrategy.Replace, DesignContent)),
         };
     }
 

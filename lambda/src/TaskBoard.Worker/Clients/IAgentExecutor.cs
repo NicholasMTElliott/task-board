@@ -40,10 +40,10 @@ public sealed record AgentResult(
     // result from prose narrative on a -think model run. Null otherwise.
     bool? StructurerFallbackUsed = null,
     // Rerun redesign: section_update is the agent's structured directive for
-    // updating the card description's managed step section. The orchestrator
-    // (DescriptionWriter) consumes it mechanically — strategy decides leave /
+    // writing the step's card section. The orchestrator
+    // (SectionContent) consumes it mechanically — strategy decides leave /
     // replace / append; content is the new section markdown; open_questions
-    // and resolved_decisions render into HTML-marker-wrapped subsections.
+    // and resolved_decisions render into bullet lists at the end of the section.
     // Null when the agent didn't supply one (legacy roles, gates, evaluators,
     // or operator-managed flows).
     SectionUpdate? Section = null,
@@ -104,19 +104,17 @@ public sealed record QuestionOption(
 public sealed record QuestionEvidenceRef(string File, string? Caption = null);
 
 /// <summary>
-/// Structured directive from the agent for updating its managed step section
-/// in the card description. Mirrors the wire-format <c>section_update</c>
+/// Structured directive from the agent for writing its card section
+/// (card_section). Mirrors the wire-format <c>section_update</c>
 /// object on the agent contract schema.
 /// </summary>
 /// <param name="Strategy">
 /// One of <c>leave</c> / <c>replace</c> / <c>append_with_revision_notes</c>.
-/// On the very first run for a step (no prior section), <c>leave</c> is
-/// coerced by the orchestrator to a placeholder section so future hashing
-/// has a stable input.
+/// <c>leave</c> writes nothing; the existing section (if any) is kept.
 /// </param>
 /// <param name="Content">New section markdown. Required when Strategy != <c>leave</c>.</param>
-/// <param name="OpenQuestions">Bullets rendered into the section's <c>### Open Questions</c> subsection (HTML-marker-wrapped).</param>
-/// <param name="ResolvedDecisions">Bullets rendered into the section's <c>### Resolved Decisions</c> subsection (HTML-marker-wrapped).</param>
+/// <param name="OpenQuestions">Bullets rendered into the section's <c>### Open Questions</c> subsection.</param>
+/// <param name="ResolvedDecisions">Bullets rendered into the section's <c>### Resolved Decisions</c> subsection.</param>
 public sealed record SectionUpdate(
     SectionUpdateStrategy Strategy,
     string? Content = null,

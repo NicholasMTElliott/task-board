@@ -17,7 +17,7 @@ should have access to but that do not need to appear directly on the ticket, wri
 `.aiboard/updates/{cardId}-reference.md` where `{cardId}` is the card number you are working on.
 
 This content will be preserved and made available to future agents working on this card.
-Use the task file for content that should appear on the ticket.
+Content that should appear on the ticket goes in `section_update.content`.
 
 ## Additional Tickets
 
@@ -37,7 +37,11 @@ Use dependencies only when the referenced ticket must complete first. Do not use
 
 ## Section Update Contract
 
-Your structured response includes a `section_update` field that drives the card's "current truth" managed description section. This is separate from `detail` (which goes into a chronological comment). `section_update` writes / replaces / leaves your step's named section on the card.
+Your structured response includes a `section_update` field. It writes YOUR step's section of the card: the text the owner reads under your section's title. This is separate from `detail` (which goes into a chronological log entry).
+
+Your section is shown in the task file under its title. The owner may have edited it; keep the owner's changes unless a comment says otherwise. A section marked "Edited by the owner" overrides earlier agent output.
+
+The task file is read-only. Your section changes only through `section_update`. Do not write findings or designs in the task file; that text is dropped.
 
 Use `section_update.strategy`:
 - `replace` — your section's content is wholesale replaced with the value of `content`. Use this on the first run, or when refined understanding supersedes the previous iteration.
@@ -46,17 +50,17 @@ Use `section_update.strategy`:
 
 Fill these fields when `strategy` is `replace` or `append_with_revision_notes`:
 - `content` — markdown body of YOUR step's section (your review verdict, blocking issues, enhancement suggestions). Concise, polished current truth — not a journal. Do NOT write run-by-run logs.
-- `open_questions` — array of strings, each a single open question for the operator. The orchestrator renders these into a marker-wrapped `### Open Questions` subsection.
-- `resolved_decisions` — array of strings, each a durable decision worth preserving across iterations. Rendered into a `### Resolved Decisions` subsection.
+- `open_questions` — array of strings, each a single open question for the operator. They are shown as a `### Open Questions` list at the end of your section.
+- `resolved_decisions` — array of strings, each a durable decision worth preserving across iterations. Shown as a `### Resolved Decisions` list at the end of your section.
 
 When `strategy` is `leave`:
 - Omit `content`, `open_questions`, and `resolved_decisions` (or set them null/empty).
-- The first time a step ever writes to a card, a `leave` is automatically coerced to a placeholder.
+- If you have never written this section, `leave` writes nothing.
 
 What goes where:
 - `section_update.content` — current truth for THIS step's section. Polished, concise.
 - `detail` — your full reasoning, including run-by-run history, intermediate exploration, and decisions that didn't make it into the final answer.
-- top-level `questions` — same questions as `section_update.open_questions`. Repeating them surfaces them in both the comment timeline AND the description.
+- top-level `questions` — questions you need answered before you can continue. Ask them here when you cannot finish without an answer; list them in `section_update.open_questions` when you can finish and want the owner to weigh in.
 
 ## Git Policy
 

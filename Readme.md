@@ -205,7 +205,7 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
       "providerParams": { "effort": "max" },
       "steps": [
         { "name": "review_related_tickets", "role": "senior_engineer", "taskPromptFile": "prompts/states/steps/review_related_tickets.md" },
-        { "name": "create_design", "role": "senior_engineer", "taskPromptFile": "prompts/states/ready_for_design.md" },
+        { "name": "create_design", "role": "senior_engineer", "taskPromptFile": "prompts/states/ready_for_design.md", "section": "design" },
         { "name": "review_design_conflicts", "role": "senior_engineer", "taskPromptFile": "prompts/states/steps/review_design_conflicts.md" },
         { "name": "estimate_ticket", "role": "estimator", "taskPromptFile": "prompts/states/steps/estimate_ticket.md" }
       ],
@@ -216,7 +216,7 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
       "transitions": {
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Designed" },
-          { "type": "setField", "field": "Estimate", "value": "{{estimation}}" }
+          { "type": "setField", "field": "estimate", "value": "{{estimation}}" }
         ],
         "NEEDS_INFO": "Design Questions",
         "ERROR": "Error",
@@ -227,18 +227,15 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
   "roles": {
     "senior_engineer": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     }
   },
   "polling": {
-    "priorityFieldName": "priority",
     "priorityOrder": ["P0", "P1", "P2"]
   },
   "estimation": {
     "calibrationTicketId": "34",
     "calibrationSize": 1,
-    "fieldName": "Estimate",
     "scale": [1, 2, 4, 8]
   },
   "dependencyPolicy": {
@@ -248,14 +245,13 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
     "commentOnBlocked": true
   },
   "cardTypes": {
-    "story": { "name": "User Story", "labelPrefix": "type", "allowedChildren": ["task"] },
+    "story": { "name": "User Story", "allowedChildren": ["task"] },
     "task": { "name": "Task", "allowedChildren": [] }
-  },
-  "cardTypeField": "Type"
+  }
 }
 ```
 
-- `steps` array defines sequential agent invocations within a state (each with its own role and prompt)
+- `steps` array defines sequential agent invocations within a state (each with its own role and prompt). A step's output is stored as a card section keyed by its `section` (default: its name); `reads` lists the sections it sees and is cached on (see [docs/RerunRedesign.md](docs/RerunRedesign.md))
 - `gateCheck` runs a lightweight agent after all steps complete to validate output
 - `providerParams` passes executor-specific flags (e.g., `effort` for Claude CLI)
 - `gitBehavior`: `discard` (design/test/tasking), `commit_and_push` (implementation)
@@ -264,12 +260,11 @@ File-based config (`workflow.classic.json` shown) maps columns to roles and tran
 - `transitions` values can be a string (column name) or an array of actions (`moveToColumn`, `setField`, `updateParentSum`)
 - `estimation` configures calibration-based ticket sizing (scale, calibration ticket, board field)
 - `dependencyPolicy` enables blocking dependencies. When enabled, polling skips blocked cards and direct agent/merge runs refuse them until blockers are in `satisfiedColumns` (or closed when the provider exposes only issue state)
-- `cardTypes` defines card type hierarchy for child task generation (e.g., stories → tasks). `labelPrefix` is optional — set it to apply `{prefix}:{typeKey}` labels, or omit/null it to opt that type out of labels entirely
-- `cardTypeField` (optional, workflow-level) — name of a project field (e.g. `"Type"`) that holds each card's type. When set, generated children write their `CardTypeDefinition.Name` to this field, and parent-type lookups for `allowedChildren` enforcement read from this field first and fall back to labels. Labels and fields can be used together; each `cardTypes[k]` must have either a `labelPrefix` or a global `cardTypeField`
+- `cardTypes` defines card type hierarchy for child task generation (e.g., stories → tasks). A card's type, priority and estimate are columns (`card_type`, `priority`, `estimate`), not labels or free-form fields; `type:*` labels are refused. Filter on a type with a `field` filter on `type`; `setField`, `copyFields` and `setFields` route the names `type`, `priority` and `estimate` to their columns
 - `generationConfig` on a step specifies child ticket creation: `targetType`, `targetColumn`, `linkToParent`, `copyFields` (fields to inherit from parent, e.g., priority), `setFields` (literal field→value map applied to the new card — useful for putting children into a specific pipeline stage, e.g. `{"Type": "Task", "Activity": "Design"}`; wins over `copyFields` on key collision)
 - `updateParentSum` transition action recalculates a parent card's field as the sum of its children's values (used for estimate rollup)
 
-See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkthrough of label-based vs. field-based type discrimination, `generationConfig.setFields`, and dependency front matter on generated tickets.
+See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkthrough of card types as a column, `generationConfig.setFields`, and dependency front matter on generated tickets.
 
 ---
 

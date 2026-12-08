@@ -112,30 +112,11 @@ public static class CardSelector
 
     private static int GetPriorityRank(BoardCard card, PollingConfig? pollingConfig)
     {
-        if (pollingConfig?.PriorityFieldName is null || pollingConfig.PriorityOrder is null)
-            return int.MaxValue;
-
-        var fieldName = pollingConfig.PriorityFieldName.ToLowerInvariant();
-
-        string? value = null;
-        if (card.Metadata is not null)
-        {
-            // field names may differ in case from the workflow config; do case-insensitive lookup
-            foreach (var kvp in card.Metadata)
-            {
-                if (string.Equals(kvp.Key, fieldName, StringComparison.OrdinalIgnoreCase))
-                {
-                    value = kvp.Value;
-                    break;
-                }
-            }
-        }
-
-        if (value is null)
+        if (pollingConfig?.PriorityOrder is null || card.Priority is null)
             return int.MaxValue;
 
         var index = pollingConfig.PriorityOrder.FindIndex(
-            v => string.Equals(v, value, StringComparison.OrdinalIgnoreCase));
+            v => string.Equals(v, card.Priority, StringComparison.OrdinalIgnoreCase));
 
         return index < 0 ? int.MaxValue : index;
     }

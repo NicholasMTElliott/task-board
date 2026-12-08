@@ -265,7 +265,7 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
         Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsJsonAsync("/api/projects", new { id = project })).StatusCode);
 
         var story = await (await http.PostAsJsonAsync($"/api/projects/{project}/cards",
-            new { title = "Story", body = "As an owner…", labels = new[] { "type:story" } })).Content.ReadFromJsonAsync<Created>();
+            new { title = "Story", body = "As an owner…" })).Content.ReadFromJsonAsync<Created>();
         var task = await (await http.PostAsJsonAsync($"/api/projects/{project}/cards",
             new { title = "Task", parentId = story!.Id, column = "Ready for Design" })).Content.ReadFromJsonAsync<Created>();
 
@@ -329,5 +329,228 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var cols = await http.GetFromJsonAsync<List<Dictionary<string, object>>>("/api/workflow");
         Assert.Equal("Backlog", cols![0]["name"].ToString());
         Assert.Contains(cols, c => c["name"].ToString() == "Designed" && c["gateType"].ToString() == "manual_gate");
+    }
+}
+
+/// <summary>B5: card sections (read, owner edit) and typed create validation, against the real database.</summary>
+public class SectionsApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
+{
+    private sealed record Created(string Id);
+    private sealed record Section(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind);
+    private sealed record Summary(string Id, string? Type, string? Priority, decimal? Estimate, Dictionary<string, string> Fields);
+    private sealed record Detail(Summary Card, string Body, List<Section> Sections);
+    private sealed record Err(string Error);
+
+    private static async Task<bool> DbUpAsync()
+    {
+        try
+        {
+            await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+            await using var cmd = ds.CreateCommand("SELECT 1 FROM card_section LIMIT 1");
+            await cmd.ExecuteScalarAsync();
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static async Task DropProjectAsync(string project)
+    {
+        await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+        await using var cmd = ds.CreateCommand("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1");
+        cmd.Parameters.AddWithValue(project);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<(string Project, string Card)> NewCardAsync(HttpClient http, string project, string column = "Designed")
+    {
+        Assert.Equal(HttpStatusCode.Created, (await http.PostAsJsonAsync("/api/projects", new { id = project })).StatusCode);
+        var card = await (await http.PostAsJsonAsync($"/api/projects/{project}/cards", new { title = "Designed card", column }))
+            .Content.ReadFromJsonAsync<Created>();
+        return (project, card!.Id);
+    }
+
+    private static async Task WriteAgentAsync(string project, string card, string key, string content)
+    {
+        await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+        var sections = new TaskBoard.Board.Sections.PgCardSections(ds,
+            Microsoft.Extensions.Options.Options.Create(new TaskBoard.Worker.Clients.DbBoardOptions { Project = project }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<TaskBoard.Board.Sections.PgCardSections>.Instance);
+        await sections.WriteAgentAsync(card, key, content, "Cairns on HOST", "create_design", "run-1", default);
+    }
+
+    private static async Task ExecAsync(string sql, params object[] args)
+    {
+        await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+        await using var cmd = ds.CreateCommand(sql);
+        foreach (var a in args) cmd.Parameters.AddWithValue(a);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+
+    [Fact]
+    public async Task Detail_ListsSectionsInOrderWithHashes_AndNoneForAFreshCard()
+    {
+        if (!await DbUpAsync()) return;
+        var http = factory.ClientWith(ApiFactory.Token("owner@example.com"));
+        var project = "api-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            var (_, card) = await NewCardAsync(http, project);
+            var empty = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}");
+            Assert.Empty(empty!.Sections);
+
+            await WriteAgentAsync(project, card, "review_related_tickets", "No related tickets.");
+            await WriteAgentAsync(project, card, "design", "Add a CLI.");
+            var detail = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}");
+            Assert.Equal(["review_related_tickets", "design"], detail!.Sections.Select(s => s.Key));
+            Assert.Equal("Design", detail.Sections[1].Title);
+            Assert.Equal(("Cairns on HOST", "agent"), (detail.Sections[1].UpdatedBy, detail.Sections[1].UpdatedKind));
+            Assert.Equal(Sha256("Add a CLI.\n"), detail.Sections[1].ContentHash);
+            Assert.Equal("", detail.Body); // the brief is only what people wrote
+        }
+        finally { await DropProjectAsync(project); }
+    }
+
+    [Fact]
+    public async Task PutSection_OwnerEdit_Saves_Unchanged_Stale_Missing_AndBadText()
+    {
+        if (!await DbUpAsync()) return;
+        var http = factory.ClientWith(ApiFactory.Token("owner@example.com"));
+        var project = "api-" + Guid.NewGuid().ToString("N")[..8];
+        var other = "api-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            var (_, card) = await NewCardAsync(http, project);
+            await WriteAgentAsync(project, card, "design", "Add a CLI.");
+            var url = $"/api/projects/{project}/cards/{card}/sections/design";
+            var before = (await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}"))!.Sections.Single();
+
+            // Saved: 200 with the new section, attributed to the signed-in owner.
+            var saved = await http.PutAsJsonAsync(url, new { content = "Add a CLI.\nUse Postgres.", baseHash = before.ContentHash });
+            Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+            var section = (await saved.Content.ReadFromJsonAsync<Section>())!;
+            Assert.Equal(("owner", "owner@example.com"), (section.UpdatedKind, section.UpdatedBy));
+            Assert.Equal("Add a CLI.\nUse Postgres.\n", section.Content);
+            Assert.NotEqual(before.ContentHash, section.ContentHash);
+
+            // Unchanged: the same text again with the new hash is 200 and writes nothing.
+            var stamp = await UpdatedAtAsync(card);
+            var same = await http.PutAsJsonAsync(url, new { content = "Add a CLI.\nUse Postgres.", baseHash = section.ContentHash });
+            Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+            Assert.Equal(stamp, await UpdatedAtAsync(card));
+
+            // Stale: the hash the page was opened with is no longer current.
+            var stale = await http.PutAsJsonAsync(url, new { content = "Something else.", baseHash = before.ContentHash });
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+            Assert.Equal(TaskBoard.Api.Board.BoardApi.StaleSectionMessage, (await stale.Content.ReadFromJsonAsync<Err>())!.Error);
+            var kept = (await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}"))!.Sections.Single();
+            Assert.Equal("Add a CLI.\nUse Postgres.\n", kept.Content);
+
+            // Not found: unknown key, unknown card, a card of another project.
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PutAsJsonAsync($"/api/projects/{project}/cards/{card}/sections/nope", new { content = "x", baseHash = "y" })).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PutAsJsonAsync($"/api/projects/{project}/cards/999999999/sections/design", new { content = "x", baseHash = "y" })).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PutAsJsonAsync($"/api/projects/no-such-project/cards/{card}/sections/design", new { content = "x", baseHash = "y" })).StatusCode);
+            await http.PostAsJsonAsync("/api/projects", new { id = other });
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PutAsJsonAsync($"/api/projects/{other}/cards/{card}/sections/design", new { content = "x", baseHash = section.ContentHash })).StatusCode);
+
+            // Bad text: empty, whitespace only, too long. Nothing changes.
+            foreach (var text in new[] { "", "  \n\t ", new string('x', 100_001) })
+            {
+                var r = await http.PutAsJsonAsync(url, new { content = text, baseHash = section.ContentHash });
+                Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+                Assert.False(string.IsNullOrWhiteSpace((await r.Content.ReadFromJsonAsync<Err>())!.Error));
+            }
+            Assert.Equal("Add a CLI.\nUse Postgres.\n", (await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}"))!.Sections.Single().Content);
+
+            // Markup is plain text to the server: no marker rule on section edits.
+            var markup = await http.PutAsJsonAsync(url, new { content = "<!-- aiboard-log kind:step --> <script>x()</script>", baseHash = section.ContentHash });
+            Assert.Equal(HttpStatusCode.OK, markup.StatusCode);
+        }
+        finally
+        {
+            await DropProjectAsync(project);
+            await DropProjectAsync(other);
+        }
+    }
+
+    private static async Task<DateTime> UpdatedAtAsync(string card)
+    {
+        await using var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+        await using var cmd = ds.CreateCommand("SELECT updated_at_utc FROM card_section WHERE card_id = $1 AND section_key = 'design'");
+        cmd.Parameters.AddWithValue(long.Parse(card));
+        return (DateTime)(await cmd.ExecuteScalarAsync())!;
+    }
+
+    [Fact]
+    public async Task PutSection_WhileAnAgentWorks_Is409_AndAnExpiredClaimIsNot()
+    {
+        if (!await DbUpAsync()) return;
+        var http = factory.ClientWith(ApiFactory.Token("owner@example.com"));
+        var project = "api-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            var (_, card) = await NewCardAsync(http, project);
+            await WriteAgentAsync(project, card, "design", "Add a CLI.");
+            var hash = (await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{card}"))!.Sections.Single().ContentHash;
+            var url = $"/api/projects/{project}/cards/{card}/sections/design";
+
+            await ExecAsync(
+                "UPDATE board_card SET claim_token = 'api', claim_expires_utc = NOW() + interval '2 minutes', claimed_by = 'Cairns on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1",
+                long.Parse(card));
+            var working = await http.PutAsJsonAsync(url, new { content = "Owner text.", baseHash = hash });
+            Assert.Equal(HttpStatusCode.Conflict, working.StatusCode);
+            Assert.Equal(TaskBoard.Api.Board.BoardApi.WorkingMessage, (await working.Content.ReadFromJsonAsync<Err>())!.Error);
+
+            await ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() - interval '1 minute' WHERE card_id = $1", long.Parse(card));
+            Assert.Equal(HttpStatusCode.OK, (await http.PutAsJsonAsync(url, new { content = "Owner text.", baseHash = hash })).StatusCode);
+        }
+        finally { await DropProjectAsync(project); }
+    }
+
+    [Fact]
+    public async Task Create_TypedValues_AreColumns_AndEachBadValueHasItsOwnMessage()
+    {
+        if (!await DbUpAsync()) return;
+        var http = factory.ClientWith(ApiFactory.Token("owner@example.com"));
+        var project = "api-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            Assert.Equal(HttpStatusCode.Created, (await http.PostAsJsonAsync("/api/projects", new { id = project })).StatusCode);
+            var url = $"/api/projects/{project}/cards";
+
+            var ok = await (await http.PostAsJsonAsync(url, new { title = "A story", type = "Story", fields = new Dictionary<string, string> { ["priority"] = "p1", ["area"] = "web" } }))
+                .Content.ReadFromJsonAsync<Created>();
+            var detail = await http.GetFromJsonAsync<Detail>($"{url}/{ok!.Id}");
+            Assert.Equal(("story", "P1"), (detail!.Card.Type, detail.Card.Priority));
+            Assert.Equal(["area"], detail.Card.Fields.Keys); // typed values are not free-form fields
+            var listed = (await http.GetFromJsonAsync<List<Summary>>(url))!.Single();
+            Assert.Equal(("story", "P1"), (listed.Type, listed.Priority));
+            Assert.Equal(["area"], listed.Fields.Keys);
+
+            var plain = await (await http.PostAsJsonAsync(url, new { title = "Untyped" })).Content.ReadFromJsonAsync<Created>();
+            Assert.Null((await http.GetFromJsonAsync<Detail>($"{url}/{plain!.Id}"))!.Card.Type);
+
+            var messages = new List<string>();
+            async Task<string> BadAsync(object body)
+            {
+                var r = await http.PostAsJsonAsync(url, body);
+                Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+                var m = (await r.Content.ReadFromJsonAsync<Err>())!.Error;
+                messages.Add(m);
+                return m;
+            }
+            Assert.Contains("field now", await BadAsync(new { title = "t", labels = new[] { "type:story" } }));
+            Assert.Contains("P0 to P9", await BadAsync(new { title = "t", fields = new Dictionary<string, string> { ["priority"] = "urgent" } }));
+            Assert.Contains("not in 'fields'", await BadAsync(new { title = "t", fields = new Dictionary<string, string> { ["Type"] = "story" } }));
+            Assert.Contains("estimate", await BadAsync(new { title = "t", fields = new Dictionary<string, string> { ["estimate"] = "3" } }));
+            Assert.Contains("Unknown card type", await BadAsync(new { title = "t", type = "saga" }));
+            Assert.Contains("not valid", await BadAsync(new { title = "t", type = "not a key!" }));
+            Assert.Contains("Parent card not found", await BadAsync(new { title = "t", parentId = "999999999" }));
+            Assert.Contains("Parent card not found", await BadAsync(new { title = "t", parentId = "abc" }));
+            Assert.Equal(7, messages.Take(7).Distinct().Count()); // every kind of refusal reads differently
+            Assert.Equal(2, (await http.GetFromJsonAsync<List<Summary>>(url))!.Count); // refused creates wrote nothing
+        }
+        finally { await DropProjectAsync(project); }
     }
 }

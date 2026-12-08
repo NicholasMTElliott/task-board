@@ -21,6 +21,7 @@ public class AgentRunnerDesignTests : IDisposable
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _board;
     private readonly FakeCardEvents _events = new();
+    private readonly InMemoryCardSections _sections = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
@@ -70,7 +71,7 @@ public class AgentRunnerDesignTests : IDisposable
         var stub = new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)
         {
             NextOutcome = AgentOutcome.COMPLETE,
-            DesignContent = "## Technical Design\n\n### Architecture\nREST endpoint with bcrypt hashing and JWT.\n\n### Data Flow\nPOST /register → validate → hash → insert → sign JWT → return"
+            DesignContent = "### Architecture\nREST endpoint with bcrypt hashing and JWT.\n\n### Data Flow\nPOST /register → validate → hash → insert → sign JWT → return"
         };
         var runner = CreateRunner(stub);
         SetupBoardCards(WellSpecifiedDescription);
@@ -79,11 +80,11 @@ public class AgentRunnerDesignTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
-        // Card body should be updated with design content
-        await _board.Received(1).UpdateCardBodyAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("## Technical Design") && s.Contains("Architecture")),
-            Arg.Any<CancellationToken>());
+        // The design is written to the step's card section; the brief is untouched.
+        var section = _sections.Get(TargetCardId, "senior_engineer");
+        Assert.NotNull(section);
+        Assert.Contains("Architecture", section!.Content);
+        Assert.Contains("REST endpoint with bcrypt hashing and JWT.", section.Content);
 
         // Main repo should still be on its original branch (untouched)
         var mainBranch = await _gitWorkspaceManager.GetCurrentBranchAsync(_tempDir, CancellationToken.None);
@@ -161,7 +162,8 @@ public class AgentRunnerDesignTests : IDisposable
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
             NullLogger<AgentRunner>.Instance,
-            cardEvents: _events);
+            cardEvents: _events,
+            cardSections: _sections);
     }
 
     private void SetupBoardCards(string targetDescription)

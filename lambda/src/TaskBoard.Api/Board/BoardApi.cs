@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 
 namespace TaskBoard.Api.Board;
@@ -13,16 +14,22 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
     IReadOnlyList<string> Assignees, IReadOnlyDictionary<string, string> Fields, string? ParentId,
     TaskBoard.Board.Steps.StepProgress? Steps = null,
     TaskBoard.Board.Questions.OpenQuestionSummary? Question = null,
-    WorkingDto? Working = null);
+    WorkingDto? Working = null,
+    string? Type = null, string? Priority = null, decimal? Estimate = null);
 /// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
 public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
 public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
+/// <summary>One agent-written (or owner-edited) section of a card. <c>ContentHash</c> is what an edit must send back as <c>baseHash</c>.</summary>
+public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
-    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy);
+    CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy,
+    IReadOnlyList<SectionDto> Sections);
+/// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
-    IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields);
+    IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
+public sealed record EditSectionBody(string Content, string BaseHash);
 public sealed record MoveCardBody(string Column);
 public sealed record CommentBody(string Body);
 
@@ -33,6 +40,10 @@ public static partial class BoardApi
     private static partial Regex ProjectSlug();
 
     public const string WorkingMessage = "An agent is working on this card. Wait for it to finish.";
+    public const string StaleSectionMessage = "This section changed since you opened it. Reload to see the latest text.";
+
+    private static readonly HashSet<string> TypedKeys = new(StringComparer.OrdinalIgnoreCase)
+        { CardFields.Type, CardFields.Priority, CardFields.Estimate };
 
     private static readonly HashSet<string> MetaKeys = new(StringComparer.OrdinalIgnoreCase) { "issueNumber", "parentCardId" };
 
@@ -99,13 +110,15 @@ public static partial class BoardApi
                 var history = await HistoryAsync(db, project, card.Id, ct);
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
+                var sections = await Sections(db, project).ListAsync(card.Id, ct);
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
                     history,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
-                    blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList()));
+                    blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList(),
+                    sections.Select(ToDto).ToList()));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {
@@ -120,15 +133,52 @@ public static partial class BoardApi
             if (string.IsNullOrWhiteSpace(req?.Title)) return Results.BadRequest(new { error = "Title is required." });
             if (req.Column is not null && !wf.Contains(req.Column))
                 return Results.BadRequest(new { error = $"Unknown column '{req.Column}'." });
+            if (ValidateCreate(req, wf) is { } invalid) return Results.BadRequest(new { error = invalid });
+            string? type;
+            try { type = string.IsNullOrWhiteSpace(req.Type) ? null : CardFields.ParseType(req.Type); }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
             try
             {
                 var id = await Client(db, project, user).CreateCardAsync(new CreateCardRequest(
-                    req.Title.Trim(), req.Body ?? "", req.ParentId, null, req.Column, req.Labels, req.Fields), ct);
+                    req.Title.Trim(), req.Body ?? "", req.ParentId, type, req.Column, req.Labels, req.Fields), ct);
                 return Results.Created($"/api/projects/{project}/cards/{id}", new { id });
             }
-            catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
+            catch (KeyNotFoundException)
             {
                 return Results.BadRequest(new { error = "Parent card not found." });
+            }
+            catch (ArgumentException e)
+            {
+                return Results.BadRequest(new { error = e.Message });
+            }
+        });
+
+        cards.MapPut("/{id}/sections/{key}", async (string project, string id, string key, EditSectionBody req,
+            NpgsqlDataSource db, ClaimsPrincipal user, CancellationToken ct) =>
+        {
+            if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
+            if (string.IsNullOrWhiteSpace(req?.Content)) return Results.BadRequest(new { error = "Section text can't be empty." });
+            if (SectionText.Canonicalize(req.Content.Replace("\0", "")).Length > SectionText.MaxLength)
+                return Results.BadRequest(new { error = $"Section text is too long. The most it can be is {SectionText.MaxLength} characters." });
+            try
+            {
+                var result = await Sections(db, project).WriteOwnerAsync(id, key, req.Content, req.BaseHash ?? "",
+                    user.Identity?.Name ?? "owner", ct);
+                return result.Outcome switch
+                {
+                    OwnerEdit.Saved or OwnerEdit.Unchanged => Results.Ok(ToDto(result.Section!)),
+                    OwnerEdit.Working => Results.Conflict(new { error = WorkingMessage }),
+                    OwnerEdit.Stale => Results.Conflict(new { error = StaleSectionMessage }),
+                    _ => Results.NotFound(),
+                };
+            }
+            catch (KeyNotFoundException)
+            {
+                return Results.NotFound();
+            }
+            catch (ArgumentException e)
+            {
+                return Results.BadRequest(new { error = e.Message });
             }
         });
 
@@ -171,6 +221,40 @@ public static partial class BoardApi
             }
         });
     }
+
+    /// <summary>The first reason a create request is refused, or null. Each reason has its own plain message.</summary>
+    private static string? ValidateCreate(CreateCardBody req, WorkflowColumns wf)
+    {
+        if (req.ParentId is not null && !long.TryParse(req.ParentId.TrimStart('#'), out _)) return "Parent card not found.";
+        if (req.Labels?.Any(l => l.StartsWith("type:", StringComparison.OrdinalIgnoreCase)) == true)
+            return "Card type is a field now: set 'type' instead of a 'type:' label.";
+        if (req.Fields is { } fields)
+        {
+            if (fields.Keys.Any(k => k.Equals(CardFields.Type, StringComparison.OrdinalIgnoreCase)))
+                return "Set the card type with 'type', not in 'fields'.";
+            if (fields.Keys.Any(k => k.Equals(CardFields.Estimate, StringComparison.OrdinalIgnoreCase)))
+                return "An estimate can't be set when a card is created. An agent estimates it.";
+            foreach (var (k, v) in fields)
+                if (k.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase))
+                    try { CardFields.ParsePriority(v); }
+                    catch (ArgumentException e) { return e.Message; }
+        }
+        if (!string.IsNullOrWhiteSpace(req.Type))
+        {
+            string type;
+            try { type = CardFields.ParseType(req.Type); }
+            catch (ArgumentException e) { return e.Message; }
+            if (wf.CardTypes.Count > 0 && !wf.CardTypes.Contains(type))
+                return $"Unknown card type '{req.Type}'. Use one of: {string.Join(", ", wf.CardTypes)}.";
+        }
+        return null;
+    }
+
+    private static PgCardSections Sections(NpgsqlDataSource db, string project) =>
+        new(db, Opts(project, null), NullLogger<PgCardSections>.Instance);
+
+    private static SectionDto ToDto(CardSection s) =>
+        new(s.Key, s.Title, s.Content, s.ContentHash, s.UpdatedBy, s.UpdatedKind, s.UpdatedAt);
 
     private static IOptions<DbBoardOptions> Opts(string project, ClaimsPrincipal? user) =>
         Options.Create(new DbBoardOptions
@@ -218,7 +302,9 @@ public static partial class BoardApi
 
     private static CardSummaryDto Summary(BoardCard c) => new(
         c.Id, c.Title, c.ColumnId, c.Labels ?? [], c.Assignees ?? [],
-        (c.Metadata ?? new Dictionary<string, string>()).Where(kv => !MetaKeys.Contains(kv.Key)).ToDictionary(),
+        (c.Metadata ?? new Dictionary<string, string>())
+            .Where(kv => !MetaKeys.Contains(kv.Key) && !TypedKeys.Contains(kv.Key)).ToDictionary(),
         c.Metadata?.GetValueOrDefault("parentCardId"),
-        Working: c.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null);
+        Working: c.Working is { } w ? new WorkingDto(w.By, w.Since, w.Until) : null,
+        Type: c.CardType, Priority: c.Priority, Estimate: c.Estimate);
 }

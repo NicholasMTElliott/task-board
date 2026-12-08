@@ -1,3 +1,5 @@
+using TaskBoard.Board.Sections;
+using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
 
 namespace TaskBoard.Worker.Models;
@@ -50,6 +52,138 @@ public static class WorkflowConfigValidator
             }
         }
     }
+    private static readonly System.Text.RegularExpressions.Regex SectionKeyPattern =
+        new("^[a-z][a-z0-9_-]{0,62}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex PriorityLiteral =
+        new("^[Pp][0-9]$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private const string TypeLabelMessage =
+        "Card type is a field now. Use { \"type\": \"field\", \"field\": \"type\", ... }.";
+
+    private static bool IsTypeLabel(string? value) =>
+        value is not null && value.StartsWith("type:", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Section rules (B5): every main step's <see cref="WorkflowStep.SectionKey"/> is a valid key and unique across the
+    /// workflow; <c>section</c> needs <c>writesDescriptionSection</c> not false; <c>reads</c> names a section some step
+    /// writes, never the step's own and never a later step's in the same state.
+    /// </summary>
+    private static void ValidateSections(WorkflowConfig config, List<string> errors)
+    {
+        var writers = new Dictionary<string, string>(StringComparer.Ordinal);
+        var optionalKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (stateId, state) in config.States)
+        {
+            foreach (var opt in state.OptionalSteps ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(opt.Name))
+                    continue;
+                optionalKeys.Add($"optional:{opt.Name}");
+                if (opt.WritesDescriptionSection != false && !SectionText.KeyPattern.IsMatch($"optional:{opt.Name}"))
+                    errors.Add($"State '{stateId}' optional step '{opt.Name}' cannot write a section: the key 'optional:{opt.Name}' is not valid " +
+                        "(lower-case letters, digits, '_' or '-'). Rename it or set writesDescriptionSection to false.");
+            }
+
+            foreach (var step in state.Steps ?? [])
+            {
+                if (step.Section is not null && step.WritesDescriptionSection == false)
+                    errors.Add($"State '{stateId}' step '{step.Name}' sets section but writesDescriptionSection is false.");
+
+                var key = step.SectionKey;
+                if (key is null) continue;
+                if (!SectionKeyPattern.IsMatch(key))
+                {
+                    errors.Add($"State '{stateId}' step '{step.Name}' section key '{key}' is not valid " +
+                        "(lower-case letters, digits, '_' or '-'); set \"section\" explicitly.");
+                    continue;
+                }
+                if (writers.TryGetValue(key, out var other))
+                    errors.Add($"Section key '{key}' is written by both {other} and state '{stateId}' step '{step.Name}'. Set a distinct \"section\".");
+                else
+                    writers[key] = $"state '{stateId}' step '{step.Name}'";
+            }
+        }
+
+        foreach (var (stateId, state) in config.States)
+        {
+            var steps = state.Steps ?? [];
+            for (var i = 0; i < steps.Count; i++)
+            {
+                var step = steps[i];
+                if (step.Reads is null) continue;
+                var laterKeys = steps.Skip(i + 1).Select(s => s.SectionKey).Where(k => k is not null).ToHashSet();
+                foreach (var read in step.Reads)
+                {
+                    if (read == step.SectionKey)
+                        errors.Add($"State '{stateId}' step '{step.Name}' reads its own section '{read}'.");
+                    else if (laterKeys.Contains(read))
+                        errors.Add($"State '{stateId}' step '{step.Name}' reads '{read}', which is written by a later step in the same state.");
+                    else if (!writers.ContainsKey(read) && !optionalKeys.Contains(read))
+                        errors.Add($"State '{stateId}' step '{step.Name}' reads '{read}', which no step writes.");
+                }
+            }
+        }
+    }
+
+    /// <summary>Typed card attributes (type, priority, estimate) in config literals: refuse <c>type:</c> labels, check values at load.</summary>
+    private static void ValidateTypedLiterals(WorkflowConfig config, List<string> errors)
+    {
+        var typeKeys = config.CardTypes?.Keys.ToHashSet(StringComparer.Ordinal);
+
+        void CheckValue(string where, string? field, string? value)
+        {
+            if (!CardFields.IsTyped(field) || string.IsNullOrEmpty(value) || value.Contains("{{", StringComparison.Ordinal))
+                return;
+            try
+            {
+                if (field!.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase)) CardFields.ParsePriority(value);
+                else if (field.Equals(CardFields.Estimate, StringComparison.OrdinalIgnoreCase)) CardFields.ParseEstimate(value);
+                else
+                {
+                    var type = CardFields.ParseType(value);
+                    if (typeKeys is not null && !typeKeys.Contains(type))
+                        errors.Add($"{where}: card type '{value}' is not a key in cardTypes.");
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                errors.Add($"{where}: {ex.Message}");
+            }
+        }
+
+        foreach (var (stateId, state) in config.States)
+        {
+            foreach (var (outcome, target) in state.Transitions)
+            {
+                foreach (var action in target.Actions)
+                {
+                    var where = $"State '{stateId}' ({state.Name}) transition '{outcome}' action '{action.Type}'";
+                    if (action.Type is ActionTypes.AddLabel or ActionTypes.RemoveLabel && IsTypeLabel(action.Value))
+                        errors.Add($"{where}: {TypeLabelMessage}");
+                    if (action.Type == ActionTypes.SetField)
+                        CheckValue(where, action.Field, action.Value);
+                }
+            }
+
+            foreach (var filter in state.Filters ?? [])
+            {
+                var where = $"State '{stateId}' ({state.Name}) filter";
+                if (filter.Type == FilterTypes.Label && IsTypeLabel(filter.Value))
+                    errors.Add($"{where}: {TypeLabelMessage}");
+                if (filter.Type == FilterTypes.Field && filter.Operator is FilterOperators.Equals or FilterOperators.NotEquals)
+                    CheckValue(where, filter.Field, filter.Value);
+            }
+
+            foreach (var step in state.Steps ?? [])
+            {
+                if (step.GenerationConfig?.SetFields is not { } sets) continue;
+                foreach (var (k, v) in sets)
+                    CheckValue($"State '{stateId}' ({state.Name}) step '{step.Name}' generationConfig.setFields['{k}']", k, v);
+            }
+        }
+    }
+
     // Only used to reject old configs with a clear message.
     private const string RemovedInProgressTransition = "IN_PROGRESS";
     private const string RemovedInProgressGate = "in_progress";
@@ -427,20 +561,23 @@ public static class WorkflowConfigValidator
             }
         }
 
-        // ── cardTypes discriminator rule ─────────────────────────────────────
-        // A card type must have a way to be identified on the board: either a non-empty
-        // labelPrefix (label-based) or workflowConfig.CardTypeField set (field-based).
-        // The two mechanisms may be combined; only absence of both is an error.
+        // ── card types are typed data (B5): keys must be valid card_type values ──
         if (config.CardTypes is not null)
         {
-            var hasFieldDiscriminator = !string.IsNullOrWhiteSpace(config.CardTypeField);
-            foreach (var (typeName, typeDef) in config.CardTypes)
+            foreach (var typeName in config.CardTypes.Keys)
             {
-                var hasLabelDiscriminator = !string.IsNullOrWhiteSpace(typeDef.LabelPrefix);
-                if (!hasLabelDiscriminator && !hasFieldDiscriminator)
-                    errors.Add($"cardTypes['{typeName}'] has no discriminator: set labelPrefix on the type or cardTypeField on the workflow.");
+                try { CardFields.ParseType(typeName); }
+                catch (ArgumentException ex)
+                {
+                    errors.Add($"cardTypes key '{typeName}' is not a valid card type: {ex.Message}");
+                }
+                if (!string.Equals(typeName, typeName.ToLowerInvariant(), StringComparison.Ordinal))
+                    errors.Add($"cardTypes key '{typeName}' must be lower-case.");
             }
         }
+
+        ValidateSections(config, errors);
+        ValidateTypedLiterals(config, errors);
 
         if (config.DependencyPolicy is { } dep)
         {
@@ -590,7 +727,30 @@ public static class WorkflowConfigValidator
         AuditCodexSandboxDefaults(config, warnings);
         AuditCrossProviderCandidateModels(config, warnings);
         AuditFinalSlotRetries(config, warnings);
+        AuditExplicitReads(config, warnings);
         return warnings;
+    }
+
+    /// <summary>
+    /// An explicit <c>reads</c> replaces the implicit "earlier steps of this state" dependency. Warns when a step lists
+    /// <c>reads</c> but leaves out an earlier same-state writer, so that is a choice and not an accident.
+    /// </summary>
+    private static void AuditExplicitReads(WorkflowConfig config, List<string> warnings)
+    {
+        foreach (var (stateId, state) in config.States)
+        {
+            var steps = state.Steps ?? [];
+            for (var i = 0; i < steps.Count; i++)
+            {
+                if (steps[i].Reads is not { } reads) continue;
+                for (var j = 0; j < i; j++)
+                {
+                    var key = steps[j].SectionKey;
+                    if (key is not null && !reads.Contains(key) && key != steps[i].SectionKey)
+                        warnings.Add($"State '{stateId}' step '{steps[i].Name}' declares reads but omits '{key}' (written by earlier step '{steps[j].Name}'). The step neither sees nor hashes it.");
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -783,14 +943,14 @@ public static class WorkflowConfigValidator
 
         if (config.Polling is not null)
         {
-            if (!string.IsNullOrWhiteSpace(config.Polling.PriorityFieldName)
-                && (config.Polling.PriorityOrder is null || config.Polling.PriorityOrder.Count == 0))
-            {
-                errors.Add("polling.priorityFieldName is set but polling.priorityOrder is missing or empty.");
-            }
-
             if (config.Polling.PriorityOrder is not null)
             {
+                foreach (var p in config.Polling.PriorityOrder)
+                {
+                    if (!PriorityLiteral.IsMatch(p ?? ""))
+                        errors.Add($"polling.priorityOrder entry '{p}' is not a priority (P0 to P9).");
+                }
+
                 var duplicateValues = config.Polling.PriorityOrder
                     .GroupBy(v => v, StringComparer.OrdinalIgnoreCase)
                     .Where(g => g.Count() > 1)

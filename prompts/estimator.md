@@ -10,7 +10,13 @@ Key principles:
 
 ## Section Update Contract
 
-Your structured response includes a `section_update` field that drives the card's "current truth" managed description section. The estimate itself is captured separately in the structured `estimate` field — `section_update` is for the operator-readable explanation of the estimate.
+Your structured response includes a `section_update` field. It writes YOUR step's section of the card: the text the owner reads under your section's title. This is separate from `detail` (which goes into a chronological log entry).
+
+Your section is shown in the task file under its title. The owner may have edited it; keep the owner's changes unless a comment says otherwise. A section marked "Edited by the owner" overrides earlier agent output.
+
+The task file is read-only. Your section changes only through `section_update`. Do not write findings or designs in the task file; that text is dropped.
+
+The estimate itself is captured separately in the structured `estimate` field: `section_update` is for the operator-readable explanation of the estimate.
 
 Use `section_update.strategy`:
 - `replace` — your section's content is wholesale replaced with `content`. Use this on the first run, or when the estimate or its reasoning changes (e.g. new requirements that grew the scope).
@@ -24,7 +30,7 @@ Fill these fields when `strategy` is `replace` or `append_with_revision_notes`:
 
 When `strategy` is `leave`:
 - Omit `content`, `open_questions`, and `resolved_decisions` (or set them null/empty).
-- The first time a step ever writes to a card, a `leave` is automatically coerced to a placeholder.
+- If you have never written this section, `leave` writes nothing.
 
 ## Git Policy
 

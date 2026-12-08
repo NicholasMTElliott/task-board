@@ -28,6 +28,18 @@ test.describe("Home: bottom line first", () => {
     await expect(owner.locator(".lane-backlog")).toContainText("Someday");
   });
 
+  test("a card's kind comes from its type column", async ({ owner, seed }) => {
+    await seed.card("A story", "Backlog", { type: "story" });
+    await seed.card("An epic", "Backlog", { type: "epic" });
+    await seed.card("A task", "Backlog");
+    await seed.card("No type", "Backlog", { type: null });
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".row", { hasText: "A story" }).locator(".row-kind")).toHaveText("Story");
+    await expect(owner.locator(".row", { hasText: "An epic" }).locator(".row-kind")).toHaveText("Epic");
+    await expect(owner.locator(".row", { hasText: "A task" }).locator(".row-kind")).toHaveText("Task");
+    await expect(owner.locator(".row", { hasText: "No type" }).locator(".row-kind")).toHaveText("Task");
+  });
+
   test("an empty queue says so instead of looking broken", async ({ owner, seed }) => {
     await seed.card("Someday", "Backlog");
     await owner.goto(projectUrl(seed));

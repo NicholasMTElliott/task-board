@@ -90,7 +90,8 @@ public class PromptContentTests
 
         Assert.Contains("Output Format", content);
         Assert.Contains("Design Review Summary", content);
-        Assert.Contains("<details>", content);
+        // The board shows plain text: no collapsible HTML wrapping.
+        Assert.DoesNotContain("<details>", content);
     }
 
     [Fact]
@@ -104,18 +105,89 @@ public class PromptContentTests
         Assert.Contains("Risk", content);
     }
 
+    /// <summary>
+    /// Agents change a card only through <c>section_update</c>; the task file is read-only. No prompt may tell an
+    /// agent otherwise, or describe the old managed-description machinery (markers, coerced placeholders).
+    /// "placeholder" alone is not forbidden: QA and the gate use it for placeholder code and tests.
+    /// </summary>
     [Fact]
-    public void SeniorEngineerRole_IncludesDesignReviewSummarySection()
+    public void NoPrompt_TellsAnAgentToWriteIntoTheTaskFile_OrMentionsDescriptionMarkers()
     {
-        var configPath = Path.Combine(RepoRoot, "workflow.classic.json");
-        var json = File.ReadAllText(configPath);
-        var config = JsonSerializer.Deserialize<WorkflowConfig>(json, new JsonSerializerOptions
+        var forbidden = new[]
         {
-            PropertyNameCaseInsensitive = true,
-        })!;
+            "into the task file",
+            "into this ticket's task file",
+            "Use the task file for content",
+            "update ONLY the file for this task",
+            "edit the task file to change the card",
+            "may update the target task file",
+            "marker-wrapped",
+            "managed description",
+            "managed section",
+            "coerced to a placeholder",
+            "step-" + "section", // built in two parts so the repo-wide proof grep for the old marker stays clean
+            "description section",
+        };
 
-        var sections = config.Roles["senior_engineer"].Sections;
-        Assert.Contains("Design Review Summary", sections);
+        var offenders = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(RepoRoot, "prompts"), "*.md", SearchOption.AllDirectories))
+        {
+            var text = File.ReadAllText(file);
+            foreach (var phrase in forbidden)
+            {
+                if (text.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+                    offenders.Add($"{Path.GetRelativePath(RepoRoot, file)}: \"{phrase}\"");
+            }
+        }
+
+        Assert.True(offenders.Count == 0, "Forbidden wording in prompts:\n" + string.Join("\n", offenders));
+    }
+
+    [Fact]
+    public void WriterPrompts_TellTheAgentTheTaskFileIsReadOnly_AndOwnerEditsWin()
+    {
+        foreach (var name in new[] { "senior_engineer.md", "code_reviewer.md", "qa.md", "estimator.md",
+                     "specialist_reviewer.md", "senior_specialist_reviewer.md", "board_analyst.md" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot, "prompts", name));
+            Assert.Contains("task file is read-only", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("section_update", text);
+            Assert.Contains("owner may have edited it", text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void NonWriterPrompts_SayTheyWriteNoCardSection()
+    {
+        foreach (var name in new[] { "gate_checker.md", "merge_resolver.md", "evaluator.md" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot, "prompts", name));
+            Assert.Contains("card section", text);
+            Assert.Contains("`leave`", text);
+        }
+    }
+
+    [Fact]
+    public void DesignPrompt_PutsTheDesignInSectionUpdate()
+    {
+        var text = File.ReadAllText(Path.Combine(RepoRoot, "prompts", "states", "ready_for_design.md"));
+
+        Assert.Contains("section_update.content", text);
+        Assert.DoesNotContain("<details>", text);
+    }
+
+    [Fact]
+    public void ReviewPrompts_PutFindingsInSectionUpdate()
+    {
+        foreach (var name in new[] { "steps/review_related_tickets.md", "steps/review_design_conflicts.md", "steps/code_review.md" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepoRoot, "prompts", "states", name));
+            Assert.Contains("section_update.content", text);
+        }
+        Assert.Contains("section_update.content",
+            File.ReadAllText(Path.Combine(RepoRoot, "prompts", "states", "ready_for_test.md")));
+        Assert.Contains("section_update.content",
+            File.ReadAllText(Path.Combine(RepoRoot, "prompts", "board_analyst.md")));
     }
 
     [Fact]

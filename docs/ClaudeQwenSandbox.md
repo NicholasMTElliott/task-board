@@ -131,14 +131,12 @@ The temp dir is mounted RW at `/home/agent/.claude` and cleaned up when the moun
 "gate_checker": {
   "model": "qwen3.6-35b-a3b",
   "provider": "docker-claude-qwen",
-  "systemPromptFile": "prompts/gate_checker.md",
-  "sections": []
+  "systemPromptFile": "prompts/gate_checker.md"
 },
 "senior_engineer": {
   "model": "qwen3.6-35b-a3b-think",
   "provider": "docker-claude-qwen",
-  "systemPromptFile": "prompts/senior_engineer.md",
-  "sections": ["Technical Design", "Decisions", "Implementation"]
+  "systemPromptFile": "prompts/senior_engineer.md"
 }
 ```
 

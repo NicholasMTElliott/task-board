@@ -5,7 +5,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { ARTIFACTS, DEV_KEY, PORT } from "../playwright.config";
+import { ARTIFACTS, DEV_KEY, DEV_USER, PORT } from "../playwright.config";
+
+export const DEV_USER_NAME = DEV_USER;
 
 // Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
 // tests can stage any board state without running agents. Deleted after each test.
@@ -60,12 +62,31 @@ export class Seed {
     await this.db.end();
   }
 
-  async card(title: string, column: string, opts: { body?: string; labels?: string[]; priority?: string; parent?: string } = {}): Promise<string> {
+  /** Type, priority and estimate are columns (V36). A card is a "task" unless told otherwise. */
+  async card(title: string, column: string, opts: { body?: string; type?: string | null; priority?: string; estimate?: number; parent?: string } = {}): Promise<string> {
     const r = await this.db.query(
-      "INSERT INTO board_card (project_id, title, body, column_name, labels, fields, parent_card_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING card_id",
-      [this.project, title, opts.body ?? "", column, opts.labels ?? ["type:task"], opts.priority ? { priority: opts.priority } : {}, opts.parent ?? null],
+      "INSERT INTO board_card (project_id, title, body, column_name, card_type, priority, estimate, parent_card_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING card_id",
+      [this.project, title, opts.body ?? "", column, opts.type === undefined ? "task" : opts.type, opts.priority ?? null, opts.estimate ?? null, opts.parent ?? null],
     );
     return String(r.rows[0].card_id);
+  }
+
+  /** An agent- or owner-written card section (card_section; the trigger sets the hash). Position = next free. */
+  async section(cardId: string, key: string, content: string, o: { kind?: "agent" | "owner"; by?: string } = {}) {
+    await this.db.query(
+      `INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind, source_step)
+       SELECT $1, $2, $3, '', COALESCE(MAX(position) + 1, 0), $4, $5, $2 FROM card_section WHERE card_id = $1`,
+      [cardId, key, content, o.by ?? "Cairns on HOST", o.kind ?? "agent"],
+    );
+  }
+
+  /** Changes a section behind the page's back (another tab, or an agent): the hash changes with the text. */
+  async changeSection(cardId: string, key: string, content: string) {
+    await this.db.query("UPDATE card_section SET content = $3 WHERE card_id = $1 AND section_key = $2", [cardId, key, content]);
+  }
+
+  async sectionRow(cardId: string, key: string): Promise<{ content: string; updated_kind: string; updated_by: string } | undefined> {
+    return (await this.db.query("SELECT content, updated_kind, updated_by FROM card_section WHERE card_id = $1 AND section_key = $2", [cardId, key])).rows[0];
   }
 
   /** A person's comment (board_comment holds only what people write). */

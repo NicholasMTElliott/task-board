@@ -19,11 +19,16 @@ public sealed class WorkflowColumns
     /// <summary>Column of the agent_run state whose step has <c>producesContract: true</c>, if any.</summary>
     public string? ContractColumn { get; }
 
-    public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns, string? stepLoopColumn = null, string? contractColumn = null)
+    /// <summary>Keys of <c>cardTypes</c> (lower-cased). Empty when the workflow declares none, which means any type key is accepted.</summary>
+    public IReadOnlyList<string> CardTypes { get; }
+
+    public WorkflowColumns(IReadOnlyList<WorkflowColumn> columns, string? stepLoopColumn = null, string? contractColumn = null,
+        IReadOnlyList<string>? cardTypes = null)
     {
         Columns = columns;
         StepLoopColumn = stepLoopColumn;
         ContractColumn = contractColumn;
+        CardTypes = cardTypes ?? [];
     }
 
     public bool Contains(string? column) =>
@@ -64,6 +69,9 @@ public sealed class WorkflowColumns
         }
         if (columns.Count == 0) throw new InvalidOperationException($"Workflow '{path}' defines no states.");
         logger.LogInformation("Loaded {Count} board columns from {Path}", columns.Count, path);
-        return new WorkflowColumns(columns, stepLoop, contract);
+        var types = doc.RootElement.TryGetProperty("cardTypes", out var ct) && ct.ValueKind == JsonValueKind.Object
+            ? ct.EnumerateObject().Select(t => t.Name.ToLowerInvariant()).ToList()
+            : [];
+        return new WorkflowColumns(columns, stepLoop, contract, types);
     }
 }

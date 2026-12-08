@@ -18,7 +18,7 @@ Manual ticket management is repetitive: drafting technical designs, generating t
 2. Operator writes requirements/scope/context and moves card to **Ready for Design**.
 3. Operator runs `aiboard --mode agent --card-id {N}` (or uses `--mode polling` for automatic pickup)
 4. Design runs 4 steps: review related tickets → create technical design → review for cross-ticket conflicts → estimate ticket size. Gate check validates output and may trigger optional specialist reviews (security, performance, etc.). Card moves to **Designed** with estimate written to board field. If the card has a parent story, the story's estimate is recalculated as the sum of its children.
-5. Operator reviews design. **For user stories** (`type:story`), approves by moving to **Ready for Tasking**. **For tasks/bugs**, approves by moving to **Ready for Implementation**.
+5. Operator reviews design. **For user stories** (card type `story`), approves by moving to **Ready for Tasking**. **For tasks/bugs**, approves by moving to **Ready for Implementation**.
 6. *(Stories only)* Tasking decomposes the story into child tasks. Each child inherits the story's priority, gets a best-guess estimate, and is placed in **Ready for Design**. The story's estimate is set to the sum of child estimates. Story moves to **Waiting for Tasks** and completes automatically when all children reach **Done**.
    - If generated tasks have hard sequencing constraints, tasking writes `blockedBy` / `blocks` front matter so downstream polling skips blocked tasks.
 7. Implementation runs 2 steps: implement code (Sonnet 4.6) → code review (Sonnet 4.6). Gate check validates output and may trigger optional specialist reviews. Card moves to **Ready for Test**.
@@ -35,7 +35,7 @@ On error:
 
 ## User Experience Goals
 - The web board (Postgres + API + React UI) is the **only** interface the operator needs.
-- All planning content lives on the card/issue — no context scattered across tools.
+- All planning content lives on the card — no context scattered across tools. The card keeps the owner's brief apart from what agents wrote (sections: the design, reviews); the owner can edit a section on the web board, and only steps that read it re-run.
 - Each step produces its own history entry on the card (a run-log event, shown in one timeline with people's comments).
 - Approval is as simple as dragging a card to the next column.
 - Blocked tickets remain visible in their Ready/Approved column with a dependency comment; the runner selects other available work.

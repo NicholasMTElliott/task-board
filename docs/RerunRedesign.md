@@ -13,16 +13,16 @@ When a card is re-run through a phase (after NEEDS_INFO answered, infrastructure
 
 - This redesign ships as one coordinated change set, not as independent incremental releases.
 - The project is unreleased and in active development. No backward compatibility with legacy comments, legacy fast-path markers, or mixed old/new ticket state is required.
-- Fresh tickets use the new description/comments model wholesale.
+- Fresh tickets use the card-sections and run-log model wholesale.
 - Existing development cards may be manually cleaned up or recreated; no automated legacy migration is required.
 
 ## Goals
 
 - Skip steps deterministically when their inputs haven't changed.
-- Provide a single clear "current state" view (description) and a complete chronological log (comments).
+- Provide a single clear "current state" view (the card's sections) and a complete chronological log (the run log).
 - Let gate checks see cumulative work across runs.
 - Stop rejecting on truncated diffs.
-- Allow operator edits to managed step sections without treating the card as corrupted.
+- Let the owner edit a section of the card without anything breaking, and re-run exactly the steps that depend on it.
 - Keep comment history useful without letting high-volume candidate runs drown the card.
 
 ## Implementation Order
@@ -30,100 +30,86 @@ When a card is re-run through a phase (after NEEDS_INFO answered, infrastructure
 All four fixes ship together. The order below is implementation sequencing only, not release sequencing. Each Problem lands as its own commit on a single branch; the branch ships as one PR.
 
 1. **Problem 4** (truncated diff packet) — independent, fully spec'd; clean warm-up commit.
-2. **Problem 2** (description/comments split) — creates the managed-section substrate, the new comment API, the schema, and the legacy-marker replacement.
-3. **Problem 1** (deterministic skip detection) — uses section markers + persisted hashes; replaces `RerunPreambleBuilder` entirely.
+2. **Problem 2** (card sections and run log) — creates the section substrate, the run-log events, the schema, and the legacy-marker replacement.
+3. **Problem 1** (deterministic skip detection) — uses section hashes + persisted hashes; replaces `RerunPreambleBuilder` entirely.
 4. **Problem 3** (gate-check awareness) — shifts gate diff base and feeds persisted step records / cache decisions into gate context.
 5. **Follow-up**: comment compaction mode — useful, but not required for the rerun redesign MVP.
 
 ---
 
-## Problem 2 — Description-as-State / Comments-as-Log
+## Problem 2 — Card Sections and the Run Log
 
-The core architectural shift: separate "current truth" (description) from "transaction history" (comments).
+The core architectural shift: separate "current truth" (the card's brief and sections) from "transaction history" (the run log).
 
-### Description Structure
+### What a card holds
 
-```markdown
-<operator-authored requirements; never overwritten by agents>
+A card keeps three kinds of text apart:
 
-<!-- aiboard:managed-section-start -->
+- **The brief** (`board_card.body`). Only people write it. Agents never change it.
+- **Sections** (`card_section`, migration V36). One row per section: what an agent wrote about the card, such as the design or a review. Each row has a key, the text, a SHA-256 of the text (set by a database trigger), a position (order of first write), who wrote it (`agent` or `owner`) and, for agents, the step and run.
+- **The run log** (`card_event`, below). Everything the worker says about what it did.
 
-<!-- step-section:review_related_tickets -->
-## Related Tickets Review
-<concise current state for this step>
-<!-- /step-section:review_related_tickets -->
-
-<!-- step-section:create_design -->
-## Technical Design
-<concise current state>
-
-<!-- open-questions-start -->
-### Open Questions
-- Should we use Postgres or MySQL?
-  - **Operator:** Postgres please.
-<!-- open-questions-end -->
-
-<!-- resolved-decisions-start -->
-### Resolved Decisions
-- Postgres chosen over MySQL: index requirements
-<!-- resolved-decisions-end -->
-<!-- /step-section:create_design -->
-
-<!-- aiboard:managed-section-end -->
-```
+A section's key is its step's `section` setting (default: the step name). Optional specialist reviews use `optional:{name}`. The title shown to people is the key made readable (`design` becomes "Design"). The design step is configured with `"section": "design"`, so the design is one stable section no matter what the step is called.
 
 **Rules:**
-- Everything before `aiboard:managed-section-start` is operator-authored; agents never modify it.
-- Each step gets exactly one section, delimited by `<!-- step-section:NAME -->` and `<!-- /step-section:NAME -->`.
-- Sections appear in **visitation order**: each state appends its own section the first time it writes. There is no pre-declared pipeline order in the description.
-- Sections hold *current truth* — concise, polished, latest iteration. Not journals; never accumulate "Run 3: no new info / Run 4: still no new info."
-- Optional specialist reviewers triggered by gate failure also write description sections, in their own `<!-- step-section:NAME -->` block. Section header text comes from the optional step's name (snake_case prettified to Title Case). Their sections appear in visitation order alongside main-step sections.
-- `### Open Questions` is an optional subsection where the agent surfaces unanswered questions. It is wrapped in `<!-- open-questions-start -->` ... `<!-- open-questions-end -->` HTML markers so the parser can find it robustly even if an operator reformats the contents. Operators may inline-answer (`**Operator:** ...`) or answer via comment.
-- `### Resolved Decisions` is an optional subsection capturing durable choices worth preserving across iterations. It is wrapped in `<!-- resolved-decisions-start -->` ... `<!-- resolved-decisions-end -->` HTML markers for the same reason.
-- Operator clarifications anywhere in the operator-authored area, or operator edits to managed-section content, trigger deterministic hash invalidation (Problem 1). The example's inline `**Operator:** ...` text is illustrative; operator intent is inferred from section-hash drift, not from any inline label or marker.
+- A section holds *current truth*: concise, polished, the latest iteration. It is not a journal; it never accumulates "Run 3: no new info / Run 4: still no new info."
+- Sections appear in **first-write order**. Updating a section keeps its position.
+- Optional specialist reviewers write their own section (`optional:{name}`).
+- There are no markers in card text. Open questions and resolved decisions are plain `### Open Questions` and `### Resolved Decisions` bullet lists inside the section's text.
+- Agents write a section only through `section_update` in their structured output. The task file an agent sees is **read-only**: if the agent edits it anyway, the change is dropped and the run log gets a warning event.
 
-### Operator Edits to Managed Sections
+### What an agent sees
 
-Operators are allowed to edit managed step sections. We cannot and should not prevent this.
+Before each step the worker writes the card to the agent's task file: front matter (including `type`), the brief, then each visible section under a `## {Title}` heading. A section the owner edited carries the line "Edited by the owner; this text overrides earlier agent output." under its title, so an agent knows to keep it.
+
+Which sections are visible to a step is set by the step's `reads`:
+
+- **`reads` omitted (the default):** everything on the card except sections written by *later* steps of this state and by this state's optional steps. This is conservative: re-running a state shows each step the same set it saw the first time.
+- **`reads: ["design"]`:** exactly those sections, plus the step's own.
+
+Priority and estimate are not shown to agents.
+
+### Owner Edits to Sections
+
+The owner can edit an existing section in the web board (plain text, with a conflict check: the save is refused if the text changed since the editor opened, or while an agent is working on the card). Owners do not create or delete sections.
 
 Policy:
-- Edits to earlier completed sections are preserved and become normal inputs to later steps. Example: operator edits the design section after design approval; implementation reads the edited design.
-- Edits to the current step's section or a future step's section are visible to the re-running agent, but the agent is not obligated to preserve them. If the step writes `replace`, its new section becomes current truth.
-- The system detects edits by persisting `section_output_hash` for each completed step. If the current section hash differs from the persisted output hash, that section has been externally modified.
-- External modification invalidates deterministic cache for the step that owns the modified section, and (transitively) for every downstream step that depends on its `section_output_hash`.
-- No special "operator edit" markup is required. Human intent is inferred from section hash drift, not from inline labels.
-- Malformed or duplicate step markers make the relevant step ineligible for cache and produce a clear diagnostic comment.
+- **An owner edit never re-runs the step that wrote the section.** Re-running the writer could overwrite the edit. To get a fresh design, comment and send the card back.
+- **Steps that read the section re-run.** The edit changes the hash they depend on.
+- The edit is visible to every later agent, with the "Edited by the owner" line.
+- If the writer re-runs for another reason (a new comment, say) it may replace the owner's text. It sees that text in its task file and its prompt says to keep the owner's changes unless a comment says otherwise. Every agent write is kept in `step_result.section_update_json`; owner edits have no history yet.
 
-### Agent Contract Schema Change
+### Agent Contract Schema
 
-Extend the agent's structured output with an explicit section-update field:
+The agent's structured output carries an explicit section-update field:
 
 ```json
 {
   "outcome": "COMPLETE | NEEDS_INFO | ERROR",
-  "detail": "string — full reasoning, goes into the chronological comment",
+  "detail": "string — full reasoning, goes into the run log",
   "questions": [...],
   "section_update": {
     "strategy": "leave | replace | append_with_revision_notes",
-    "content": "string — new section content (markdown); required when strategy != leave",
+    "content": "string — new section content; required when strategy != leave",
     "open_questions": ["string", ...],
     "resolved_decisions": ["string", ...]
   }
 }
 ```
 
-- `leave` — orchestrator does not modify the existing step section. Used when the latest iteration found nothing new. On the very first run for a step (no prior section), `leave` is coerced to a placeholder section (`_No durable section update from this step._`) so future hashing has a stable input.
-- `replace` — orchestrator replaces section content wholesale.
+- `leave` — nothing is written. Used when the latest iteration found nothing new. A step that returns `leave` on its first run simply has no section; it can still be cached.
+- `replace` — the section's text is replaced wholesale.
 - `append_with_revision_notes` — same as replace, but `content` includes lessons-learned / durable-decision notes from prior iterations.
-- `open_questions` and `resolved_decisions` are agent-supplied lists; orchestrator renders them into the section's marker-wrapped subsections.
+- `open_questions` and `resolved_decisions` are agent-supplied lists; the orchestrator appends them to the content as `### Open Questions` / `### Resolved Decisions` bullet lists.
+- A whitespace-only `replace` is skipped. NUL characters are removed. Text over 100,000 characters is cut with a trailing `…(truncated)` line. A failed write logs a warning and the run continues.
 
 The agent decides strategy based on prompt instructions; the orchestrator is mechanical.
 
 **Writer responsibilities by role:**
 - Main steps and optional reviewers: write their own section.
-- Gates: do not write the description. Verdicts go in comments.
+- Gates: do not write a section. Verdicts go in the run log.
 - Candidate group: only the winning candidate's `section_update` is applied; the **evaluator** commits it on the group's behalf. Losing candidates' sections are discarded. Their reasoning stays visible on the ticket page, but is not written into downstream agent context.
-- Evaluator: does not write its own meta-section. Its only description-write responsibility is committing the winner's update.
+- Evaluator: does not write its own meta-section. Its only write responsibility is committing the winner's update.
 
 ### Run Log: Events, Not Comments
 
@@ -146,7 +132,7 @@ Run-log entries are chronological. Every step writes a fresh event per run; noth
 - `run`: run lifecycle feedback such as merge kickback, git post-processing, or an unexpected run error
 - `step`: main step output
 - `candidate`: per-candidate output within a slot
-- `gate`: gate check pass/fail (also section diagnostics, with outcome `section_diagnostic`)
+- `gate`: gate check pass/fail
 - `optional`: optional specialist reviewer output
 - `cache_hit`: "step skipped, inputs unchanged since run X / attempt Y"
 - `step_loop`: step-loop notices (step label, `done`, `halt`, `rework`)
@@ -180,7 +166,7 @@ The evaluator's verdict is written the same way, as a `candidate` event whose bo
 <evaluator's reasoning + per-candidate scores>
 ```
 
-The evaluator commits the winner's `section_update` to the description on the group's behalf. Losing candidates' output stays visible on the ticket page, but downstream agents never see it: the comments file built for agents leaves out every `candidate` event. Per-candidate rows and evaluator rows are likewise excluded from agent-visible context.
+The evaluator commits the winner's `section_update` to the card's section on the group's behalf. Losing candidates' output stays visible on the ticket page, but downstream agents never see it: the comments file built for agents leaves out every `candidate` event. Per-candidate rows and evaluator rows are likewise excluded from agent-visible context.
 
 ### Gate-Check Events
 
@@ -193,85 +179,103 @@ Same chronological pattern. A gate fail in attempt 1 and a gate pass in attempt 
 <gate's reasoning>
 ```
 
-Default: gate checks do **not** write to the description (their judgment is in the event). Configurable per role via `writesDescriptionSection`. The gate retry cap counts consecutive gate ERROR events for the state since the last non-ERROR gate event for that state.
+Default: gate checks do **not** write a section (their judgment is in the event). A step can opt out of writing a section with `writesDescriptionSection: false`. The gate retry cap counts consecutive gate ERROR events for the state since the last non-ERROR gate event for that state.
 
 ### Migration
 
 V34 converts the existing agent comments into events (the old `aiboard-log` marker is parsed once, in that migration, and nowhere else), deletes them from `board_comment`, and drops `board_comment.author_kind`. After V34 every `board_comment` row was written by a person. Legacy `<!-- agent-step:... -->` style markers are not supported.
 
+V36 did the same for the card body: each step's marked block inside the managed region of the body became a `card_section` row (the `create_design` section became `design`, empty placeholder sections were skipped), and the body kept only the owner's brief. After V36 no card text contains markers.
+
 ### Implementation Work
 
-1. **Schema** — add `section_update` to the agent contract JSON schemas (`AgentSchemas.OutcomeSchema`, `OutcomeSchemaOpenAI`, evaluator variants).
-2. **Parser** — extract `section_update` in `AgentOutputParser.ParseResult`; surface on `AgentResult` as a new optional record.
-3. **Description writer** — new component: takes the existing card body + step name + `section_update` and returns the new body. Find-and-replace within the managed section, preserving operator content. Initializes the managed-section markers at the end of the description on first write. Sections appear in visitation order — each state appends its own section the first time it writes; updates preserve position.
+1. **Schema** — `section_update` in the agent contract JSON schemas (`AgentSchemas.OutcomeSchema`, `OutcomeSchemaOpenAI`, evaluator variants).
+2. **Parser** — `section_update` extracted in `AgentOutputParser.ParseResult` and surfaced on `AgentResult` as an optional record.
+3. **Section store** — `ICardSections` / `PgCardSections` (V36 `card_section`). `WriteAgentAsync` upserts by key and keeps the position; the owner edit is one conditional `UPDATE` that needs the section's current hash and a card that is not being worked. `SectionContent.Build` renders a `section_update` to text; `CardDocument.Render` renders the brief and sections for the task file and for `{TaskBody}` in gate prompts.
 4. **Run-log events** — all run-log output is written as `card_event` rows through `ICardEvents.AddAsync` (append, or replace by key for status notices). The worker has no comment-writing API; `board_comment` is people only.
-5. **Attempt counter** — new `IRunStore.GetStepAttemptCountAsync(tenant, card, state, step) → int`, computed as `COUNT(*) WHERE candidate_index IS NULL OR candidate_index = 0`.
-6. **System prompt updates** — all roles instructed on:
-   - Section purpose: "current truth, concise, not a journal"
-   - Strategy choice: when to `leave` vs `replace` vs `append_with_revision_notes`
-   - Question handling: `open_questions` go in section AND at bottom of comment
-   - Length expectations: short for "no information / no actions needed" cases
-7. **Workflow config additions** — new top-level `rerun` block:
-   - `rerun.defaultBranch` (null → auto-detect via `git symbolic-ref --short refs/remotes/origin/HEAD` at startup)
-   - `rerun.diff.summaryThresholdBytes` (Problem 4 threshold, default 51200)
-   Plus per-step `writesDescriptionSection: bool` (default true; gates and evaluators are explicit false; main steps and optional reviewers default true).
-8. **Comment classification** — none needed: agent output is in `card_event`, people's comments are in `board_comment`.
-9. **Persistence** — persist `section_output_hash`, normalized `section_update` content (raw JSON in a JSONB column for replay/debugging + rendered section hash in a TEXT column for the cache-key path), and log metadata needed for cache/gate context.
-10. **Tests** — description writer (initialization, operator-content preservation, replace/leave/append semantics, ordering, malformed markers, operator edit hash drift, first-run `leave` placeholder); event writer (preamble shape, multi-candidate, evaluator, replace-key behaviour per kind); attempt counter; agent-contract schema (section_update parsing edge cases).
+5. **Attempt counter** — `IRunStore.GetStepAttemptCountAsync(tenant, card, state, step) → int`, computed as `COUNT(*) WHERE candidate_index IS NULL OR candidate_index = 0`.
+6. **System prompt updates** — all roles are told: a section is current truth, concise, not a journal; when to `leave` vs `replace` vs `append_with_revision_notes`; the task file is read-only; keep the owner's edits.
+7. **Workflow config** — top-level `rerun` block: `rerun.defaultBranch` (null: auto-detect via `git symbolic-ref --short refs/remotes/origin/HEAD` at startup) and `rerun.diff.summaryThresholdBytes` (Problem 4 threshold, default 51200). Per step: `section` (default the step name), `reads` (default every visible section) and `writesDescriptionSection` (default true; gates and evaluators never write).
+8. **Persistence** — `step_result.section_output_hash` (the step's own section hash after the run), the raw `section_update` JSON (`section_update_json`, for replay and debugging), and the cache metadata.
+9. **Tests** — section store (upsert, position, hash, owner edit outcomes, project scoping); section reads (visibility rules); rerun cache gate and hash builder; the end-to-end proof below.
 
 ### Resolved Design Decisions
 
 - **Run-log storage:** typed `card_event` rows with a constrained `kind` and optional replace key, not marker text inside comments.
-- **Open Questions / Resolved Decisions HTML markers:** present (`<!-- open-questions-start -->` / `<!-- resolved-decisions-start -->` and matching close markers) so the parser finds them robustly even after operator reformatting.
-- **`strategy: "leave"` on first run:** orchestrator coerces to a placeholder section (`_No durable section update from this step._`) so future hashing has a stable input.
-- **DB representation of `section_update`:** both raw JSON in a JSONB column (replay/debugging) and a separate TEXT column for `section_output_hash` (cache-key path).
+- **Agent output storage:** one `card_section` row per section, not text appended to the card body. The body is the owner's brief and nothing else.
+- **No markers.** Nothing in card text needs a parser: sections are rows, questions and decisions are ordinary lists.
+- **Section hash:** a database trigger sets `content_hash` to the SHA-256 of the UTF-8 text on every insert and update. (A generated column can't do it: `convert_to` is not immutable.) That hash is both the cache input and the `baseHash` an owner edit must send back.
 
 ---
 
 ## Problem 1 — Deterministic Skip Detection
 
-**Approach:** persist `(tenant, card, state, step) → (input_hash, section_output_hash, completed_at, output_summary, source_run_id)` on every COMPLETE. On step entry: compute current input hash; if it matches the persisted record, the prior outcome was COMPLETE, and the relevant output section has not drifted unexpectedly, skip the LLM call.
+**Approach:** persist `(tenant, card, state, step) → (input_hash, section_output_hash, completed_at, output_summary, source_run_id)` on every COMPLETE. On step entry: compute the current input hash; if it matches the persisted record, the prior outcome was COMPLETE, and the section the step wrote still exists, skip the LLM call.
 
 This replaces `RerunPreambleBuilder`. The LLM no longer decides whether a step can skip. The orchestrator decides mechanically.
 
 **Cache-hit recording:** do not add a new agent outcome enum unless truly needed. Prefer:
 - `outcome = COMPLETE`
-- `execution_kind = "cache_hit"` (new `step_result` column)
+- `execution_kind = "cache_hit"` (a `step_result` column)
 - `source_run_id = <prior run id>`
 - `source_step_result_id = <prior step result id>`
 - `detail = "Skipped: inputs unchanged since run X / attempt Y."`
 
-**Input hash composition** is uniform across steps:
+**Input hash (version 2)** is built from:
 
-- All comments (`board_comment`, people only), full set, regardless of when posted
-- Operator-authored portion of the description (everything before `<!-- aiboard:managed-section-start -->`)
-- All prior steps' `section_output_hash` values, concatenated in visitation order
-- The step's own workflow config (comprehensive: `providerParams`, candidate / slot config, retry policy — anything that affects the agent's approach or how the run is structured)
+- The brief, preceded by the card's title and type
+- All human comments (`board_comment`), in id order, regardless of when posted
+- The sections the step **reads**, sorted by key, each as `key=hash` or `key=absent` (a section the step reads that does not exist yet is hashed as `absent`, so a later write invalidates)
+- The step's own workflow config (provider, model, candidate and slot config, prompts, retry policy, and its `section`, `reads` and `writesDescriptionSection`)
 - The step's role system prompt file contents
 - The step's task prompt file contents
 
-Per-step input declarations are deferred. All steps treat all prior steps' `section_output_hash` values as inputs. Future per-step input declarations may narrow this when the cost becomes measurable.
+The hash text starts with `v2`, so a change to this recipe makes every earlier row miss once.
 
-The step's own agent-managed section is **not** included as a normal input, because it is the step output and would create a feedback loop. Instead, compare its current normalized hash to the persisted `section_output_hash`:
-- same hash: output section unchanged; cache may hit if input hash also matches;
-- different hash: section was externally modified; owning step must re-run or at minimum cache miss;
-- malformed/missing section: cache miss with diagnostic.
+The step's own section is **not** an input, because it is the step's output and would create a feedback loop. **Priority and estimate are not inputs** either: agents never see them, and reprioritising a card must not re-run its work. Type is an input, because it is in the task file.
 
-**Transitive invalidation:** if upstream step A re-runs and produces a byte-identical `section_update`, downstream step B sees the same upstream `section_output_hash` in its bundle and caches. If A produces a different section, B's bundle hash differs and B re-runs. Re-runs do NOT cascade unconditionally — the cascade is gated on output equality.
+**Hit rule:** a hit needs a prior `COMPLETE` canonical row for the same card, state and step; equal input hashes; and either no recorded section hash (the step wrote nothing) or the step's own section still exists.
+
+- An owner edit of the step's own section does **not** miss. The step does not re-run and the owner's text stays.
+- Steps that read that section miss, because its hash is in their input.
+- Deleting a section the step wrote misses, so the step writes it again.
+
+**Transitive invalidation:** if upstream step A re-runs and produces a byte-identical section, step B sees the same hash in its input and caches. If A produces different text, B re-runs. Re-runs do not cascade unconditionally; the cascade is gated on output equality.
 
 **Hash exclusions:**
-- run-log events (`card_event`), including `cache_hit` (otherwise the first cache hit would invalidate every subsequent run by changing the comment set)
-- timestamps
-- run IDs
-- attempt numbers
-- agent names
-- generated wording noise outside declared input sections
+- run-log events (`card_event`), including `cache_hit` (otherwise the first cache hit would invalidate every later run by changing the log)
+- timestamps, run IDs, attempt numbers, agent names
+- priority and estimate
 
-**Normalization for hashing:** LF line endings, trim trailing whitespace per line, NFC Unicode normalization, single trailing newline at section close. UTF-8 bytes hashed with SHA-256.
+**Normalization for hashing:** LF line endings, trim trailing whitespace per line, NFC Unicode normalization, one trailing newline. UTF-8 bytes hashed with SHA-256. Section text is stored in this canonical form.
 
-**Cache hit handling:** when a step skips, the orchestrator still writes a brief `cache_hit` event ( "step skipped — inputs unchanged since run X / attempt Y, prior result reused") so the chronological log captures the decision. The description's section is not touched. Attempt counter increments.
+**Cache hit handling:** when a step skips, the orchestrator still writes a brief `cache_hit` event ("step skipped — inputs unchanged since run X / attempt Y, prior result reused") so the log captures the decision. The section is not touched. The attempt counter increments.
 
-**Force-rerun:** deterministic cache invalidation should be data-based, not marker-deletion-based. Operators can force a re-run by editing relevant input text/sections or using an explicit future CLI flag (`--force-step create_design`) if needed. Note: deleting an operator comment is itself an input change and re-runs dependent steps — this is intentional, since the agent's prior reasoning may have been informed by that comment. Editing a step's workflow config (provider, model, candidate count, providerParams, prompt files) likewise invalidates that step's cache.
+**Not cached:** contract and fix-producing steps, optional steps, and the step loop.
+
+**Force-rerun:** deterministic cache invalidation is data-based. Edit something the step reads (the brief, a comment, a section it reads), or its workflow config or prompt files. Deleting a human comment is itself an input change and re-runs dependent steps, on purpose: the agent's earlier reasoning may have used it.
+
+### Proof: an owner edit re-runs exactly the steps that read it
+
+`TypedCardDataProofTests.DesignEdit_RerunsExactlyTheStepsThatReadIt` runs the classic Ready for Design state against a real database: four steps and a gate, with these declared reads.
+
+| Step | Writes | Reads |
+|---|---|---|
+| `review_related_tickets` | `review_related_tickets` | nothing |
+| `create_design` | `design` | `review_related_tickets` |
+| `review_design_conflicts` | `review_design_conflicts` | `design`, `review_related_tickets` |
+| `estimate_ticket` | `estimate_ticket` | `design` |
+| gate | none | every section of the state |
+
+The test runs the state five times, moving the card back to Ready for Design between runs. Each run's hit or miss comes from `step_result.execution_kind`, and the test prints the table.
+
+| Run | What changed before it | What ran |
+|---|---|---|
+| 1 | nothing | all four steps and the gate |
+| 2 | nothing | nothing (all cache hits) |
+| 3 | the owner edits `design` | `review_design_conflicts`, `estimate_ticket`, the gate. `create_design` hit and `design` still holds the owner's text |
+| 4 | priority P2 to P0 | nothing |
+| 5 | the brief is edited | all four steps and the gate (and `create_design` overwrites the owner's text, as expected) |
 
 ---
 
@@ -287,14 +291,14 @@ The step's own agent-managed section is **not** included as a normal input, beca
 2. **Persisted-step-record consumption.** Gate prompt receives the `step_result` records for the current state across all runs (or a digested view of them), so a step that completed in a prior run — or bail-skipped via Problem 1's cache — is visible to the gate as "yes, this happened, here's the prior output." The gate stops rejecting on "this run's comments don't show all the required actions."
 
 Gate context should include:
-- current managed description sections for the state;
+- the card's sections for the state;
 - current run step records;
 - prior successful step records reused by cache hits;
 - cumulative diff or large-diff summary;
 - created tickets / rejected update files;
 - build/test evidence when available.
 
-**Gate-check caching.** Gate checks themselves participate in the deterministic-skip system. The gate's input bundle is the gate prompt template + diff base + all upstream `section_output_hash` values + the current state's persisted step records. If the bundle hash matches a prior gate run with `outcome = COMPLETE`, the gate skips with `kind:cache_hit`.
+**Gate-check caching.** Gate checks themselves participate in the deterministic-skip system. The gate's input bundle is the gate prompt template + diff base + the hashes of the state's sections + the current state's persisted step records. If the bundle hash matches a prior gate run with `outcome = COMPLETE`, the gate skips with `kind:cache_hit`.
 
 ---
 
@@ -325,10 +329,10 @@ aiboard --mode compact --card-id N
 ```
 
 Behavior:
-- Reads chronological agent comments, managed sections, and `step_result` history.
-- Produces a compact "Run History Summary" managed section or one summary comment.
+- Reads the run log, the card's sections, and `step_result` history.
+- Produces a compact "Run History Summary" section or one summary comment.
 - Preserves human/operator comments as authoritative inputs by default.
 - May delete/archive old agent comments only when the provider supports it and the operator explicitly opts in.
-- Never deletes evidence needed for deterministic hashing; hashes use persisted records and current sections, not old comments.
+- Never deletes evidence needed for deterministic hashing; hashes use persisted records and current sections, not the run log.
 
 This should be a separate ticket after the rerun redesign lands.

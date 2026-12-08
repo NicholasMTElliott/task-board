@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
@@ -43,6 +44,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
     private readonly FakeCardEvents _events = new();
+    private readonly InMemoryCardSections _sections = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
 
@@ -118,16 +120,11 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     // ── Finding 3: gate prompt sees post-section-update body ─────────
 
     [Fact]
-    public async Task GateCheck_TaskBody_UsesCurrentBody_NotStaleTargetCardBody()
+    public async Task GateCheck_TaskBody_IsTheRenderedCard_WithTheSectionJustWritten()
     {
-        // Agent returns a SectionUpdate with replace strategy. After the step
-        // the orchestrator updates currentBody via DescriptionWriter and writes
-        // it to the board. The gate check that follows must substitute the
-        // post-update body into {TaskBody}, NOT the original snapshot.
-        //
-        // Pre-fix: ResolvePromptPlaceholders -> .Replace("{TaskBody}", targetCard.Body)
-        // — and targetCard was the initial fetch, so the gate saw the original
-        // operator-only body without any of the agent's managed-section content.
+        // Agent returns a SectionUpdate with replace strategy. The step's section is written to the card's
+        // sections; the gate check that follows must substitute CardDocument.Render(brief, sections) into
+        // {TaskBody}, not the brief alone (targetCard was fetched before the step ran).
 
         const string AgentSectionContent = "POSTUPDATE-MARKER-XYZ-design content";
         AgentExecutionContext? capturedGateContext = null;
@@ -159,20 +156,19 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         Assert.NotNull(capturedGateContext);
-        // The agent's section content must appear in the gate's TaskBody slot —
-        // proving currentBody (post-section-update) is what the gate sees.
-        Assert.Contains(AgentSectionContent, capturedGateContext!.TaskPrompt);
+        // The agent's section content must appear in the gate's TaskBody slot, under its title, after the brief.
+        var rendered = CardDocument.Render(
+            new BoardCard(TargetCardId, TargetCardTitle, "ORIGINAL-OPERATOR-BODY", DesignListId),
+            await _sections.ListAsync(TargetCardId, CancellationToken.None));
+        Assert.Contains("## Create Design", capturedGateContext!.TaskPrompt);
+        Assert.Contains(AgentSectionContent, capturedGateContext.TaskPrompt);
+        Assert.Contains(rendered, capturedGateContext.TaskPrompt);
     }
 
     [Fact]
     public async Task GateCheck_TaskBody_PreservesOperatorAuthoredPortion()
     {
-        // Negative half of Finding 3: the operator-authored portion of the body
-        // must STILL be visible in the gate prompt. ApplySectionUpdate appends
-        // the managed section to the existing body; substituting currentBody
-        // means the gate sees both "ORIGINAL-OPERATOR-BODY" and the new section.
-        // This guards against an over-correction where the fix accidentally
-        // discards the operator content.
+        // Negative half: the owner's brief must STILL be visible in the gate prompt, with the section after it.
 
         AgentExecutionContext? capturedGateContext = null;
         var callIndex = 0;
@@ -346,13 +342,12 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     // ── Round-8 fix 1: WritesDescriptionSection suppression ──────────
 
     [Fact]
-    public async Task SectionUpdate_Suppressed_WhenWritesDescriptionSectionIsFalse()
+    public async Task SectionUpdate_Suppressed_WhenWritesSectionIsFalse()
     {
         // The agent returns a structured section_update directive on a step
         // explicitly configured with writesDescriptionSection=false. The
-        // orchestrator must NOT call UpdateCardBodyAsync (the section is
-        // suppressed) AND must not fall back to the legacy task-file body
-        // sync. The directive is still captured raw on step_result.section_update_json.
+        // orchestrator must not write a section. The directive is still
+        // captured raw on step_result.section_update_json.
         const string Body = "Operator-only body for suppression test";
         const string ExpectedRawJson =
             """{"strategy":"replace","content":"Should be suppressed"}""";
@@ -403,11 +398,9 @@ public class AgentRunnerRerunRedesignTests : IDisposable
 
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
-        // Body must NOT have been updated. UpdateCardBodyAsync is the canonical
-        // signal — pre-fix the section_update path would have rewritten the body
-        // even with WritesDescriptionSection=false.
-        await _boardClient.DidNotReceive().UpdateCardBodyAsync(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        // No section was written.
+        Assert.Empty(_sections.Writes);
+        Assert.Empty(await _sections.ListAsync(TargetCardId, CancellationToken.None));
 
         // Directive itself is still captured for replay/debugging.
         var stepRecord = capturingStore.SavedStepResults
@@ -586,8 +579,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "ERROR");
         Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "COMPLETE");
         Assert.Empty(comments); // run output never goes to board comments
-        Assert.Contains("## Review Related Tickets", body);
-        Assert.Contains("## Create Design", body);
+        Assert.NotNull(_sections.Get(TargetCardId, "review_related_tickets"));
+        Assert.NotNull(_sections.Get(TargetCardId, "create_design"));
     }
 
     [Fact]
@@ -632,8 +625,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, second.Outcome);
         Assert.Equal(5, callIndex);
         Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "COMPLETE");
-        Assert.Contains("## Review Related Tickets", body);
-        Assert.Contains("## Create Design", body);
+        Assert.NotNull(_sections.Get(TargetCardId, "review_related_tickets"));
+        Assert.NotNull(_sections.Get(TargetCardId, "create_design"));
     }
 
     [Fact]
@@ -690,8 +683,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Equal(3, store.RunRecords.Count(r => r.CardId == TargetCardId && r.StateName == "Design"));
         Assert.Contains(_events.Added, e => e.Kind == CardEventKind.CacheHit);
         Assert.DoesNotContain(comments, c => c.Author == "bot");
-        Assert.Contains("Operator added acceptance criteria.", body);
-        Assert.Contains("Include the acceptance criteria.", body);
+        Assert.Contains("Operator added acceptance criteria.", _sections.Get(TargetCardId, "review_related_tickets")!.Content);
+        Assert.Contains("Include the acceptance criteria.", _sections.Get(TargetCardId, "create_design")!.Content);
     }
 
     [Fact]
@@ -752,8 +745,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             && r.StepName == "gate_check"
             && r.ExecutionKind == "full_run"
             && r.Outcome == AgentOutcome.COMPLETE);
-        Assert.Contains("Partial review survived shutdown.", body);
-        Assert.Contains("Design completed after restart.", body);
+        Assert.Contains("Partial review survived shutdown.", _sections.Get(TargetCardId, "review_related_tickets")!.Content);
+        Assert.Contains("Design completed after restart.", _sections.Get(TargetCardId, "create_design")!.Content);
     }
 
     [Fact]
@@ -1163,26 +1156,10 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     }
 
     [Fact]
-    public async Task MultiStepState_StepASectionDrift_StepARerunsIdenticalOutput_StepBStillCacheHits()
+    public async Task OwnerEditOfStepASection_StepAHits_StepBReruns()
     {
-        // Run 1: both steps execute fresh, step A produces section content X.
-        // Between runs, the operator edits step A's managed section (drift) —
-        // BUT then re-edits it back to byte-identical content (or, more
-        // realistically, the agent re-runs and produces the same content).
-        //
-        // To simulate this with a substitute executor, run 2 makes step A's
-        // executor invocation produce IDENTICAL section content to run 1 —
-        // proving section_output_hash is stable across A's re-run, and
-        // therefore step B's input bundle is unchanged → step B cache hits.
-        //
-        // Pins the documented transitive-invalidation semantic
-        // (RerunRedesign.md §5.7 "downstream re-runs only when upstream
-        // section_output_hash actually changes").
-
-        const string SharedStepASectionContent = "Stable step A output (byte-identical across runs).";
-        var body = "Operator requirements.";
-        SetupMutableBoard(DesignListId, () => body, nextBody => body = nextBody);
-
+        // Run 1: both steps run. The owner then edits step A's section. Run 2: step A is NOT re-run (it would
+        // overwrite the owner's text); step B reads A's section (default view), so its input changed and it re-runs.
         var executor = Substitute.For<IAgentExecutor>();
         var callIndex = 0;
         executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
@@ -1192,50 +1169,38 @@ public class AgentRunnerRerunRedesignTests : IDisposable
                 return callIndex switch
                 {
                     1 => new AgentResult(AgentOutcome.COMPLETE, "Step A first run",
-                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, SharedStepASectionContent)),
+                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Step A output.")),
                     2 => new AgentResult(AgentOutcome.COMPLETE, "Step B first run",
-                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Step B output content.")),
-                    3 => new AgentResult(AgentOutcome.COMPLETE, "Step A re-run after drift",
-                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, SharedStepASectionContent)),
-                    _ => new AgentResult(AgentOutcome.ERROR, "should not reach — step B should cache-hit"),
+                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Step B output.")),
+                    3 => new AgentResult(AgentOutcome.COMPLETE, "Step B second run",
+                        Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Step B output, revised.")),
+                    _ => new AgentResult(AgentOutcome.ERROR, "should not reach"),
                 };
             });
-
+        SetupBoardCards(DesignListId, initialBody: "Operator requirements.");
         var store = new ReplayingRunStore();
         var runner = CreateRunner(executor, BuildTwoStepNoGateConfig(),
             runStore: store,
             cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
 
-        // Run 1.
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
         Assert.Equal(2, callIndex);
 
-        // Capture step A's section_output_hash from run 1 — that's the
-        // upstream signal step B's input bundle depends on.
-        var run1StepA = store.SavedStepResults
-            .Single(r => r.StepName == "step_a" && r.RunId == store.RunIds[0]);
-        var stableSectionHash = run1StepA.SectionOutputHash;
-        Assert.NotNull(stableSectionHash);
+        _sections.OwnerEdit(TargetCardId, "step_a", "The owner's own words.");
 
-        // Force section drift on step A: edit the body's step-section content
-        // so the section_output_hash differs from what's recorded.
-        body = body.Replace(SharedStepASectionContent, "DRIFTED — operator edited step A's section");
-
-        // Run 2: step A misses (drift), re-runs, produces byte-identical
-        // content. Step B's prior_section_hash is unchanged → cache hit.
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
-        Assert.Equal(3, callIndex);  // only step A re-ran; step B did not.
+        Assert.Equal(3, callIndex);  // only step B ran again
 
-        // Step A's run-2 row is full_run (drift forced it); Step B's run-2
-        // row is cache_hit.
-        var run2StepA = store.SavedStepResults
-            .Single(r => r.StepName == "step_a" && r.CandidateGroupId is null && r.RunId == store.RunIds[1]);
-        Assert.Equal("full_run", run2StepA.ExecutionKind);
-        Assert.Equal(stableSectionHash, run2StepA.SectionOutputHash);
+        var run2A = store.SavedStepResults.Single(r => r.StepName == "step_a" && r.CandidateGroupId is null && r.RunId == store.RunIds[1]);
+        var run2B = store.SavedStepResults.Single(r => r.StepName == "step_b" && r.CandidateGroupId is null && r.RunId == store.RunIds[1]);
+        Assert.Equal("cache_hit", run2A.ExecutionKind);
+        Assert.Equal("full_run", run2B.ExecutionKind);
 
-        var run2StepB = store.SavedStepResults
-            .Single(r => r.StepName == "step_b" && r.CandidateGroupId is null && r.RunId == store.RunIds[1]);
-        Assert.Equal("cache_hit", run2StepB.ExecutionKind);
+        // The owner's text survived, and step A's recorded section hash is the owner's text now.
+        var a = _sections.Get(TargetCardId, "step_a")!;
+        Assert.Equal("owner", a.UpdatedKind);
+        Assert.Equal("The owner's own words.\n", a.Content);
+        Assert.Equal(a.ContentHash, run2A.SectionOutputHash);
     }
 
     /// <summary>
@@ -1276,6 +1241,428 @@ public class AgentRunnerRerunRedesignTests : IDisposable
                     new List<string> { "Step A", "Step B" }),
             });
 
+    // ── B5: card sections ────────────────────────────────────────────
+
+    private static WorkflowConfig ThreeStepConfig(
+        List<string>? readsB = null, List<string>? readsC = null,
+        List<OptionalStepDefinition>? optional = null, GateCheckConfig? gate = null) =>
+        new(
+            States: new Dictionary<string, WorkflowState>
+            {
+                [DesignListId] = new(
+                    "Design", null, "agent_run", null,
+                    new Dictionary<string, TransitionTarget>
+                    {
+                        ["COMPLETE"] = TransitionTarget.ForColumn("list-designed"),
+                        ["NEEDS_INFO"] = TransitionTarget.ForColumn("list-questions"),
+                        ["ERROR"] = TransitionTarget.ForColumn("list-error"),
+                        ["GATE_FAIL"] = TransitionTarget.ForColumn(DesignListId),
+                    },
+                    GitBehavior: "discard",
+                    Steps:
+                    [
+                        new("a", "senior_engineer", TaskPrompt: "Step A {TaskName}"),
+                        new("b", "senior_engineer", TaskPrompt: "Step B {TaskName}", Reads: readsB),
+                        new("c", "senior_engineer", TaskPrompt: "Step C {TaskName}", Reads: readsC),
+                    ],
+                    GateCheck: gate,
+                    OptionalSteps: optional),
+                ["list-designed"] = new("Designed", null, "manual_gate", null, new Dictionary<string, TransitionTarget>()),
+                ["list-questions"] = new("Questions", null, "holding", null, new Dictionary<string, TransitionTarget>()),
+                ["list-error"] = new("Error", null, "holding", null, new Dictionary<string, TransitionTarget>()),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("opus-4.6", "You are a Senior Engineer."),
+                ["gate_checker"] = new("claude-haiku-4-5-20251001", "You are a gate checker."),
+                ["specialist"] = new("sonnet", "You are a specialist."),
+            });
+
+    /// <summary>Executor that records the task file text it was given and answers with a section named after the step.</summary>
+    private sealed class TaskFileSpy(Func<AgentExecutionContext, AgentResult> answer) : IAgentExecutor
+    {
+        public List<(string Prompt, string TaskFile)> Calls { get; } = [];
+        public Action<string>? EditTaskFile { get; set; }
+
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken ct)
+        {
+            var path = TaskFileManager.GetTaskFilePath(context.WorkspacePath, context.TargetCardId, context.TargetCardTitle);
+            var text = File.Exists(path) ? File.ReadAllText(path) : "";
+            Calls.Add((context.TaskPrompt, text));
+            EditTaskFile?.Invoke(path);
+            return Task.FromResult(answer(context));
+        }
+    }
+
+    private static AgentResult Section(string detail, string content) =>
+        new(AgentOutcome.COMPLETE, detail, Section: new SectionUpdate(SectionUpdateStrategy.Replace, content));
+
+    [Fact]
+    public async Task EachStep_SeesOnlyTheSectionsItReads_InItsTaskFile()
+    {
+        _sections.Seed(TargetCardId, "earlier", "FROM-ANOTHER-STATE");
+        _sections.Seed(TargetCardId, "b", "LEFT-OVER-B-FROM-LAST-RUN");   // a later step's section from a previous run
+        var spy = new TaskFileSpy(ctx => ctx.TaskPrompt.StartsWith("Step A") ? Section("A", "SEC-A")
+            : ctx.TaskPrompt.StartsWith("Step B") ? Section("B", "SEC-B") : Section("C", "SEC-C"));
+        // a: default view. b: reads only a. c: reads nothing (own section only).
+        var runner = CreateRunner(spy, ThreeStepConfig(readsB: ["a"], readsC: []));
+        SetupBoardCards(DesignListId, initialBody: "THE-BRIEF");
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        var (_, fileA) = spy.Calls[0];
+        var (_, fileB) = spy.Calls[1];
+        var (_, fileC) = spy.Calls[2];
+        // Step a: the brief, other states' sections; not the later step's section from the previous run.
+        Assert.Contains("THE-BRIEF", fileA);
+        Assert.Contains("FROM-ANOTHER-STATE", fileA);
+        Assert.DoesNotContain("LEFT-OVER-B-FROM-LAST-RUN", fileA);
+        // Step b: reads a only (plus its own, which exists from the previous run).
+        Assert.Contains("SEC-A", fileB);
+        Assert.Contains("LEFT-OVER-B-FROM-LAST-RUN", fileB);
+        Assert.DoesNotContain("FROM-ANOTHER-STATE", fileB);
+        // Step c: reads nothing.
+        Assert.Contains("THE-BRIEF", fileC);
+        Assert.DoesNotContain("SEC-A", fileC);
+        Assert.DoesNotContain("SEC-B", fileC);
+        Assert.DoesNotContain("FROM-ANOTHER-STATE", fileC);
+    }
+
+    [Fact]
+    public async Task OwnerEditedSection_IsMarkedInTheTaskFile()
+    {
+        _sections.OwnerEdit(TargetCardId, "earlier", "OWNER-TEXT");
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok"));
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Contains(CardDocument.OwnerEditedLine, spy.Calls[0].TaskFile);
+        Assert.Contains("OWNER-TEXT", spy.Calls[0].TaskFile);
+    }
+
+    [Fact]
+    public async Task AgentEditOfItsTaskFile_IsDropped_AndLoggedAsAWarningEvent()
+    {
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok"))
+        {
+            EditTaskFile = path => File.AppendAllText(path, "\n\nAGENT-WROTE-THIS-IN-THE-TASK-FILE"),
+        };
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        // Dropped: the next step's file is re-rendered from the card, and nothing reached the sections.
+        Assert.DoesNotContain("AGENT-WROTE-THIS", spy.Calls[1].TaskFile);
+        Assert.Empty(_sections.Writes);
+        var warnings = _events.Added.Where(e => e.Kind == CardEventKind.Run && e.Outcome == "warning").ToList();
+        Assert.Equal(3, warnings.Count);
+        Assert.All(warnings, w => Assert.Contains("read-only", w.Body));
+        Assert.Contains("`a`", warnings[0].Body);
+    }
+
+    [Fact]
+    public async Task UntouchedTaskFile_RaisesNoWarning()
+    {
+        var spy = new TaskFileSpy(_ => Section("ok", "text"));
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.DoesNotContain(_events.Added, e => e.Outcome == "warning");
+    }
+
+    [Fact]
+    public async Task SectionWrite_Failure_DoesNotStopTheRun_AndRecordsNoSectionHash()
+    {
+        _sections.FailWith = new InvalidOperationException("db down");
+        var store = new CapturingRunStore();
+        var spy = new TaskFileSpy(_ => Section("ok", "text"));
+        var runner = CreateRunner(spy, ThreeStepConfig(), runStore: store);
+        SetupBoardCards(DesignListId);
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.Equal(3, spy.Calls.Count);
+        Assert.All(store.SavedStepResults.Where(r => r.StepName is "a" or "b" or "c"), r => Assert.Null(r.SectionOutputHash));
+    }
+
+    [Fact]
+    public async Task SectionWrite_Failure_IsNotCacheable_SoTheNextRunRunsTheWriterAgain()
+    {
+        var store = new ReplayingRunStore();
+        var spy = new TaskFileSpy(_ => Section("ok", "text"));
+        var runner = CreateRunner(spy, ThreeStepConfig(), runStore: store,
+            cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
+        SetupBoardCards(DesignListId);
+
+        _sections.FailWith = new InvalidOperationException("db down");
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+        Assert.Equal(3, spy.Calls.Count);
+        Assert.All(store.SavedStepResults.Where(r => r.StepName is "a" or "b" or "c"), r => Assert.Null(r.InputHash));
+
+        _sections.FailWith = null;
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(6, spy.Calls.Count); // nothing was reused
+        Assert.NotNull(_sections.Get(TargetCardId, "a"));
+    }
+
+    [Fact]
+    public async Task LeaveStrategy_StaysCacheable()
+    {
+        var store = new ReplayingRunStore();
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok",
+            Section: new SectionUpdate(SectionUpdateStrategy.Leave)));
+        var runner = CreateRunner(spy, ThreeStepConfig(), runStore: store,
+            cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(3, spy.Calls.Count); // the second run hit the cache for every step
+    }
+
+    [Fact]
+    public async Task GateThatRequestedReviews_IsNotReused_SoAFailedReviewRunsAgain()
+    {
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.");
+        var optional = new List<OptionalStepDefinition> { new("ux", "specialist", TaskPrompt: "Review UX", Description: "d", Triggers: "t") };
+        var store = new ReplayingRunStore();
+        var spy = new TaskFileSpy(ctx =>
+        {
+            if (ctx.TaskPrompt.StartsWith("Gate.")) return new AgentResult(AgentOutcome.COMPLETE, "PASS", RequestedSteps: ["ux"]);
+            if (ctx.TaskPrompt.StartsWith("Review UX")) return new AgentResult(AgentOutcome.ERROR, "review crashed");
+            return new AgentResult(AgentOutcome.COMPLETE, "ok");
+        });
+        var runner = CreateRunner(spy, ThreeStepConfig(optional: optional, gate: gate), runStore: store,
+            cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(2, spy.Calls.Count(c => c.Prompt.StartsWith("Gate.")));
+        Assert.Equal(2, spy.Calls.Count(c => c.Prompt.StartsWith("Review UX")));
+    }
+
+    [Fact]
+    public async Task GateWithNoRequestedReviews_IsStillReused()
+    {
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.");
+        var store = new ReplayingRunStore();
+        var spy = new TaskFileSpy(ctx => ctx.TaskPrompt.StartsWith("Gate.")
+            ? new AgentResult(AgentOutcome.COMPLETE, "PASS")
+            : new AgentResult(AgentOutcome.COMPLETE, "ok"));
+        var runner = CreateRunner(spy, ThreeStepConfig(gate: gate), runStore: store,
+            cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Single(spy.Calls, c => c.Prompt.StartsWith("Gate."));
+    }
+
+    [Fact]
+    public async Task StepHistory_HoldsTheWorkerRenderedTaskFile_NeverTextAnAgentLeftInIt()
+    {
+        var store = new ReplayingRunStore();
+        var spy = new TaskFileSpy(_ => Section("ok", "REAL-SECTION"))
+        {
+            EditTaskFile = path => File.AppendAllText(path, "\n\nAGENT-ONLY-IN-TASK-FILE"),
+        };
+        var runner = CreateRunner(spy, ThreeStepConfig(), runStore: store,
+            cacheGate: new RerunCacheGate(store, NullLogger<RerunCacheGate>.Instance));
+        SetupBoardCards(DesignListId, initialBody: "THE-BRIEF");
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+        var firstDetails = store.SavedStepResults.Where(r => r.StepName is "a" or "b" or "c").Select(r => r.Detail).ToList();
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.All(store.SavedStepResults, r => Assert.DoesNotContain("AGENT-ONLY-IN-TASK-FILE", r.Detail ?? ""));
+        Assert.All(firstDetails, d => Assert.Contains("THE-BRIEF", d));
+        // The second run hit the cache and carries the cached step's own snapshot.
+        var hits = store.SavedStepResults.Where(r => r.ExecutionKind == "cache_hit" && r.StepName is "a" or "b" or "c").ToList();
+        Assert.Equal(3, hits.Count);
+        Assert.Equal(firstDetails.OrderBy(d => d), hits.Select(r => r.Detail).OrderBy(d => d));
+    }
+
+    [Fact]
+    public async Task GateAndOptionalTaskFiles_AreTheFullView_WhileTheGateBodyStaysTheGateView_AndOptionalBodyIsFull()
+    {
+        _sections.Seed(TargetCardId, "optional:ux", "OLD-UX-FINDINGS");
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.\n## Body\n{TaskBody}");
+        var optional = new List<OptionalStepDefinition> { new("ux", "specialist", TaskPrompt: "Review UX\n## Body\n{TaskBody}", Description: "d", Triggers: "t") };
+        var spy = new TaskFileSpy(ctx => ctx.TaskPrompt.StartsWith("Gate.")
+            ? new AgentResult(AgentOutcome.COMPLETE, "PASS", RequestedSteps: ["ux"])
+            : Section("step", "text"));
+        var runner = CreateRunner(spy, ThreeStepConfig(optional: optional, gate: gate));
+        SetupBoardCards(DesignListId, initialBody: "THE-BRIEF");
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        var gateCall = spy.Calls.Single(c => c.Prompt.StartsWith("Gate."));
+        Assert.DoesNotContain("OLD-UX-FINDINGS", gateCall.Prompt);   // inline body: gate view
+        Assert.Contains("THE-BRIEF", gateCall.Prompt);
+        Assert.Contains("OLD-UX-FINDINGS", gateCall.TaskFile);       // on-disk file: full view
+
+        var optionalCall = spy.Calls.Single(c => c.Prompt.StartsWith("Review UX"));
+        Assert.DoesNotContain("{TaskBody}", optionalCall.Prompt);
+        Assert.Contains("THE-BRIEF", optionalCall.Prompt);
+        Assert.Contains("OLD-UX-FINDINGS", optionalCall.Prompt);     // inline body: full view
+        Assert.Contains("OLD-UX-FINDINGS", optionalCall.TaskFile);
+    }
+
+    [Fact]
+    public async Task SectionWrite_RecordsTheAgentAsAuthor_AndTheStep()
+    {
+        var spy = new TaskFileSpy(_ => Section("ok", "text"));
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        var written = _sections.Writes.First(w => w.Key == "a");
+        Assert.Equal(TargetCardId, written.CardId);
+        Assert.Equal("a", written.SourceStep);
+        Assert.False(string.IsNullOrEmpty(written.RunId));
+        Assert.Contains("Agent", written.Author);
+    }
+
+    [Fact]
+    public async Task GateAndOptionalSteps_SeeTheFullCard_AndTheGateBodyLeavesOutOptionalSections()
+    {
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.\n## Body\n{TaskBody}");
+        var optional = new List<OptionalStepDefinition> { new("ux", "specialist", TaskPrompt: "Review UX", Description: "d", Triggers: "t") };
+        var gateCalls = new List<string>();
+        var spy = new TaskFileSpy(ctx =>
+        {
+            if (ctx.TaskPrompt.StartsWith("Gate.")) { gateCalls.Add(ctx.TaskPrompt); return new AgentResult(AgentOutcome.COMPLETE, "PASS", RequestedSteps: ["ux"]); }
+            if (ctx.TaskPrompt.StartsWith("Review UX")) return Section("ux", "UX-FINDINGS");
+            return Section("step", $"OUT-{ctx.TaskPrompt[5]}");
+        });
+        // Step a reads nothing, so its own task file is narrow; the gate and the optional step must still see everything.
+        var runner = CreateRunner(spy, ThreeStepConfig(readsB: ["a"], readsC: [], optional: optional, gate: gate));
+        _sections.Seed(TargetCardId, "other_state", "OTHER-STATE-TEXT");
+        SetupBoardCards(DesignListId, initialBody: "THE-BRIEF");
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        var gateBody = Assert.Single(gateCalls);
+        Assert.Contains("OTHER-STATE-TEXT", gateBody);
+        Assert.Contains("OUT-A", gateBody);
+        Assert.Contains("OUT-B", gateBody);
+        Assert.Contains("OUT-C", gateBody);
+        var optionalFile = spy.Calls.Single(c => c.Prompt.StartsWith("Review UX")).TaskFile;
+        Assert.Contains("OTHER-STATE-TEXT", optionalFile);
+        Assert.Contains("OUT-A", optionalFile);
+        Assert.Contains("OUT-C", optionalFile);
+        // The optional step wrote its own section.
+        Assert.Contains("UX-FINDINGS", _sections.Get(TargetCardId, "optional:ux")!.Content);
+    }
+
+    [Fact]
+    public async Task GateBody_ExcludesThisStatesOptionalSections_SoARerunGateSeesTheSameText()
+    {
+        _sections.Seed(TargetCardId, "optional:ux", "OLD-UX-FINDINGS");
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.\n## Body\n{TaskBody}");
+        var optional = new List<OptionalStepDefinition> { new("ux", "specialist", TaskPrompt: "Review UX", Description: "d", Triggers: "t") };
+        var gateCalls = new List<string>();
+        var spy = new TaskFileSpy(ctx =>
+        {
+            if (ctx.TaskPrompt.StartsWith("Gate.")) { gateCalls.Add(ctx.TaskPrompt); return new AgentResult(AgentOutcome.COMPLETE, "PASS"); }
+            return Section("step", "text");
+        });
+        var runner = CreateRunner(spy, ThreeStepConfig(optional: optional, gate: gate));
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        var gateBody = Assert.Single(gateCalls);
+        Assert.DoesNotContain("OLD-UX-FINDINGS", gateBody);
+    }
+
+    [Fact]
+    public async Task OptionalStep_WithWritesSectionFalse_WritesNoSection()
+    {
+        var gate = new GateCheckConfig("gate_checker", TaskPrompt: "Gate.");
+        var optional = new List<OptionalStepDefinition>
+        {
+            new("ux", "specialist", TaskPrompt: "Review UX", Description: "d", Triggers: "t", WritesDescriptionSection: false),
+        };
+        var spy = new TaskFileSpy(ctx =>
+        {
+            if (ctx.TaskPrompt.StartsWith("Gate.")) return new AgentResult(AgentOutcome.COMPLETE, "PASS", RequestedSteps: ["ux"]);
+            if (ctx.TaskPrompt.StartsWith("Review UX")) return Section("ux", "VERDICT-ONLY-IN-LOG");
+            return new AgentResult(AgentOutcome.COMPLETE, "step");
+        });
+        var runner = CreateRunner(spy, ThreeStepConfig(optional: optional, gate: gate));
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Null(_sections.Get(TargetCardId, "optional:ux"));
+    }
+
+    [Fact]
+    public async Task LeaveStrategy_WritesNothing_AndKeepsTheExistingSection()
+    {
+        _sections.Seed(TargetCardId, "a", "EXISTING-A");
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok",
+            Section: new SectionUpdate(SectionUpdateStrategy.Leave)));
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Empty(_sections.Writes);
+        Assert.Equal("EXISTING-A\n", _sections.Get(TargetCardId, "a")!.Content);
+        // `leave` on a step that never wrote a section creates no placeholder.
+        Assert.Null(_sections.Get(TargetCardId, "b"));
+    }
+
+    [Fact]
+    public async Task OpenQuestionsAndResolvedDecisions_AreRenderedAsListsInTheSection()
+    {
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok",
+            Section: new SectionUpdate(SectionUpdateStrategy.Replace, "Body.", OpenQuestions: ["Q1?"], ResolvedDecisions: ["D1"])));
+        var runner = CreateRunner(spy, ThreeStepConfig());
+        SetupBoardCards(DesignListId);
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        var content = _sections.Get(TargetCardId, "a")!.Content;
+        Assert.Contains("### Open Questions\n- Q1?", content);
+        Assert.Contains("### Resolved Decisions\n- D1", content);
+        Assert.DoesNotContain("<!--", content);
+    }
+
+    [Fact]
+    public async Task SectionMentions_OfOtherTickets_AreParsedAsCrossReferences()
+    {
+        var resolver = Substitute.For<ICrossReferenceResolver>();
+        var parsed = new List<string>();
+        resolver.ParseTextReferencesAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci => { parsed.Add(ci.Arg<string>()); return Task.FromResult<IReadOnlyList<CardReference>>([]); });
+        resolver.GetStructuredReferencesAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<CardReference>>([]));
+        _sections.Seed(TargetCardId, "design", "This touches #77 heavily.");
+        var spy = new TaskFileSpy(_ => new AgentResult(AgentOutcome.COMPLETE, "ok"));
+        var runner = CreateRunner(spy, ThreeStepConfig(), crossRefs: resolver);
+        SetupBoardCards(DesignListId, initialBody: "Brief mentions #5.");
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Contains(parsed, p => p.Contains("#5") && p.Contains("#77"));
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────
 
     private AgentRunner CreateRunner(
@@ -1283,13 +1670,15 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         WorkflowConfig config,
         IRunStore? runStore = null,
         RerunCacheGate? cacheGate = null,
-        ShutdownCoordinator? shutdownCoordinator = null)
+        ShutdownCoordinator? shutdownCoordinator = null,
+        ICrossReferenceResolver? crossRefs = null)
         => CreateRunner(
             AgentExecutorResolver.ForSingleExecutor(executor),
             config,
             runStore,
             cacheGate,
-            shutdownCoordinator);
+            shutdownCoordinator,
+            crossRefs: crossRefs);
 
     private AgentRunner CreateRunner(
         IAgentExecutorResolver resolver,
@@ -1297,7 +1686,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         IRunStore? runStore = null,
         RerunCacheGate? cacheGate = null,
         ShutdownCoordinator? shutdownCoordinator = null,
-        CandidateExecutor? candidateExecutor = null)
+        CandidateExecutor? candidateExecutor = null,
+        ICrossReferenceResolver? crossRefs = null)
     {
         var normalisedConfig = config.Normalised();
         return new AgentRunner(
@@ -1306,7 +1696,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             _taskFileManager,
             _gitWorkspaceManager,
             normalisedConfig,
-            new StubCrossReferenceResolver(),
+            crossRefs ?? new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
             new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore ?? NullRunStore.Instance,
@@ -1316,7 +1706,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             shutdownCoordinator: shutdownCoordinator,
             cacheGate: cacheGate,
             candidateExecutor: candidateExecutor,
-            cardEvents: _events);
+            cardEvents: _events,
+            cardSections: _sections);
     }
 
     private void SetupBoardCards(string listId, string? initialBody = null)
@@ -1347,10 +1738,6 @@ public class AgentRunnerRerunRedesignTests : IDisposable
 
         _boardClient.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
             .Returns(_ => comments.ToList());
-
-        _boardClient.UpdateCardBodyAsync(TargetCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => setBody(ci.ArgAt<string>(1)));
 
         return comments;
     }

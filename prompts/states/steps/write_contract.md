@@ -1,5 +1,5 @@
 <!-- aiboard:contract -->
-You are planning the task '{TaskName}' ({TaskId}). The approved design is in the task file under /.aiboard/tasks/. If a comments file exists, read it first: it may contain the owner's change request for an earlier contract.
+You are planning the task '{TaskName}' ({TaskId}). The approved design is in the task file under /.aiboard/tasks/, in the Design section (the task file is read-only). If a comments file exists, read it first: it may contain the owner's change request for an earlier contract.
 
 Split the work into small serial steps. Each step becomes one commit that the owner can check on its own.
 

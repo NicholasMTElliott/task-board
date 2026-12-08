@@ -67,7 +67,6 @@ public static class FilterOperators
 
 public sealed record CardTypeDefinition(
     string Name,
-    string? LabelPrefix = "type",
     List<string>? AllowedChildren = null);
 
 public sealed record GenerationConfig(
@@ -82,7 +81,6 @@ public sealed record GenerationConfig(
 public sealed record EstimationConfig(
     string CalibrationTicketId,
     int CalibrationSize,
-    string FieldName = "Estimate",
     List<int>? Scale = null);
 
 public sealed record DependencyPolicy(
@@ -111,7 +109,6 @@ public sealed record WorkflowConfig(
     MergeResolutionConfig? MergeResolution = null,
     EstimationConfig? Estimation = null,
     Dictionary<string, CardTypeDefinition>? CardTypes = null,
-    string? CardTypeField = null,
     DependencyPolicy? DependencyPolicy = null,
     RerunConfig? Rerun = null)
 {
@@ -409,8 +406,22 @@ public sealed record WorkflowStep(
     /// fix step (F-n) appended to the task; the state then takes its <c>REWORK</c> transition (back to the
     /// step loop) instead of <c>COMPLETE</c>. An empty list means the review passed.
     /// </summary>
-    bool ProducesFixes = false)
+    bool ProducesFixes = false,
+    /// <summary>
+    /// Card section this step writes (key). Default: the step name. Ignored when
+    /// <see cref="WritesDescriptionSection"/> is false.
+    /// </summary>
+    string? Section = null,
+    /// <summary>
+    /// Sections this step reads (keys). Null = everything visible (see <c>SectionReads</c>); an explicit
+    /// list limits both what the step sees and what the rerun cache hashes.
+    /// </summary>
+    List<string>? Reads = null)
 {
+    /// <summary>Key of the section this step writes, or null when it writes none.</summary>
+    [JsonIgnore]
+    public string? SectionKey => WritesDescriptionSection == false ? null : Section ?? Name;
+
     /// <summary>
     /// Returns the canonical slots list for this step:
     /// <list type="bullet">
@@ -535,7 +546,7 @@ public sealed record RoleFallback(
 public sealed record WorkflowRole(
     string Model,
     string SystemPrompt,
-    List<string> Sections,
+    List<string>? Sections = null,
     string? SystemPromptFile = null,
     string Provider = "claude-cli",
     /// <summary>
@@ -553,7 +564,6 @@ public sealed record WorkflowRole(
     List<FailureReason>? FallbackOn = null);
 
 public sealed record PollingConfig(
-    string? PriorityFieldName = null,
     List<string>? PriorityOrder = null);
 
 public sealed record MergeResolutionConfig(

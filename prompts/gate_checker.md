@@ -54,7 +54,7 @@ Guidelines:
 
 ## Section Update Contract
 
-You do **not** write a description section. Set `section_update.strategy` to `leave` and omit the other section fields (`content`, `open_questions`, `resolved_decisions`). Your verdict goes in `detail` (rendered as a chronological comment); the orchestrator will not apply your section update.
+You do **not** write a card section. Set `section_update.strategy` to `leave` and omit the other section fields (`content`, `open_questions`, `resolved_decisions`). Your verdict goes in `detail` (shown in the log); the orchestrator will not apply your section update.
 
 ## Git Policy
 

@@ -253,18 +253,18 @@ When a card returns from a Questions column for a re-run, candidate-group steps 
 
 The input bundle hashes:
 
-- **Operator-authored portion of the card body** — the prefix before any managed section markers. Edits here invalidate.
+- **The brief** — the card's title, type and body (only people write the body). Edits here invalidate.
 - **Operator comments** — every comment on the card (comments are only what people write). Adding, editing, or deleting these invalidates the cache. The worker's run-log events (`step`, `candidate`, `gate`, `optional`, `cache_hit`, …) live in a separate table and do **not** participate.
-- **Prior section output hashes** — managed-section content from earlier steps in the same state. If an operator edited an earlier step's managed section, downstream steps cache-miss on this signal.
+- **Sections the step reads** — the card sections the step declares in `reads` (by default, every section visible to it). If the owner edits one, the steps that read it cache-miss on this signal.
 - **Step config** — provider, model, candidate / slot configuration, retry policy, prompt file references, generation config. Changes to `workflow.json` invalidate.
 - **System prompt contents** — file contents of the role's system prompt.
 - **Task prompt contents** — file contents (or inline string) of the step's task prompt.
 
-Plus a separate "section drift" check: if the step's *own* managed-section content was edited externally between runs, the cache misses on that signal independently of the input bundle hash.
+The step's *own* section is not part of the bundle: an owner edit of it does not re-run the step (so the edit is not overwritten); only its readers re-run. A step whose own section was deleted does re-run.
 
 **Force a fresh re-run** by editing any input that participates above. Practical levers:
 
-- **Edit the card body**: change anything in the operator-authored prefix (the portion before `<!-- step-section:... -->` markers), or edit a managed section in place to trigger section drift.
+- **Edit the card body, or a section the step reads**: change the brief, or edit a section on the web board. Steps that read that section re-run; the step that wrote it does not.
 - **Edit or delete an operator comment**: any comment. *Run-log events are not part of the hash, so nothing the worker wrote can invalidate the cache.*
 - **Edit `workflow.json`**: bump a model, adjust a candidate's retries, swap a prompt file path. Even cosmetic config changes count.
 - **Edit the prompt file contents**: changing `prompts/<role>.md` or `prompts/states/.../*.md` invalidates every step that references it.

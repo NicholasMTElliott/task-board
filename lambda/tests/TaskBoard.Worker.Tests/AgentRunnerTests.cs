@@ -1074,40 +1074,6 @@ public class AgentRunnerTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_WithRunStore_TrimsCardBody()
-    {
-        SetupBoardCards();
-        _agentExecutor.NextOutcome = AgentOutcome.COMPLETE;
-        _agentExecutor.DesignContent = "## Approach\n\nSummary.\n\n---\n\n<details><summary>Detail</summary>\n\nFull detail here.\n\n</details>";
-        var mockRunStore = Substitute.For<IRunStore>();
-
-        var runner = CreateRunnerWithRunStore(mockRunStore);
-        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
-
-        // Verify board received trimmed content (no <details> blocks)
-        await _board.Received().UpdateCardBodyAsync(
-            TargetCardId,
-            Arg.Is<string>(body => !body.Contains("<details>") && body.Contains("## Approach")),
-            Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_WithNullRunStore_PostsFullCardBody()
-    {
-        SetupBoardCards();
-        _agentExecutor.NextOutcome = AgentOutcome.COMPLETE;
-        _agentExecutor.DesignContent = "## Approach\n\nSummary.\n\n---\n\n<details><summary>Detail</summary>\n\nFull detail.\n\n</details>";
-
-        var result = await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
-
-        // Verify board received FULL content (NullRunStore = no trimming)
-        await _board.Received().UpdateCardBodyAsync(
-            TargetCardId,
-            Arg.Is<string>(body => body.Contains("<details>")),
-            Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
     public async Task ExecuteAsync_WithRunStore_OmitsConversationLogFromComment()
     {
         SetupBoardCards();

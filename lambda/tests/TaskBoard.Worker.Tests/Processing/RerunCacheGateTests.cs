@@ -1,53 +1,58 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
+using TaskBoard.Worker.Tests.Helpers;
 
 namespace TaskBoard.Worker.Tests.Processing;
 
 /// <summary>
-/// Pin tests for <see cref="RerunCacheGate"/>. Exercises the four cache
-/// outcomes in isolation: no prior, hash mismatch (input drift), section
-/// drift, and full hit. The gate hashes every comment it is given; the board
-/// returns only people's comments (run output lives in card events), so there
-/// is no agent-vs-operator filter.
+/// Pin tests for <see cref="RerunCacheGate"/> (cache v2). The hit rule: a prior COMPLETE exists, the input hashes
+/// are equal, and either the prior run recorded no section or the step's own section still exists. An owner edit
+/// of the step's own section is a hit (readers re-run, not the writer); deleting it is a miss. The gate hashes
+/// every comment it is given: the board returns only people's comments.
 /// </summary>
 public class RerunCacheGateTests
 {
     private static readonly NullLogger<RerunCacheGate> _log = NullLogger<RerunCacheGate>.Instance;
+    private static readonly InMemoryCardSections Sections = new();
 
     private static WorkflowState State() =>
-        new(
-            Name: "Ready for Design",
-            Role: null,
-            GateType: GateTypes.AgentRun,
-            TaskPrompt: null,
-            Transitions: new());
+        new(Name: "Ready for Design", Role: null, GateType: GateTypes.AgentRun, TaskPrompt: null, Transitions: new());
 
     private static WorkflowStep Step() =>
         new(Name: "create_design", Role: "senior_engineer", TaskPromptFile: "prompts/design.md");
 
-    private static WorkflowRole Role() =>
-        new(Model: "claude-opus-4-6", SystemPrompt: "", Sections: [], SystemPromptFile: "prompts/sr.md", Provider: "claude-cli");
+    private static InputHashInputs Inputs(
+        string brief = "T\ntask\noperator content",
+        IReadOnlyList<string>? comments = null,
+        IReadOnlyList<(string, string?)>? sections = null) =>
+        new(brief, comments ?? [], sections ?? [], "{}", "sys", "task");
+
+    private static CacheCandidateRecord Prior(InputHashInputs inputs, string? sectionHash = null) =>
+        new(Id: Guid.NewGuid(), RunId: "prior-run-1", CompletedAtUtc: DateTimeOffset.UtcNow.AddHours(-1),
+            InputHash: RerunHashBuilder.ComputeInputHash(inputs), SectionOutputHash: sectionHash,
+            OutputSummary: "prior summary", Detail: null);
+
+    private static Task<CacheGateResult> Eval(RecordingRunStore store, InputHashInputs inputs, CardSection? own = null) =>
+        new RerunCacheGate(store, _log).EvaluateAsync("42", inputs, own, State(), Step(), CancellationToken.None);
+
+    [Fact]
+    public void StepConfig_TreatsReadsAsASet_ButKeepsOmittedAndEmptyDistinct()
+    {
+        var role = new WorkflowRole("m", "sys");
+        string Cfg(List<string>? reads) => RerunCacheGate.SerializeStepConfig(Step() with { Reads = reads }, role, null);
+
+        Assert.Equal(Cfg(["design", "review_related_tickets"]), Cfg(["review_related_tickets", "design", "design"]));
+        Assert.NotEqual(Cfg(null), Cfg([]));
+        Assert.NotEqual(Cfg([]), Cfg(["design"]));
+    }
 
     [Fact]
     public async Task NoPriorComplete_ReturnsMiss()
     {
-        var store = new RecordingRunStore { Prior = null };
-        var gate = new RerunCacheGate(store, _log);
-
-        var result = await gate.EvaluateAsync(
-            cardId: "42",
-            cardBody: "operator content",
-            state: State(),
-            step: Step(),
-            role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys",
-            taskPromptContents: "task",
-            existingComments: [],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var result = await Eval(new RecordingRunStore { Prior = null }, Inputs());
 
         Assert.False(result.IsHit);
         Assert.NotNull(result.CurrentInputHash);
@@ -55,273 +60,160 @@ public class RerunCacheGateTests
     }
 
     [Fact]
-    public async Task HashMatch_AndSectionMatch_ReturnsHit()
+    public async Task SameInputs_AndOwnSectionPresent_IsHit()
     {
-        // Simulate a prior run that captured input_hash X and
-        // section_output_hash Y. On re-entry with the same body and same
-        // inputs, the gate should return a hit.
-        var body = BuildBodyWithSection("create_design", "## Design\nbody.");
-        var sectionHash = RerunHashBuilder.ComputeSectionHash(body, "create_design");
-        Assert.NotNull(sectionHash);
-
-        // Compute what the gate WILL produce for these inputs so we can
-        // pre-populate the prior with that exact hash. Using the same call
-        // shape as the gate uses internally.
-        var inputs = new InputHashInputs(
-            OperatorAuthoredDescription: ExtractOperatorPrefix(body),
-            OperatorComments: [],
-            PriorSectionOutputHashes: [],
-            StepConfigJson: "{}",
-            SystemPromptContents: "sys",
-            TaskPromptContents: "task");
-        var expectedHash = RerunHashBuilder.ComputeInputHash(inputs);
-
-        var store = new RecordingRunStore
-        {
-            Prior = new CacheCandidateRecord(
-                Id: Guid.NewGuid(),
-                RunId: "prior-run-1",
-                CompletedAtUtc: DateTimeOffset.UtcNow.AddHours(-1),
-                InputHash: expectedHash,
-                SectionOutputHash: sectionHash,
-                OutputSummary: "prior summary",
-                Detail: null),
-        };
-        var gate = new RerunCacheGate(store, _log);
-
-        var result = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var own = Sections.Make("create_design", "design text");
+        var result = await Eval(new RecordingRunStore { Prior = Prior(Inputs(), own.ContentHash) }, Inputs(), own);
 
         Assert.True(result.IsHit);
-        Assert.NotNull(result.Source);
         Assert.Equal("prior-run-1", result.Source!.RunId);
+        Assert.Equal(own.ContentHash, result.CurrentSectionOutputHash);
     }
 
     [Fact]
     public async Task InputHashMismatch_ReturnsMiss()
     {
-        // Operator edited the description, changing the operator-authored
-        // prefix → the input hash differs from the prior run's. Cache miss.
-        var body = "OPERATOR EDITED VERSION";
-        var store = new RecordingRunStore
-        {
-            Prior = new CacheCandidateRecord(
-                Id: Guid.NewGuid(),
-                RunId: "prior-run-1",
-                CompletedAtUtc: DateTimeOffset.UtcNow.AddHours(-1),
-                InputHash: "deadbeefdeadbeef" + new string('0', 48),  // 64-char hex but mismatched
-                SectionOutputHash: null,
-                OutputSummary: null,
-                Detail: null),
-        };
-        var gate = new RerunCacheGate(store, _log);
-
-        var result = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var prior = Prior(Inputs()) with { InputHash = "deadbeefdeadbeef" + new string('0', 48) };
+        var result = await Eval(new RecordingRunStore { Prior = prior }, Inputs(brief: "T\ntask\nOPERATOR EDITED"));
 
         Assert.False(result.IsHit);
         Assert.Null(result.Source);
     }
 
     [Fact]
-    public async Task SectionDrift_ReturnsMiss()
+    public async Task OwnSectionEditedByOwner_StillAHit()
     {
-        // The input hash matches (operator content unchanged), but the
-        // step's section in the card body has been edited externally so its
-        // section_output_hash differs from the prior. Cache must miss for
-        // the owning step (so its work re-runs against the edited section).
-        var body = BuildBodyWithSection("create_design", "## Design\nDRIFTED content.");
-        var sectionHash = RerunHashBuilder.ComputeSectionHash(body, "create_design");
+        // The step wrote section X (hash h1); the owner edited it (hash h2). The writer is not re-run, so the
+        // owner's text can't be overwritten. Steps that READ the section have a different input hash and re-run.
+        var written = Sections.Make("create_design", "agent design");
+        var edited = Sections.Make("create_design", "owner design", kind: "owner");
+        Assert.NotEqual(written.ContentHash, edited.ContentHash);
 
-        var inputs = new InputHashInputs(
-            OperatorAuthoredDescription: ExtractOperatorPrefix(body),
-            OperatorComments: [],
-            PriorSectionOutputHashes: [],
-            StepConfigJson: "{}",
-            SystemPromptContents: "sys",
-            TaskPromptContents: "task");
-        var matchingInputHash = RerunHashBuilder.ComputeInputHash(inputs);
+        var result = await Eval(new RecordingRunStore { Prior = Prior(Inputs(), written.ContentHash) }, Inputs(), edited);
 
-        var store = new RecordingRunStore
-        {
-            Prior = new CacheCandidateRecord(
-                Id: Guid.NewGuid(),
-                RunId: "prior-run-1",
-                CompletedAtUtc: DateTimeOffset.UtcNow.AddHours(-1),
-                InputHash: matchingInputHash,
-                SectionOutputHash: "0000" + new string('0', 60),  // mismatch
-                OutputSummary: null,
-                Detail: null),
-        };
-        var gate = new RerunCacheGate(store, _log);
-
-        var result = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
-
-        Assert.False(result.IsHit);
-        Assert.NotNull(result.CurrentSectionOutputHash);
-        // Sanity: the gate's computed section hash matches what the test
-        // pre-computed (so the cache decision is grounded in the same input).
-        Assert.Equal(sectionHash, result.CurrentSectionOutputHash);
+        Assert.True(result.IsHit);
+        Assert.Equal(edited.ContentHash, result.CurrentSectionOutputHash);
     }
 
     [Fact]
-    public async Task OperatorComments_IncludedInHash()
+    public async Task OwnSectionDeleted_IsAMiss()
     {
-        // The hash differs based on operator-comment set: one comment vs. two
-        // → different hashes. The gate hashes every comment it is given: the board
-        // returns people's comments only (run output lives in card events).
-        var body = "operator content";
+        var written = Sections.Make("create_design", "agent design");
+        var result = await Eval(new RecordingRunStore { Prior = Prior(Inputs(), written.ContentHash) }, Inputs(), own: null);
+
+        Assert.False(result.IsHit);
+        Assert.Null(result.CurrentSectionOutputHash);
+    }
+
+    [Fact]
+    public async Task LeaveOnFirstRun_NoSection_CanStillHit()
+    {
+        // The step returned `leave` and never wrote a section: no placeholder is coerced, the prior row has no
+        // section hash, so the unchanged inputs hit.
+        var result = await Eval(new RecordingRunStore { Prior = Prior(Inputs(), sectionHash: null) }, Inputs(), own: null);
+
+        Assert.True(result.IsHit);
+    }
+
+    [Fact]
+    public async Task ReadSectionChanged_IsAMiss()
+    {
+        var before = Inputs(sections: [("design", Sections.Make("design", "v1").ContentHash)]);
+        var after = Inputs(sections: [("design", Sections.Make("design", "v2").ContentHash)]);
+
+        var result = await Eval(new RecordingRunStore { Prior = Prior(before) }, after);
+
+        Assert.False(result.IsHit);
+    }
+
+    [Fact]
+    public async Task UnreadSectionChanged_IsAHit()
+    {
+        // A section the step doesn't read is not in its inputs, so changing it can't invalidate the step.
+        var inputs = Inputs(sections: [("design", Sections.Make("design", "v1").ContentHash)]);
+        Sections.Seed("42", "other", "changed after the prior run");
+
+        var result = await Eval(new RecordingRunStore { Prior = Prior(inputs) }, inputs);
+
+        Assert.True(result.IsHit);
+    }
+
+    [Fact]
+    public async Task DeclaredButAbsent_ThenCreated_IsAMiss()
+    {
+        var absent = Inputs(sections: [("design", null)]);
+        var created = Inputs(sections: [("design", Sections.Make("design", "now it exists").ContentHash)]);
+
+        var result = await Eval(new RecordingRunStore { Prior = Prior(absent) }, created);
+
+        Assert.False(result.IsHit);
+    }
+
+    [Fact]
+    public async Task DeclaredButAbsent_StillAbsent_IsAHit()
+    {
+        var absent = Inputs(sections: [("design", null)]);
+
+        var result = await Eval(new RecordingRunStore { Prior = Prior(absent) }, absent);
+
+        Assert.True(result.IsHit);
+    }
+
+    [Fact]
+    public async Task Comments_AreHashed_OneVersusTwo()
+    {
         var store = new RecordingRunStore { Prior = null };
-        var gate = new RerunCacheGate(store, _log);
 
-        var oneComment = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "first operator comment", DateTimeOffset.UtcNow.AddMinutes(-2)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var one = await Eval(store, Inputs(comments: ["first operator comment"]));
+        var two = await Eval(store, Inputs(comments: ["first operator comment", "second operator comment"]));
 
-        var twoComments = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "first operator comment", DateTimeOffset.UtcNow.AddMinutes(-2)),
-                new CardComment("op", "second operator comment", DateTimeOffset.UtcNow.AddMinutes(-1)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
-
-        Assert.NotEqual(oneComment.CurrentInputHash, twoComments.CurrentInputHash);
+        Assert.NotEqual(one.CurrentInputHash, two.CurrentInputHash);
     }
 
     [Fact]
-    public async Task OperatorCommentDeleted_BetweenRuns_CacheMiss()
+    public async Task CommentDeleted_BetweenRuns_IsAMiss()
     {
-        // Documented in RerunRedesign.md §5.7: deleting an operator comment is
-        // treated as an input change and re-runs dependent steps. The agent's
-        // prior reasoning may have been informed by that comment; safer to
-        // re-run than to keep the stale cache. This pins the deletion path
-        // (the addition path is already covered by OperatorComments_IncludedInHash).
-        var body = "operator content";
-
-        // Compute what the prior would have been with TWO comments — that's
-        // the recorded input_hash from the prior run.
-        var priorInputs = new InputHashInputs(
-            OperatorAuthoredDescription: body,
-            OperatorComments: ["first operator comment", "second operator comment"],
-            PriorSectionOutputHashes: [],
-            StepConfigJson: "{}",
-            SystemPromptContents: "sys",
-            TaskPromptContents: "task");
-        var priorHash = RerunHashBuilder.ComputeInputHash(priorInputs);
-
-        var store = new RecordingRunStore
-        {
-            Prior = new CacheCandidateRecord(
-                Id: Guid.NewGuid(),
-                RunId: "prior-run-1",
-                CompletedAtUtc: DateTimeOffset.UtcNow.AddHours(-1),
-                InputHash: priorHash,
-                SectionOutputHash: null,
-                OutputSummary: null,
-                Detail: null),
-        };
-        var gate = new RerunCacheGate(store, _log);
-
-        // Current call has only ONE comment — operator deleted the second one.
-        var result = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "first operator comment", DateTimeOffset.UtcNow.AddMinutes(-3)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var priorInputs = Inputs(comments: ["first operator comment", "second operator comment"]);
+        var result = await Eval(new RecordingRunStore { Prior = Prior(priorInputs) },
+            Inputs(comments: ["first operator comment"]));
 
         Assert.False(result.IsHit);
-        // The current input hash differs from the prior — proves deletion
-        // changed the bundle. (It would also differ if the comment were
-        // edited; this test just covers the deletion case.)
-        Assert.NotEqual(priorHash, result.CurrentInputHash);
+        Assert.NotEqual(RerunHashBuilder.ComputeInputHash(priorInputs), result.CurrentInputHash);
     }
 
     [Fact]
     public async Task EveryBoardComment_IsHashed_EvenWhenItLooksLikeAnOldMarker()
     {
-        // Run output lives in card events, so the comments the gate sees are only
-        // people's. Classification no longer depends on text: a person's comment that
-        // begins with an HTML comment (even one that looks like an old run-log marker)
-        // is still operator input and changes the hash.
-        var body = "operator content";
-        var store = new RecordingRunStore { Prior = null };
-        var gate = new RerunCacheGate(store, _log);
+        // Run output lives in card events, so the comments the gate sees are only people's: a person's comment
+        // that looks like an old run-log marker is still operator input.
         const string lookalike = "<!-- aiboard-log kind:step run:r1 attempt:1\nA person wrote this.";
 
-        var withLookalike = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "operator note", DateTimeOffset.UtcNow.AddMinutes(-2)),
-                new CardComment("op", lookalike, DateTimeOffset.UtcNow.AddMinutes(-1)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        var with = await Eval(new RecordingRunStore(), Inputs(comments: ["operator note", lookalike]));
+        var without = await Eval(new RecordingRunStore(), Inputs(comments: ["operator note"]));
 
-        var withoutLookalike = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "operator note", DateTimeOffset.UtcNow.AddMinutes(-2)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
+        Assert.NotEqual(with.CurrentInputHash, without.CurrentInputHash);
+    }
 
-        Assert.NotEqual(withLookalike.CurrentInputHash, withoutLookalike.CurrentInputHash);
+    [Fact]
+    public async Task Gate_HitsOnSameInputs_AndMissesWhenASectionChanges()
+    {
+        var inputs = Inputs(sections: [("design", Sections.Make("design", "v1").ContentHash)]);
+        var store = new RecordingRunStore { Prior = Prior(inputs) };
+        var gate = new RerunCacheGate(store, _log);
+
+        var hit = await gate.EvaluateGateAsync("42", State(), inputs, CancellationToken.None);
+        var miss = await gate.EvaluateGateAsync("42", State(),
+            Inputs(sections: [("design", Sections.Make("design", "v2").ContentHash)]), CancellationToken.None);
+
+        Assert.True(hit.IsHit);
+        Assert.False(miss.IsHit);
     }
 
     [Fact]
     public void SerializeStepConfig_IncludesProviderModelAndParams()
     {
-        // The serialized config drives cache invalidation when operators
-        // change the agent's setup. Pin the fields we serialize so a future
-        // change that drops one is caught.
-        var step = new WorkflowStep(
-            Name: "create_design", Role: "senior_engineer",
-            TaskPromptFile: "prompts/design.md");
-        var role = new WorkflowRole(
-            Model: "claude-opus-4-6", SystemPrompt: "", Sections: [],
-            SystemPromptFile: "prompts/sr.md", Provider: "claude-cli");
+        var step = new WorkflowStep(Name: "create_design", Role: "senior_engineer", TaskPromptFile: "prompts/design.md");
+        var role = new WorkflowRole(Model: "claude-opus-4-6", SystemPrompt: "", SystemPromptFile: "prompts/sr.md", Provider: "claude-cli");
         var stateParams = new Dictionary<string, string> { ["effort"] = "max" };
 
         var json = RerunCacheGate.SerializeStepConfig(step, role, stateParams);
@@ -334,19 +226,17 @@ public class RerunCacheGateTests
         Assert.Contains("\"effort\":\"max\"", json);
     }
 
-    // ── Helpers ──────────────────────────────────────────────────────
-
-    private static string BuildBodyWithSection(string stepName, string content) =>
-        $"# Story\n\nReqs.\n\n{DescriptionWriter.ManagedStart}\n" +
-        $"<!-- step-section:{stepName} -->\n" +
-        $"{content}\n" +
-        $"<!-- /step-section:{stepName} -->\n" +
-        $"{DescriptionWriter.ManagedEnd}\n";
-
-    private static string ExtractOperatorPrefix(string body)
+    [Fact]
+    public void SerializeStepConfig_SectionAndReads_AreInputs_AndNullReadsDiffersFromEmpty()
     {
-        var idx = body.IndexOf(DescriptionWriter.ManagedStart, StringComparison.Ordinal);
-        return idx < 0 ? body : body.Substring(0, idx);
+        var role = new WorkflowRole(Model: "m", SystemPrompt: "", SystemPromptFile: "p.md");
+        string Json(WorkflowStep s) => RerunCacheGate.SerializeStepConfig(s, role, null);
+        var plain = new WorkflowStep(Name: "create_design", Role: "r", TaskPromptFile: "p.md");
+
+        Assert.Contains("\"section\":\"create_design\"", Json(plain));
+        Assert.Contains("\"section\":\"design\"", Json(plain with { Section = "design" }));
+        Assert.NotEqual(Json(plain), Json(plain with { Reads = [] }));
+        Assert.NotEqual(Json(plain with { Reads = [] }), Json(plain with { Reads = ["design"] }));
     }
 
     private sealed class RecordingRunStore : IRunStore

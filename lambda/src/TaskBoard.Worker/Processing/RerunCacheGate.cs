@@ -1,4 +1,5 @@
 using System.Text.Json;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -29,46 +30,26 @@ public sealed class RerunCacheGate(
     /// input hash (so the caller can persist it); the <see cref="CacheGateResult.IsHit"/>
     /// flag indicates whether the agent invocation can be skipped.
     /// </summary>
-    /// <param name="cardBody">Current card body (snapshot used for the hash).</param>
+    /// <param name="inputs">Brief, comments, the sections the step reads, step config and prompts (see <see cref="InputHashInputs"/>).</param>
+    /// <param name="ownSection">The section this step writes, as it is now (null when it has none yet or the step writes none).</param>
     /// <param name="state">The workflow state being executed.</param>
     /// <param name="step">The step within the state.</param>
-    /// <param name="role">The role config for the step.</param>
-    /// <param name="stepConfigJson">Serialized step + role config — included in the input bundle so changes invalidate the cache.</param>
-    /// <param name="systemPromptContents">Contents of the role's system prompt file at this run.</param>
-    /// <param name="taskPromptContents">Contents of the step's task prompt at this run.</param>
-    /// <param name="existingComments">All comments on the card. The board returns people's comments only (run output lives in card events), so every body is hashed.</param>
-    /// <param name="priorSectionOutputHashes">Section hashes of upstream steps' sections, in visitation order.</param>
     /// <param name="ct">Cancellation token.</param>
+    /// <remarks>
+    /// Hit: a prior COMPLETE exists, the input hashes are equal, and either the prior run recorded no section
+    /// or that section still exists. An owner edit of the step's own section does not re-run it (steps that
+    /// read it re-run); deleting the section does.
+    /// </remarks>
     public async Task<CacheGateResult> EvaluateAsync(
         string cardId,
-        string cardBody,
+        InputHashInputs inputs,
+        CardSection? ownSection,
         WorkflowState state,
         WorkflowStep step,
-        WorkflowRole role,
-        string stepConfigJson,
-        string systemPromptContents,
-        string taskPromptContents,
-        IReadOnlyList<CardComment> existingComments,
-        IReadOnlyList<string> priorSectionOutputHashes,
         CancellationToken ct)
     {
-        // Build the input bundle and compute the current hash.
-        var operatorPrefix = ExtractOperatorAuthoredPortion(cardBody);
-        var operatorComments = existingComments
-            .Select(c => c.Body)
-            .ToList();
-
-        var inputs = new InputHashInputs(
-            OperatorAuthoredDescription: operatorPrefix,
-            OperatorComments: operatorComments,
-            PriorSectionOutputHashes: priorSectionOutputHashes,
-            StepConfigJson: stepConfigJson,
-            SystemPromptContents: systemPromptContents,
-            TaskPromptContents: taskPromptContents);
-
         var currentInputHash = RerunHashBuilder.ComputeInputHash(inputs);
-        var currentSectionHash = RerunHashBuilder.ComputeSectionHash(
-            cardBody, step.Name, out var sectionDiagnostic);
+        var currentSectionHash = ownSection?.ContentHash;
 
         // Look up prior COMPLETE.
         var prior = await runStore.GetMostRecentCompleteForStepAsync(
@@ -78,38 +59,34 @@ public sealed class RerunCacheGate(
             logger.LogDebug(
                 "Cache miss for step '{Step}' on card {Card}: no prior COMPLETE",
                 step.Name, cardId);
-            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null, Diagnostic: sectionDiagnostic);
+            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null);
         }
 
-        // Hash mismatch → miss. Common cases: operator edited description, an
-        // upstream step's section_output_hash changed, the workflow config
-        // changed.
+        // Hash mismatch → miss. Common cases: the brief or a comment changed, a section the step reads
+        // changed, the workflow config changed.
         if (!StringEquals(prior.InputHash, currentInputHash))
         {
             logger.LogInformation(
                 "Cache miss for step '{Step}' on card {Card}: input_hash differs (prior={Prior}, current={Current})",
                 step.Name, cardId,
                 ShortHash(prior.InputHash), ShortHash(currentInputHash));
-            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null, Diagnostic: sectionDiagnostic);
+            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null);
         }
 
-        // Section drift → miss. The step's own output section was edited
-        // externally between runs; the agent must re-evaluate against the
-        // current state of its own truth.
-        if (!StringEquals(prior.SectionOutputHash, currentSectionHash))
+        // The step wrote a section last time and it is gone now → miss (re-write it).
+        if (prior.SectionOutputHash is not null && ownSection is null)
         {
             logger.LogInformation(
-                "Cache miss for step '{Step}' on card {Card}: section_output_hash drifted (prior={Prior}, current={Current})",
-                step.Name, cardId,
-                ShortHash(prior.SectionOutputHash), ShortHash(currentSectionHash));
-            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null, Diagnostic: sectionDiagnostic);
+                "Cache miss for step '{Step}' on card {Card}: its section no longer exists",
+                step.Name, cardId);
+            return new CacheGateResult(IsHit: false, currentInputHash, currentSectionHash, Source: null);
         }
 
         // Hit.
         logger.LogInformation(
             "Cache HIT for step '{Step}' on card {Card}: reusing run {SourceRun} (completed {Completed})",
             step.Name, cardId, prior.RunId, prior.CompletedAtUtc);
-        return new CacheGateResult(IsHit: true, currentInputHash, currentSectionHash, Source: prior, Diagnostic: sectionDiagnostic);
+        return new CacheGateResult(IsHit: true, currentInputHash, currentSectionHash, Source: prior);
     }
 
     /// <summary>
@@ -130,7 +107,11 @@ public sealed class RerunCacheGate(
                 role = step.Role,
                 taskPrompt = step.TaskPrompt,
                 taskPromptFile = step.TaskPromptFile,
-                writesDescriptionSection = step.WritesDescriptionSection,
+                section = step.SectionKey,
+                // null (everything visible) and an explicit list are different configurations.
+                // A set: order and duplicates don't matter. Omitted (null, dropped from the JSON) stays distinct from [].
+                reads = step.Reads?.Distinct(StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal).ToArray(),
+                writesSection = step.WritesDescriptionSection,
                 generationConfig = step.GenerationConfig,
                 candidates = step.Candidates,
                 evaluator = step.Evaluator,
@@ -199,28 +180,10 @@ public sealed class RerunCacheGate(
     /// </summary>
     public async Task<CacheGateResult> EvaluateGateAsync(
         string cardId,
-        string cardBody,
         WorkflowState state,
-        string gateConfigJson,
-        string gateSystemPromptContents,
-        string resolvedGatePrompt,
-        IReadOnlyList<CardComment> existingComments,
-        IReadOnlyList<string> upstreamSectionOutputHashes,
+        InputHashInputs inputs,
         CancellationToken ct)
     {
-        var operatorPrefix = ExtractOperatorAuthoredPortion(cardBody);
-        var operatorComments = existingComments
-            .Select(c => c.Body)
-            .ToList();
-
-        var inputs = new InputHashInputs(
-            OperatorAuthoredDescription: operatorPrefix,
-            OperatorComments: operatorComments,
-            PriorSectionOutputHashes: upstreamSectionOutputHashes,
-            StepConfigJson: gateConfigJson,
-            SystemPromptContents: gateSystemPromptContents,
-            TaskPromptContents: resolvedGatePrompt);
-
         var currentInputHash = RerunHashBuilder.ComputeInputHash(inputs);
 
         // Gate cache key uses the canonical step_name "gate_check"; uniqueness
@@ -256,18 +219,6 @@ public sealed class RerunCacheGate(
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
     };
 
-    /// <summary>
-    /// Returns everything before <c>aiboard:managed-section-start</c> as the
-    /// operator-authored portion. When no managed-section markers exist
-    /// (first run on a card), the whole body is operator-authored.
-    /// </summary>
-    private static string ExtractOperatorAuthoredPortion(string body)
-    {
-        if (string.IsNullOrEmpty(body)) return "";
-        var idx = body.IndexOf(DescriptionWriter.ManagedStart, StringComparison.Ordinal);
-        return idx < 0 ? body : body.Substring(0, idx);
-    }
-
     private static bool StringEquals(string? a, string? b)
         => string.Equals(a, b, StringComparison.Ordinal);
 
@@ -284,5 +235,4 @@ public sealed record CacheGateResult(
     bool IsHit,
     string CurrentInputHash,
     string? CurrentSectionOutputHash,
-    CacheCandidateRecord? Source,
-    SectionHashDiagnostic? Diagnostic = null);
+    CacheCandidateRecord? Source);

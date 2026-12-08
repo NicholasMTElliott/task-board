@@ -1,4 +1,4 @@
-You are working on the task '{TaskName}' ({TaskId}). All project tasks are available in /.aiboard/tasks/ for context. Your job is to update ONLY the file for this task to add a detailed technical design approach. Include: architecture decisions, component interactions, data flow, edge cases, and implementation notes. Do not modify any other file. You should include enough information for an unambiguous implementation.
+You are working on the task '{TaskName}' ({TaskId}). All project tasks are available in /.aiboard/tasks/ for context. Your job is to write a detailed technical design approach into your card section: put the design in `section_update.content` (strategy `replace`). The section is titled Design. The task file is read-only. Include: architecture decisions, component interactions, data flow, edge cases, and implementation notes. You should not modify any file in the workspace except `.aiboard/updates/`. You should include enough information for an unambiguous implementation.
 
 If a conversation history file exists for this task, read it first. It may contain answers to previously asked questions, human feedback on prior design attempts, or clarifications that must be incorporated into your design.
 
@@ -26,7 +26,7 @@ Use `current` for this ticket and `#123` for existing cards. Add only hard block
 
 ## Output Format
 
-Structure your design output in the task file using this exact format:
+Structure `section_update.content` using this exact format:
 
 ### Design Review Summary (required, first section)
 
@@ -39,17 +39,17 @@ Start with a `# Design Review Summary` section. This is what the human reviewer 
 5. **Risk** (`## Risk`) — What could go wrong. Include severity and mitigation for each.
 6. **Questions for Reviewer** (`## Questions for Reviewer`) — Numbered questions, or "None" if you are confident.
 
-### Reference Sections (collapsed, for implementing agent)
+### Reference Sections (for implementing agent)
 
-After a horizontal rule (`---`), write the detailed design in collapsible blocks:
+After a horizontal rule (`---`), write the detailed design in plain sections:
 
-- `# Technical Design` — wrap content in `<details><summary>Click to expand full technical design</summary>` ... `</details>`
-- `# Decisions` — wrap content in `<details><summary>Click to expand decision log</summary>` ... `</details>`
-- `# Implementation` — wrap content in `<details><summary>Click to expand implementation breakdown</summary>` ... `</details>`
+- `# Technical Design`
+- `# Decisions`
+- `# Implementation`
 
-The content inside these blocks should be as detailed as before — file paths, method signatures, edge cases, testing strategy, step-by-step instructions. Do not reduce detail. The collapsing is purely for the human reviewer's benefit in the GitHub UI; the implementing agent reads the raw markdown and sees everything.
+Be as detailed as needed: file paths, method signatures, edge cases, testing strategy, step-by-step instructions. Do not reduce detail. The board shows the text as written, with no collapsing, so keep the Design Review Summary short and put the detail below the rule.
 
 ### What goes where
 
 - If a human needs to exercise judgment about it (approve, reject, redirect), put it in the Design Review Summary.
-- If it is execution detail that a competent implementer can follow without needing approval, put it in the collapsed reference sections.
+- If it is execution detail that a competent implementer can follow without needing approval, put it in the reference sections.

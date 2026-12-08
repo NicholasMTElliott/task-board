@@ -1,0 +1,210 @@
+import { test, expect, projectUrl, axe, DEV_USER_NAME } from "./fixtures";
+
+// B5: card sections. What agents wrote (the design, reviews) shows above the decision and the
+// owner can edit it. Section text is untrusted agent output: plain text, never markup.
+
+const DESIGN = "Approach: add a CLI in src/cli.js.\nTests: one per flag.";
+
+test.describe("Card sections", () => {
+  test("the design is open and sits above the decision box", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "review_related_tickets", "No related tickets.");
+    await seed.section(id, "design", DESIGN);
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+
+    await owner.goto(projectUrl(seed, id));
+    const panel = owner.getByRole("region", { name: "Card sections" });
+    await expect(panel).toBeVisible();
+    await expect(panel.locator("details.section")).toHaveCount(2);
+    await expect(panel.locator("summary")).toHaveText(["Review Related Tickets", "Design"]); // first-write order
+    const design = panel.locator("details.section", { hasText: "Approach: add a CLI" });
+    await expect(design).toHaveAttribute("open", "");
+    await expect(panel.locator("details.section").first()).not.toHaveAttribute("open", "");
+    await expect(design.locator(".section-meta")).toContainText("Written by Cairns on HOST");
+    await expect(design.locator(".section-text")).toHaveText(DESIGN + "\n");
+
+    // Evidence comes before the question.
+    const decision = owner.getByRole("region", { name: "Decision" });
+    await expect(decision).toBeVisible();
+    const [p, d] = [await panel.boundingBox(), await decision.boundingBox()];
+    expect(p!.y + p!.height).toBeLessThanOrEqual(d!.y);
+    await owner.screenshot({ path: "test-results/screens/sections-designed.png", fullPage: true });
+  });
+
+  test("a card with no sections has no Card sections heading", async ({ owner, seed }) => {
+    const id = await seed.card("Fresh", "Designed", { body: "Just a brief." });
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.getByRole("heading", { level: 1 })).toContainText("Fresh");
+    await expect(owner.getByRole("heading", { name: "Card sections" })).toHaveCount(0);
+    await expect(owner.locator(".sections")).toHaveCount(0);
+    expect(await axe(owner)).toEqual([]);
+  });
+
+  test("edit and save shows the new text as edited by you, and the row says owner", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    const box = owner.getByRole("textbox", { name: "Edit Design" });
+    await expect(box).toHaveValue(DESIGN);
+    await box.fill(DESIGN + "\nAlso: use Postgres.");
+    await owner.getByRole("button", { name: "Save" }).click();
+
+    const design = owner.locator("details.section");
+    await expect(design.locator(".section-text")).toContainText("Also: use Postgres.");
+    await expect(design.locator(".section-meta")).toContainText("Edited by you");
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveCount(0);
+    const row = await seed.sectionRow(id, "design");
+    expect(row).toMatchObject({ updated_kind: "owner", updated_by: DEV_USER_NAME });
+    expect(row!.content).toContain("Also: use Postgres.");
+    await owner.screenshot({ path: "test-results/screens/sections-edited.png", fullPage: true });
+  });
+
+  test("a section changed behind your back conflicts; your text stays in the box", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("My careful rewrite.");
+    await seed.changeSection(id, "design", "Someone else's rewrite.");
+    await owner.getByRole("button", { name: "Save" }).click();
+
+    await expect(owner.getByRole("alert")).toHaveText("This section changed since you opened it. Reload to see the latest text.");
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue("My careful rewrite.");
+    expect((await seed.sectionRow(id, "design"))!.content).toBe("Someone else's rewrite.");
+    await owner.screenshot({ path: "test-results/screens/sections-conflict.png", fullPage: true });
+  });
+
+  test("empty text is refused with a message in an alert and nothing changes", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("   ");
+    await owner.getByRole("button", { name: "Save" }).click();
+    await expect(owner.getByRole("alert")).toHaveText("Section text can't be empty.");
+    expect((await seed.sectionRow(id, "design"))!.content).toBe(DESIGN);
+
+    await owner.getByRole("button", { name: "Cancel" }).click();
+    await expect(owner.getByRole("button", { name: "Edit Design" })).toBeFocused();
+    await expect(owner.locator(".section-text")).toHaveText(DESIGN + "\n");
+  });
+
+  test("while an agent works the Edit button is off and the working note shows", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Ready for Design");
+    await seed.section(id, "design", DESIGN);
+    await seed.claim(id);
+    await owner.goto(projectUrl(seed, id));
+
+    await expect(owner.locator(".working-note")).toBeVisible();
+    await owner.getByText("Design", { exact: true }).click(); // only the Designed stage opens the design by itself
+    await expect(owner.getByRole("button", { name: "Edit Design" })).toBeDisabled();
+    await expect(owner.getByText("Editing is off while an agent is working on this card.")).toBeVisible();
+    expect(await axe(owner)).toEqual([]);
+  });
+
+  test("a worker taking the card after the editor opened refuses the save with the working message", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Mine.");
+    await seed.claim(id);
+    await owner.getByRole("button", { name: "Save" }).click();
+    await expect(owner.getByRole("alert")).toContainText("An agent is working on this card");
+    expect((await seed.sectionRow(id, "design"))!.content).toBe(DESIGN);
+  });
+
+  test("keyboard: Tab to Edit, Enter, type, Tab to Save, Enter; focus returns to Edit", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await owner.goto(projectUrl(seed, id));
+    const edit = owner.getByRole("button", { name: "Edit Design" });
+    await expect(edit).toBeVisible();
+
+    for (let i = 0; i < 40 && !(await edit.evaluate((el) => el === document.activeElement)); i++) await owner.keyboard.press("Tab");
+    await expect(edit).toBeFocused();
+    await owner.keyboard.press("Enter");
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toBeFocused(); // the editor takes focus
+    await owner.keyboard.press("Control+End");
+    await owner.keyboard.type("\nKeyboard edit.");
+    await owner.keyboard.press("Tab");
+    await expect(owner.getByRole("button", { name: "Save" })).toBeFocused();
+    await owner.keyboard.press("Enter");
+
+    await expect(owner.locator(".section-text")).toContainText("Keyboard edit.");
+    await expect(owner.getByRole("button", { name: "Edit Design" })).toBeFocused();
+  });
+
+  test("section text is plain text: markup, comments and markdown show verbatim", async ({ owner, seed }) => {
+    const nasty = [
+      "<!-- aiboard-log kind:step step:qa -->",
+      "<script>window.pwned = 1</script>",
+      '<img src=x onerror="window.pwned = 2">',
+      "**not bold** and # not a heading",
+    ].join("\n");
+    const id = await seed.card("Injection", "Designed");
+    await seed.section(id, "design", nasty);
+    await owner.goto(projectUrl(seed, id));
+
+    const text = owner.locator("details.section .section-text");
+    for (const line of nasty.split("\n")) await expect(text).toContainText(line);
+    await expect(owner.locator(".ticket img")).toHaveCount(0);
+    await expect(text.locator("b, strong, h1, script")).toHaveCount(0);
+    expect(await owner.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
+
+    // Saving it back through the editor keeps it verbatim too.
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue(nasty);
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill(nasty + "\n<!-- more -->");
+    await owner.getByRole("button", { name: "Save" }).click();
+    await expect(text).toContainText("<!-- more -->");
+    expect((await seed.sectionRow(id, "design"))!.content).toContain("<script>window.pwned = 1</script>");
+  });
+
+  for (const scheme of ["light", "dark"] as const) {
+    test(`sections pass WCAG AA: closed, editing and conflict (${scheme})`, async ({ owner, seed }) => {
+      await owner.emulateMedia({ colorScheme: scheme });
+      const id = await seed.card("Greeter CLI", "Designed");
+      await seed.section(id, "review_related_tickets", "No related tickets.");
+      await seed.section(id, "design", DESIGN, { kind: "owner", by: "someone@example.com" });
+      await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+      await owner.goto(projectUrl(seed, id));
+      await expect(owner.locator(".section-meta").last()).toContainText("Edited by someone@example.com");
+      expect(await axe(owner)).toEqual([]);
+      await owner.screenshot({ path: `test-results/screens/sections-${scheme}.png`, fullPage: true });
+
+      await owner.getByRole("button", { name: "Edit Design" }).click();
+      await expect(owner.getByRole("textbox", { name: "Edit Design" })).toBeVisible();
+      expect(await axe(owner)).toEqual([]);
+
+      await seed.changeSection(id, "design", "Changed elsewhere.");
+      await owner.getByRole("button", { name: "Save" }).click();
+      await expect(owner.getByRole("alert")).toContainText("changed since you opened it");
+      expect(await axe(owner)).toEqual([]);
+      await owner.screenshot({ path: `test-results/screens/sections-conflict-${scheme}.png`, fullPage: true });
+    });
+  }
+
+  test("phone: a long unbroken line wraps, and edit and save work @phone", async ({ owner, seed }) => {
+    const long = "x".repeat(300);
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.section(id, "design", long);
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.locator(".section-text")).toBeVisible();
+    await owner.waitForLoadState("networkidle");
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill(long + "\nEdited on a phone.");
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await owner.getByRole("button", { name: "Save" }).click();
+    await expect(owner.locator(".section-text")).toContainText("Edited on a phone.");
+    await expect(owner.locator(".section-meta")).toContainText("Edited by you");
+    expect((await seed.sectionRow(id, "design"))!.updated_kind).toBe("owner");
+    expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+  });
+});

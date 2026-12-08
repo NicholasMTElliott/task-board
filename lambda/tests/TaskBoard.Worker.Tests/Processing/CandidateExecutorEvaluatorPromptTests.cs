@@ -53,13 +53,13 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
     }
 
     [Fact]
-    public async Task DiscardMode_EvaluatorPromptContainsEachCandidateTaskFileBody()
+    public async Task DiscardMode_EvaluatorPromptContainsEachCandidateSectionContent()
     {
-        // Two candidates write distinct content into .aiboard/tasks/1.md.
-        // The evaluator's task prompt must include both bodies and must NOT
-        // contain a "```diff" block (which would be empty for discard mode).
-        var cand0Body = "# Card 1\n\n## Technical Design\n\nApproach A: monolith with shared DB.\n";
-        var cand1Body = "# Card 1\n\n## Technical Design\n\nApproach B: microservices with event bus.\n";
+        // Two candidates return distinct section_update content. The evaluator's task prompt must include
+        // both and must NOT contain a "```diff" block (which would be empty for discard mode). A candidate's
+        // task file is read-only, so it is not the candidate's output.
+        var cand0Body = "### Technical Design\n\nApproach A: monolith with shared DB.\n";
+        var cand1Body = "### Technical Design\n\nApproach B: microservices with event bus.\n";
 
         var capturingEvaluator = new CapturingExecutor(AgentOutcome.COMPLETE,
             """
@@ -74,12 +74,8 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE,
-                "Approach A short summary",
-                new Dictionary<string, string> { [TestTaskWriteKey] = cand0Body }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE,
-                "Approach B short summary",
-                new Dictionary<string, string> { [TestTaskWriteKey] = cand1Body }),
+            ["docker-claude-cli"] = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "Approach A short summary", cand0Body),
+            ["docker-opencode"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "Approach B short summary", cand1Body),
             ["claude-cli"]        = capturingEvaluator,  // evaluator role default provider
         };
 
@@ -103,39 +99,18 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         // No git-diff fence — discard mode must not ship the (empty) diff path.
         Assert.DoesNotContain("```diff", prompt);
 
-        // Sanity: prompt should anchor on the per-candidate file label so the
+        // Sanity: prompt should anchor on the per-candidate section label so the
         // evaluator agent knows what it's looking at.
-        Assert.Contains("Card body", prompt);
+        Assert.Contains("Section content", prompt);
+        Assert.DoesNotContain("(candidate did not write a card section)", prompt);
 
-        // Regression guard for the v0.0.19 bug: the prompt builder previously
-        // hardcoded `{cardId}.md` and missed slug-suffixed filenames, so for
-        // any card with a non-empty title the evaluator saw "candidate did
-        // not write a card body" for every candidate even when the file was
-        // there. Both candidates wrote real bodies above; the prompt must
-        // not contain the false-negative marker for either.
-        Assert.DoesNotContain("(candidate did not write a card body)", prompt);
-
-        // The prompt label must reflect the actual filename the orchestrator
-        // wrote/read — i.e. include the slug — so the evaluator agent can
-        // tell humans where to look.
-        Assert.Contains(TestTaskFileName, prompt);
+        // The candidate's task file is read-only and is not shown.
+        Assert.DoesNotContain(TestTaskFileName, prompt);
     }
 
     [Fact]
-    public async Task DiscardMode_EmptyCardTitle_FallsBackToCardIdOnlyFilename()
+    public async Task DiscardMode_CandidateWithoutASection_IsShownAsHavingWrittenNone()
     {
-        // When TaskFileManager has no title to slug, GetTaskFileName falls
-        // back to `{cardId}.md`. AppendDiscardCandidateOutputs must follow
-        // the same rule — read the same path the orchestrator wrote — or
-        // empty-title cards regress into the fixed bug from the other side.
-        var canonicalTaskDir = Path.Combine(_canonicalWorktree, ".aiboard", "tasks");
-        // Drop the slugged seed file from the constructor and use the
-        // empty-title shape instead so this test is self-contained.
-        foreach (var f in Directory.EnumerateFiles(canonicalTaskDir))
-            File.Delete(f);
-        File.WriteAllText(Path.Combine(canonicalTaskDir, "1.md"),
-            "# Card 1\n\noriginal task body\n");
-
         var capturingEvaluator = new CapturingExecutor(AgentOutcome.COMPLETE,
             """
             ```json
@@ -147,8 +122,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "wrote it",
-                new Dictionary<string, string> { ["tasks/1.md"] = "Empty-title card body" }),
+            ["docker-claude-cli"] = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "wrote it", null),
             ["claude-cli"]        = capturingEvaluator,
         };
 
@@ -162,8 +136,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         var prompt = capturingEvaluator.LastContext?.TaskPrompt
             ?? throw new InvalidOperationException("Evaluator was not invoked.");
 
-        Assert.Contains("Empty-title card body", prompt);
-        Assert.DoesNotContain("(candidate did not write a card body)", prompt);
+        Assert.Contains("(candidate did not write a card section)", prompt);
     }
 
     [Fact]
@@ -390,10 +363,8 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "A",
-                new Dictionary<string, string> { [TestTaskWriteKey] = "A body" }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
-                new Dictionary<string, string> { [TestTaskWriteKey] = "B body" }),
+            ["docker-claude-cli"] = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "A", "A body"),
+            ["docker-opencode"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "B", "B body"),
             ["claude-cli"]        = capturingEvaluator,
         };
 
@@ -403,11 +374,9 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
-        // Prose recovery: outcome stays COMPLETE; candidate 1's body is promoted.
+        // Prose recovery: outcome stays COMPLETE; candidate 1's section is the step's result.
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-        var canonicalTask = File.ReadAllText(
-            Path.Combine(_canonicalWorktree, ".aiboard", "tasks", TestTaskFileName));
-        Assert.Equal("B body", canonicalTask.Replace("\r\n", "\n"));
+        Assert.Equal("B body", result.Section!.Content);
     }
 
     [Fact]
@@ -632,6 +601,14 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
     // ── Test doubles ─────────────────────────────────────────────────────────
 
+    /// <summary>Returns a section_update, as a real agent would; writes nothing to the (read-only) task file.</summary>
+    private sealed class ScriptedSectionWriter(AgentOutcome outcome, string detail, string? sectionContent) : IAgentExecutor
+    {
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken) =>
+            Task.FromResult(new AgentResult(outcome, detail,
+                Section: sectionContent is null ? null : new SectionUpdate(SectionUpdateStrategy.Replace, sectionContent)));
+    }
+
     private sealed class ScriptedWriter(
         AgentOutcome outcome,
         string detail,
@@ -728,8 +705,6 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null)
             => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken cancellationToken)
-            => throw new NotImplementedException();
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken cancellationToken)
             => throw new NotImplementedException();
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken)
             => throw new NotImplementedException();

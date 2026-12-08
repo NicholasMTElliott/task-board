@@ -40,7 +40,8 @@ public sealed partial class StepLoopRunner(
     ILogger<StepLoopRunner> logger,
     ICrossReferenceResolver? crossRefs = null,
     QuestionRecorder? questionRecorder = null,
-    ICardEvents? cardEvents = null)
+    ICardEvents? cardEvents = null,
+    TaskBoard.Board.Sections.ICardSections? cardSections = null)
 {
     private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
 
@@ -314,7 +315,12 @@ public sealed partial class StepLoopRunner(
         await File.WriteAllTextAsync(Path.Combine(worktree, StepFiles.StepSpecPath),
             JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), ct);
 
-        await taskFileManager.WriteAllTaskFilesAsync(worktree, [card], workflowConfig, cancellationToken: ct);
+        // The step loop is not cached: the task file shows every section.
+        IReadOnlyList<TaskBoard.Board.Sections.CardSection> cardSectionList =
+            cardSections is null ? [] : await cardSections.ListAsync(card.Id, ct);
+        await taskFileManager.WriteAllTaskFilesAsync(worktree, [card],
+            new Dictionary<string, IReadOnlyList<TaskBoard.Board.Sections.CardSection>> { [card.Id] = cardSectionList },
+            workflowConfig, cancellationToken: ct);
         var comments = await boardClient.GetCardCommentsAsync(card.Id, ct);
         var events = await _events.ListAsync(card.Id, ct);
         if (comments.Count + events.Count > 0)

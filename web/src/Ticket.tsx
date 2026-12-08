@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type CardDetail, type Column, type Question, type StepsInfo } from "./api";
 import { QuestionsDecision } from "./Questions";
+import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
 import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
 
-type Props = { project: string; cardId: string; columns: Column[]; onChanged: () => void };
+type Props = { project: string; cardId: string; columns: Column[]; user: string; onChanged: () => void };
 
-export function Ticket({ project, cardId, columns, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const [detail, setDetail] = useState<CardDetail | null>(null);
   const [loadErr, setLoadErr] = useState("");
   const [actionErr, setActionErr] = useState("");
@@ -16,12 +17,12 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
   const [steps, setSteps] = useState<StepsInfo | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
 
-  const load = useCallback(() => {
-    api.card(project, cardId)
-      .then((d) => { setDetail(d); setLoadErr(""); })
-      .catch((e) => setLoadErr(e.message)); // keep showing what we have; polling retries
+  const load = useCallback((): Promise<void> => {
     api.steps(project, cardId).then(setSteps).catch(() => { /* no step data for this card */ });
     api.questions(project, cardId).then(setQuestions).catch(() => setQuestions([]));
+    return api.card(project, cardId)
+      .then((d) => { setDetail(d); setLoadErr(""); })
+      .catch((e) => setLoadErr(e.message)); // keep showing what we have; polling retries
   }, [project, cardId]);
 
   useEffect(() => {
@@ -122,6 +123,9 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
 
       {done && <p className="outcome">{done}</p>}
 
+      <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
+        working={!!card.working} user={user} reload={load} />
+
       {asking && <QuestionsDecision project={project} cardId={cardId} questions={questions} onDone={decided} />}
       {planDecision && <ContractDecision project={project} cardId={cardId} info={steps!} onDone={decided} />}
       {stepDecision && <StepDecision project={project} step={stepNow!} attempt={attemptNow!} onDone={decided} />}
@@ -200,7 +204,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
       </section>
 
       <details className="details">
-        <summary>Details: full card text and manual moves</summary>
+        <summary>Details: description and manual moves</summary>
         <pre className="agent-text">{detail.body || "(empty)"}</pre>
         {card.working
           ? <p className="quiet">Moves are off while an agent is working on this card.</p>

@@ -208,7 +208,7 @@ internal static class AgentOutputParser
         // many providers treat the leave-strategy fall-through as ambiguous —
         // a missing/empty content under `replace` / `append_with_revision_notes`
         // would silently coerce to the FirstRunLeavePlaceholder in
-        // DescriptionWriter, turning a malformed agent output into bogus
+        // SectionContent, turning a malformed agent output into bogus
         // durable state. Reject as malformed instead so the cache treats this
         // step as drifted and a re-run produces a real section.
         if (strategy.Value != SectionUpdateStrategy.Leave

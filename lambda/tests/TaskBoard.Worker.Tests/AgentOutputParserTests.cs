@@ -149,7 +149,7 @@ public class AgentOutputParserTests
     // section_update parsing + raw-JSON capture (rerun redesign / Finding 7)
     //
     // The parser produces both a typed SectionUpdate (consumed by
-    // DescriptionWriter) AND the raw JSON of the section_update object
+    // SectionContent) AND the raw JSON of the section_update object
     // (persisted to step_result.section_update_json for replay/debugging).
     // The raw form must round-trip the agent's bytes — including any extra
     // fields beyond the typed schema — so future replay tooling can
@@ -208,7 +208,7 @@ public class AgentOutputParserTests
     public void ParseResult_SectionUpdate_LeaveStrategy_RawJsonStillCaptured()
     {
         // strategy=leave is the agent saying "no description change for this
-        // step." The typed Section is still produced (so DescriptionWriter
+        // step." The typed Section is still produced (so SectionContent
         // sees the directive), and the raw JSON is captured for the audit
         // trail. Without this we'd lose evidence that the agent considered
         // the section and explicitly chose not to change it.

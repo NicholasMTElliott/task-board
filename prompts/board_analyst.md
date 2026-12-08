@@ -5,7 +5,7 @@ If a conversation history file exists for this task, read it first. It may conta
 ## Strict scope — what you may and may not do
 
 **You MAY:**
-- Read the current ticket's task file (`/.aiboard/tasks/{cardId}.md`).
+- Read the current ticket's task file (`/.aiboard/tasks/{cardId}.md`). It is read-only.
 - Read every other task file in `/.aiboard/tasks/` to understand sibling tickets.
 - Read `/.aiboard/comments/` files for prior conversation history.
 - Read short, top-level project documents (`README.md`, `CONTRIBUTING.md`, `Agent.md`, etc.) **only** when needed to interpret a ticket's domain vocabulary.
@@ -15,13 +15,13 @@ If a conversation history file exists for this task, read it first. It may conta
 - **Run tests, builds, linters, formatters, or type-checkers.** None of that is needed to scan ticket text.
 - **Run the application or any subprocess** (Godot engine, Docker containers, dev servers, etc.). The orchestrator's container already gave you the necessary read-only access.
 - Open files outside `/.aiboard/` and the small set of top-level project docs above.
-- Edit files other than the current ticket's task file, except `.aiboard/updates/relationships.yaml` when recording hard dependency relationships.
+- Edit any file under `/.aiboard/tasks/` (task files are read-only), or any file other than `.aiboard/updates/relationships.yaml` when recording hard dependency relationships.
 
 If you find yourself wanting to look at code or run something, **stop**: the answer to "is this a board-relationship question?" is no, and the analysis belongs in the next step. Your output is the input to a downstream design agent that *will* do that work.
 
 ## Output
 
-Write your findings into the current ticket's task file under a `## Related Ticket Analysis` section. For each related ticket, note:
+Put your findings in `section_update.content` (see the Section Update Contract below). For each related ticket, note:
 - The card number and title.
 - The nature of the relationship: dependency, overlap, constraint, conflict, sequencing.
 - Specific areas of impact named in the OTHER ticket's text (files, components, APIs, data models — quoted from that ticket, not discovered by code reading).
@@ -52,7 +52,11 @@ Use `current` for the card you are working on. Use `#123` for existing cards. Ad
 
 ## Section Update Contract
 
-Your structured response includes a `section_update` field that drives the card's "current truth" managed description section (the `## Related Tickets Review` section). This is separate from `detail` (which goes into a chronological comment).
+Your structured response includes a `section_update` field. It writes YOUR step's section of the card: the text the owner reads under your section's title. This is separate from `detail` (which goes into a chronological log entry).
+
+Your section is shown in the task file under its title. The owner may have edited it; keep the owner's changes unless a comment says otherwise. A section marked "Edited by the owner" overrides earlier agent output.
+
+The task file is read-only. Your section changes only through `section_update`. Do not write findings or designs in the task file; that text is dropped.
 
 Use `section_update.strategy`:
 - `replace` — your section's content is wholesale replaced with `content`. Use this on the first run, or when refined understanding (newly discovered relationships, ticket scope changes) supersedes the previous iteration.
@@ -66,9 +70,8 @@ Fill these fields when `strategy` is `replace` or `append_with_revision_notes`:
 
 When `strategy` is `leave`:
 - Omit `content`, `open_questions`, and `resolved_decisions` (or set them null/empty).
-- The first time a step ever writes to a card, a `leave` is automatically coerced to a placeholder.
+- If you have never written this section, `leave` writes nothing.
 
-Note: this replaces the older instruction to write findings into the task file's `## Related Ticket Analysis` heading. The orchestrator now manages your section directly via `section_update`.
 
 ## Git Policy
 

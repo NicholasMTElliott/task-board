@@ -18,14 +18,31 @@ The worker (`aiboard`) talks to the same tables (the Postgres board is the only 
 - *In progress* lists cards an agent is working on first, tagged "Agent working" with the stage (for example "Agent working · design"), then cards queued for an agent, then stories waiting on their tasks. A card stays in its stage column while an agent runs it; the worker's claim on the card is what marks it as working. Two cards in the same column can therefore look different: one working, one queued.
 - *Backlog* is where new cards start. Nothing leaves the backlog without your approval ("Send to design").
 
-**Ticket** puts the decision first:
+**Ticket** puts the evidence and the decision first:
 
-1. The agent's latest entry, so you never decide blind.
-2. The question, a box for your answer or note, and the suggested moves.
-3. *What happened*: one short entry per agent step or comment. Long entries collapse.
-4. *Details*: the full card text.
+1. *Card sections*, when the card has any: what agents wrote about it (the design, reviews). See below.
+2. The agent's latest entry, so you never decide blind.
+3. The question, a box for your answer or note, and the suggested moves.
+4. *What happened*: one short entry per agent step or comment. Long entries collapse.
+5. *Details*: the description (the brief you wrote) and manual moves.
 
 Agent text is always shown as plain text, never as HTML. An agent that read a malicious file could try to inject markup; plain text makes that harmless.
+
+### Card sections
+
+A card keeps what you wrote apart from what agents wrote. Your **description** (the brief) is yours; agents never change it. Each thing an agent produces about the card, such as the technical design or a specialist review, is a **section** with its own title, listed in the order they were first written. The design opens by itself while the card waits in **Designed**, above the question, so the evidence comes before the decision. A card with no sections shows no "Card sections" heading at all.
+
+Each section says who wrote it and when ("Written by Cairns on HOST", or "Edited by you" after you change it).
+
+**Editing.** Press **Edit** on a section, change the text, and **Save**. A few rules keep this safe:
+
+- It is plain text. Nothing you or an agent writes is rendered as HTML or markdown; what you type is what is shown.
+- If the text changed since you opened the editor (another tab, or an agent), Save is refused with "This section changed since you opened it" and your text stays in the box so you can copy it.
+- While an agent is working on the card, Edit is off and Save would be refused: the agent could be about to replace the section.
+- You can't be left with an empty section: blank text is refused.
+- You edit existing sections only; you don't add or delete them.
+
+Your edit is shown to every later agent as "Edited by the owner; this text overrides earlier agent output." Steps that depend on the section run again; the step that wrote it does not, so it can't overwrite your change. To get a fresh draft instead, leave a comment and send the card back. The reasoning is in [RerunRedesign.md](RerunRedesign.md).
 
 ## Why Cloudflare Access, checked twice
 
@@ -150,3 +167,4 @@ Each test seeds its own throwaway project straight into the database and deletes
 ## What's not here yet
 
 - Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).
+- Editing a card's description, type, priority or estimate, and adding or deleting sections, from the web board. Priority and estimate are not shown on the ticket yet.

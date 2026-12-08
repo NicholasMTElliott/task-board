@@ -57,4 +57,4 @@ Each blocking issue MUST be a separate entry in the `questions` array with a rec
 
 **Do NOT return COMPLETE if there are ANY blocking issues.** If you document a problem, that problem must block the ticket. Returning COMPLETE with documented issues is incorrect — it moves the ticket forward as if testing passed.
 
-Do not modify source code files. You may update the target task file with your findings.
+Do not modify source code files. The task file is read-only: put your findings in `section_update.content`.

@@ -39,6 +39,7 @@ internal static class PromptBuilder
         sb.AppendLine("## Instructions");
         sb.AppendLine();
         sb.AppendLine($"- The target task file is at: {taskFilePath}");
+        sb.AppendLine("- The task file is READ-ONLY. Your section changes only through `section_update`.");
         sb.AppendLine("- All project tasks are in the .aiboard/tasks/ directory for context.");
         sb.AppendLine("- If the task file contains `( local image: path )` markers next to image references, "
             + "those images have been downloaded to the workspace for your viewing. "

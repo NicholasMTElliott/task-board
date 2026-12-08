@@ -22,7 +22,7 @@ test.describe("Ticket: decide in one place", () => {
   });
 
   test("a draft note stays with its card when following the parent link", async ({ owner, seed }) => {
-    const parent = await seed.card("Parent story", "Design Questions", { labels: ["type:story"] });
+    const parent = await seed.card("Parent story", "Design Questions", { type: "story" });
     const child = await seed.card("Child task", "Design Questions", { parent });
     await owner.goto(projectUrl(seed, child));
     const decide = owner.getByRole("region", { name: "Decision" });
@@ -91,7 +91,7 @@ test.describe("Ticket: actions follow the workflow", () => {
   });
 
   test("a story at Designed can still be approved when the workflow has no tasking column", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter feature", "Designed", { labels: ["type:story"] });
+    const id = await seed.card("Greeter feature", "Designed", { type: "story" });
     await seed.event(id, "step", "Design: a greeter feature.", { step: "create_design" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });

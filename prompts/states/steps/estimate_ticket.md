@@ -2,7 +2,7 @@ You are estimating the complexity of task '{TaskName}' ({TaskId}).
 
 ## Instructions
 
-1. Read the task file for this ticket at `/.aiboard/tasks/` to understand the full design that was just produced.
+1. Read the task file for this ticket at `/.aiboard/tasks/` to understand the full design that was just produced (the Design section).
 2. Read the calibration ticket #{CalibrationTicketId} (also in `/.aiboard/tasks/`) to understand its scope and complexity.
 3. The calibration ticket has been sized at **{CalibrationSize} story point(s)**.
 4. Compare the current task against the calibration ticket across these dimensions:

@@ -149,14 +149,12 @@ The executor is registered under provider key `docker-opencode`. Opt in by chang
 "gate_checker": {
   "model": "qwen3.6-35b-a3b",
   "provider": "docker-opencode",
-  "systemPromptFile": "prompts/gate_checker.md",
-  "sections": []
+  "systemPromptFile": "prompts/gate_checker.md"
 },
 "senior_engineer": {
   "model": "qwen3.6-35b-a3b-think",
   "provider": "docker-opencode",
-  "systemPromptFile": "prompts/senior_engineer.md",
-  "sections": ["Technical Design", "Decisions", "Implementation"]
+  "systemPromptFile": "prompts/senior_engineer.md"
 }
 ```
 

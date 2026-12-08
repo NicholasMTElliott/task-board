@@ -33,6 +33,7 @@ public class AgentRunnerIntegrationTests : IDisposable
 {
     private readonly string _repoRoot;
     private readonly ITaskBoardClient _board;
+    private readonly InMemoryCardSections _sections = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
@@ -129,11 +130,10 @@ public class AgentRunnerIntegrationTests : IDisposable
         Assert.True(result.Outcome == AgentOutcome.COMPLETE,
             $"Expected SUCCESS but got {result.Outcome}. ErrorDetail: {result.ErrorDetail}");
 
-        // With discard behavior, the card body should have been updated via the board client
-        await _board.Received(1).UpdateCardBodyAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Length > description.Length + 100),
-            Arg.Any<CancellationToken>());
+        // With discard behavior, the design is written to the step's card section (never to the brief)
+        var section = _sections.Get(TargetCardId, "senior_engineer");
+        Assert.NotNull(section);
+        Assert.True(section!.Content.Length > 100, "the design section should be substantive");
 
         // Verify main repo was not modified
         var mainBranch = await _gitWorkspaceManager.GetCurrentBranchAsync(_repoRoot, CancellationToken.None);
@@ -217,7 +217,8 @@ public class AgentRunnerIntegrationTests : IDisposable
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            new XUnitLogger<AgentRunner>(_output));
+            new XUnitLogger<AgentRunner>(_output),
+            cardSections: _sections);
     }
 
     private void SetupBoardCards(string targetDescription, string targetTitle = "User Registration Endpoint")

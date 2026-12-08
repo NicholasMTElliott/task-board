@@ -15,6 +15,11 @@ export type CardSummary = {
   question?: { header: string | null; question: string; count: number } | null;
   /** A worker holds a live claim and the card is still in the column it claimed it in. */
   working?: { by: string; since: string; until: string } | null;
+  /** Card type key ("story", "task"); null = untyped. A column, not a label. */
+  type: string | null;
+  /** "P0".."P9", or null. */
+  priority: string | null;
+  estimate: number | null;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
@@ -30,9 +35,16 @@ export type StepProgress = { done: number; total: number; currentLabel: string |
 /** One history line: kind "comment" is a person; any other kind is the worker's run log (card_event). */
 export type HistoryEntry = { kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean };
 export type CardRef = { id: string; title: string | null; column?: string | null };
+/** One agent-written (or owner-edited) part of a card. `contentHash` is sent back as `baseHash` when editing. */
+export type Section = {
+  key: string; title: string; content: string; contentHash: string;
+  updatedBy: string; updatedKind: "agent" | "owner"; updatedAt: string;
+};
 export type CardDetail = {
   card: CardSummary;
+  /** The brief: only what people wrote. Agent output is in `sections`. */
   body: string;
+  sections: Section[];
   history: HistoryEntry[];
   parent: CardRef | null;
   children: CardRef[];
@@ -97,8 +109,10 @@ export const api = {
   createProject: (id: string, name: string) => call<Project>("POST", "/api/projects", { id, name }),
   cards: (project: string) => call<CardSummary[]>("GET", `${p(project)}/cards`),
   card: (project: string, id: string) => call<CardDetail>("GET", `${p(project)}/cards/${encodeURIComponent(id)}`),
-  createCard: (project: string, req: { title: string; body: string; labels: string[]; parentId?: string }) =>
+  createCard: (project: string, req: { title: string; body: string; type?: string; parentId?: string }) =>
     call<{ id: string }>("POST", `${p(project)}/cards`, req),
+  editSection: (project: string, id: string, key: string, content: string, baseHash: string) =>
+    call<Section>("PUT", `${p(project)}/cards/${encodeURIComponent(id)}/sections/${encodeURIComponent(key)}`, { content, baseHash }),
   move: (project: string, id: string, column: string) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/move`, { column }),
   comment: (project: string, id: string, body: string) =>

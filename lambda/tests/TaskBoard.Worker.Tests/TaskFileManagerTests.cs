@@ -1,8 +1,10 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
+using TaskBoard.Worker.Tests.Helpers;
 
 namespace TaskBoard.Worker.Tests;
 
@@ -10,6 +12,9 @@ public class TaskFileManagerTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly TaskFileManager _manager;
+    private static readonly IReadOnlyDictionary<string, IReadOnlyList<CardSection>> NoSections =
+        new Dictionary<string, IReadOnlyList<CardSection>>();
+    private static readonly InMemoryCardSections SectionFactory = new();
 
     public TaskFileManagerTests()
     {
@@ -34,7 +39,7 @@ public class TaskFileManagerTests : IDisposable
         };
         var config = BuildWorkflowConfig();
 
-        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, config, cancellationToken: CancellationToken.None);
+        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, NoSections, config, cancellationToken: CancellationToken.None);
 
         Assert.True(File.Exists(TaskFileManager.GetTaskFilePath(_tempDir, "card1", "First Card")));
         Assert.True(File.Exists(TaskFileManager.GetTaskFilePath(_tempDir, "card2", "Second Card")));
@@ -49,7 +54,7 @@ public class TaskFileManagerTests : IDisposable
         };
         var config = BuildWorkflowConfig();
 
-        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, config, cancellationToken: CancellationToken.None);
+        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, NoSections, config, cancellationToken: CancellationToken.None);
 
         var content = await File.ReadAllTextAsync(TaskFileManager.GetTaskFilePath(_tempDir, "card1", "Auth Middleware"));
         Assert.Contains("id: card1", content);
@@ -68,7 +73,7 @@ public class TaskFileManagerTests : IDisposable
         };
         var config = BuildWorkflowConfig();
 
-        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, config, cancellationToken: CancellationToken.None);
+        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, NoSections, config, cancellationToken: CancellationToken.None);
 
         var content = await File.ReadAllTextAsync(TaskFileManager.GetTaskFilePath(_tempDir, "card1", "Card"));
         Assert.Contains("list: Unknown", content);
@@ -83,7 +88,7 @@ public class TaskFileManagerTests : IDisposable
         };
         var config = BuildWorkflowConfig();
 
-        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, config, cancellationToken: CancellationToken.None);
+        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, NoSections, config, cancellationToken: CancellationToken.None);
         var content = await _manager.ReadTaskFileAsync(_tempDir, "card1", "Test Card", CancellationToken.None);
 
         Assert.Contains("Some content here", content);
@@ -104,7 +109,7 @@ public class TaskFileManagerTests : IDisposable
     {
         var card = new BoardCard("abc123", "My Task", "Task description body", "list-id-1");
 
-        var content = TaskFileManager.BuildTaskFileContent(card, "Design");
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", []);
 
         Assert.StartsWith("---", content);
         Assert.Contains("id: abc123", content);
@@ -125,7 +130,7 @@ public class TaskFileManagerTests : IDisposable
     {
         var card = new BoardCard("abc", "Title", "", "list-1");
 
-        var content = TaskFileManager.BuildTaskFileContent(card, "Backlog");
+        var content = TaskFileManager.BuildTaskFileContent(card, "Backlog", []);
 
         // Frontmatter closed with --- followed by blank line
         var lines = content.Split('\n').Select(l => l.TrimEnd('\r')).ToArray();
@@ -201,73 +206,101 @@ public class TaskFileManagerTests : IDisposable
         Assert.DoesNotContain("---\nid:", body);
     }
 
+    // --- Task file = brief + sections (B5) ---
+
     [Fact]
-    public void StripAnnotations_WithDetailsBlocks_PreservesDetails()
+    public void BuildTaskFileContent_RendersBriefThenEachSectionUnderItsTitle()
     {
-        var body =
-            "# Design Review Summary\n" +
-            "See also #5 ( see .aiboard/tasks/5-some-ticket.md )\n\n" +
-            "# Technical Design\n" +
-            "<details><summary>Click to expand full technical design</summary>\n\n" +
-            "References ticket #5 ( see .aiboard/tasks/5-some-ticket.md ) for context.\n\n" +
-            "</details>";
+        var card = new BoardCard("7", "Feature", "The owner's brief.", "list-1");
+        var sections = new List<CardSection>
+        {
+            SectionFactory.Make("review_related_tickets", "Nothing related.", 0),
+            SectionFactory.Make("design", "Use Postgres.", 1),
+        };
 
-        var result = TaskFileManager.StripAnnotations(body);
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", sections);
+        var body = TaskFileManager.ExtractBodyFromTaskFile(content);
 
-        Assert.Contains("<details>", result);
-        Assert.Contains("</details>", result);
-        Assert.DoesNotContain("( see .aiboard/tasks/5-some-ticket.md )", result);
+        Assert.Equal(
+            "The owner's brief.\n\n## Review Related Tickets\n\nNothing related.\n\n## Design\n\nUse Postgres.",
+            body.Replace("\r\n", "\n"));
     }
 
     [Fact]
-    public void FullDesignOutput_RoundTrips_ThroughTaskFileAndParsing()
+    public void BuildTaskFileContent_OwnerEditedSection_SaysItOverridesAgentOutput()
     {
-        // Construct task file in the new format: summary + collapsed reference sections
-        var card = new BoardCard(
-            "card42",
-            "Sample Feature",
-            "# Design Review Summary\n" +
-            "## Approach\nPrompt-only change to the design step.\n\n" +
-            "## Key Decisions\n1. Inline summary vs separate step — chose inline.\n\n" +
-            "## Assumptions\n- The agent can follow output-format instructions.\n\n" +
-            "## Scope\n- **In scope:** Modify design prompt.\n- **Out of scope:** Orchestrator changes.\n\n" +
-            "## Risk\n- Low: Agent may deviate from format; gate check still validates requirements.\n\n" +
-            "## Questions for Reviewer\nNone.\n\n" +
-            "---\n\n" +
-            "# Technical Design\n" +
-            "<details><summary>Click to expand full technical design</summary>\n\n" +
-            "Detailed technical content.\n\n" +
-            "</details>\n\n" +
-            "# Decisions\n" +
-            "<details><summary>Click to expand decision log</summary>\n\n" +
-            "Decision log content.\n\n" +
-            "</details>\n\n" +
-            "# Implementation\n" +
-            "<details><summary>Click to expand implementation breakdown</summary>\n\n" +
-            "Step-by-step implementation.\n\n" +
-            "</details>",
-            "list-design");
+        var card = new BoardCard("7", "Feature", "Brief.", "list-1");
+        var edited = SectionFactory.Make("design", "Owner's design.", 0, kind: "owner");
+        var untouched = SectionFactory.Make("other", "Agent text.", 1);
 
-        // Build task file → extract body → strip annotations → parse sections
-        var taskFileContent = TaskFileManager.BuildTaskFileContent(card, "Design");
-        var body = TaskFileManager.ExtractBodyFromTaskFile(taskFileContent);
-        var stripped = TaskFileManager.StripAnnotations(body);
-        var sections = CardDescriptionParser.ParseSections(stripped);
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", [edited, untouched]);
 
-        // All sections present
-        Assert.True(sections.ContainsKey("Design Review Summary"), "Missing Design Review Summary section");
-        Assert.True(sections.ContainsKey("Technical Design"), "Missing Technical Design section");
-        Assert.True(sections.ContainsKey("Decisions"), "Missing Decisions section");
-        Assert.True(sections.ContainsKey("Implementation"), "Missing Implementation section");
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(content, System.Text.RegularExpressions.Regex.Escape(CardDocument.OwnerEditedLine)));
+        var design = content.IndexOf("## Design", StringComparison.Ordinal);
+        var line = content.IndexOf(CardDocument.OwnerEditedLine, StringComparison.Ordinal);
+        var text = content.IndexOf("Owner's design.", StringComparison.Ordinal);
+        Assert.True(design < line && line < text, "the owner-edit line sits under the title, above the text");
+    }
 
-        // Summary section is readable (no <details> wrapping)
-        Assert.Contains("## Approach", sections["Design Review Summary"]);
-        Assert.DoesNotContain("<details>", sections["Design Review Summary"]);
+    [Fact]
+    public void BuildTaskFileContent_CardTypeIsFrontMatter_AndAbsentWhenUntyped()
+    {
+        var typed = new BoardCard("1", "T", "b", "list-1", CardType: "story");
+        var untyped = new BoardCard("2", "T", "b", "list-1");
 
-        // Reference sections contain <details> content intact
-        Assert.Contains("Detailed technical content.", sections["Technical Design"]);
-        Assert.Contains("Decision log content.", sections["Decisions"]);
-        Assert.Contains("Step-by-step implementation.", sections["Implementation"]);
+        Assert.Contains("\ntype: story\n", TaskFileManager.BuildTaskFileContent(typed, "Design", []).Replace("\r\n", "\n"));
+        Assert.DoesNotContain("type:", TaskFileManager.BuildTaskFileContent(untyped, "Design", []));
+    }
+
+    [Fact]
+    public void BuildTaskFileContent_SectionTextGetsReferenceAnnotations()
+    {
+        // The design mentions #5; the annotation points the agent at that ticket's task file.
+        var card = new BoardCard("1", "T", "Brief.", "list-1");
+        var sections = new List<CardSection> { SectionFactory.Make("design", "Touches #5 heavily.") };
+        var refs = new ReferenceAnnotationContext("1",
+            [new CardReference("5", "mentioned_in_text", "#5", "Five")],
+            new Dictionary<string, string> { ["5"] = ".aiboard/tasks/5-five.md" });
+
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", sections, refs);
+
+        Assert.Contains("#5 ( see .aiboard/tasks/5-five.md )", content);
+    }
+
+    [Fact]
+    public async Task WriteTaskFileAsync_WritesTheGivenSections_AndReturnsTheWrittenText()
+    {
+        var card = new BoardCard("9", "Feature", "Brief.", "list-design");
+        var a = SectionFactory.Make("a", "A text.", 0);
+        var b = SectionFactory.Make("b", "B text.", 1);
+
+        var all = await _manager.WriteTaskFileAsync(_tempDir, card, "Design", [a, b]);
+        var onlyA = await _manager.WriteTaskFileAsync(_tempDir, card, "Design", [a]);
+
+        var onDisk = await File.ReadAllTextAsync(TaskFileManager.GetTaskFilePath(_tempDir, "9", "Feature"));
+        Assert.Equal(onlyA, onDisk);
+        Assert.Contains("B text.", all);
+        Assert.DoesNotContain("B text.", onDisk);
+        Assert.Contains("A text.", onDisk);
+    }
+
+    [Fact]
+    public async Task WriteAllTaskFilesAsync_ShowsEachCardsOwnSections()
+    {
+        var cards = new List<BoardCard>
+        {
+            new("1", "First", "One.", "list-design"),
+            new("2", "Second", "Two.", "list-design"),
+        };
+        var sections = new Dictionary<string, IReadOnlyList<CardSection>>
+        {
+            ["1"] = [SectionFactory.Make("design", "First's design.")],
+        };
+
+        await _manager.WriteAllTaskFilesAsync(_tempDir, cards, sections, BuildWorkflowConfig(), cancellationToken: CancellationToken.None);
+
+        Assert.Contains("First's design.", await File.ReadAllTextAsync(TaskFileManager.GetTaskFilePath(_tempDir, "1", "First")));
+        Assert.DoesNotContain("design", (await File.ReadAllTextAsync(TaskFileManager.GetTaskFilePath(_tempDir, "2", "Second"))).Replace("\r\n", "\n").Split("---\n").Last());
     }
 
     // --- Comments file: human comments + run-log events ---
@@ -590,50 +623,6 @@ public class TaskFileManagerTests : IDisposable
         Assert.Contains("( local image: .aiboard/images/5/hash2.jpg )", result);
     }
 
-    // ── StripAnnotations (image extension) ──────────────────────────────────
-
-    [Fact]
-    public void StripAnnotations_ImageAnnotation_IsRemoved()
-    {
-        var body = "![img](https://example.com/a.png) ( local image: .aiboard/images/42/abc.png ) rest of text";
-
-        var result = TaskFileManager.StripAnnotations(body);
-
-        Assert.DoesNotContain("local image", result);
-        Assert.Contains("![img](https://example.com/a.png)", result);
-        Assert.Contains("rest of text", result);
-    }
-
-    [Fact]
-    public void StripAnnotations_RoundTrip_BodyIsRestoredAfterAnnotationAndStrip()
-    {
-        var originalBody = "![screenshot](https://example.com/shot.png) shows the design.";
-        var mapping = new Dictionary<string, string>
-        {
-            ["https://example.com/shot.png"] = ".aiboard/images/7/aaaa1111bbbb.png"
-        };
-
-        var annotated = TaskFileManager.AnnotateBodyWithImagePaths(originalBody, mapping);
-        var stripped = TaskFileManager.StripAnnotations(annotated);
-
-        Assert.Equal(originalBody, stripped);
-    }
-
-    [Fact]
-    public void StripAnnotations_BothReferenceAndImageAnnotations_BothRemoved()
-    {
-        var body =
-            "See #5 ( see .aiboard/tasks/5-some-ticket.md ) for context.\n" +
-            "![img](https://example.com/x.png) ( local image: .aiboard/images/42/a1.png )";
-
-        var result = TaskFileManager.StripAnnotations(body);
-
-        Assert.DoesNotContain("( see .aiboard/tasks/5-some-ticket.md )", result);
-        Assert.DoesNotContain("( local image: .aiboard/images/42/a1.png )", result);
-        Assert.Contains("#5", result);
-        Assert.Contains("![img](https://example.com/x.png)", result);
-    }
-
     // ── BuildTaskFileContent (image integration) ─────────────────────────────
 
     [Fact]
@@ -645,7 +634,7 @@ public class TaskFileManagerTests : IDisposable
             ["https://example.com/mockup.png"] = ".aiboard/images/42/deadbeef1234.png"
         };
 
-        var content = TaskFileManager.BuildTaskFileContent(card, "Design", imageMapping: mapping, imageTargetCardId: "42");
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", [], imageMapping: mapping, imageTargetCardId: "42");
 
         Assert.Contains("( local image: .aiboard/images/42/deadbeef1234.png )", content);
     }
@@ -660,61 +649,9 @@ public class TaskFileManagerTests : IDisposable
         };
 
         // imageTargetCardId is "42", card.Id is "99"
-        var content = TaskFileManager.BuildTaskFileContent(card, "Design", imageMapping: mapping, imageTargetCardId: "42");
+        var content = TaskFileManager.BuildTaskFileContent(card, "Design", [], imageMapping: mapping, imageTargetCardId: "42");
 
         Assert.DoesNotContain("local image", content);
-    }
-
-    // ── TrimToSummary ────────────────────────────────────────────────────────
-
-    [Fact]
-    public void TrimToSummary_RemovesDetailsBlocks()
-    {
-        var input = "## Approach\n\nSummary here.\n\n---\n\n<details><summary>Full design</summary>\n\nDetailed content.\n\n</details>";
-        var result = TaskFileManager.TrimToSummary(input);
-
-        Assert.Contains("## Approach", result);
-        Assert.Contains("Summary here.", result);
-        Assert.DoesNotContain("<details>", result);
-        Assert.DoesNotContain("Detailed content.", result);
-    }
-
-    [Fact]
-    public void TrimToSummary_PreservesContentWithoutDetails()
-    {
-        var input = "## Requirements\n\nBuild the thing.\n\n## Approach\n\nDo it simply.";
-        var result = TaskFileManager.TrimToSummary(input);
-
-        Assert.Equal(input, result);
-    }
-
-    [Fact]
-    public void TrimToSummary_RemovesMultipleDetailsBlocks()
-    {
-        var input = "Summary\n\n<details><summary>A</summary>\nA content\n</details>\n\n<details><summary>B</summary>\nB content\n</details>";
-        var result = TaskFileManager.TrimToSummary(input);
-
-        Assert.DoesNotContain("<details>", result);
-        Assert.Contains("Summary", result);
-    }
-
-    [Fact]
-    public void TrimToSummary_RemovesTrailingHorizontalRule()
-    {
-        var input = "Summary\n\n---\n\n<details><summary>X</summary>\nContent\n</details>";
-        var result = TaskFileManager.TrimToSummary(input);
-
-        Assert.DoesNotContain("---", result);
-        Assert.Contains("Summary", result);
-    }
-
-    [Fact]
-    public void TrimToSummary_PreservesHorizontalRuleNotAtEnd()
-    {
-        var input = "Section A\n\n---\n\nSection B";
-        var result = TaskFileManager.TrimToSummary(input);
-
-        Assert.Contains("---", result); // HR in the middle is preserved
     }
 
     private static WorkflowConfig BuildWorkflowConfig()

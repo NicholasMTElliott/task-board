@@ -744,7 +744,6 @@ public class CandidateExecutorSlotsTests : IDisposable
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken ct) => throw new NotImplementedException();
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null) => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct) => throw new NotImplementedException();
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => throw new NotImplementedException();
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => throw new NotImplementedException();
         public Task SetFieldAsync(string cardId, string fieldName, string value, CancellationToken ct) => throw new NotImplementedException();
         public Task ClearFieldAsync(string cardId, string fieldName, CancellationToken ct) => throw new NotImplementedException();

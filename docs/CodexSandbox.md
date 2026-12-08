@@ -77,8 +77,7 @@ Set `provider` on each role you want to route through the sandboxed Codex:
     "implementer": {
       "provider": "docker-codex",
       "model": "gpt-5.4-mini",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     }
   }
 }

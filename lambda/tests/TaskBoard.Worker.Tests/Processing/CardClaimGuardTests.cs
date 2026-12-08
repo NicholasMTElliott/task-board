@@ -339,22 +339,22 @@ public class CardClaimGuardTests : IAsyncLifetime
         var card = await board.GetCardAsync(cardId, ct);
         var events = Events();
 
-        // The live owner writes: move-free update, event, and a write to ANOTHER card (never fenced).
+        // The live owner writes: move-free field write, event, and a write to ANOTHER card (never fenced).
         var owner = await Guard().RunAsync(card, config.ResolveState(card), async _ =>
         {
-            await board.UpdateCardBodyAsync(cardId, "owner body", ct);
+            await board.SetFieldAsync(cardId, "estimate", "3", ct);
             await events.AddAsync(new CardEvent(cardId, CardEventKind.Run, "owner event"), ct);
             await board.MoveCardToColumnAsync(other, "Done", ct);
             return new AgentRunResult(AgentOutcome.COMPLETE, null);
         }, ct);
         Assert.NotEqual(CardClaimGuard.ClaimedElsewhere, owner.ErrorDetail);
-        Assert.Equal("owner body", (await board.GetCardAsync(cardId, ct)).Body);
+        Assert.Equal(3m, (await board.GetCardAsync(cardId, ct)).Estimate);
         Assert.Single(await events.ListAsync(cardId, ct));
         Assert.Equal("Done", (await board.GetCardAsync(other, ct)).ColumnId);
 
-        // A worker whose claim was taken over: its move, body edit and event are all refused.
+        // A worker whose claim was taken over: its move, field write and event are all refused.
         card = await board.GetCardAsync(cardId, ct);
-        Exception? moveError = null, bodyError = null, eventError = null;
+        Exception? moveError = null, bodyError = null, eventError = null; // bodyError: a typed-field write
         var stale = await Guard().RunAsync(card, config.ResolveState(card), async _ =>
         {
             await using (var steal = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'successor' WHERE card_id = $1"))
@@ -363,7 +363,7 @@ public class CardClaimGuardTests : IAsyncLifetime
                 await steal.ExecuteNonQueryAsync(ct);
             }
             try { await board.MoveCardToColumnAsync(cardId, "Designed", ct); } catch (Exception e) { moveError = e; }
-            try { await board.UpdateCardBodyAsync(cardId, "stale body", ct); } catch (Exception e) { bodyError = e; }
+            try { await board.SetFieldAsync(cardId, "estimate", "99", ct); } catch (Exception e) { bodyError = e; }
             try { await events.AddAsync(new CardEvent(cardId, CardEventKind.Run, "stale event"), ct); } catch (Exception e) { eventError = e; }
             return new AgentRunResult(AgentOutcome.COMPLETE, null);
         }, ct);
@@ -373,7 +373,7 @@ public class CardClaimGuardTests : IAsyncLifetime
         Assert.IsType<ClaimLostException>(eventError);
         var after = await board.GetCardAsync(cardId, ct);
         Assert.Equal("Ready for Design", after.ColumnId);
-        Assert.Equal("owner body", after.Body);
+        Assert.Equal(3m, after.Estimate);
         Assert.Single(await events.ListAsync(cardId, ct));
         Assert.NotNull(stale);
     }

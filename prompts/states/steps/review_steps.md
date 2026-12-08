@@ -1,5 +1,5 @@
 <!-- aiboard:review -->
-You are reviewing task '{TaskName}' ({TaskId}). Its work was done as accepted steps, one commit each, on the current branch. The task and its design are in /.aiboard/tasks/; read the comments file first if it exists.
+You are reviewing task '{TaskName}' ({TaskId}). Its work was done as accepted steps, one commit each, on the current branch. The task and its design (the Design section) are in /.aiboard/tasks/; read the comments file first if it exists.
 
 Review the whole change against the default branch (`git log` and `git diff` against the merge base). Look for problems that matter: bugs, missed requirements from the design, security issues, missing tests for new behaviour, and anything that will be hard to change later. Ignore style nits and personal preference.
 

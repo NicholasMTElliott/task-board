@@ -1689,8 +1689,8 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var config = MakeConfigWithCardTypes(new Dictionary<string, CardTypeDefinition>
         {
-            ["story"] = new("User Story", "type", ["task"]),
-            ["task"]  = new("Task",       "type", []),
+            ["story"] = new("User Story", ["task"]),
+            ["task"]  = new("Task", []),
         });
 
         var errors = WorkflowConfigValidator.Validate(config);
@@ -1703,8 +1703,8 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var config = MakeConfigWithCardTypes(new Dictionary<string, CardTypeDefinition>
         {
-            ["story"] = new("User Story", "type", ["task", "typo_type"]),
-            ["task"]  = new("Task",       "type", []),
+            ["story"] = new("User Story", ["task", "typo_type"]),
+            ["task"]  = new("Task", []),
         });
 
         var errors = WorkflowConfigValidator.Validate(config);
@@ -1717,7 +1717,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var config = MakeConfigWithCardTypes(new Dictionary<string, CardTypeDefinition>
         {
-            ["task"] = new("Task", "type", []),
+            ["task"] = new("Task", []),
         });
 
         var errors = WorkflowConfigValidator.Validate(config);
@@ -1761,9 +1761,9 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var config = MakeConfigWithCardTypes(new Dictionary<string, CardTypeDefinition>
         {
-            ["story"]   = new("User Story", "type", ["task", "invalid_a"]),
-            ["feature"] = new("Feature",    "type", ["story", "invalid_b"]),
-            ["task"]    = new("Task",       "type", []),
+            ["story"]   = new("User Story", ["task", "invalid_a"]),
+            ["feature"] = new("Feature", ["story", "invalid_b"]),
+            ["task"]    = new("Task", []),
         });
 
         var errors = WorkflowConfigValidator.Validate(config);
@@ -1856,7 +1856,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var cfg = MakeValidConfig() with
         {
-            Estimation = new EstimationConfig("1", 1, "Estimate", [1, 2, 2, 4]),
+            Estimation = new EstimationConfig("1", 1, [1, 2, 2, 4]),
         };
 
         var errors = WorkflowConfigValidator.Validate(cfg);
@@ -1869,7 +1869,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var cfg = MakeValidConfig() with
         {
-            Estimation = new EstimationConfig("1", 3, "Estimate", [1, 2, 4, 8]),
+            Estimation = new EstimationConfig("1", 3, [1, 2, 4, 8]),
         };
 
         var errors = WorkflowConfigValidator.Validate(cfg);
@@ -1882,48 +1882,12 @@ public class WorkflowConfigValidatorAllowedChildrenTests
     {
         var cfg = MakeValidConfig() with
         {
-            Estimation = new EstimationConfig("1", 1, "Estimate", [1, 2, 4, 8]),
+            Estimation = new EstimationConfig("1", 1, [1, 2, 4, 8]),
         };
 
         var errors = WorkflowConfigValidator.Validate(cfg);
 
         Assert.DoesNotContain(errors, e => e.Contains("scale") || e.Contains("calibrationSize"));
-    }
-
-    [Fact]
-    public void CardType_NoDiscriminator_ReportsError()
-    {
-        // No labelPrefix AND no workflow-level cardTypeField → error
-        var cfg = MakeValidConfig() with
-        {
-            CardTypes = new Dictionary<string, CardTypeDefinition>
-            {
-                ["story"] = new("Story", "", []),
-            },
-            CardTypeField = null,
-        };
-
-        var errors = WorkflowConfigValidator.Validate(cfg);
-
-        Assert.Contains(errors, e => e.Contains("discriminator") && e.Contains("story"));
-    }
-
-    [Fact]
-    public void CardType_EmptyLabelPrefixWithCardTypeField_IsAccepted()
-    {
-        // Empty labelPrefix is OK when workflow has cardTypeField (field-based discrimination)
-        var cfg = MakeValidConfig() with
-        {
-            CardTypes = new Dictionary<string, CardTypeDefinition>
-            {
-                ["story"] = new("Story", LabelPrefix: null, AllowedChildren: []),
-            },
-            CardTypeField = "Type",
-        };
-
-        var errors = WorkflowConfigValidator.Validate(cfg);
-
-        Assert.DoesNotContain(errors, e => e.Contains("discriminator"));
     }
 
     private static WorkflowConfig MakeConfigWithGenerationStep(GenerationConfig genCfg)
@@ -1946,7 +1910,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             },
             CardTypes: new Dictionary<string, CardTypeDefinition>
             {
-                ["task"] = new("Task", "type", []),
+                ["task"] = new("Task", []),
             });
     }
 

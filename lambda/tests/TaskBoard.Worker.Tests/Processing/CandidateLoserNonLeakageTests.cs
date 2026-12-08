@@ -19,7 +19,7 @@ namespace TaskBoard.Worker.Tests.Processing;
 /// Three tests:
 /// <list type="bullet">
 ///   <item><b>B1</b> — three candidates with distinct section content;
-///   only the winner's content reaches <see cref="ITaskBoardClient.UpdateCardBodyAsync"/>.</item>
+///   only the winner's content is written as the step's card section.</item>
 ///   <item><b>B3</b> — when the run store contains a mix of canonical,
 ///   per-candidate, and <c>:evaluator</c> rows, <c>.aiboard/context/step-history.md</c>
 ///   excludes the candidate and evaluator rows.</item>
@@ -238,9 +238,9 @@ public class CandidateLoserNonLeakageTests : IDisposable
         // winning candidate's section content and NOT the loser's.
         //
         // The plumbing under test:
-        //   1. CandidateExecutor promotes the winner's section into the card body
-        //   2. AgentRunner writes the post-section card body via UpdateCardBodyAsync
-        //   3. The Implementation step reads the post-Design card body from
+        //   1. CandidateExecutor returns the winner's section_update
+        //   2. AgentRunner writes it to the step's card section
+        //   3. The Implementation step reads the brief and the design section from
         //      the task file and agent-visible .aiboard context
         //   4. The Implementation step's step-history.md context surfaces only
         //      the canonical create_design row, not per-candidate rows.
@@ -256,6 +256,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
         var currentColumn = "list-design";
         var commentsList = new List<CardComment>();
         var events = new FakeCardEvents();
+        var sections = new InMemoryCardSections();
 
         var boardClient = Substitute.For<ITaskBoardClient>();
         boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
@@ -265,9 +266,6 @@ public class CandidateLoserNonLeakageTests : IDisposable
             });
         boardClient.GetCardCommentsAsync(TestCardId, Arg.Any<CancellationToken>())
             .Returns(_ => commentsList.ToList());
-        boardClient.UpdateCardBodyAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => cardBody = ci.ArgAt<string>(1));
         // Simulate the operator manually moving the card to "list-impl" between
         // states by switching `currentColumn` after Design completes.
         boardClient.MoveCardToColumnAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -378,14 +376,17 @@ public class CandidateLoserNonLeakageTests : IDisposable
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
             NullLogger<AgentRunner>.Instance,
             candidateExecutor: candidateExecutor,
-            cardEvents: events);
+            cardEvents: events,
+            cardSections: sections);
 
         // Phase 1: run Design (with candidates).
         await runner.ExecuteAsync(TestCardId, BoardId, _repoRoot, CancellationToken.None);
 
-        // Sanity: the card body now contains the winner's section.
-        Assert.Contains(WinnerSection, cardBody);
-        Assert.DoesNotContain(LoserSection, cardBody);
+        // Sanity: the card's design section is the winner's; the brief is untouched.
+        var designSection = Assert.Single(await sections.ListAsync(TestCardId, CancellationToken.None));
+        Assert.Contains(WinnerSection, designSection.Content);
+        Assert.DoesNotContain(LoserSection, designSection.Content);
+        Assert.Equal("Operator requirements for X.", cardBody);
 
         // Phase 2: simulate the operator approving the design and moving the
         // card to the Implementation column.
@@ -447,8 +448,6 @@ public class CandidateLoserNonLeakageTests : IDisposable
             });
         board.GetCardCommentsAsync(TestCardId, Arg.Any<CancellationToken>())
             .Returns(commentsList);
-        board.UpdateCardBodyAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask);
         board.MoveCardToColumnAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
         return (board, commentsList);
@@ -780,7 +779,6 @@ public class CandidateLoserNonLeakageTests : IDisposable
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken) => throw new NotImplementedException();
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null) => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken cancellationToken) => throw new NotImplementedException();
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task SetFieldAsync(string cardId, string fieldName, string value, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task ClearFieldAsync(string cardId, string fieldName, CancellationToken cancellationToken) => Task.CompletedTask;

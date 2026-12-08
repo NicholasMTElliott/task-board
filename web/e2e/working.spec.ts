@@ -40,7 +40,7 @@ test.describe("Working cards", () => {
     await expect(note).toContainText("Logan on HOST has been working on this since");
     await expect(note).toContainText("it runs again after");
     await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0);
-    await owner.getByText("Details: full card text and manual moves").click();
+    await owner.getByText("Details: description and manual moves").click();
     await expect(owner.getByRole("button", { name: "Move" })).toHaveCount(0);
     await expect(owner.getByLabel("Move to column")).toHaveCount(0);
     await owner.screenshot({ path: "test-results/screens/working-ticket.png", fullPage: true });

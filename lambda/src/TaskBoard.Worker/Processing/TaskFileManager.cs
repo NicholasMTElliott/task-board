@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -10,9 +11,14 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
 {
     private const string TasksRelativePath = ".aiboard/tasks";
 
+    /// <summary>
+    /// Writes one task file per card: the brief, then the card's sections (<paramref name="sectionsByCard"/>, keyed by card id;
+    /// a card without an entry has none). Task files are read-only for agents: the worker never reads them back into the card.
+    /// </summary>
     public async Task WriteAllTaskFilesAsync(
         string workspacePath,
         IReadOnlyList<BoardCard> cards,
+        IReadOnlyDictionary<string, IReadOnlyList<CardSection>> sectionsByCard,
         WorkflowConfig workflowConfig,
         ReferenceAnnotationContext? referenceContext = null,
         IReadOnlyDictionary<string, string>? imageMapping = null,
@@ -25,14 +31,36 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         foreach (var card in cards)
         {
             var listName = workflowConfig.ResolveState(card)?.Name ?? "Unknown";
+            IReadOnlyList<CardSection> sections = sectionsByCard.TryGetValue(card.Id, out var s) ? s : [];
 
-            var content = BuildTaskFileContent(card, listName, referenceContext, imageMapping, imageTargetCardId);
+            var content = BuildTaskFileContent(card, listName, sections, referenceContext, imageMapping, imageTargetCardId);
             var filePath = GetTaskFilePath(workspacePath, card.Id, card.Title);
 
             await File.WriteAllTextAsync(filePath, content, Encoding.UTF8, cancellationToken);
         }
 
         logger.LogInformation("Wrote {Count} task files to {Path}", cards.Count, tasksDir);
+    }
+
+    /// <summary>
+    /// Rewrites one card's task file with exactly <paramref name="sections"/> (the step's visible set), reapplying the
+    /// reference and image annotations. Returns the text written, so the caller can tell whether an agent edited the file.
+    /// </summary>
+    public async Task<string> WriteTaskFileAsync(
+        string workspacePath,
+        BoardCard card,
+        string listName,
+        IReadOnlyList<CardSection> sections,
+        ReferenceAnnotationContext? referenceContext = null,
+        IReadOnlyDictionary<string, string>? imageMapping = null,
+        string? imageTargetCardId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var content = BuildTaskFileContent(card, listName, sections, referenceContext, imageMapping, imageTargetCardId);
+        var filePath = GetTaskFilePath(workspacePath, card.Id, card.Title);
+        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+        await File.WriteAllTextAsync(filePath, content, Encoding.UTF8, cancellationToken);
+        return content;
     }
 
     public async Task<string> ReadTaskFileAsync(
@@ -55,10 +83,11 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
     }
 
     internal static string BuildTaskFileContent(
-        BoardCard card, string listName, ReferenceAnnotationContext? referenceContext = null,
+        BoardCard card, string listName, IReadOnlyList<CardSection> sections,
+        ReferenceAnnotationContext? referenceContext = null,
         IReadOnlyDictionary<string, string>? imageMapping = null, string? imageTargetCardId = null)
     {
-        var body = card.Body;
+        var body = CardDocument.Render(card, sections);
 
         if (referenceContext is not null && card.Id == referenceContext.TargetCardId)
         {
@@ -88,6 +117,8 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         sb.AppendLine($"title: {EscapeYamlValue(card.Title)}");
         sb.AppendLine($"list: {listName}");
         sb.AppendLine($"list_id: {card.ColumnId}");
+        if (!string.IsNullOrEmpty(card.CardType))
+            sb.AppendLine($"type: {card.CardType}");
         sb.AppendLine("---");
         sb.AppendLine();
         sb.Append(body);
@@ -197,20 +228,6 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
                 ? $"{m.Value} ( local image: {localPath} )"
                 : m.Value;
         });
-
-        return body;
-    }
-
-    internal static string StripAnnotations(string body)
-    {
-        // Strip inline reference annotations: ( see .aiboard/tasks/....md )
-        body = Regex.Replace(body, @"\s*\(\s*see\s+\.aiboard/tasks/[^)]+\.md\s*\)", "");
-
-        // Strip inline image annotations: ( local image: .aiboard/images/... )
-        body = Regex.Replace(body, @"\s*\(\s*local image:\s*\.aiboard/images/[^)]+\)", "");
-
-        // Strip the ## Cross-References section (always at end)
-        body = Regex.Replace(body, @"\n*## Cross-References\n[\s\S]*$", "");
 
         return body;
     }
@@ -363,31 +380,9 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         return value;
     }
 
-    /// <summary>
-    /// Strips all &lt;details&gt;...&lt;/details&gt; blocks and the trailing horizontal rule separator,
-    /// leaving only the summary sections for board display.
-    /// </summary>
-    internal static string TrimToSummary(string body)
-    {
-        // Remove all <details>...</details> blocks (including multiline)
-        var result = DetailsBlockRegex().Replace(body, "");
-
-        // Remove trailing horizontal rule that was used as separator
-        // (only if it's now at the end after details removal)
-        result = TrailingHrRegex().Replace(result, "");
-
-        return result.TrimEnd();
-    }
-
     [GeneratedRegex(@"!\[[^\]]*\]\((https?://[^\)]+)\)", RegexOptions.IgnoreCase)]
     private static partial Regex MarkdownImageAnnotationRegex();
 
     [GeneratedRegex(@"<img[^>]*?\bsrc=[""'](https?://[^""']+)[""'][^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex HtmlImgAnnotationRegex();
-
-    [GeneratedRegex(@"<details>.*?</details>", RegexOptions.Singleline)]
-    private static partial Regex DetailsBlockRegex();
-
-    [GeneratedRegex(@"\n---\s*$")]
-    private static partial Regex TrailingHrRegex();
 }

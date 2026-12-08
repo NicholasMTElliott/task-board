@@ -38,8 +38,8 @@ public class UpdateFileProcessorTests : IDisposable
             Roles: new(),
             CardTypes: new Dictionary<string, CardTypeDefinition>
             {
-                ["task"] = new("Task", "type", []),
-                ["story"] = new("User Story", "type", ["task"]),
+                ["task"] = new("Task", []),
+                ["story"] = new("User Story", ["task"]),
             });
 
         _identity = new AgentIdentity("TestBot", "machine");
@@ -586,26 +586,6 @@ public class UpdateFileProcessorTests : IDisposable
         Assert.Equal("My Title", result.Title);
     }
 
-    // ── BuildTypeLabel ───────────────────────────────────────────────────────
-
-    [Fact]
-    public void BuildTypeLabel_KnownType_UsesConfigPrefix()
-    {
-        Assert.Equal("type:task", _processor.BuildTypeLabel("task"));
-    }
-
-    [Fact]
-    public void BuildTypeLabel_UnknownType_FallsBackToDefaultPrefix()
-    {
-        Assert.Equal("type:bug", _processor.BuildTypeLabel("bug"));
-    }
-
-    [Fact]
-    public void BuildTypeLabel_NullType_ReturnsNull()
-    {
-        Assert.Null(_processor.BuildTypeLabel(null));
-    }
-
     // ── ProcessUpdatesAsync: no files ────────────────────────────────────────
 
     [Fact]
@@ -669,7 +649,7 @@ public class UpdateFileProcessorTests : IDisposable
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
                 r.Title == "Task One"
-                && r.CardType == "type:task"
+                && r.CardType == "task"
                 && r.ParentCardId == "20"
                 && r.TargetColumn == "Backlog"),
             Arg.Any<CancellationToken>());
@@ -691,7 +671,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
-                r.CardType == "type:task"       // from generationConfig, not front matter "bug"
+                r.CardType == "task"       // from generationConfig, not front matter "bug"
                 && r.ParentCardId == "30"        // from generationConfig sourceCardId, not "99"
                 && r.TargetColumn == "Backlog"), // from generationConfig, not "Error"
             Arg.Any<CancellationToken>());
@@ -710,7 +690,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
-                r.CardType == "type:task"
+                r.CardType == "task"
                 && r.ParentCardId == "5"
                 && r.TargetColumn == "Backlog"),
             Arg.Any<CancellationToken>());
@@ -766,7 +746,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent Story", "", "Backlog",
-                Labels: ["type:story"])));
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
@@ -790,7 +770,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         _boardClient.GetCardAsync("10", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("10", "Parent Task", "", "Backlog",
-                Labels: ["type:task"])));
+                CardType: "task")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
@@ -814,7 +794,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         _boardClient.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("5", "Untyped Card", "", "Backlog",
-                Labels: [])));  // No type label
+                CardType: null)));  // untyped parent
 
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
@@ -1003,8 +983,8 @@ public class UpdateFileProcessorTests : IDisposable
             Arg.Is<CreateCardRequest>(r =>
                 r.Title == "Estimated Task"
                 && r.FieldValues != null
-                && r.FieldValues.ContainsKey("Estimate")
-                && r.FieldValues["Estimate"] == "4"),
+                && r.FieldValues.ContainsKey("estimate")
+                && r.FieldValues["estimate"] == "4"),
             Arg.Any<CancellationToken>());
     }
 
@@ -1090,7 +1070,7 @@ public class UpdateFileProcessorTests : IDisposable
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent Story", "", "Backlog",
                 Metadata: new Dictionary<string, string> { ["priority"] = "P0" },
-                Labels: ["type:story"])));
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true,
             CopyFields: ["priority"]);
@@ -1116,8 +1096,8 @@ public class UpdateFileProcessorTests : IDisposable
 
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent Story", "", "Backlog",
-                Metadata: new Dictionary<string, string> { ["priority"] = "Critical" },
-                Labels: ["type:story"])));
+                Metadata: new Dictionary<string, string> { ["priority"] = "P2" },
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true,
             CopyFields: ["Priority"]);
@@ -1129,7 +1109,7 @@ public class UpdateFileProcessorTests : IDisposable
             Arg.Is<CreateCardRequest>(r =>
                 r.FieldValues != null
                 && r.FieldValues.ContainsKey("Priority")
-                && r.FieldValues["Priority"] == "Critical"),
+                && r.FieldValues["Priority"] == "P2"),
             Arg.Any<CancellationToken>());
     }
 
@@ -1144,7 +1124,7 @@ public class UpdateFileProcessorTests : IDisposable
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog",
                 Metadata: new Dictionary<string, string>(), // no priority
-                Labels: ["type:story"])));
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true,
             CopyFields: ["priority"]);
@@ -1170,7 +1150,7 @@ public class UpdateFileProcessorTests : IDisposable
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog",
                 Metadata: new Dictionary<string, string> { ["priority"] = "P1" },
-                Labels: ["type:story"])));
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true,
             CopyFields: ["priority"]);
@@ -1182,7 +1162,7 @@ public class UpdateFileProcessorTests : IDisposable
             Arg.Is<CreateCardRequest>(r =>
                 r.FieldValues != null
                 && r.FieldValues["priority"] == "P1"
-                && r.FieldValues["Estimate"] == "2"),
+                && r.FieldValues["estimate"] == "2"),
             Arg.Any<CancellationToken>());
     }
 
@@ -1198,7 +1178,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog",
-                Labels: ["type:story"])));
+                CardType: "story")));
 
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
@@ -1255,7 +1235,7 @@ public class UpdateFileProcessorTests : IDisposable
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
                 r.FieldValues != null
-                && r.FieldValues["Type"] == "Task"
+                && r.FieldValues["type"] == "task"
                 && r.FieldValues["Activity"] == "Design"),
             Arg.Any<CancellationToken>());
     }
@@ -1286,106 +1266,174 @@ public class UpdateFileProcessorTests : IDisposable
             Arg.Any<CancellationToken>());
     }
 
-    // ── Field-based card type discriminator (CardTypeField) ─────────────────
+    // ── Typed card data (B5): type, priority, estimate are columns ──────────
 
-    [Fact]
-    public async Task ProcessUpdatesAsync_CardTypeField_WritesTypeNameToField()
+    private async Task<CreateCardRequest> CreateFromGeneration(
+        GenerationConfig? genConfig, string frontMatter = "title: Typed Task", WorkflowConfig? config = null,
+        string sourceCardId = "20")
     {
-        var config = new WorkflowConfig(
-            States: new Dictionary<string, WorkflowState>
-            {
-                ["Backlog"] = new("Backlog", null, "manual_entry", null, new()),
-            },
-            Roles: new(),
-            CardTypes: new Dictionary<string, CardTypeDefinition>
-            {
-                ["task"] = new("Task", LabelPrefix: null, AllowedChildren: []),
-                ["story"] = new("User Story", LabelPrefix: null, AllowedChildren: ["task"]),
-            },
-            CardTypeField: "Type");
-
-        var processor = new UpdateFileProcessor(_boardClient, config, _identity,
+        var processor = config is null ? _processor : new UpdateFileProcessor(_boardClient, config, _identity,
             NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
-
         var updatesDir = CreateUpdatesDir();
-        await File.WriteAllTextAsync(
-            Path.Combine(updatesDir, "new-ftask.md"),
-            "---\ntitle: Field Task\n---\n\nBody.");
+        await File.WriteAllTextAsync(Path.Combine(updatesDir, "new-typed.md"), $"---\n{frontMatter}\n---\n\nBody.");
 
-        var genConfig = new GenerationConfig("task", "Backlog", true);
+        await processor.ProcessUpdatesAsync(_tempDir, sourceCardId, "generate_tasks", CancellationToken.None, genConfig);
 
-        await processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
-
-        // Type field set to CardTypeDefinition.Name ("Task"), no type label
-        await _boardClient.Received(1).CreateCardAsync(
-            Arg.Is<CreateCardRequest>(r =>
-                r.CardType == null
-                && r.FieldValues != null
-                && r.FieldValues["Type"] == "Task"),
-            Arg.Any<CancellationToken>());
+        return Assert.Single(_boardClient.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == nameof(ITaskBoardClient.CreateCardAsync))
+            .Select(c => (CreateCardRequest)c.GetArguments()[0]!));
     }
 
     [Fact]
-    public async Task ProcessUpdatesAsync_CardTypeField_ParentTypeResolvedFromField()
+    public async Task Generated_CardType_IsTheLowerCaseKey_NotALabel()
     {
-        var config = new WorkflowConfig(
-            States: new Dictionary<string, WorkflowState>
-            {
-                ["Backlog"] = new("Backlog", null, "manual_entry", null, new()),
-            },
-            Roles: new(),
-            CardTypes: new Dictionary<string, CardTypeDefinition>
-            {
-                // "task" is NOT an allowed child of "story" — should skip creation
-                ["task"] = new("Task", LabelPrefix: null, AllowedChildren: []),
-                ["story"] = new("User Story", LabelPrefix: null, AllowedChildren: []),
-            },
-            CardTypeField: "Type");
+        var request = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true));
 
-        var processor = new UpdateFileProcessor(_boardClient, config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
+        Assert.Equal("task", request.CardType);
+        Assert.Null(request.Labels);
+    }
 
+    [Fact]
+    public async Task Generated_FrontMatterType_IsLowerCased()
+    {
+        var request = await CreateFromGeneration(null, "title: Typed Task\ntype: Story");
+
+        Assert.Equal("story", request.CardType);
+    }
+
+    [Fact]
+    public async Task Generated_TypeNotInCardTypes_BecomesTheWorkflowDefault_WithAWarning()
+    {
+        var request = await CreateFromGeneration(null, "title: Typed Task\ntype: epic");
+
+        Assert.Equal("task", request.CardType); // first cardTypes key
+        var warning = Assert.Single(_events.Added, e => e.Outcome == "warning");
+        Assert.Equal("20", warning.CardId);
+        Assert.Contains("epic", warning.Body);
+    }
+
+    [Fact]
+    public async Task Generated_InvalidType_BecomesTheWorkflowDefault_WithAWarning()
+    {
+        var request = await CreateFromGeneration(null, "title: Typed Task\ntype: Not A Type!");
+
+        Assert.Equal("task", request.CardType);
+        Assert.Single(_events.Added, e => e.Outcome == "warning");
+    }
+
+    [Fact]
+    public async Task Generated_OmittedType_StaysUntyped_WithNoWarning()
+    {
+        var request = await CreateFromGeneration(null, "title: Typed Task");
+
+        Assert.Null(request.CardType);
+        Assert.DoesNotContain(_events.Added, e => e.Outcome == "warning");
+    }
+
+    [Fact]
+    public async Task Generated_RejectedEstimate_DoesNotReachTheAggregate()
+    {
+        var updatesDir = CreateUpdatesDir();
+        await File.WriteAllTextAsync(Path.Combine(updatesDir, "new-task-a.md"), "---\ntitle: Task A\nestimate: 5\n---\n\nBody.");
+        await File.WriteAllTextAsync(Path.Combine(updatesDir, "new-task-b.md"), "---\ntitle: Task B\nestimate: -3\n---\n\nBody.");
+
+        var result = await _processor.ProcessUpdatesAsync(_tempDir, "10", "step", CancellationToken.None);
+
+        Assert.Equal(2, result.CreatedTickets.Count);
+        Assert.Equal(5.0, result.TotalEstimate);
+        Assert.Equal([5.0], result.CreatedTickets.Where(t => t.Estimate.HasValue).Select(t => t.Estimate!.Value));
+    }
+
+    [Fact]
+    public async Task Generated_Estimate_GoesToTheEstimateKey_Normalised()
+    {
+        var request = await CreateFromGeneration(null, "title: Typed Task\nestimate: 2.50");
+
+        Assert.Equal("2.5", request.FieldValues!["estimate"]);
+    }
+
+    [Theory]
+    [InlineData("estimate: lots")]
+    [InlineData("estimate: -3")]
+    [InlineData("estimate: 99999999999")]
+    public async Task Generated_InvalidEstimate_IsDropped_AndTheTicketIsStillCreated(string line)
+    {
+        var request = await CreateFromGeneration(null, $"title: Typed Task\n{line}");
+
+        Assert.Equal("Typed Task", request.Title);
+        Assert.True(request.FieldValues is null || !request.FieldValues.ContainsKey("estimate"));
+        Assert.Single(_events.Added, e => e.Outcome == "warning");
+    }
+
+    [Fact]
+    public async Task Generated_PriorityCopiedFromParent_IsNormalised_AndInvalidOneDropped()
+    {
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
-            .Returns(Task.FromResult(new BoardCard("20", "Parent Story", "", "Backlog",
-                Metadata: new Dictionary<string, string> { ["Type"] = "User Story" },
-                Labels: []))); // no labels; discrimination is field-based
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: "story",
+                Metadata: new Dictionary<string, string> { ["priority"] = "p1" })));
+        var copied = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true, CopyFields: ["priority"]));
+        Assert.Equal("P1", copied.FieldValues!["priority"]);
 
-        var updatesDir = CreateUpdatesDir();
-        await File.WriteAllTextAsync(
-            Path.Combine(updatesDir, "new-blocked.md"),
-            "---\ntitle: Blocked Task\n---\n\nBody.");
-
-        var genConfig = new GenerationConfig("task", "Backlog", true);
-
-        await processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
-
-        // Parent was identified as "story" via Type field; child type "task" not allowed → no creation
-        await _boardClient.DidNotReceive().CreateCardAsync(
-            Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
+        _boardClient.ClearReceivedCalls();
+        _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: "story",
+                Metadata: new Dictionary<string, string> { ["priority"] = "urgent" })));
+        var dropped = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true, CopyFields: ["priority"]));
+        Assert.True(dropped.FieldValues is null || !dropped.FieldValues.ContainsKey("priority"));
     }
 
-    // ── Label opt-out (empty LabelPrefix) ───────────────────────────────────
+    [Fact]
+    public async Task Generated_SetFieldsType_IsCheckedAgainstCardTypes()
+    {
+        _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: "story")));
+
+        var ok = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true,
+            SetFields: new Dictionary<string, string> { ["Type"] = "Task" }));
+
+        Assert.Equal("task", ok.FieldValues!["type"]);
+    }
 
     [Fact]
-    public void BuildTypeLabel_EmptyLabelPrefix_ReturnsNull()
+    public async Task ParentType_IsTheCardTypeColumn_AndAnUntypedParentHasNoRestriction()
     {
-        var config = new WorkflowConfig(
-            States: new Dictionary<string, WorkflowState>
-            {
-                ["Backlog"] = new("Backlog", null, "manual_entry", null, new()),
-            },
-            Roles: new(),
-            CardTypes: new Dictionary<string, CardTypeDefinition>
-            {
-                ["task"] = new("Task", LabelPrefix: null, AllowedChildren: []),
-            });
+        _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: null)));
 
-        var processor = new UpdateFileProcessor(_boardClient, config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
+        var request = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true));
 
-        Assert.Null(processor.BuildTypeLabel("task"));
+        Assert.Equal("task", request.CardType);
+    }
+
+    [Fact]
+    public async Task ParentTypedTask_RefusesChildren_AndRecordsAWarningEventOnTheParent()
+    {
+        // task.allowedChildren = [] : an explicitly typed `task` parent may not generate children.
+        _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: "task")));
+        var updatesDir = CreateUpdatesDir();
+        await File.WriteAllTextAsync(Path.Combine(updatesDir, "new-child.md"), "---\ntitle: Child\n---\n\nBody.");
+
+        var result = await _processor.ProcessUpdatesAsync(
+            _tempDir, "20", "generate_tasks", CancellationToken.None, new GenerationConfig("task", "Backlog", true));
+
+        Assert.Empty(result.CreatedTickets);
+        await _boardClient.DidNotReceive().CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
+        var warning = Assert.Single(_events.Added, e => e.Kind == CardEventKind.Run && e.Outcome == "warning");
+        Assert.Equal("20", warning.CardId);
+        Assert.Contains("task", warning.Body);
+    }
+
+    [Fact]
+    public async Task ParentTypedStory_AllowsTaskChildren()
+    {
+        _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(new BoardCard("20", "Parent", "", "Backlog", CardType: "story")));
+
+        var request = await CreateFromGeneration(new GenerationConfig("task", "Backlog", true));
+
+        Assert.Equal("task", request.CardType);
+        Assert.DoesNotContain(_events.Added, e => e.Outcome == "warning");
     }
 
     // ── Unrecognized-file warnings ───────────────────────────────────────────

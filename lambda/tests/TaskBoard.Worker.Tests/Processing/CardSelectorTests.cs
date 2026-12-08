@@ -63,7 +63,8 @@ public class CardSelectorTests
 
     private static BoardCard Card(string id, string column,
         IReadOnlyDictionary<string, string>? metadata = null)
-        => new(id, $"Card {id}", "body", column, metadata);
+        => new(id, $"Card {id}", "body", column, metadata,
+            Priority: metadata is not null && metadata.TryGetValue("priority", out var priority) ? priority : null);
 
     // --- Stage ordering ---
 
@@ -104,7 +105,7 @@ public class CardSelectorTests
     [Fact]
     public void SameStage_HigherPriorityWins()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1", "P2" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1", "P2" });
         var cards = new List<BoardCard>
         {
             Card("7", "Ready for Implementation",
@@ -124,7 +125,7 @@ public class CardSelectorTests
     [Fact]
     public void SameStageAndPriority_LowestArrayIndexWins()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1" });
         var cards = new List<BoardCard>
         {
             Card("10", "Ready for Implementation",
@@ -218,7 +219,7 @@ public class CardSelectorTests
     [Fact]
     public void MissingPriorityField_TreatedAsLowestPriority()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1" });
         var cards = new List<BoardCard>
         {
             Card("1", "Ready for Implementation"),  // no metadata at all
@@ -237,7 +238,7 @@ public class CardSelectorTests
     [Fact]
     public void UnknownPriorityValue_TreatedAsLowestPriority()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1" });
         var cards = new List<BoardCard>
         {
             Card("1", "Ready for Implementation",
@@ -279,7 +280,7 @@ public class CardSelectorTests
     [Fact]
     public void DesignExample_HighestStageWinsRegardlessOfPriority()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1", "P2" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1", "P2" });
         var cards = new List<BoardCard>
         {
             Card("3", "Ready for Test",
@@ -301,7 +302,7 @@ public class CardSelectorTests
     [Fact]
     public void DesignExample_WithoutTestCard_PriorityBreaksTie()
     {
-        var polling = new PollingConfig("Priority", new List<string> { "P0", "P1", "P2" });
+        var polling = new PollingConfig(new List<string> { "P0", "P1", "P2" });
         var cards = new List<BoardCard>
         {
             Card("5", "Ready for Design",

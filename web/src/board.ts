@@ -117,8 +117,8 @@ function suggested(card: CardSummary, has: (name: string) => boolean): Action[] 
   }
 }
 
-export const isStory = (card: CardSummary) => card.labels.some((l) => l === "type:story");
-export const isEpic = (card: CardSummary) => card.labels.some((l) => l === "type:epic");
+export const isStory = (card: CardSummary) => card.type === "story";
+export const isEpic = (card: CardSummary) => card.type === "epic";
 
 export function kindOf(card: CardSummary): string {
   if (isEpic(card)) return "Epic";
@@ -217,8 +217,7 @@ export function rankForOwner(cards: CardSummary[]): CardSummary[] {
   const urgency = (c: CardSummary) =>
     c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
   const prio = (c: CardSummary) => {
-    const v = Object.entries(c.fields).find(([k]) => k.toLowerCase() === "priority")?.[1] ?? "";
-    const m = /^P(\d)$/i.exec(v);
+    const m = /^P(\d)$/i.exec(c.priority ?? "");
     return m ? Number(m[1]) : 9;
   };
   return [...cards].sort((a, b) => urgency(a) - urgency(b) || prio(a) - prio(b) || Number(a.id) - Number(b.id));

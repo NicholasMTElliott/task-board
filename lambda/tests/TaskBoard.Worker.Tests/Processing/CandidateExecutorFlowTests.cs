@@ -161,7 +161,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // Rerun-redesign Problem 2: "the evaluator commits the winner's
         // section_update on the group's behalf." Mechanically, the SlotResult
         // returned by CandidateExecutor must carry the WINNER candidate's
-        // Section field — not the evaluator's. AgentRunner's DescriptionWriter
+        // Section field — not the evaluator's. AgentRunner's SectionContent
         // wiring then applies the winner's section update to the card.
         //
         // We tell the evaluator to set strategy=leave (per the prompt
@@ -681,10 +681,11 @@ public class CandidateExecutorFlowTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
-        // (1) Canonical task body is candidate 1's
+        // (1) Task files are read-only and are not mirrored: the canonical task file is untouched. (The winner's
+        //     section comes from its section_update, which AgentRunner writes.)
         var canonicalTask = File.ReadAllText(
             Path.Combine(_canonicalWorktree, ".aiboard", "tasks", TestTaskFileName));
-        Assert.Contains("Approach B: microservices", canonicalTask);
+        Assert.DoesNotContain("Approach B: microservices", canonicalTask);
         Assert.DoesNotContain("Approach A: monolith", canonicalTask);
 
         // (2) Canonical updates directory has candidate 1's two files, NOT candidate 0's
@@ -1478,8 +1479,6 @@ public class CandidateExecutorFlowTests : IDisposable
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null)
             => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken cancellationToken)
-            => throw new NotImplementedException();
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken cancellationToken)
             => throw new NotImplementedException();
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken)
             => throw new NotImplementedException();

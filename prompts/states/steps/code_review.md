@@ -4,7 +4,7 @@ If a conversation history file exists for this task, read it first.
 
 ## What to do
 
-1. Read the task file for this ticket to understand the requirements and technical design.
+1. Read the task file for this ticket (read-only) to understand the requirements and technical design (its Design section).
 2. Examine all code changes in the worktree. Review modified, added, and deleted files.
 3. Evaluate the implementation against these criteria:
 
@@ -30,13 +30,13 @@ If a conversation history file exists for this task, read it first.
 - Could any changes break existing functionality?
 - Are there any race conditions or concurrency issues?
 
-4. Write your review findings into the task file under a '# Code Review' section. For each finding:
+4. Put your review findings in `section_update.content`, under a '# Code Review' heading. For each finding:
    - Describe the issue clearly.
    - Reference the specific file and area of code.
    - Classify as: blocking (must fix), suggestion (should fix), or nit (optional).
    - Provide a recommended fix if applicable.
 
-If the code passes review with no issues, still write the section confirming the review was performed.
+If the code passes review with no issues, still write the section (`section_update.content`) confirming the review was performed.
 
 ## Outcome
 

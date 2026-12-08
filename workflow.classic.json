@@ -21,21 +21,26 @@
         {
           "name": "review_related_tickets",
           "role": "senior_engineer",
+          "reads": [],
           "taskPromptFile": "prompts/states/steps/review_related_tickets.md"
         },
         {
           "name": "create_design",
           "role": "senior_engineer",
+          "section": "design",
+          "reads": ["review_related_tickets"],
           "taskPromptFile": "prompts/states/ready_for_design.md"
         },
         {
           "name": "review_design_conflicts",
           "role": "senior_engineer",
+          "reads": ["design", "review_related_tickets"],
           "taskPromptFile": "prompts/states/steps/review_design_conflicts.md"
         },
         {
           "name": "estimate_ticket",
           "role": "estimator",
+          "reads": ["design"],
           "taskPromptFile": "prompts/states/steps/estimate_ticket.md"
         }
       ],
@@ -133,8 +138,8 @@
       "transitions": {
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Designed" },
-          { "type": "setField", "field": "Estimate", "value": "{{estimation}}" },
-          { "type": "updateParentSum", "field": "Estimate" }
+          { "type": "setField", "field": "estimate", "value": "{{estimation}}" },
+          { "type": "updateParentSum", "field": "estimate" }
         ],
         "NEEDS_INFO": "Design Questions",
         "ERROR": "Error",
@@ -182,7 +187,7 @@
       "transitions": {
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Waiting for Tasks" },
-          { "type": "setField", "field": "Estimate", "value": "{{estimation}}" }
+          { "type": "setField", "field": "estimate", "value": "{{estimation}}" }
         ],
         "ERROR": "Error"
       }
@@ -196,7 +201,7 @@
       "transitions": {
         "COMPLETE": [
           { "type": "moveToColumn", "value": "Done" },
-          { "type": "updateParentSum", "field": "Estimate" }
+          { "type": "updateParentSum", "field": "estimate" }
         ]
       }
     },
@@ -499,53 +504,43 @@
   "roles": {
     "senior_engineer": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Design Review Summary", "Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "qa": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/qa.md",
-      "sections": ["Test Plan", "Test Results"]
+      "systemPromptFile": "prompts/qa.md"
     },
     "implementer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "code_reviewer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/code_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/code_reviewer.md"
     },
     "merge_resolver": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/merge_resolver.md",
-      "sections": []
+      "systemPromptFile": "prompts/merge_resolver.md"
     },
     "gate_checker": {
       "model": "claude-haiku-4-5-20251001",
-      "systemPromptFile": "prompts/gate_checker.md",
-      "sections": []
+      "systemPromptFile": "prompts/gate_checker.md"
     },
     "estimator": {
       "model": "claude-haiku-4-5-20251001",
-      "systemPromptFile": "prompts/estimator.md",
-      "sections": []
+      "systemPromptFile": "prompts/estimator.md"
     },
     "specialist_reviewer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/specialist_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/specialist_reviewer.md"
     },
     "senior_specialist_reviewer": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/senior_specialist_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/senior_specialist_reviewer.md"
     },
     "evaluator": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/evaluator.md",
-      "sections": []
+      "systemPromptFile": "prompts/evaluator.md"
     }
   },
   "mergeResolution": {
@@ -555,13 +550,11 @@
     }
   },
   "polling": {
-    "priorityFieldName": "priority",
     "priorityOrder": ["P0", "P1", "P2"]
   },
   "estimation": {
     "calibrationTicketId": "34",
     "calibrationSize": 1,
-    "fieldName": "Estimate",
     "scale": [1, 2, 4, 8]
   },
   "dependencyPolicy": {
@@ -573,12 +566,10 @@
   "cardTypes": {
     "story": {
       "name": "User Story",
-      "labelPrefix": "type",
       "allowedChildren": ["task"]
     },
     "task": {
       "name": "Task",
-      "labelPrefix": "type",
       "allowedChildren": []
     }
   }

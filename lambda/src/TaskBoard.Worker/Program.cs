@@ -517,6 +517,8 @@ builder.Services.AddSingleton<MetricsRunner>();
 // Steps/attempts/evidence live next to the DB board.
 builder.Services.AddSingleton<PgStepStore>();
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+// Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
+builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
 // After a takeover, stop the dead worker's containers. Only when Docker is there.
 if (detectedProviders.Contains("docker"))
 {

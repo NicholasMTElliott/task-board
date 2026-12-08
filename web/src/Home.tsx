@@ -122,7 +122,7 @@ function NewCard({ project, onCreated }: { project: string; onCreated: () => voi
         e.preventDefault();
         setBusy(true);
         try {
-          await api.createCard(project, { title, body, labels: [`type:${kind}`] });
+          await api.createCard(project, { title, body, type: kind });
           setTitle("");
           setBody("");
           setOpen(false);

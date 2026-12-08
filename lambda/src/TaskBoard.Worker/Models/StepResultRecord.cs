@@ -153,7 +153,7 @@ public sealed record StepResultRecord(
     /// Persisted into the V24 <c>section_update_json</c> JSONB column for
     /// replay and debugging — the canonical record of what the agent asked
     /// the orchestrator to do, separate from <see cref="SectionOutputHash"/>
-    /// which records the resulting on-card section after DescriptionWriter
+    /// which records the resulting on-card section after SectionContent
     /// applied the directive.
     /// Null when the step didn't return a <c>section_update</c> (legacy
     /// agents, gates, evaluators, or steps that opted out).

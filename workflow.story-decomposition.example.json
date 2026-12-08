@@ -1,5 +1,5 @@
 {
-  "_comment": "Worked example of the full story-to-task decomposition pipeline. Demonstrates: a story-only Ready for Tasking state with generationConfig that creates child task cards; a Waiting for Tasks holding state where the story sits while children proceed; updateParentSum on the design COMPLETE transition (rolls each child's refined estimate up to the parent); completeParentIfReady on Done (parent auto-advances when last sibling completes); label-based card-type discrimination (type:story vs type:task) used as filters to route the same column to different agent behaviors. This is a REFERENCE — Diff against your existing workflow.json and merge the decomposition machinery (the Tasking and Waiting-for-Tasks states, the cardTypes block, the updateParentSum / completeParentIfReady transitions, and the type-label filters) as needed. Optional reviewer catalogs and the full design/test pipelines are intentionally trimmed for readability — see workflow.classic.json for the comprehensive shape.",
+  "_comment": "Worked example of the full story-to-task decomposition pipeline. Demonstrates: a story-only Ready for Tasking state with generationConfig that creates child task cards; a Waiting for Tasks holding state where the story sits while children proceed; updateParentSum on the design COMPLETE transition (rolls each child's refined estimate up to the parent); completeParentIfReady on Done (parent auto-advances when last sibling completes); card-type filters (field type equals story / task; the card type is a column, not a label) used to route the same column to different agent behaviors. This is a REFERENCE — Diff against your existing workflow.json and merge the decomposition machinery (the Tasking and Waiting-for-Tasks states, the cardTypes block, the updateParentSum / completeParentIfReady transitions, and the card-type filters) as needed. Optional reviewer catalogs and the full design/test pipelines are intentionally trimmed for readability — see workflow.classic.json for the comprehensive shape.",
   "states": {
     "Backlog": {
       "name": "Backlog",
@@ -16,16 +16,20 @@
         {
           "name": "review_related_tickets",
           "role": "board_analyst",
+          "reads": [],
           "taskPromptFile": "prompts/states/steps/review_related_tickets.md"
         },
         {
           "name": "create_design",
           "role": "senior_engineer",
+          "section": "design",
+          "reads": ["review_related_tickets"],
           "taskPromptFile": "prompts/states/ready_for_design.md"
         },
         {
           "name": "estimate_ticket",
           "role": "estimator",
+          "reads": ["design"],
           "taskPromptFile": "prompts/states/steps/estimate_ticket.md"
         }
       ],
@@ -36,8 +40,8 @@
       "transitions": {
         "COMPLETE": [
           { "type": "moveToColumn",    "value": "Designed" },
-          { "type": "setField",        "field": "Estimate",  "value": "{{estimation}}" },
-          { "type": "updateParentSum", "field": "Estimate" }
+          { "type": "setField",        "field": "estimate",  "value": "{{estimation}}" },
+          { "type": "updateParentSum", "field": "estimate" }
         ],
         "NEEDS_INFO":     "Design Questions",
         "ERROR":          "Error",
@@ -60,7 +64,7 @@
       "pipelineOrder": 2,
       "gitBehavior": "discard",
       "filters": [
-        { "type": "label", "operator": "exists", "value": "type:story" }
+        { "type": "field", "field": "type", "operator": "equals", "value": "story" }
       ],
       "providerParams": { "effort": "high" },
       "steps": [
@@ -86,7 +90,7 @@
       "name": "Waiting for Tasks",
       "gateType": "holding",
       "filters": [
-        { "type": "label", "operator": "exists", "value": "type:story" }
+        { "type": "field", "field": "type", "operator": "equals", "value": "story" }
       ],
       "transitions": {}
     },
@@ -96,7 +100,7 @@
       "pipelineOrder": 3,
       "gitBehavior": "commit_and_push",
       "filters": [
-        { "type": "label", "operator": "exists", "value": "type:task" }
+        { "type": "field", "field": "type", "operator": "equals", "value": "task" }
       ],
       "providerParams": { "effort": "medium" },
       "steps": [
@@ -134,7 +138,7 @@
       "pipelineOrder": 4,
       "gitBehavior": "commit_and_push",
       "filters": [
-        { "type": "label", "operator": "exists", "value": "type:task" }
+        { "type": "field", "field": "type", "operator": "equals", "value": "task" }
       ],
       "steps": [
         {
@@ -164,7 +168,7 @@
       "gateType": "system_merge",
       "pipelineOrder": 5,
       "filters": [
-        { "type": "label", "operator": "exists", "value": "type:task" }
+        { "type": "field", "field": "type", "operator": "equals", "value": "task" }
       ],
       "transitions": {
         "COMPLETE":       "Done",
@@ -190,43 +194,35 @@
   "roles": {
     "senior_engineer": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "implementer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/senior_engineer.md",
-      "sections": ["Technical Design", "Decisions", "Implementation"]
+      "systemPromptFile": "prompts/senior_engineer.md"
     },
     "code_reviewer": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/code_reviewer.md",
-      "sections": []
+      "systemPromptFile": "prompts/code_reviewer.md"
     },
     "qa": {
       "model": "claude-opus-4-6",
-      "systemPromptFile": "prompts/qa.md",
-      "sections": ["Test Plan", "Test Results"]
+      "systemPromptFile": "prompts/qa.md"
     },
     "gate_checker": {
       "model": "claude-haiku-4-5-20251001",
-      "systemPromptFile": "prompts/gate_checker.md",
-      "sections": []
+      "systemPromptFile": "prompts/gate_checker.md"
     },
     "estimator": {
       "model": "claude-haiku-4-5-20251001",
-      "systemPromptFile": "prompts/estimator.md",
-      "sections": []
+      "systemPromptFile": "prompts/estimator.md"
     },
     "board_analyst": {
       "model": "claude-haiku-4-5-20251001",
-      "systemPromptFile": "prompts/board_analyst.md",
-      "sections": []
+      "systemPromptFile": "prompts/board_analyst.md"
     },
     "merge_resolver": {
       "model": "claude-sonnet-4-6",
-      "systemPromptFile": "prompts/merge_resolver.md",
-      "sections": []
+      "systemPromptFile": "prompts/merge_resolver.md"
     }
   },
   "mergeResolution": {
@@ -234,24 +230,20 @@
     "providerParams": { "effort": "medium" }
   },
   "polling": {
-    "priorityFieldName": "priority",
     "priorityOrder": ["P0", "P1", "P2"]
   },
   "estimation": {
     "calibrationTicketId": "1",
     "calibrationSize": 1,
-    "fieldName": "Estimate",
     "scale": [1, 2, 4, 8]
   },
   "cardTypes": {
     "story": {
       "name": "User Story",
-      "labelPrefix": "type",
       "allowedChildren": ["task"]
     },
     "task": {
       "name": "Task",
-      "labelPrefix": "type",
       "allowedChildren": []
     }
   }

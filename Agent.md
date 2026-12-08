@@ -262,11 +262,10 @@ The workflow file maps board columns to roles, prompts, and transition actions. 
   "states":          { "<stateKey>": { /* state definition */ } },
   "roles":           { "<roleKey>":  { /* role definition */ } },
   "mergeResolution": { "role": "merge_resolver", "providerParams": { "effort": "medium" } },
-  "polling":         { "priorityFieldName": "priority", "priorityOrder": ["P0", "P1", "P2"] },
-  "estimation":      { "calibrationTicketId": "34", "calibrationSize": 1, "fieldName": "Estimate", "scale": [1, 2, 4, 8] },
+  "polling":         { "priorityOrder": ["P0", "P1", "P2"] },
+  "estimation":      { "calibrationTicketId": "34", "calibrationSize": 1, "scale": [1, 2, 4, 8] },
   "dependencyPolicy": { "enabled": false, "enforcedStates": ["Ready for Implementation", "Ready for Test", "Approved"], "satisfiedColumns": ["Done"], "commentOnBlocked": true },
-  "cardTypes":       { "<typeKey>": { /* card type definition */ } },
-  "cardTypeField":   "Type"   // optional: card field that holds card type (alternative to labels)
+  "cardTypes":       { "<typeKey>": { /* card type definition */ } }
 }
 ```
 
@@ -318,7 +317,7 @@ The workflow file maps board columns to roles, prompts, and transition actions. 
 |---|---|---|---|
 | `field` | `equals`, `notEquals`, `isEmpty`, `isNotEmpty` | `field`, `value` (omit `value` for `isEmpty` / `isNotEmpty`) | `{ "type": "field", "operator": "equals", "field": "Activity", "value": "Design" }` |
 | `assignee` | `equals`, `notEquals`, `isEmpty`, `isNotEmpty` | `value` for `equals` / `notEquals`; none for `isEmpty` / `isNotEmpty` | `{ "type": "assignee", "operator": "isEmpty" }` |
-| `label` | `exists`, `notExists` | `value` (label name) | `{ "type": "label", "operator": "exists", "value": "type:story" }` |
+| `label` | `exists`, `notExists` | `value` (label name; a `type:` label is refused, use a `field` filter on `type`) | `{ "type": "label", "operator": "exists", "value": "needs-security-review" }` |
 
 Common patterns:
 - **Activity-discriminated shared columns** — five workflow states all on a `Ready` column, each with `{ "type": "field", "operator": "equals", "field": "Activity", "value": "<phase>" }`. The `Activity` field is updated in COMPLETE transitions to advance the card to the next phase without moving columns.
@@ -336,6 +335,8 @@ Direct agent mode (`--mode agent --card-id N`) does not apply filters; use the `
   "taskPromptFile": "prompts/states/ready_for_implementation.md",
   "taskPrompt": null,                            // alternative: inline prompt string
   "providerParams": { "effort": "high" },        // optional per-step override of state-level params
+  "section": "design",                           // card section this step writes (default: the step name)
+  "reads": ["review_related_tickets"],           // sections this step sees and is cached on (default: every visible section)
 
   // === Optional: parallel candidate group (multi-agent A/B + evaluator) ===
   "candidates": [
@@ -359,6 +360,8 @@ Direct agent mode (`--mode agent --card-id N`) does not apply filters; use the `
   }
 }
 ```
+
+**Card sections.** A step's `section_update` is stored as one row of `card_section`, keyed by the step's `section` (default: its name; optional steps use `optional:{name}`). The card's description (`board_card.body`) holds only what the owner wrote. Rules checked at load: section keys match `^[a-z][a-z0-9_-]{0,62}$` and are unique across the workflow's main steps; `section` can't be combined with `writesDescriptionSection: false`; each `reads` entry names a main step's section or an optional step; a step may not read its own section or a later step's section in the same state. The task file the agent sees shows its visible sections (`reads` plus its own, or everything visible when `reads` is omitted) and is read-only; edits to it are dropped with a warning. See `docs/RerunRedesign.md` for how `reads` drives the re-run cache.
 
 ### 6.3 Gate check (per-state, lightweight pass/fail)
 
@@ -446,8 +449,7 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
   "model": "claude-opus-4-6",
   "provider": "claude-cli",                      // optional; defaults to AgentExecutor setting
   "systemPromptFile": "prompts/senior_engineer.md",
-  "systemPrompt": null,                          // alternative: inline string
-  "sections": ["Technical Design", "Decisions", "Implementation"]   // markdown sections expected on the card body
+  "systemPrompt": null                           // alternative: inline string
 }
 ```
 
@@ -459,24 +461,23 @@ The `provider` field is what makes per-role executor selection work — you can 
 "estimation": {
   "calibrationTicketId": "34",                   // a ticket the operator agrees is size N
   "calibrationSize": 1,                          // … which is this many points
-  "fieldName": "Estimate",                       // board field to write the result to
   "scale": [1, 2, 4, 8]                          // allowed sizes (Fibonacci-like)
 }
 ```
 
-The `estimator` role sizes the ticket relative to the calibration. Use `{{estimation}}` in a `setField` action to write the result to the board.
+The `estimator` role sizes the ticket relative to the calibration. Use `{{estimation}}` in a `setField` action on the field `estimate` to write the result to the card's `estimate` column.
 
 ### 6.8 Card types and child generation
 
 ```json
 "cardTypes": {
-  "story": { "name": "User Story", "labelPrefix": "type", "allowedChildren": ["task"] },
-  "task":  { "name": "Task",       "labelPrefix": "type", "allowedChildren": [] }
+  "story": { "name": "User Story", "allowedChildren": ["task"] },
+  "task":  { "name": "Task",       "allowedChildren": [] }
 }
 ```
 
-- `labelPrefix: "type"` → cards get labeled `type:story` / `type:task` (label-based discrimination).
-- Set `cardTypeField: "Type"` at workflow root → cards' type is read from a project field instead (field-based). Both can coexist.
+- A card's type is the `card_type` column (a lower-case key from `cardTypes`; NULL = untyped). There are no `type:*` labels: labels starting `type:` are refused. Filter on it with `{ "type": "field", "field": "type", "operator": "equals", "value": "story" }`.
+- Priority (`P0`-`P9`) and estimate (a number, 0 or more) are columns too. `setField`, `clearField`, `copyFields` and `setFields` route the names `type`, `priority` and `estimate` (any case) to their columns, and bad values are refused or dropped with a warning.
 - `allowedChildren` → enforces what a story can spawn via `generationConfig`.
 
 See `docs/CardTypesAndGeneration.md` for the full discriminator, `setFields`, and dependency-front-matter walkthrough.
@@ -488,7 +489,7 @@ See `docs/CardTypesAndGeneration.md` for the full discriminator, `setFields`, an
 - A `Waiting for Tasks` holding state (story-only) where the parent sits while children proceed through their own pipelines.
 - `updateParentSum` on the design state's COMPLETE transition, so each child's refined estimate rolls up to the parent immediately.
 - `completeParentIfReady` on the task's terminal `Done` transition, so the parent automatically advances when the last sibling completes.
-- Label filters (`{ "type": "label", "operator": "exists", "value": "type:story" }` vs. `"type:task"`) to route stories and tasks to different states sharing the same column key.
+- Field filters on `type` (`{ "type": "field", "field": "type", "operator": "equals", "value": "story" }` vs. `"task"`) to route stories and tasks to different states sharing the same column key.
 
 This file is a reference, not a template. Operators wanting decomposition should diff it against their workflow and merge the relevant states / transitions / `cardTypes` block.
 
@@ -496,12 +497,11 @@ This file is a reference, not a template. Operators wanting decomposition should
 
 ```json
 "polling": {
-  "priorityFieldName": "priority",               // name of the priority field on the board
   "priorityOrder": ["P0", "P1", "P2"]           // sort order (highest first)
 }
 ```
 
-In `--mode polling`, the runner scans every "Ready for" column, picks the highest-priority card, then runs `pipelineOrder` as the tiebreaker.
+Priority is the card's `priority` column. In `--mode polling`, the runner scans every "Ready for" column, picks the highest-priority card, then runs `pipelineOrder` as the tiebreaker.
 
 ---
 
@@ -603,17 +603,17 @@ Both executors target the same llama.cpp proxy (`local-llm` sibling project) via
 
 `workflow.classic.json` defines these roles:
 
-| Role | Default model | Default provider | Purpose | Sections written to card body |
+| Role | Default model | Default provider | Purpose | Card section written (by the step it runs in) |
 |---|---|---|---|---|
-| `senior_engineer` | `claude-opus-4-6` | `claude-cli` | Design (4-step pipeline), tasking, design review | `Technical Design`, `Decisions`, `Implementation` |
-| `implementer` | `claude-sonnet-4-6` | `claude-cli` | Code implementation. Uses senior_engineer's system prompt. | (same as senior_engineer) |
-| `code_reviewer` | `claude-sonnet-4-6` | `claude-cli` | Post-implementation code review | (none — comment only) |
-| `qa` | `claude-opus-4-6` | `claude-cli` | Test plan + validation | `Test Plan`, `Test Results` |
+| `senior_engineer` | `claude-opus-4-6` | `claude-cli` | Design (4-step pipeline), tasking, design review | design step: `design`; other steps: a section named after the step |
+| `implementer` | `claude-sonnet-4-6` | `claude-cli` | Code implementation. Uses senior_engineer's system prompt. | a section named after the step |
+| `code_reviewer` | `claude-sonnet-4-6` | `claude-cli` | Post-implementation code review | `code_review` |
+| `qa` | `claude-opus-4-6` | `claude-cli` | Test plan + validation | `qa_validation` |
 | `gate_checker` | `claude-haiku-4-5-20251001` | `claude-cli` | Lightweight pass/fail validation after each agent_run state | (none) |
-| `estimator` | `claude-haiku-4-5-20251001` | `claude-cli` | Calibration-based ticket sizing | (none) |
-| `board_analyst` | `claude-haiku-4-5-20251001` | `claude-cli` | **Narrow** cross-reference analysis: scan other tickets on the board, identify dependencies/overlap/conflicts. Strict scope — does NOT read source, run tests, or build. Used for the `review_related_tickets` step that precedes `create_design`. | (none — writes a `## Related Ticket Analysis` section into the task file) |
-| `specialist_reviewer` | `claude-sonnet-4-6` | `claude-cli` | On-demand specialist reviews requested by gate checks | (none) |
-| `senior_specialist_reviewer` | `claude-opus-4-6` | `claude-cli` | High-stakes specialist reviews (legal, compliance, privacy) | (none) |
+| `estimator` | `claude-haiku-4-5-20251001` | `claude-cli` | Calibration-based ticket sizing | `estimate_ticket` |
+| `board_analyst` | `claude-haiku-4-5-20251001` | `claude-cli` | **Narrow** cross-reference analysis: scan other tickets on the board, identify dependencies/overlap/conflicts. Strict scope — does NOT read source, run tests, or build. Used for the `review_related_tickets` step that precedes `create_design`. | `review_related_tickets` |
+| `specialist_reviewer` | `claude-sonnet-4-6` | `claude-cli` | On-demand specialist reviews requested by gate checks | `optional:{step name}` |
+| `senior_specialist_reviewer` | `claude-opus-4-6` | `claude-cli` | High-stakes specialist reviews (legal, compliance, privacy) | `optional:{step name}` |
 | `merge_resolver` | `claude-sonnet-4-6` | `claude-cli` | Merge conflict resolution | (none) |
 | `evaluator` | `claude-opus-4-6` | `claude-cli` | Picks winner in a multi-agent candidate group | (none) |
 
@@ -781,7 +781,7 @@ The single `candidates[]` + `evaluator` shape (above) is now also available as a
 
 When a card returns from a Questions column for a re-run, every step in the state would re-execute from scratch by default — including ones that already completed successfully on the first pass. For multi-step states (design has 4 steps; impl has 2; test has 2), that wastes minutes and tokens on cycles that have nothing new to add.
 
-The runtime detects unchanged completed steps mechanically before invoking the agent. `RerunCacheGate` hashes the operator-authored input bundle and the step's managed section, compares those hashes to the most recent canonical `COMPLETE` `step_result`, then either:
+The runtime detects unchanged completed steps mechanically before invoking the agent. `RerunCacheGate` hashes the card's brief, title and type, the human comments, and the card sections the step reads, compares those hashes to the most recent canonical `COMPLETE` `step_result`, then either:
 
 - Skips the LLM call, reuses the prior output summary, records `execution_kind = "cache_hit"`, and writes a `cache_hit` event, or
 - Runs the step normally and records fresh hashes for future re-runs.
@@ -791,9 +791,9 @@ The runtime detects unchanged completed steps mechanically before invoking the a
 **Detection criteria (both must hold):**
 
 1. The most recent canonical `step_result` row for this `(card, state, step)` has `outcome = COMPLETE`.
-2. The current input-bundle hash and managed-section hash match the stored `input_hash` and `section_output_hash`.
+2. The current input hash matches the stored `input_hash`, and the section the step wrote (if any) still exists.
 
-**Force a fresh re-run.** Edit an operator-authored input that participates in the hash: the description prefix before managed sections, a comment, workflow JSON, system prompt file, task prompt file, or the step's managed section. Run-log events are never hashed.
+**Force a fresh re-run.** Edit something the step's hash covers: the brief, a comment, a section the step reads, workflow JSON, the system prompt file or the task prompt file. An owner edit of a step's own section does not re-run that step (it could overwrite the edit); only the steps that read the section re-run. Run-log events and priority/estimate are never hashed.
 
 **The previously-NEEDS_INFO step always runs fully.** Prior `NEEDS_INFO` rows do not qualify for cache reuse, so the step re-runs after the operator answers.
 

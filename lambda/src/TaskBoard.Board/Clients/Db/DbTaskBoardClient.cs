@@ -20,9 +20,9 @@ public sealed class DbTaskBoardClient(
     private readonly DbBoardOptions _options = options.Value;
     private int _projectEnsured;
 
-    // Indexes 8-12 are the claim: working-only (by, since, until), then any live lease (until, seconds left). All by DB time.
+    // Indexes 8-10: card_type, priority, estimate (V36). Indexes 11-15 are the claim: working-only (by, since, until), then any live lease (until, seconds left). All by DB time.
     private const string CardColumns =
-        "card_id, title, body, column_name, labels, assignees, fields::text, parent_card_id, " +
+        "card_id, title, body, column_name, labels, assignees, fields::text, parent_card_id, card_type, priority, estimate, " +
         "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_by END, " +
         "CASE WHEN " + CardWorkingRule.Working + " THEN claimed_at_utc END, " +
         "CASE WHEN " + CardWorkingRule.Working + " THEN claim_expires_utc END, " +
@@ -59,9 +59,6 @@ public sealed class DbTaskBoardClient(
             cards.Add(ReadCard(reader));
         return cards;
     }
-
-    public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken cancellationToken) =>
-        ExecCardUpdateAsync(cardId, "body = $3", body, cancellationToken);
 
     public async Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken)
     {
@@ -130,21 +127,43 @@ public sealed class DbTaskBoardClient(
 
     public async Task<string> CreateCardAsync(CreateCardRequest request, CancellationToken cancellationToken)
     {
+        // Validate everything before touching the DB.
+        var labels = new List<string>();
+        if (request.Labels is not null)
+        {
+            foreach (var l in request.Labels)
+            {
+                if (IsTypeLabel(l)) throw TypeLabelRefused();
+                labels.Add(l);
+            }
+        }
+
+        string? cardType = string.IsNullOrWhiteSpace(request.CardType) ? null : CardFields.ParseType(request.CardType);
+        string? priority = null;
+        decimal? estimate = null;
+        var fields = new Dictionary<string, string>();
+        foreach (var (name, value) in request.FieldValues ?? new Dictionary<string, string>())
+        {
+            if (name.Equals(CardFields.Type, StringComparison.OrdinalIgnoreCase))
+                cardType ??= CardFields.ParseType(value);
+            else if (name.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase))
+                priority = CardFields.ParsePriority(value);
+            else if (name.Equals(CardFields.Estimate, StringComparison.OrdinalIgnoreCase))
+                estimate = CardFields.ParseEstimate(value);
+            else
+                fields[name] = value;
+        }
+
         await EnsureProjectAsync(cancellationToken);
 
         long? parentId = null;
         if (request.ParentCardId is not null)
             parentId = await RequireCardAsync(request.ParentCardId, cancellationToken);
 
-        // CardType arrives as the full type label (e.g. "type:task").
-        var labels = new List<string>();
-        if (!string.IsNullOrEmpty(request.CardType)) labels.Add(request.CardType);
-        if (request.Labels is not null) labels.AddRange(request.Labels);
-
         await using var cmd = dataSource.CreateCommand(
             """
-            INSERT INTO board_card (project_id, title, body, column_name, parent_card_id, labels, fields)
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+            INSERT INTO board_card (project_id, title, body, column_name, parent_card_id, labels, fields, card_type, priority, estimate)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
             RETURNING card_id
             """);
         cmd.Parameters.AddWithValue(_options.Project);
@@ -153,14 +172,22 @@ public sealed class DbTaskBoardClient(
         cmd.Parameters.AddWithValue(request.TargetColumn ?? _options.DefaultColumn);
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)parentId ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Bigint });
         cmd.Parameters.Add(new NpgsqlParameter { Value = labels.Distinct().ToArray(), NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text });
-        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(request.FieldValues ?? new Dictionary<string, string>()));
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(fields));
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)cardType ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)priority ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)estimate ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
         var newId = (long)(await cmd.ExecuteScalarAsync(cancellationToken))!;
         logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, request.Title, request.TargetColumn ?? _options.DefaultColumn);
         return newId.ToString();
     }
 
+    internal static bool IsTypeLabel(string? label) =>
+        label is not null && label.StartsWith("type:", StringComparison.OrdinalIgnoreCase);
+
+    internal static ArgumentException TypeLabelRefused() => new("Card type is a field now: set 'type'.");
+
     public Task AddLabelAsync(string cardId, string labelName, CancellationToken cancellationToken) =>
-        ExecCardUpdateAsync(cardId,
+        IsTypeLabel(labelName) ? throw TypeLabelRefused() : ExecCardUpdateAsync(cardId,
             "labels = CASE WHEN $3 = ANY(labels) THEN labels ELSE array_append(labels, $3) END", labelName, cancellationToken);
 
     public Task RemoveLabelAsync(string cardId, string labelName, CancellationToken cancellationToken) =>
@@ -177,6 +204,17 @@ public sealed class DbTaskBoardClient(
 
     public async Task SetFieldAsync(string cardId, string fieldName, string value, CancellationToken cancellationToken)
     {
+        if (CardFields.IsTyped(fieldName))
+        {
+            if (fieldName.Equals(CardFields.Type, StringComparison.OrdinalIgnoreCase))
+                await ExecCardUpdateAsync(cardId, "card_type = $3", CardFields.ParseType(value), cancellationToken);
+            else if (fieldName.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase))
+                await ExecCardUpdateAsync(cardId, "priority = $3", CardFields.ParsePriority(value), cancellationToken);
+            else
+                await ExecCardUpdateAsync(cardId, "estimate = $3", CardFields.ParseEstimate(value), cancellationToken);
+            return;
+        }
+
         var id = ParseId(cardId);
         var fence = ClaimFence.For(id);
         await using var cmd = dataSource.CreateCommand(
@@ -191,8 +229,16 @@ public sealed class DbTaskBoardClient(
             throw await NotFoundOrClaimLostAsync(id, cardId, fence, cancellationToken);
     }
 
-    public Task ClearFieldAsync(string cardId, string fieldName, CancellationToken cancellationToken) =>
-        ExecCardUpdateAsync(cardId, "fields = fields - $3", fieldName, cancellationToken);
+    public Task ClearFieldAsync(string cardId, string fieldName, CancellationToken cancellationToken)
+    {
+        if (fieldName.Equals(CardFields.Type, StringComparison.OrdinalIgnoreCase))
+            return ExecCardUpdateAsync(cardId, "card_type = NULL", null, cancellationToken);
+        if (fieldName.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase))
+            return ExecCardUpdateAsync(cardId, "priority = NULL", null, cancellationToken);
+        if (fieldName.Equals(CardFields.Estimate, StringComparison.OrdinalIgnoreCase))
+            return ExecCardUpdateAsync(cardId, "estimate = NULL", null, cancellationToken);
+        return ExecCardUpdateAsync(cardId, "fields = fields - $3", fieldName, cancellationToken);
+    }
 
     public Task<string> GetCurrentUserAsync(CancellationToken cancellationToken) =>
         Task.FromResult(_options.AgentUser);
@@ -220,7 +266,7 @@ public sealed class DbTaskBoardClient(
     }
 
     /// <summary>UPDATE board_card SET {setClause} for one card; <c>$3</c> is <paramref name="arg"/> when non-null.</summary>
-    private async Task ExecCardUpdateAsync(string cardId, string setClause, string? arg, CancellationToken ct)
+    private async Task ExecCardUpdateAsync(string cardId, string setClause, object? arg, CancellationToken ct)
     {
         var id = ParseId(cardId);
         var fence = ClaimFence.For(id);
@@ -279,12 +325,21 @@ public sealed class DbTaskBoardClient(
             metadata[k] = v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText();
         if (!r.IsDBNull(7)) metadata["parentCardId"] = r.GetInt64(7).ToString();
 
-        CardWorking? working = r.IsDBNull(8) ? null
-            : new CardWorking(r.GetString(8), r.GetFieldValue<DateTimeOffset>(9), r.GetFieldValue<DateTimeOffset>(10));
-        DateTimeOffset? claimedUntil = r.IsDBNull(11) ? null : r.GetFieldValue<DateTimeOffset>(11);
-        TimeSpan? remaining = r.IsDBNull(12) ? null : TimeSpan.FromSeconds(r.GetDouble(12));
+        // Typed columns win over any same-named key in fields.
+        var cardType = r.IsDBNull(8) ? null : r.GetString(8);
+        var priority = r.IsDBNull(9) ? null : r.GetString(9);
+        decimal? estimate = r.IsDBNull(10) ? null : r.GetDecimal(10);
+        if (cardType is not null) metadata[CardFields.Type] = cardType;
+        if (priority is not null) metadata[CardFields.Priority] = priority;
+        if (estimate is { } e) metadata[CardFields.Estimate] = CardFields.FormatEstimate(e);
+
+        CardWorking? working = r.IsDBNull(11) ? null
+            : new CardWorking(r.GetString(11), r.GetFieldValue<DateTimeOffset>(12), r.GetFieldValue<DateTimeOffset>(13));
+        DateTimeOffset? claimedUntil = r.IsDBNull(14) ? null : r.GetFieldValue<DateTimeOffset>(14);
+        TimeSpan? remaining = r.IsDBNull(15) ? null : TimeSpan.FromSeconds(r.GetDouble(15));
 
         return new BoardCard(id, r.GetString(1), r.GetString(2), r.GetString(3), metadata,
-            r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining);
+            r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining,
+            cardType, priority, estimate);
     }
 }

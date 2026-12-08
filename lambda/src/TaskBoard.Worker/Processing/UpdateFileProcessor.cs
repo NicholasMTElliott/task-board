@@ -285,8 +285,12 @@ public sealed class UpdateFileProcessor(
 
                 File.Delete(p.FilePath);
 
+                // The estimate that was actually sent (validated, rounded, after any setFields override), so a
+                // rejected value never reaches the parent's total.
                 double? estimateValue = null;
-                if (p.Parsed.Estimate is not null && double.TryParse(p.Parsed.Estimate, CultureInfo.InvariantCulture, out var ev))
+                if (p.Request.FieldValues is { } sent
+                    && TryGetMetadataValue(sent, CardFields.Estimate, out var sentEstimate)
+                    && double.TryParse(sentEstimate, CultureInfo.InvariantCulture, out var ev))
                     estimateValue = ev;
 
                 created.Add(new CreatedTicketWithDependencies(
@@ -342,8 +346,10 @@ public sealed class UpdateFileProcessor(
             }
         }
 
-        // Build CreateCardRequest: generationConfig values take precedence, front matter as fallback
-        var typeLabel = BuildTypeLabel(generationConfig?.TargetType ?? parsed.Type);
+        // Build CreateCardRequest: generationConfig values take precedence, front matter as fallback.
+        // The card type is a lower-case key; a value that isn't one of the workflow's cardTypes is dropped
+        // (the card is created untyped) with a warning.
+        var cardType = await ResolveCardTypeAsync(generationConfig?.TargetType ?? parsed.Type, sourceCardId, "type", ct);
         var parentId = generationConfig?.LinkToParent == true
             ? sourceCardId
             : parsed.Parent;
@@ -377,18 +383,7 @@ public sealed class UpdateFileProcessor(
         if (parsed.Estimate is not null)
         {
             fieldValues ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            fieldValues[workflowConfig.Estimation?.FieldName ?? "Estimate"] = parsed.Estimate;
-        }
-
-        // Field-based card type discriminator: if workflowConfig.CardTypeField is set, write the
-        // resolved type's display name (CardTypeDefinition.Name) into that project field.
-        var resolvedTypeKey = generationConfig?.TargetType ?? parsed.Type;
-        if (!string.IsNullOrWhiteSpace(workflowConfig.CardTypeField) && resolvedTypeKey is not null
-            && workflowConfig.CardTypes is not null
-            && workflowConfig.CardTypes.TryGetValue(resolvedTypeKey, out var resolvedTypeDef))
-        {
-            fieldValues ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            fieldValues[workflowConfig.CardTypeField!] = resolvedTypeDef.Name;
+            fieldValues[CardFields.Estimate] = parsed.Estimate;
         }
 
         // Literal field values from generationConfig.setFields (explicit values win over copyFields).
@@ -399,11 +394,15 @@ public sealed class UpdateFileProcessor(
                 fieldValues[k] = v;
         }
 
+        // Typed attributes (type, priority, estimate) are columns. Check every value before the client does,
+        // so one bad value from an agent costs that attribute, not the whole ticket.
+        fieldValues = await ValidateTypedFieldValuesAsync(fieldValues, sourceCardId, ct);
+
         var request = new CreateCardRequest(
             Title: parsed.Title,
             Body: parsed.Body,
             ParentCardId: parentId,
-            CardType: typeLabel,
+            CardType: cardType,
             TargetColumn: targetColumn,
             FieldValues: fieldValues);
 
@@ -686,39 +685,8 @@ public sealed class UpdateFileProcessor(
         if (parentCard is null || workflowConfig.CardTypes is null)
             return true;
 
-        // Find the parent's type key. Prefer the field-based discriminator if configured,
-        // then fall back to the label-based mechanism for boards that still use labels.
-        string? parentTypeKey = null;
-
-        if (!string.IsNullOrWhiteSpace(workflowConfig.CardTypeField)
-            && parentCard.Metadata is not null
-            && TryGetMetadataValue(parentCard.Metadata, workflowConfig.CardTypeField!, out var fieldValue)
-            && !string.IsNullOrWhiteSpace(fieldValue))
-        {
-            foreach (var (typeName, typeDef) in workflowConfig.CardTypes)
-            {
-                if (string.Equals(typeDef.Name, fieldValue, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(typeName, fieldValue, StringComparison.OrdinalIgnoreCase))
-                {
-                    parentTypeKey = typeName;
-                    break;
-                }
-            }
-        }
-
-        if (parentTypeKey is null && parentCard.Labels is { Count: > 0 })
-        {
-            foreach (var (typeName, typeDef) in workflowConfig.CardTypes)
-            {
-                if (string.IsNullOrWhiteSpace(typeDef.LabelPrefix)) continue;
-                var expectedLabel = $"{typeDef.LabelPrefix}:{typeName}";
-                if (parentCard.Labels.Contains(expectedLabel, StringComparer.OrdinalIgnoreCase))
-                {
-                    parentTypeKey = typeName;
-                    break;
-                }
-            }
-        }
+        // The parent's type is a column; an untyped parent (null) puts no restriction on its children.
+        var parentTypeKey = parentCard.CardType;
 
         if (parentTypeKey is null)
             return true; // No type discriminator found — no restriction applies
@@ -738,7 +706,97 @@ public sealed class UpdateFileProcessor(
             "which does not allow child type '{TargetType}'. AllowedChildren: [{Allowed}]",
             parentCardId, parentTypeKey, targetType,
             string.Join(", ", parentTypeDef.AllowedChildren));
+        await AddWarningEventAsync(parentCardId,
+            $"No `{targetType}` ticket was created: this card's type is `{parentTypeKey}`, which does not allow `{targetType}` children " +
+            $"(allowed: {(parentTypeDef.AllowedChildren.Count == 0 ? "none" : string.Join(", ", parentTypeDef.AllowedChildren))}).", ct);
         return false;
+    }
+
+    /// <summary>A <c>run</c> event with outcome <c>warning</c> on the source card, so the owner sees what was skipped. Best effort.</summary>
+    private async Task AddWarningEventAsync(string cardId, string body, CancellationToken ct)
+    {
+        try
+        {
+            await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run, body, Outcome: "warning"), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Could not record a warning event on card #{CardId}", cardId);
+        }
+    }
+
+    /// <summary>
+    /// The card type for a generated ticket: lower-cased key. A value that isn't valid, or isn't a key in the
+    /// workflow's <c>cardTypes</c> (when it declares any), becomes the workflow's default type (its first
+    /// <c>cardTypes</c> key) with a warning. An omitted type stays null (untyped); so does a bad one when the
+    /// workflow declares no card types.
+    /// </summary>
+    private async Task<string?> ResolveCardTypeAsync(string? raw, string sourceCardId, string where, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        var defaultType = workflowConfig.CardTypes is { Count: > 0 } declared ? declared.Keys.First() : null;
+        var outcome = defaultType is null ? "created untyped" : $"created as `{defaultType}`";
+
+        string key;
+        try
+        {
+            key = CardFields.ParseType(raw);
+        }
+        catch (ArgumentException ex)
+        {
+            logger.LogWarning("Generated ticket {Where} replaced by the default type: {Message}", where, ex.Message);
+            await AddWarningEventAsync(sourceCardId, $"A generated ticket was {outcome}: {ex.Message}", ct);
+            return defaultType;
+        }
+
+        if (workflowConfig.CardTypes is { Count: > 0 } types && !types.ContainsKey(key))
+        {
+            logger.LogWarning("Generated ticket type '{Type}' is not a key in cardTypes; using the default '{Default}'", key, defaultType);
+            await AddWarningEventAsync(sourceCardId,
+                $"A generated ticket was {outcome}: type `{key}` is not one of this workflow's card types ({string.Join(", ", types.Keys)}).", ct);
+            return defaultType;
+        }
+
+        return key;
+    }
+
+    /// <summary>
+    /// Checks the typed keys (type, priority, estimate; any case) of a new ticket's field values. A valid value is
+    /// normalised (<c>P1</c>, <c>2.5</c>, lower-case type); an invalid one is dropped with a warning.
+    /// </summary>
+    private async Task<Dictionary<string, string>?> ValidateTypedFieldValuesAsync(
+        Dictionary<string, string>? fieldValues, string sourceCardId, CancellationToken ct)
+    {
+        if (fieldValues is null)
+            return null;
+
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in fieldValues)
+        {
+            if (!CardFields.IsTyped(key))
+            {
+                result[key] = value;
+                continue;
+            }
+
+            try
+            {
+                if (key.Equals(CardFields.Priority, StringComparison.OrdinalIgnoreCase))
+                    result[CardFields.Priority] = CardFields.ParsePriority(value);
+                else if (key.Equals(CardFields.Estimate, StringComparison.OrdinalIgnoreCase))
+                    result[CardFields.Estimate] = CardFields.FormatEstimate(CardFields.ParseEstimate(value));
+                else if (await ResolveCardTypeAsync(value, sourceCardId, "type field", ct) is { } type)
+                    result[CardFields.Type] = type;
+            }
+            catch (ArgumentException ex)
+            {
+                logger.LogWarning("Generated ticket {Field} dropped: {Message}", key, ex.Message);
+                await AddWarningEventAsync(sourceCardId, $"A generated ticket was created without its {key.ToLowerInvariant()}: {ex.Message}", ct);
+            }
+        }
+        return result.Count == 0 ? null : result;
     }
 
     private static bool TryGetMetadataValue(
@@ -759,28 +817,6 @@ public sealed class UpdateFileProcessor(
         return false;
     }
 
-    /// <summary>
-    /// Formats a type label from a raw type string, using the cardTypes config for the label prefix.
-    /// Falls back to "type:{rawType}" if the type is not in the config.
-    /// </summary>
-    internal string? BuildTypeLabel(string? rawType)
-    {
-        if (rawType is null) return null;
-
-        if (workflowConfig.CardTypes is not null
-            && workflowConfig.CardTypes.TryGetValue(rawType, out var typeDef))
-        {
-            // Empty/null LabelPrefix means the card type opts out of labels entirely
-            // (board uses a project field for type discrimination instead).
-            if (string.IsNullOrWhiteSpace(typeDef.LabelPrefix))
-                return null;
-
-            return $"{typeDef.LabelPrefix}:{rawType}";
-        }
-
-        // Fallback: use the default prefix "type"
-        return $"type:{rawType}";
-    }
 
     /// <summary>
     /// Parses a new-ticket update file with optional YAML front matter.

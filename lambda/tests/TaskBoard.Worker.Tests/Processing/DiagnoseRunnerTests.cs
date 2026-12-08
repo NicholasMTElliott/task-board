@@ -93,7 +93,6 @@ public class DiagnoseRunnerTests
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(
             string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null)
             => Task.FromResult<IReadOnlyList<BoardCard>>([card]);
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);
@@ -296,7 +295,7 @@ public class DiagnoseRunnerTests
                     Column: "Ready",
                     Filters:
                     [
-                        new CardFilter(FilterTypes.Label, FilterOperators.Exists, Value: "type:task"),
+                        new CardFilter(FilterTypes.Label, FilterOperators.Exists, Value: "needs-agent"),
                     ]),
             },
             Roles: new());
@@ -309,7 +308,7 @@ public class DiagnoseRunnerTests
         var output = await RunDiagnose(card, workflow);
 
         Assert.Contains("SKIPPED", output);
-        Assert.Contains("label 'type:task' required", output);
+        Assert.Contains("label 'needs-agent' required", output);
         Assert.Contains("Most likely cause: a label is missing", output);
     }
 
@@ -358,7 +357,7 @@ public class DiagnoseRunnerTests
                 ["priority"] = "Critical",
                 ["EmptyField"] = "",
             },
-            Labels: ["type:task"],
+            Labels: ["needs-agent"],
             Assignees: ["alice", "bob"]);
 
         var output = await RunDiagnose(card, BuildSharedColumnWorkflow());
@@ -366,7 +365,7 @@ public class DiagnoseRunnerTests
         Assert.Contains("Card 1: T", output);
         Assert.Contains("Column:    Ready", output);
         Assert.Contains("Assignees: @alice, @bob", output);
-        Assert.Contains("Labels:    type:task", output);
+        Assert.Contains("Labels:    needs-agent", output);
         Assert.Contains("Activity=Design", output);
         Assert.Contains("priority=Critical", output);
         Assert.DoesNotContain("EmptyField=", output);   // empty values omitted
@@ -489,7 +488,6 @@ public class DiagnoseRunnerTests
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken ct) => Task.FromResult(card);
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null)
             => Task.FromResult<IReadOnlyList<BoardCard>>([card]);
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);
@@ -535,7 +533,6 @@ public class DiagnoseRunnerTests
             => throw new InvalidOperationException("card not found");
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null)
             => Task.FromResult<IReadOnlyList<BoardCard>>([]);
-        public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);

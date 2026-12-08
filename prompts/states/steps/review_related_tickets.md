@@ -15,10 +15,10 @@ If you can't identify the relationship from the OTHER ticket's text alone — wi
 
 ## What to do
 
-1. Read this ticket's task file (`.aiboard/tasks/{TaskId}.md`).
+1. Read this ticket's task file (`.aiboard/tasks/{TaskId}.md`). It is read-only.
 2. Read every other task file in `.aiboard/tasks/` (and any subdirectories of related-card folders if cross-references already exist).
 3. For each candidate related ticket, ask: does this ticket's TEXT name something this one's text also names (component, system area, API, data model, file path, ticket number)? If yes, document the relationship. If no, skip it.
-4. Write findings into this ticket's task file under a `## Related Ticket Analysis` section. For each related ticket: card number + title, nature of the relationship, specific impact area as named in the other ticket's text, risk or constraint for the upcoming design.
+4. Put your findings in `section_update.content`. For each related ticket: card number + title, nature of the relationship, specific impact area as named in the other ticket's text, risk or constraint for the upcoming design.
 5. If you find a hard blocker relationship that is missing from the ticket relationships, write `.aiboard/updates/relationships.yaml` to add it. This includes obvious dependencies decomposition should have created but missed.
 
 ## What this step is NOT
