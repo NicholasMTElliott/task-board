@@ -33,7 +33,17 @@ export type Question = {
 export type Answer = { questionId: number; selected: number[]; text: string | null };
 export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
 /** One history line: kind "comment" is a person; any other kind is the worker's run log (card_event). */
-export type HistoryEntry = { kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean };
+export type HistoryEntry = {
+  kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean;
+  /** The run-log event id; null for a person's comment. */
+  eventId: number | null; state: string | null; outcome: string | null;
+};
+/**
+ * Which events are the proof for the decision the card waits on, resolved by the server from the workflow.
+ * `events`: `eventIds` (headline first, then gate events of the same run); `structured`: plan, step and question decisions
+ * carry their own proof; `missing`: nothing recorded matches; `none`: the column asks nothing of the owner.
+ */
+export type DecisionProof = { status: "events" | "structured" | "missing" | "none"; eventIds: number[]; sectionKey: string | null };
 export type CardRef = { id: string; title: string | null; column?: string | null };
 /** One agent-written (or owner-edited) part of a card. `contentHash` is sent back as `baseHash` when editing. */
 export type Section = {
@@ -49,6 +59,7 @@ export type CardDetail = {
   parent: CardRef | null;
   children: CardRef[];
   blockedBy: CardRef[];
+  decisionProof: DecisionProof;
 };
 
 export type Evidence = {

@@ -3,7 +3,7 @@ import { test, expect, projectUrl, axe } from "./fixtures";
 test.describe("Ticket: decide in one place", () => {
   test("answering questions needs an answer, then shows a receipt and moves the card", async ({ owner, seed }) => {
     const id = await seed.card("Clarify scope", "Design Questions");
-    await seed.event(id, "step", "senior_engineer in Ready for Design (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.", { step: "create_design" });
+    await seed.event(id, "step", "senior_engineer in Ready for Design (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.", { step: "create_design", state: "Ready for Design", outcome: "NEEDS_INFO" });
 
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
@@ -38,7 +38,7 @@ test.describe("Ticket: decide in one place", () => {
 
   test("agent text is shown as text, never run as HTML", async ({ owner, seed }) => {
     const id = await seed.card("Injection", "Tested");
-    await seed.event(id, "step", 'All good <img src=x onerror="window.pwned=1"> <!-- hidden -->', { step: "qa" });
+    await seed.event(id, "step", 'All good <img src=x onerror="window.pwned=1"> <!-- hidden -->', { step: "code_review", state: "Ready for Code Review", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".verdict")).toContainText('<img src=x onerror="window.pwned=1">');
     await expect(owner.locator(".verdict")).toContainText("<!-- hidden -->");
@@ -70,7 +70,7 @@ test.describe("Ticket: decide in one place", () => {
 
   test("ticket passes WCAG AA checks", async ({ owner, seed }) => {
     const id = await seed.card("Approve me", "Tested");
-    await seed.event(id, "step", "All checks pass.", { step: "qa" });
+    await seed.event(id, "step", "All checks pass.", { step: "code_review", state: "Ready for Code Review", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".verdict")).toBeVisible();
     expect(await axe(owner)).toEqual([]);
@@ -80,7 +80,7 @@ test.describe("Ticket: decide in one place", () => {
 test.describe("Ticket: actions follow the workflow", () => {
   test("approving a design in the step workflow goes to planning, not straight to building", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await seed.event(id, "step", "Design: add a CLI in src/cli.js.", { step: "create_design" });
+    await seed.event(id, "step", "Design: add a CLI in src/cli.js.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Approve the design?");
@@ -92,7 +92,7 @@ test.describe("Ticket: actions follow the workflow", () => {
 
   test("a story at Designed can still be approved when the workflow has no tasking column", async ({ owner, seed }) => {
     const id = await seed.card("Greeter feature", "Designed", { type: "story" });
-    await seed.event(id, "step", "Design: a greeter feature.", { step: "create_design" });
+    await seed.event(id, "step", "Design: a greeter feature.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Approve the design?");

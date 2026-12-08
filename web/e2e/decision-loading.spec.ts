@@ -202,7 +202,7 @@ test.describe("Decision loading", () => {
 
   test("a decision on a card that moved since it was opened is refused and writes nothing", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
@@ -217,7 +217,7 @@ test.describe("Decision loading", () => {
 
   test("approving with a note posts the note and moves the card together", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Keep it small.");

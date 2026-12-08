@@ -67,7 +67,7 @@ test.describe("Receipt and Review next", () => {
 
   test("an empty queue says so and focuses Back to inbox", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await owner.goto(projectUrl(seed, id));
     await owner.getByRole("button", { name: "Approve, plan the steps" }).click();
     await expect(owner.getByRole("status")).toContainText("Design approved.");

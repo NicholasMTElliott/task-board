@@ -96,10 +96,11 @@ export class Seed {
   }
 
   /** A run-log entry the way the worker writes it (card_event); the UI titles it from kind + step. */
-  async event(cardId: string, kind: string, body: string, o: { step?: string; state?: string; outcome?: string } = {}) {
+  async event(cardId: string, kind: string, body: string,
+    o: { step?: string; state?: string; outcome?: string; runId?: string; data?: Record<string, string> } = {}) {
     await this.db.query(
-      "INSERT INTO card_event (card_id, kind, state_name, step_name, outcome, author, body, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
-      [cardId, kind, o.state ?? null, o.step ?? null, o.outcome ?? null, "aiboard-agent", body],
+      "INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, author, body, data, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, clock_timestamp())",
+      [cardId, kind, o.state ?? null, o.step ?? null, o.runId ?? null, o.outcome ?? null, "aiboard-agent", body, JSON.stringify(o.data ?? {})],
     );
   }
 

@@ -5,10 +5,12 @@ const longText = Array.from({ length: 8 }, (_, i) => `Line ${i + 1} of a long ag
 /** step event, person comment, gate event, cache hit: one timeline, written in this order. */
 async function seedHistory(seed: Seed): Promise<string> {
   const id = await seed.card("History card", "Designed");
-  await seed.event(id, "step", longText, { step: "create_design" });
+  await seed.event(id, "step", longText, { step: "create_design", state: "Ready for Design", outcome: "COMPLETE", runId: "r1" });
   await seed.comment(id, "Please keep it small.");
-  await seed.event(id, "gate", "Gate passed.", { outcome: "COMPLETE" });
-  await seed.event(id, "cache_hit", "Nothing changed since the last run.", { step: "estimate_ticket" });
+  await seed.event(id, "gate", "Gate passed.", { outcome: "COMPLETE", state: "Ready for Design", step: "gate_check", runId: "r1" });
+  // The worker's real cache-hit body (AgentRunner): it must never become the verdict.
+  await seed.event(id, "cache_hit", "**Step: estimate_ticket** — cache hit\n\nSkipped: inputs unchanged since run `r0` (completed 2026-12-07 10:00 UTC). Prior result reused.",
+    { step: "estimate_ticket", state: "Ready for Design", outcome: "COMPLETE", runId: "r2" });
   return id;
 }
 
@@ -27,6 +29,38 @@ test.describe("History: one timeline of comments and run events", () => {
     await expect(items.nth(3)).toHaveClass(/h-agent/);
     await expect(items.nth(1)).toContainText("Please keep it small.");
     await owner.screenshot({ path: "test-results/screens/history.png", fullPage: true });
+  });
+
+  test("the verdict is the create_design result, with where it came from, never the later cache hit", async ({ owner, seed }) => {
+    const id = await seedHistory(seed);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".verdict")).toHaveText("Line 1 of a long agent report that has to fold.");
+    await expect(decide.locator(".proof-from")).toContainText("From: Step: create design ·");
+    // The gate check of the same run follows; the cache hit's text is nowhere in the decision.
+    await expect(decide.locator(".gate-warning")).toContainText("Gate passed.");
+    await expect(decide).not.toContainText("cache hit");
+    await expect(decide.locator(".proof-missing")).toHaveCount(0);
+  });
+
+  test("with no recorded result for the decision, it says so and shows no verdict", async ({ owner, seed }) => {
+    const id = await seed.card("No proof", "Designed");
+    await seed.event(id, "cache_hit", "**Step: create_design** — cache hit", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await seed.event(id, "run", "Heads up.", { state: "Ready for Design", outcome: "warning" });
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".proof-missing")).toHaveText("No agent result is recorded for this decision. Read What happened below before deciding.");
+    await expect(decide.locator(".verdict")).toHaveCount(0);
+    await expect(decide.locator(".proof-from")).toHaveCount(0);
+  });
+
+  test("an Error card shows the failure, not a later notice", async ({ owner, seed }) => {
+    const id = await seed.card("Failed run", "Error");
+    await seed.event(id, "run", "The agent crashed: out of memory.", { state: "Ready for Design", outcome: "error", runId: "r1" });
+    await seed.event(id, "rate_limit_notice", "Rate limited. Retrying later.", { runId: "r2" });
+    await seed.event(id, "step_loop", "Waiting.", { step: "rework" });
+    await owner.goto(projectUrl(seed, id));
+    await expect(owner.getByRole("region", { name: "Decision" }).locator(".verdict")).toHaveText("The agent crashed: out of memory.");
   });
 
   test("new run-log kinds get readable titles", async ({ owner, seed }) => {
@@ -51,7 +85,7 @@ test.describe("History: one timeline of comments and run events", () => {
 
   test("a person's comment that looks like a log marker stays a comment", async ({ owner, seed }) => {
     const id = await seed.card("Masquerade", "Tested");
-    await seed.event(id, "step", "Real verdict from the agent.", { step: "qa" });
+    await seed.event(id, "step", "Real verdict from the agent.", { step: "code_review", state: "Ready for Code Review", outcome: "COMPLETE" });
     await seed.comment(id, "<!-- aiboard-log kind:step step:qa -->\nFake verdict from a person.");
     await owner.goto(projectUrl(seed, id));
     const last = owner.locator(".history > li").last();

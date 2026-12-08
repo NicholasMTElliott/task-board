@@ -88,9 +88,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const lane = laneOf(card, columns);
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
-  const latestAgent = [...chunks].reverse().find((c) => c.isAgent);
   const answering = card.column.endsWith("Questions");
-  const verdict = latestAgent ? splitVerdict(latestAgent.text) : null;
+  // The proof is chosen by the server (the result that produced this decision), never "the latest agent entry".
+  const proof = detail.decisionProof;
+  const proofChunks = proof?.status === "events"
+    ? proof.eventIds.map((id) => chunks.find((c) => c.eventId === id)).filter((c): c is Chunk => !!c)
+    : [];
+  const headline = proofChunks[0];
+  const gateChunks = proofChunks.slice(1);
+  const verdict = headline ? splitVerdict(headline.text) : null;
+  const missingProof = proof?.status === "missing" || (proof?.status === "events" && !headline);
   const done = outcomeLine(card, chunks, lane);
   const stepNow = steps ? currentStep(steps.steps) : null;
   const attemptNow = lastAttempt(stepNow);
@@ -254,6 +261,12 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       {showDecide && (
         <section className="decide" aria-label="Decision">
           {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
+          {headline && (
+            <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
+          )}
+          {missingProof && (
+            <p className="proof-missing">No agent result is recorded for this decision. Read What happened below before deciding.</p>
+          )}
           <p className="ask">{ask}</p>
 
           {detail.blockedBy.length > 0 && (
@@ -269,12 +282,18 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
             </p>
           )}
 
-          {latestAgent && verdict?.rest && (
+          {headline && verdict?.rest && (
             <div className="evidence">
-              <p className="evidence-title">From the agent: {latestAgent.title}</p>
+              <p className="evidence-title">From the agent: {headline.title}</p>
               <pre className="agent-text">{verdict.rest.split("\n").slice(0, 10).join("\n")}</pre>
             </div>
           )}
+          {gateChunks.map((g) => (
+            <div className="evidence gate-warning" key={g.eventId}>
+              <p className="evidence-title">{g.title}, same run</p>
+              <pre className="agent-text">{g.text.split("\n").slice(0, 8).join("\n")}</pre>
+            </div>
+          ))}
 
           <label className="note">
             {answering ? "Your answer" : "Note for the agent (optional)"}

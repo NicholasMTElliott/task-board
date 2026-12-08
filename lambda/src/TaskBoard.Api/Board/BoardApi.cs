@@ -19,13 +19,15 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
 /// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
 public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
-public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
+/// <summary><c>EventId</c> is the <c>card_event</c> id (null for a comment); <c>State</c> and <c>Outcome</c> are what the worker recorded.</summary>
+public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent,
+    long? EventId = null, string? State = null, string? Outcome = null);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
 /// <summary>One agent-written (or owner-edited) section of a card. <c>ContentHash</c> is what an edit must send back as <c>baseHash</c>.</summary>
 public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
     CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy,
-    IReadOnlyList<SectionDto> Sections);
+    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof);
 /// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
@@ -103,7 +105,8 @@ public static partial class BoardApi
                 : Summary(c)));
         });
 
-        cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, CancellationToken ct) =>
+        cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
+            TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -112,10 +115,13 @@ public static partial class BoardApi
             try
             {
                 var card = await board.GetCardAsync(id, ct); // project-scoped; throws if not ours
-                var history = await HistoryAsync(db, project, card.Id, ct);
+                var (history, events) = await HistoryAsync(db, project, card.Id, ct);
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
                 var sections = await Sections(db, project).ListAsync(card.Id, ct);
+                var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct)).Count > 0;
+                var proof = DecisionProof.Resolve(wf, card.ColumnId, open, events,
+                    sections.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
@@ -123,7 +129,7 @@ public static partial class BoardApi
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList(),
-                    sections.Select(ToDto).ToList()));
+                    sections.Select(ToDto).ToList(), proof));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {
@@ -293,7 +299,8 @@ public static partial class BoardApi
     /// Which table a row came from decides <c>IsAgent</c>, never its text. Ties: events before comments, then id.
     /// <paramref name="cardId"/> must already be project-checked.
     /// </summary>
-    private static async Task<List<HistoryEntryDto>> HistoryAsync(NpgsqlDataSource db, string project, string cardId, CancellationToken ct)
+    private static async Task<(List<HistoryEntryDto> Entries, IReadOnlyList<TaskBoard.Board.Events.CardEventRecord> Events)> HistoryAsync(
+        NpgsqlDataSource db, string project, string cardId, CancellationToken ct)
     {
         var rows = new List<(DateTimeOffset At, int Source, long Id, HistoryEntryDto Entry)>();
         await using (var cmd = db.CreateCommand(
@@ -308,9 +315,10 @@ public static partial class BoardApi
             }
         }
         var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
-        foreach (var e in await events.ListAsync(cardId, ct))
-            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true)));
-        return rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList();
+        var records = await events.ListAsync(cardId, ct);
+        foreach (var e in records)
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome)));
+        return (rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList(), records);
     }
 
     /// <summary>Per-request client: scoped to the route's project; writes are attributed to the signed-in user.</summary>

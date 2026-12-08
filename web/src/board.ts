@@ -135,14 +135,14 @@ export function whereLine(card: CardSummary): string {
     : `${[kindOf(card), ...extra].join(" · ")} · in ${card.column}`;
 }
 
-export type Chunk ={ title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
+export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null };
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
 export function toChunk(e: HistoryEntry): Chunk {
   const when = new Date(e.createdAt);
   // Plain text only (agent output is untrusted, HTML comments and all); drop markdown bold markers that read as noise.
   const raw = e.body.replaceAll("**", "").trim();
-  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false };
+  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false, eventId: null };
 
   const kind = e.kind;
   const step = (e.step ?? "").replaceAll("_", " ");
@@ -161,7 +161,7 @@ export function toChunk(e: HistoryEntry): Chunk {
     rate_limit_notice: "Rate limited",
     cross_card_notification: "Note from another card",
   };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null };
 }
 
 // Agent comments open with routing lines the owner never needs ("implementer in Implementing

@@ -10,7 +10,7 @@ test.describe("Card sections", () => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "review_related_tickets", "No related tickets.");
     await seed.section(id, "design", DESIGN);
-    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
 
     await owner.goto(projectUrl(seed, id));
     const panel = owner.getByRole("region", { name: "Card sections" });
@@ -171,7 +171,7 @@ test.describe("Card sections", () => {
       const id = await seed.card("Greeter CLI", "Designed");
       await seed.section(id, "review_related_tickets", "No related tickets.");
       await seed.section(id, "design", DESIGN, { kind: "owner", by: "someone@example.com" });
-      await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+      await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
       await owner.goto(projectUrl(seed, id));
       await expect(owner.locator(".section-meta").last()).toContainText("Edited by someone@example.com");
       expect(await axe(owner)).toEqual([]);
