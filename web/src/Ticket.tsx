@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import "./ticket.css";
 import { api, type Blocker, type CardSummary, type Column, type DependencyGate } from "./api";
 import { useNoteDraft, useQuestionDrafts } from "./drafts";
+import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
-import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
+import { actionsFor, askFor, clock, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
   project: string; cardId: string; columns: Column[]; user: string;
   /** The owner's queue in Home's order; "Review next" is its first card that isn't this one. */
   queue: CardSummary[];
+  /** The project's card list when it belongs to this project (undefined while it loads); children look their status up here. */
+  cards?: CardSummary[];
   /** The owner got here by navigating inside the app: move focus to the heading once the card has loaded. */
   focusHeading: boolean;
   onChanged: () => void;
@@ -34,6 +38,11 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const [settleFailed, setSettleFailed] = useState(false);
   // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
   const [decisionCount, setDecisionCount] = useState(0);
+  // Section editors with unsaved text, by key. Nothing reads it yet; decisions will wait on it.
+  const dirtySections = useRef(new Set<string>());
+  const onDirtyChange = useCallback((key: string, dirty: boolean) => {
+    if (dirty) dirtySections.current.add(key); else dirtySections.current.delete(key);
+  }, []);
 
   const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
   const fetchSteps = useCallback(() => api.steps(project, cardId), [project, cardId]);
@@ -132,6 +141,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   // The last answer was "no open questions" but the latest read failed: that may be out of date, so nothing can be sent yet.
   const decidable = lane === "you" || lane === "backlog";
   const unconfirmed = !settling && decidable && questions !== undefined && questions.length === 0 && questionsRes.res.status === "failed";
+  const blockReason = unconfirmed ? "unconfirmed" : undefined;
   const retry = () => { load(); };
   if (settling) {
     if (settleFailed) {
@@ -164,14 +174,14 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
           </>
         );
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blocked={unconfirmed} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blockReason={blockReason} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
           decision = (
             <>
               {banner}
               <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blocked={unconfirmed}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
@@ -286,49 +296,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={async () => { await load(); }} />
+        working={!!card.working} user={user} reload={async () => { await load(); }} onDirtyChange={onDirtyChange} />
 
       {(decision || showDecide) && dependencyNote}
 
       {decision}
 
       {showDecide && (
-        <section className="decide" aria-label="Decision">
-          {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
-          {headline && (
-            <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
-          )}
-          {missingProof && (
-            <p className="proof-missing">No agent result is recorded for this decision. Read What happened below before deciding.</p>
-          )}
-          <p className="ask">{ask}</p>
-
-          {headline && verdict?.rest && (
-            <div className="evidence">
-              <p className="evidence-title">From the agent: {headline.title}</p>
-              <pre className="agent-text">{verdict.rest.split("\n").slice(0, 10).join("\n")}</pre>
-            </div>
-          )}
-          {gateChunks.map((g) => (
-            <div className="evidence gate-warning" key={g.eventId}>
-              <p className="evidence-title">{g.title}, same run</p>
-              <pre className="agent-text">{g.text.split("\n").slice(0, 8).join("\n")}</pre>
-            </div>
-          ))}
-
-          <label className="note">
-            {answering ? "Your answer" : "Note for the agent (optional)"}
-            <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={answering ? 3 : 2} />
-          </label>
-          {actionErr && <p className="error" role="alert">{actionErr}</p>}
-          <div className="actions">
-            {actionsFor(card, columns).map((a) => (
-              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy || unconfirmed} onClick={() => move(a.to, answering && a.primary)}>
-                {answering && a.primary ? "Send answer" : a.label}
-              </button>
-            ))}
-          </div>
-        </section>
+        <GenericDecision verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} ask={ask}
+          answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy} blockReason={blockReason}
+          actions={actionsFor(card, columns)} onMove={move} />
       )}
 
       {detail.children.length > 0 && (
@@ -440,8 +417,6 @@ function RefreshBanner({ what, onRetry }: { what: "answers" | "note"; onRetry: (
     </p>
   );
 }
-
-const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 function History({ chunks, collapsed }: { chunks: Chunk[]; collapsed: boolean }) {
   const list = chunks.length === 0

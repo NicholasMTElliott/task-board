@@ -1,6 +1,8 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import "./steps.css";
+import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
 import { useNoteDraft } from "./drafts";
+import { EvidenceList, EvidenceOpener } from "./Evidence";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -112,14 +114,15 @@ function ApprovalModeControl({ mode, setMode, visibleLegend }: {
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, blocked = false, onSubmit, onDone, onFailed, onModeChanged }: {
+export function ContractDecision({ project, cardId, info, blockReason, onSubmit, onDone, onFailed, onModeChanged }: {
   project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
-  /** Sending waits (open questions couldn't be checked); what is typed stays. */
-  blocked?: boolean;
+  /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
+  blockReason?: string;
   /** The server refused or failed: re-read, so what is on screen is the current decision. */
   onFailed: (message: string) => void;
   onModeChanged: () => void;
 }) {
+  const blocked = blockReason !== undefined;
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -220,12 +223,13 @@ function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<ty
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, heading, blocked = false, onSubmit, onDone, onFailed }: {
+export function StepDecision({ project, cardId, step, attempt, heading, blockReason, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
-  /** Sending waits (open questions couldn't be checked); what is typed stays. */
-  blocked?: boolean;
+  /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
+  blockReason?: string;
   onFailed: (message: string) => void;
 }) {
+  const blocked = blockReason !== undefined;
   const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
@@ -467,6 +471,7 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
 
 /** Done criteria, each with the numbers of the evidence that supports it. */
 function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
+  const openEvidence = useContext(EvidenceOpener);
   return (
     <ul className="criteria">
       {step.doneCriteria.map((c, i) => {
@@ -477,7 +482,7 @@ function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
             {c}
             {refs.length > 0
               ? <span className="refs"> Evidence {refs.map((e) => (
-                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(`ev-s-${e.id}`)}>
+                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => openEvidence(`ev-s-${e.id}`)}>
                     {e.seq}
                   </button>
                 )).reduce<ReactNode[]>((acc, x, j) => j ? [...acc, ", ", x] : [x], [])}</span>
@@ -489,85 +494,3 @@ function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
   );
 }
 
-// Not an <a href="#…">: the app routes on the URL hash, so an anchor would navigate away.
-function showEvidence(elementId: string) {
-  const el = document.getElementById(elementId);
-  if (!el) return;
-  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
-  el.focus({ preventScroll: true });
-}
-
-function backToCriterion(evidenceId: number) {
-  const el = document.getElementById(`ref-${evidenceId}`);
-  if (!el) return;
-  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
-  el.focus({ preventScroll: true });
-}
-
-/**
- * `idPrefix` keeps element ids unique where the same attempt's evidence can appear twice on a page
- * (ev-s = the decision, ev-s-cmp = Compare, ev-s-tl = timeline, ev-q = a question). `labelled` shows where each item
- * came from: the server (a diff) or the agent. Logs that only repeat the server check output are left out.
- */
-export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false }: {
-  project: string; evidence: Evidence[]; idPrefix: string; labelled?: boolean; backToCriterion?: boolean;
-}) {
-  const shown = evidence.filter((e) => !e.duplicatesCheckOutput);
-  if (shown.length === 0) return <p className="quiet">No evidence attached.</p>;
-  return (
-    <ol className="evidence-list">
-      {shown.map((e) => (
-        <li key={e.id} id={`${idPrefix}-${e.id}`} tabIndex={-1}>
-          {labelled && (
-            <span className={`src src-${e.source === "server" ? "server" : "agent"}`}>
-              {e.source === "server" ? "From the server" : "Attached by the agent"}
-            </span>
-          )}
-          <EvidenceItem project={project} e={e} />
-          {backable && e.criterionIndex !== null && (
-            <button type="button" className="link back-to-criterion" onClick={() => backToCriterion(e.id)}>Back to criterion</button>
-          )}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function EvidenceItem({ project, e }: { project: string; e: Evidence }) {
-  const url = api.artifactUrl(project, e.sha256);
-  const label = <span className="ev-caption"><span className="ev-n">{e.seq}</span> {e.caption}</span>;
-  if (e.kind === "image") {
-    return (
-      <figure>
-        <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={e.caption} loading="lazy" /></a>
-        <figcaption>{label}</figcaption>
-      </figure>
-    );
-  }
-  if (e.kind === "video") {
-    return (
-      <figure>
-        <video src={url} controls preload="metadata" />
-        <figcaption>{label}</figcaption>
-      </figure>
-    );
-  }
-  return <TextEvidence url={url} label={label} />;
-}
-
-/** Diffs, logs and notes: fetched when opened, shown as plain text. */
-function TextEvidence({ url, label }: { url: string; label: ReactNode }) {
-  const [text, setText] = useState<string | null>(null);
-  return (
-    <details
-      className="ev-text"
-      onToggle={(ev) => {
-        if ((ev.target as HTMLDetailsElement).open && text === null)
-          fetch(url, { credentials: "same-origin" }).then((r) => r.text()).then(setText).catch(() => setText("(could not load)"));
-      }}
-    >
-      <summary>{label}</summary>
-      <pre className="agent-text">{text ?? "Loading…"}</pre>
-    </details>
-  );
-}

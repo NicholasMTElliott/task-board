@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, type Answer, type Question } from "./api";
-import { EvidenceList } from "./Steps";
+import "./questions.css";
+import { EvidenceList } from "./Evidence";
 import type { Draft, QuestionDrafts } from "./drafts";
 
 // Agent questions as decisions: what is being decided, the situation, the evidence, then a few

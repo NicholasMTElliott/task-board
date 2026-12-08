@@ -1,4 +1,5 @@
 import { useState } from "react";
+import "./home.css";
 import { api, type CardSummary, type Column } from "./api";
 import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
 

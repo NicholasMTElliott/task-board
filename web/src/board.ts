@@ -141,6 +141,9 @@ export function whereLine(card: CardSummary): string {
     : `${[kindOf(card), ...extra].join(" · ")} · in ${card.column}`;
 }
 
+/** "14:05" in the owner's locale, from an ISO time. */
+export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
 export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null };
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */

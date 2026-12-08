@@ -1,0 +1,74 @@
+/* ── ticket ────────────────────────────────────────────── */
+.ticket { max-width: 46rem; }
+.ticket section { margin-top: 2rem; }
+.crumbs { display: flex; gap: 0.5rem; flex-wrap: wrap; color: var(--muted); margin-bottom: 1rem; font-size: var(--step--1); }
+.crumbs a + a::before { content: "/"; margin-right: 0.5rem; color: var(--rule); }
+.ticket-head h1 { margin-top: 0.5rem; }
+.ticket-head h1:focus { outline: none; } /* focused by script after navigating; not a control */
+.where { color: var(--muted); margin: 0; }
+@media (max-width: 40rem) {
+  /* The question is the large text: the title steps down, and the kind/column line joins the tag row. */
+  .ticket-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.6rem; }
+  .ticket-head .tag { order: 1; }
+  .ticket-head .where { order: 2; font-size: var(--step--1); }
+  .ticket-head h1 { order: 3; flex-basis: 100%; margin: 0.2rem 0 0; font-size: var(--step-1); }
+}
+
+.decide {
+  background: var(--surface); border: 2px solid var(--you); border-radius: 10px; padding: 1.1rem 1.25rem;
+}
+.ticket section.decide { margin-top: 1.5rem; }
+.evidence { border-left: 3px solid var(--agent); padding: 0.1rem 0 0.1rem 0.9rem; margin-bottom: 1.1rem; }
+.evidence-title { font-weight: 700; margin: 0 0 0.3rem; color: var(--agent); }
+.verdict { font-size: var(--step-1); margin: 0 0 0.35rem; overflow-wrap: anywhere; }
+.proof-from { margin: 0 0 0.6rem; color: var(--muted); font-size: var(--step--1); }
+.proof-missing { margin: 0 0 0.6rem; padding: 0.5rem 0.75rem; border-radius: 6px; border: 1px solid var(--rule); }
+.receipt { background: var(--agent-wash); color: var(--agent); font-weight: 700; padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1rem; }
+.receipt p { margin: 0; }
+.receipt-next { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: 0.6rem; }
+.receipt a { color: inherit; overflow-wrap: anywhere; }
+.receipt .next-link { font-size: var(--step-1); }
+.receipt-empty { font-weight: 400; }
+.working-note { background: var(--agent-wash); color: var(--agent); padding: 0.75rem 1rem; border-radius: 6px; margin: 1rem 0 0; overflow-wrap: anywhere; }
+.outcome { font-size: var(--step-1); font-weight: 700; color: var(--done); margin: 1rem 0 0; }
+.callout.blocker { background: var(--stop-wash); color: var(--stop); margin: 0 0 1rem; }
+.history-wrap { margin-top: 2rem; }
+.history-wrap > summary { cursor: pointer; font-weight: 700; font-size: var(--step-1); }
+.ask { font-size: var(--step-2); font-weight: 700; line-height: 1.25; margin: 0 0 1rem; max-width: 30ch; }
+.note textarea { font-weight: 400; }
+.move-to { display: inline-flex; gap: 0.4rem; align-items: center; }
+.move-to label { margin: 0; }
+.move-to select { padding: 0.5rem; border-radius: 6px; border: 1px solid var(--control); background: var(--surface); }
+
+.callout { padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1.5rem; }
+.callout.caution { background: var(--stop-wash); color: var(--stop); font-weight: 700; }
+.ticket section.callout.notice { background: var(--you-wash); border: 1px solid var(--you); margin: 0 0 1rem; }
+.callout.notice p { margin: 0 0 0.4rem; }
+.ticket section.dependency-note { margin: 0 0 1rem; }
+.dependency-note p { margin: 0 0 0.4rem; }
+.dependency-note ul { margin: 0; padding-left: 1.25rem; }
+.dependency-note a { color: inherit; font-weight: 700; }
+.orphans { list-style: none; margin: 0.5rem 0 0; padding: 0; display: grid; gap: 0.75rem; }
+.orphan-q { font-weight: 700; }
+.orphan-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.refresh-failed { margin: 1.5rem 0 0; }
+.refresh-failed + .decide { margin-top: 0.75rem; }
+
+.history { list-style: none; padding: 0; margin: 0; }
+.history li { padding: 0.8rem 0 0.8rem 1rem; border-left: 3px solid var(--rule); }
+.history li.h-agent { border-left-color: var(--agent); }
+.history li.h-human { border-left-color: var(--you); }
+.h-head { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; align-items: baseline; margin-bottom: 0.25rem; }
+.h-title { font-weight: 700; }
+.h-meta { color: var(--muted); font-size: var(--step--1); }
+.history details summary { cursor: pointer; list-style: none; }
+.history details summary::after { content: "Show more"; color: var(--you); font-size: var(--step--1); font-weight: 700; }
+.history details[open] summary::after { content: "Show less"; }
+
+.agent-text {
+  font-family: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 70ch;
+}
+.comment-box { margin-top: 1rem; }
+.details { margin-top: 2rem; border-top: 1px solid var(--rule); padding-top: 1rem; }
+.details summary { cursor: pointer; font-weight: 700; color: var(--muted); }
+.details .agent-text { margin: 0.75rem 0; padding: 1rem; background: var(--surface); border-radius: 6px; }

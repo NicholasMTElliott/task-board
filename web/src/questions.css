@@ -1,0 +1,27 @@
+/* ── Agent questions ─────────────────────────────────────── */
+.question { border: 0; padding: 0; margin: 0 0 1.5rem; min-width: 0; }
+.question + .question { border-top: 1px solid var(--rule); padding-top: 1.25rem; }
+.question legend { padding: 0; display: grid; gap: 0.3rem; margin-bottom: 0.5rem; }
+.q-header { justify-self: start; font-size: var(--step--1); font-weight: 700; color: var(--you); border: 1px solid var(--you); border-radius: 999px; padding: 0.05rem 0.6rem; }
+.q-text { font-size: var(--step-1); font-weight: 700; line-height: 1.3; }
+.q-context { margin: 0 0 0.9rem; max-width: 60ch; }
+.options { display: grid; gap: 0.6rem; margin: 0 0 0.9rem; }
+.option { display: grid; grid-template-columns: auto 1fr; gap: 0.7rem; align-items: start; font-weight: 400; margin: 0;
+  border: 1px solid var(--control); border-radius: 8px; padding: 0.75rem 0.9rem; background: var(--surface); cursor: pointer; }
+.option:hover { border-color: var(--you); }
+.option.on { border: 2px solid var(--you); padding: calc(0.75rem - 1px) calc(0.9rem - 1px); background: var(--you-wash); }
+.option input { margin-top: 0.3rem; width: 1.1rem; height: 1.1rem; accent-color: var(--you); }
+.opt-body { display: grid; gap: 0.35rem; min-width: 0; }
+.opt-head { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
+.opt-label { font-weight: 700; }
+.opt-desc { color: var(--ink); }
+.opt-pc { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; font-size: var(--step--1); }
+.pc ul { margin: 0.15rem 0 0; padding-left: 1.1rem; }
+.pc-title { font-weight: 700; }
+.pros .pc-title { color: var(--done); }
+.cons .pc-title { color: var(--stop); }
+.opt-then { font-size: var(--step--1); color: var(--muted); }
+.opt-then strong { color: var(--ink); }
+.own-answer { margin-bottom: 0.3rem; }
+.clear-choice { font-size: var(--step--1); color: var(--muted); }
+@media (max-width: 40rem) { .opt-pc { grid-template-columns: 1fr; } }

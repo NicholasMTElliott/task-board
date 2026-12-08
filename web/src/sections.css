@@ -1,0 +1,9 @@
+/* ── card sections (B5) ──────────────────────────────────── */
+.sections { margin-top: 1.5rem; }
+.section { border-top: 1px solid var(--rule); padding: 0.6rem 0; }
+.section:last-child { border-bottom: 1px solid var(--rule); }
+.section > summary { cursor: pointer; font-weight: 700; font-size: var(--step-1); }
+.section-meta { color: var(--muted); font-size: var(--step--1); margin: 0.4rem 0; }
+.section-text { margin: 0.4rem 0 0.75rem; padding: 1rem; background: var(--surface); border-radius: 6px; }
+.section-edit textarea { width: 100%; font-weight: 400; }
+.section-edit .actions { margin-top: 0.5rem; }

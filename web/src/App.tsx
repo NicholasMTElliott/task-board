@@ -2,24 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CardSummary, type Column, type Project } from "./api";
 import { Home } from "./Home";
 import { Ticket } from "./Ticket";
+import { TopBar } from "./TopBar";
 import { laneOf, rankForOwner } from "./board";
-
-// Routes (hash): #/            → first project
-//                #/p/{project} → project home
-//                #/p/{project}/c/{id} → ticket
-type Route = { project?: string; card?: string };
-
-function parseHash(): Route {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  return { project: parts[0] === "p" ? parts[1] : undefined, card: parts[2] === "c" ? parts[3] : undefined };
-}
-
-export const go = (project: string, card?: string) => {
-  location.hash = `#/p/${encodeURIComponent(project)}` + (card ? `/c/${encodeURIComponent(card)}` : "");
-};
+import { go, parseHash, type Route } from "./route";
+import { useInboxScroll } from "./useInboxScroll";
 
 export function App() {
   const [route, setRoute] = useState<Route>(parseHash);
+  useInboxScroll(route);
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [columns, setColumns] = useState<Column[]>([]);
   const [cards, setCards] = useState<CardSummary[]>([]);
@@ -80,25 +70,7 @@ export function App() {
 
   return (
     <div className="shell">
-      <header className="topbar">
-        <a className="wordmark" href="#/">aiboard</a>
-        {projects && projects.length > 0 && (
-          <label className="project-pick">
-            <span className="visually-hidden">Project</span>
-            <select value={project} onChange={(e) => go(e.target.value)}>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
-          </label>
-        )}
-        {project && cardsFor === project && (
-          <a className={needYou ? "need-count has" : "need-count"} href={`#/p/${project}`}>
-            {needYou === 0 ? "Nothing needs you" : needYou === 1 ? "1 needs you" : `${needYou} need you`}
-          </a>
-        )}
-        <span className="user">{user}</span>
-      </header>
+      <TopBar projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
 
       {error && (
         <p className="banner error" role="alert">
@@ -117,7 +89,7 @@ export function App() {
           // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
           // response for the previous card can never be sent to or shown on this one.
           <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
-            queue={queue} focusHeading={navigated.current} onChanged={refresh} />
+            queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} onChanged={refresh} />
         )}
       </main>
     </div>

@@ -1,0 +1,43 @@
+/* ── home ──────────────────────────────────────────────── */
+.home {
+  display: grid; gap: 2rem 2.5rem;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-areas: "you agents" "you backlog" "done done";
+  grid-template-rows: auto 1fr auto;
+  align-items: start;
+}
+.lane-you { grid-area: you; }
+.lane-agents { grid-area: agents; }
+.lane-backlog { grid-area: backlog; }
+.lane-done { grid-area: done; }
+@media (max-width: 52rem) {
+  .home { grid-template-columns: 1fr; grid-template-areas: "you" "agents" "backlog" "done"; }
+}
+
+/* The one loud element: each decision is a big tile with the question in large type. */
+.decision-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.9rem; }
+.decision {
+  display: grid; gap: 0.35rem; padding: 1.1rem 1.25rem 1.2rem; text-decoration: none;
+  background: var(--surface); border: 1px solid var(--control); border-radius: 10px;
+}
+.decision.next { border: 3px solid var(--you); padding: 1.25rem 1.4rem 1.35rem; }
+.decision.next .decision-title { font-size: var(--step-2); }
+.decision:hover { background: var(--you-wash); }
+.decision .tag { justify-self: start; }
+.decision-title { font-weight: 700; font-size: var(--step-1); }
+.decision-ask { font-size: var(--step-0); }
+.decision-where { color: var(--muted); font-size: var(--step--1); }
+.decision-reason { font-size: var(--step--1); font-weight: 700; }
+.waiting { color: var(--muted); }
+
+.lane-done summary { cursor: pointer; color: var(--muted); font-weight: 700; }
+.backlog-more { margin-top: 0.75rem; }
+.backlog-more > summary { cursor: pointer; color: var(--muted); font-weight: 700; }
+
+.new-card, .first-project {
+  background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1rem 1.1rem; margin-top: 0.5rem;
+}
+.first-project { max-width: 32rem; margin: 3rem auto; padding: 1.5rem; }
+.kind-pick { border: 0; padding: 0; margin: 0 0 0.75rem; }
+.kind-pick legend { font-weight: 700; margin-bottom: 0.3rem; }
+.kind-pick label { font-weight: 400; display: flex; gap: 0.5rem; margin-bottom: 0.2rem; }

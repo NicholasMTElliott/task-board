@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import "./sections.css";
 import { api, type Section } from "./api";
 
 // Card sections: what agents wrote about a card (the design, reviews). The brief is separate and
@@ -15,9 +16,11 @@ type Props = {
   user: string;
   /** Reload the card; resolves when the new text is on screen. */
   reload: () => Promise<void>;
+  /** A section's editor has (true) or no longer has (false) text that differs from what it opened with. */
+  onDirtyChange?: (key: string, dirty: boolean) => void;
 };
 
-export function Sections({ project, cardId, sections, column, working, user, reload }: Props) {
+export function Sections({ project, cardId, sections, column, working, user, reload, onDirtyChange }: Props) {
   // No sections, no panel: an empty heading would promise content that isn't there.
   if (sections.length === 0) return null;
   return (
@@ -26,18 +29,28 @@ export function Sections({ project, cardId, sections, column, working, user, rel
       {working && <p className="quiet">Editing is off while an agent is working on this card.</p>}
       {sections.map((s) => (
         <SectionView key={s.key} project={project} cardId={cardId} section={s} open={s.key === "design" && column === "Designed"}
-          working={working} user={user} reload={reload} />
+          working={working} user={user} reload={reload} onDirtyChange={onDirtyChange} />
       ))}
     </section>
   );
 }
 
-function SectionView({ project, cardId, section, open, working, user, reload }: {
+function SectionView({ project, cardId, section, open, working, user, reload, onDirtyChange }: {
   project: string; cardId: string; section: Section; open: boolean; working: boolean; user: string; reload: () => Promise<void>;
+  onDirtyChange?: (key: string, dirty: boolean) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [baseText, setBaseText] = useState("");
   const [baseHash, setBaseHash] = useState("");
+  const key = section.key;
+
+  // Dirty = the editor is open and its text differs from what it opened with (same trailing-newline rule as startEdit).
+  const dirty = editing && draft !== baseText;
+  useEffect(() => {
+    onDirtyChange?.(key, dirty);
+    return () => onDirtyChange?.(key, false);
+  }, [key, dirty, onDirtyChange]);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const editButton = useRef<HTMLButtonElement>(null);
@@ -53,7 +66,9 @@ function SectionView({ project, cardId, section, open, working, user, reload }: 
 
   const startEdit = () => {
     // The hash is taken now, not at save time: a change made by someone else while this is open must conflict.
-    setDraft(section.content.replace(/\n$/, ""));
+    const text = section.content.replace(/\n$/, "");
+    setDraft(text);
+    setBaseText(text);
     setBaseHash(section.contentHash);
     setErr("");
     setEditing(true);

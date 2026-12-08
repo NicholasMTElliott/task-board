@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
+import { ApiError } from "./api";
 
 // A loaded thing with an honest state. Nothing is guessed while it loads or after it fails:
 // `failed` keeps the last good data (`last`) so a form the owner is typing in stays put.
+// `code` is the HTTP status when the server answered (404 = not there), undefined for network failures.
 
 export type Res<T> =
   | { status: "loading" }
   | { status: "ok"; data: T }
-  | { status: "failed"; error: string; last?: T };
+  | { status: "failed"; error: string; code?: number; last?: T };
 
 /** The data to show: the current data, else the last good data, else nothing. */
 export const dataOf = <T,>(r: Res<T>): T | undefined =>
@@ -42,7 +44,7 @@ export function useResource<T>(fetcher: () => Promise<T>, epoch: MutableRefObjec
       (e: Error) => {
         if (stale()) return false;
         applied.current = mine;
-        setRes((prev) => ({ status: "failed", error: e.message, last: dataOf(prev) }));
+        setRes((prev) => ({ status: "failed", error: e.message, code: e instanceof ApiError ? e.status : undefined, last: dataOf(prev) }));
         return false;
       },
     );

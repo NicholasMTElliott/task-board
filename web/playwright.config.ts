@@ -14,6 +14,9 @@ export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
 
 export default defineConfig({
   testDir: "./e2e",
+  // Playwright empties its output dir at the start of every run. Keep that to traces and failure
+  // artifacts, so screenshots written under test-results/screens (the tour baselines) survive.
+  outputDir: "test-results/artifacts",
   fullyParallel: false,
   workers: 1,
   retries: 0,
