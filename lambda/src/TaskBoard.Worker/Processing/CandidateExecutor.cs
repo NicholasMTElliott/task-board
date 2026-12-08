@@ -738,6 +738,7 @@ public sealed class CandidateExecutor(
             candidateWorktreePath = await gitWorkspaceManager.CreateWorktreeFromStartPointAsync(
                 request.RepoPath, candidateBranch, canonicalBranch, cancellationToken);
         }
+        catch (OperationCanceledException) { throw; } // cancellation must reach the slot cleanup path, not become an ERROR candidate
         catch (Exception ex)
         {
             logger.LogError(ex,

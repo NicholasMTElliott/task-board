@@ -425,13 +425,13 @@ public sealed class MergeRunner(
         {
             logger.LogWarning("Stale merge worktree at {Path} — removing", fullMergePath);
             Directory.Delete(fullMergePath, recursive: true);
-            try { await GitWorkspaceManager.RunGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
+            try { await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
             catch (GitOperationException) { /* best effort */ }
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(fullMergePath)!);
 
-        await GitWorkspaceManager.RunGitAsync(repoPath,
+        await GitWorkspaceManager.RunWorktreeGitAsync(repoPath,
             ["worktree", "add", fullMergePath, "-b", mergeBranch, $"origin/{defaultBranch}"],
             cancellationToken);
     }
@@ -665,7 +665,7 @@ public sealed class MergeRunner(
     {
         try
         {
-            await GitWorkspaceManager.RunGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
+            await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
         }
         catch (GitOperationException) { /* branch doesn't exist — fine */ }
     }

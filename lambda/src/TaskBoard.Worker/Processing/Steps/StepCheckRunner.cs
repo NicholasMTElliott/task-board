@@ -106,7 +106,7 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(checkout)!);
-            await GitWorkspaceManager.RunGitAsync(repoPath, ["worktree", "add", "--detach", checkout, commitSha], ct);
+            await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "add", "--detach", checkout, commitSha], ct);
 
             string[] args =
             [
@@ -150,11 +150,11 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
         }
         finally
         {
-            try { await GitWorkspaceManager.RunGitAsync(repoPath, ["worktree", "remove", "--force", checkout], CancellationToken.None); }
+            try { await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "remove", "--force", checkout], CancellationToken.None); }
             catch (Exception ex) { logger.LogDebug(ex, "Check worktree removal failed"); }
             try { if (Directory.Exists(checkout)) Directory.Delete(checkout, recursive: true); }
             catch (Exception ex) { logger.LogDebug(ex, "Check worktree directory removal failed"); }
-            try { await GitWorkspaceManager.RunGitAsync(repoPath, ["worktree", "prune"], CancellationToken.None); }
+            try { await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "prune"], CancellationToken.None); }
             catch { /* best effort */ }
         }
     }
