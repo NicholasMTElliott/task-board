@@ -93,11 +93,12 @@ public static partial class BoardApi
             return Results.NoContent();
         });
 
-        p.MapGet("/artifacts/{sha}", async (string project, string sha, PgStepStore steps, FileArtifactStore store,
-            HttpContext http, CancellationToken ct) =>
+        p.MapGet("/artifacts/{sha}", async (string project, string sha, PgStepStore steps,
+            TaskBoard.Board.Questions.PgQuestionStore questions, FileArtifactStore store, HttpContext http, CancellationToken ct) =>
         {
             if (!ProjectSlug().IsMatch(project) || !FileArtifactStore.IsSha256(sha)) return Results.NotFound();
-            var type = await steps.GetArtifactContentTypeAsync(project, sha, ct);
+            var type = await steps.GetArtifactContentTypeAsync(project, sha, ct)
+                ?? await questions.GetEvidenceContentTypeAsync(project, sha, ct);
             if (type is null) return Results.NotFound(); // not evidence in this project
             var stream = store.OpenRead(sha);
             if (stream is null) return Results.NotFound();

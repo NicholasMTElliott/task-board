@@ -12,7 +12,18 @@ export type CardSummary = {
   fields: Record<string, string>;
   parentId: string | null;
   steps?: StepProgress | null;
+  question?: { header: string | null; question: string; count: number } | null;
 };
+export type QuestionOption = {
+  label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
+  ramifications?: string | null; recommended?: boolean; moveTo?: string | null;
+};
+export type Question = {
+  id: number; seq: number; askedIn: string; header: string | null; question: string; context: string | null;
+  multiSelect: boolean; options: QuestionOption[];
+  evidence: { sha256: string; contentType: string; kind: Evidence["kind"]; caption: string; bytes: number }[];
+};
+export type Answer = { questionId: number; selected: number[]; text: string | null };
 export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
 export type Comment = { author: string; body: string; createdAt: string; isAgent: boolean };
 export type CardRef = { id: string; title: string | null; column?: string | null };
@@ -99,5 +110,8 @@ export const api = {
   acceptAttempt: (project: string, attemptId: number) => call<void>("POST", `${p(project)}/attempts/${attemptId}/accept`),
   rejectAttempt: (project: string, attemptId: number, note: string) =>
     call<void>("POST", `${p(project)}/attempts/${attemptId}/reject`, { note }),
+  questions: (project: string, id: string) => call<Question[]>("GET", `${p(project)}/cards/${encodeURIComponent(id)}/questions`),
+  answer: (project: string, id: string, answers: Answer[]) =>
+    call<{ movedTo: string | null }>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/questions/answers`, { answers }),
   artifactUrl: (project: string, sha: string) => `${p(project)}/artifacts/${sha}`,
 };

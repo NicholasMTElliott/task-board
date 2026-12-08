@@ -34,6 +34,15 @@ export type AttemptSeed = {
   files?: [number, number, number];
 };
 
+export type QuestionSeed = {
+  question: string;
+  header?: string;
+  context?: string;
+  multiSelect?: boolean;
+  options?: { label: string; description?: string; pros?: string[]; cons?: string[]; ramifications?: string; recommended?: boolean; moveTo?: string }[];
+  evidence?: { kind: string; caption: string; content: Buffer | string; contentType: string }[];
+};
+
 export class Seed {
   readonly project = "e2e-" + crypto.randomUUID().slice(0, 8);
   private constructor(private db: pg.Client) {}
@@ -89,6 +98,38 @@ export class Seed {
       ids.push(Number(r.rows[0].step_id));
     }
     return ids;
+  }
+
+  /** Stores an open question batch like the worker does; evidence is written to the artifact store. */
+  async question(cardId: string, qs: QuestionSeed[], opts: { returnColumn?: string; attemptId?: number; askedIn?: string } = {}) {
+    const batch = crypto.randomUUID();
+    const ids: number[] = [];
+    for (const [i, q] of qs.entries()) {
+      const evidence = (q.evidence ?? []).map((e) => {
+        const bytes = typeof e.content === "string" ? Buffer.from(e.content, "utf8") : e.content;
+        const sha = crypto.createHash("sha256").update(bytes).digest("hex");
+        const file = path.join(ARTIFACTS, sha.slice(0, 2), sha);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, bytes);
+        return { sha256: sha, contentType: e.contentType, kind: e.kind, caption: e.caption, bytes: bytes.length };
+      });
+      const r = await this.db.query(
+        `INSERT INTO card_question (card_id, batch_id, seq, asked_in, return_column, attempt_id, header, question, context, multi_select, options, evidence)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12::jsonb) RETURNING question_id`,
+        [cardId, batch, i + 1, opts.askedIn ?? "Ready for Design: create design", opts.returnColumn ?? null, opts.attemptId ?? null,
+          q.header ?? null, q.question, q.context ?? null, q.multiSelect ?? false, JSON.stringify(q.options ?? []), JSON.stringify(evidence)],
+      );
+      ids.push(Number(r.rows[0].question_id));
+    }
+    return ids;
+  }
+
+  async questionState(id: number): Promise<{ status: string; answer: { selected: number[]; text?: string } | null }> {
+    return (await this.db.query("SELECT status, answer FROM card_question WHERE question_id = $1", [id])).rows[0];
+  }
+
+  async comments(cardId: string): Promise<{ body: string; author_kind: string }[]> {
+    return (await this.db.query("SELECT body, author_kind FROM board_comment WHERE card_id = $1 ORDER BY comment_id", [cardId])).rows;
   }
 
   async reworkRound(cardId: string, label: string, round: number) {

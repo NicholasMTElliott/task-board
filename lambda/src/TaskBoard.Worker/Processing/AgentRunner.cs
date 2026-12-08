@@ -33,7 +33,8 @@ public sealed partial class AgentRunner(
     // tests can construct AgentRunner directly; fallback still emits the same
     // aiboard-log marker shape with append semantics.
     ICommentRouter? commentRouter = null,
-    TaskBoard.Board.Steps.PgStepStore? stepStore = null)
+    TaskBoard.Board.Steps.PgStepStore? stepStore = null,
+    Steps.QuestionRecorder? questionRecorder = null)
 {
     private static readonly Regex PlaceholderRegex = PlaceholderPattern();
 
@@ -441,6 +442,7 @@ public sealed partial class AgentRunner(
             var commentPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity);
             AgentResult? lastResult = null;
             var reworkRequested = false; // code review added fix steps → REWORK transition
+            var trustedQuestions = false; // orchestrator-authored questions may move the card when answered
 
             try // session lifecycle: dispose after all LLM invocations complete
             {
@@ -1014,8 +1016,9 @@ public sealed partial class AgentRunner(
                         lastResult = lastResult with
                         {
                             Outcome = AgentOutcome.NEEDS_INFO,
-                            Questions = [new AgentQuestion(ownerQuestion, ["Accept the work as it is", "Send back to code review with guidance"])],
+                            Questions = [ReviewCapQuestion(ownerQuestion, state)],
                         };
+                        trustedQuestions = true;
                     }
                     else
                     {
@@ -1207,6 +1210,9 @@ public sealed partial class AgentRunner(
                 // 6f. If step did not complete, halt the chain and transition
                 if (lastResult.Outcome != AgentOutcome.COMPLETE)
                 {
+                    if (lastResult.Outcome == AgentOutcome.NEEDS_INFO)
+                        await RecordQuestionsAsync(cardId, state, step.Name, lastResult, worktreePath, trustedQuestions, cancellationToken);
+
                     var outcomeKey = lastResult.Outcome.ToString();
                     if (state.Transitions.TryGetValue(outcomeKey, out var stepOutcomeTarget))
                     {
@@ -1484,6 +1490,47 @@ public sealed partial class AgentRunner(
         CliInfrastructureException => FailureReason.INFRASTRUCTURE,
         _ => FailureReason.AGENT_ERROR,
     };
+
+    /// <summary>
+    /// Stores NEEDS_INFO questions as structured owner questions (DB board). Answering them sends the
+    /// card back to this state's trigger column. Best effort: the board comment is the fallback.
+    /// </summary>
+    private async Task RecordQuestionsAsync(string cardId, WorkflowState state, string stepName, AgentResult result,
+        string worktreePath, bool trusted, CancellationToken cancellationToken)
+    {
+        if (questionRecorder is null || !long.TryParse(cardId, out var id)) return;
+        try
+        {
+            var stateKey = workflowConfig.States.FirstOrDefault(kv => ReferenceEquals(kv.Value, state)).Key ?? state.Name;
+            await questionRecorder.RecordAsync(id, $"{state.Name}: {stepName.Replace('_', ' ')}",
+                workflowConfig.GetEffectiveColumn(stateKey), attemptId: null, result.Questions, worktreePath,
+                cancellationToken, trustedOptions: trusted);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Could not record owner questions for card {CardId}", cardId);
+        }
+    }
+
+    /// <summary>The owner decision when code review keeps finding problems. Options are orchestrator-authored.</summary>
+    private static AgentQuestion ReviewCapQuestion(string summary, WorkflowState state) => new(
+        "Accept the work as it is, or send it back to code review?",
+        Header: "Code review",
+        Context: summary,
+        Options:
+        [
+            new QuestionOption("Accept as it is",
+                "Stop the review loop and move to your final approval.",
+                Pros: ["No more agent time on this task", "You still approve before merge"],
+                Cons: ["The listed problems stay unless you fix them later"],
+                Ramifications: "The card moves to final approval. You can open new cards for the remaining problems.",
+                MoveTo: state.Transitions.GetValueOrDefault(TransitionKeys.Complete)?.Column),
+            new QuestionOption("Send back to code review",
+                "Run review again, guided by your answer below.",
+                Pros: ["The problems may get fixed"],
+                Cons: ["Another round of agent time", "Review may still disagree"],
+                Ramifications: "Type what the reviewer should focus on or ignore; it reads your answer first."),
+        ]);
 
     /// <summary>Code-review rounds that may add fix steps before the owner is asked instead.</summary>
     internal const int MaxReworkRounds = 3;
@@ -3682,11 +3729,15 @@ public sealed partial class AgentRunner(
         {
             foreach (var q in result.Questions)
             {
-                sb.AppendLine($"- **{q.Question}**");
-                if (q.Recommendations is { Count: > 0 })
+                sb.AppendLine(q.Header is null ? $"- **{q.Question}**" : $"- **{q.Header}: {q.Question}**");
+                if (q.Context is not null)
+                    sb.AppendLine($"  {q.Context}");
+                foreach (var o in q.EffectiveOptions)
                 {
-                    foreach (var rec in q.Recommendations)
-                        sb.AppendLine($"  - Suggestion: {rec}");
+                    sb.AppendLine($"  - {(o.Recommended ? "(Recommended) " : "")}{o.Label}{(o.Description is null ? "" : $": {o.Description}")}");
+                    if (o.Pros is { Count: > 0 }) sb.AppendLine($"    - Pros: {string.Join("; ", o.Pros)}");
+                    if (o.Cons is { Count: > 0 }) sb.AppendLine($"    - Cons: {string.Join("; ", o.Cons)}");
+                    if (o.Ramifications is not null) sb.AppendLine($"    - Then: {o.Ramifications}");
                 }
             }
         }

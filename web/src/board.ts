@@ -177,6 +177,12 @@ export function stepLine(card: CardSummary): string {
   return `Step ${p.done + 1} of ${p.total}: ${p.currentTitle ?? ""}`.trimEnd();
 }
 
+/** The agent's first open question, as the home screen shows it. */
+export function questionLine(q: NonNullable<CardSummary["question"]>): string {
+  const more = q.count > 1 ? ` (+${q.count - 1} more)` : "";
+  return `${q.header ? `${q.header}: ` : ""}${q.question}${more}`;
+}
+
 /** Owner-queue order: blockers and failures first, then agent questions, then approvals; then priority, then oldest. */
 export function rankForOwner(cards: CardSummary[]): CardSummary[] {
   // Step reviews block an agent mid-task, so they come before end-of-task approvals.

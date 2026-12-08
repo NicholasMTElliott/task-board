@@ -10,6 +10,26 @@ namespace TaskBoard.Worker.Clients;
 internal static class PromptBuilder
 {
     /// <summary>
+    /// How to ask the owner a question. The owner reads these on a phone between other things, so each
+    /// question must stand on its own and lead with the decision.
+    /// </summary>
+    internal static void AppendAskingTheOwner(StringBuilder sb)
+    {
+        sb.AppendLine("## Asking the Owner");
+        sb.AppendLine();
+        sb.AppendLine("When you return NEEDS_INFO, write each question as a decision the owner can make in under a minute:");
+        sb.AppendLine("- `question`: one sentence, ending with a question mark. The decision itself, not background.");
+        sb.AppendLine("- `header`: 1-3 words naming the topic (for example \"Database\", \"Auth flow\").");
+        sb.AppendLine("- `context`: 2-4 short sentences: what you were doing, what you found, why you cannot decide alone. Plain words; no jargon the owner has not used.");
+        sb.AppendLine("- `evidence`: files you saved under `.aiboard/evidence/` that show the problem (screenshot, short log, markdown note), each with a `caption` saying what it shows. Optional but strongly preferred.");
+        sb.AppendLine("- `options`: 2-4 real choices. Each has a short `label`, a one-line `description`, `pros` and `cons` (short phrases), and `ramifications` (what happens next if chosen: extra work, risk, what it rules out). Put your recommended option first and set `recommended: true` on it only.");
+        sb.AppendLine("- `multiSelect`: true only when several options can be chosen together.");
+        sb.AppendLine("- The owner can always type their own answer instead, so do not add an \"Other\" option.");
+        sb.AppendLine("- Ask at most 4 questions per run. Ask only what you cannot reasonably decide yourself.");
+        sb.AppendLine();
+    }
+
+    /// <summary>
     /// Appends the shared tail sections to <paramref name="sb"/>:
     /// Instructions, Prior Conversation (when present), Quality Gates, and Outcome Rules.
     /// </summary>
@@ -62,6 +82,7 @@ internal static class PromptBuilder
         sb.AppendLine("- Always include a summary in the detail field of your structured response, regardless of outcome. This summary is posted as a comment on the ticket.");
         sb.AppendLine("- Format the detail field as GitHub-flavored markdown. Use headings, tables, bullet points, and code blocks as appropriate. This content is rendered directly on a GitHub issue.");
         sb.AppendLine();
+        AppendAskingTheOwner(sb);
         sb.AppendLine("## Creating Additional Tickets and Cross-Card Comments");
         sb.AppendLine();
         sb.AppendLine("You can request creation of new tickets or post comments on other tickets by creating files in the `.aiboard/updates/` directory.");

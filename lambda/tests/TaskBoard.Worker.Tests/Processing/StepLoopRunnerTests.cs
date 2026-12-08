@@ -45,7 +45,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
-        string Repo, List<string> CheckCommands, AgentRunner Agents);
+        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions);
 
     private async Task<Ctx?> TryCreateAsync()
     {
@@ -96,8 +96,11 @@ public class StepLoopRunnerTests : IAsyncLifetime
             },
         };
 
+        var artifactStore = new FileArtifactStore(Path.Combine(root, "artifacts"));
+        var questions = new TaskBoard.Board.Questions.PgQuestionStore(_ds);
+        var recorder = new QuestionRecorder(questions, artifactStore, NullLogger<QuestionRecorder>.Instance);
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
-            steps, new FileArtifactStore(Path.Combine(root, "artifacts")), checks, NullLogger<StepLoopRunner>.Instance);
+            steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance, questionRecorder: recorder);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
@@ -105,8 +108,8 @@ public class StepLoopRunnerTests : IAsyncLifetime
             NullRunStore.Instance,
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
-            stepStore: steps);
-        return new Ctx(runner, board, steps, agent, repo, commands, agents);
+            stepStore: steps, questionRecorder: recorder);
+        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions);
     }
 
     [Fact]
@@ -224,6 +227,14 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Equal(StepStatus.Failed, step.Status);
         Assert.Contains("questions", step.Attempts.Single().Verdict);
         Assert.Equal("Step Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+
+        // Stored as structured owner questions tied to the failed attempt; legacy recommendations become options.
+        var asked = await ctx.Questions.GetOpenAsync(id, ct);
+        Assert.Equal(2, asked.Count);
+        Assert.All(asked, q => Assert.Equal(step.Attempts.Single().Id, q.AttemptId));
+        Assert.Equal("Steps", asked[0].ReturnColumn);
+        Assert.Equal(["Small", "Medium", "Large"], asked[0].Options.Select(o => o.Label));
+        Assert.All(asked[0].Options, o => Assert.Null(o.MoveTo));
     }
 
     [Fact]
@@ -285,9 +296,15 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
         var result = await ctx.Agents.ExecuteAsync(cardId, "x", ctx.Repo, ct);
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
-        Assert.Contains("after 3 rounds", Assert.Single(result.Questions!).Question);
+        Assert.Contains("after 3 rounds", Assert.Single(result.Questions!).Context);
         Assert.Equal("Review Questions", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
         Assert.Equal(3, (await ctx.Steps.GetStepsAsync(id, false, ct)).Count); // nothing appended
+
+        // The owner question is orchestrator-authored: "Accept as it is" may move the card to final approval.
+        var q = Assert.Single(await ctx.Questions.GetOpenAsync(id, ct));
+        Assert.Equal("Code review", q.Header);
+        Assert.Equal("Ready for Code Review", q.ReturnColumn);
+        Assert.Equal([("Accept as it is", "Tested"), ("Send back to code review", (string?)null)], q.Options.Select(o => (o.Label, o.MoveTo)));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────

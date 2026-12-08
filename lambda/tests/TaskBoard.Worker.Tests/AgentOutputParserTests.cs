@@ -9,6 +9,40 @@ public class AgentOutputParserTests
     // ──────────────────────────────────────────────────────────────────────────
 
     [Fact]
+    public void ParseResult_StructuredQuestion_ReadsDecisionFields_ButNeverMoveTo()
+    {
+        var json = """
+            {"structured_output":{"outcome":"NEEDS_INFO","questions":[{
+              "question":"Which database?","header":"Database","context":"Two options fit.","multiSelect":false,
+              "evidence":[{"file":"db.png","caption":"Current setup"},{"caption":"no file"}],
+              "options":[
+                {"label":"Postgres","description":"Existing DB","pros":["Running"," "],"cons":["Needs Docker"],"ramifications":"Adds a migration","recommended":true,"moveTo":"Done"},
+                {"label":""},
+                {"label":"SQLite"}
+              ]}]}}
+            """;
+
+        var q = Assert.Single(AgentOutputParser.ParseResult(json).Questions!);
+        Assert.Equal(("Which database?", "Database", "Two options fit.", false), (q.Question, q.Header, q.Context, q.MultiSelect));
+        Assert.Equal([new QuestionEvidenceRef("db.png", "Current setup")], q.Evidence!);
+        Assert.Equal(["Postgres", "SQLite"], q.Options!.Select(o => o.Label));
+        var pg = q.Options![0];
+        Assert.Equal(["Running"], pg.Pros!);
+        Assert.Equal(["Needs Docker"], pg.Cons!);
+        Assert.Equal(("Adds a migration", true), (pg.Ramifications, pg.Recommended));
+        Assert.Null(pg.MoveTo); // agents never choose card transitions
+    }
+
+    [Fact]
+    public void ParseResult_LegacyRecommendations_BecomeOptions()
+    {
+        var json = """{"structured_output":{"outcome":"NEEDS_INFO","questions":[{"question":"Scale?","recommendations":["Small","Large"]}]}}""";
+        var q = Assert.Single(AgentOutputParser.ParseResult(json).Questions!);
+        Assert.Null(q.Options);
+        Assert.Equal(["Small", "Large"], q.EffectiveOptions.Select(o => o.Label));
+    }
+
+    [Fact]
     public void ParseResult_StructuredOutput_Complete()
     {
         var json = """{"structured_output":{"outcome":"COMPLETE","detail":"Done"}}""";

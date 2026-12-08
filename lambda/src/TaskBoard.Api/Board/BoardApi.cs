@@ -11,7 +11,8 @@ public sealed record ProjectDto(string Id, string Name);
 public sealed record CreateProjectRequest(string Id, string? Name);
 public sealed record CardSummaryDto(string Id, string Title, string Column, IReadOnlyList<string> Labels,
     IReadOnlyList<string> Assignees, IReadOnlyDictionary<string, string> Fields, string? ParentId,
-    TaskBoard.Board.Steps.StepProgress? Steps = null);
+    TaskBoard.Board.Steps.StepProgress? Steps = null,
+    TaskBoard.Board.Questions.OpenQuestionSummary? Question = null);
 public sealed record CommentDto(string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<CommentDto> Comments,
@@ -64,16 +65,17 @@ public static partial class BoardApi
 
         var cards = api.MapGroup("/projects/{project}/cards");
 
-        cards.MapGet("", async (string project, NpgsqlDataSource db, TaskBoard.Board.Steps.PgStepStore steps, CancellationToken ct) =>
+        cards.MapGet("", async (string project, NpgsqlDataSource db, TaskBoard.Board.Steps.PgStepStore steps,
+            TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
             var all = await board.GetBoardCardsAsync(project, ct);
             var progress = await steps.GetProgressAsync(project, ct);
-            return Results.Ok(all.Select(c => Summary(c) with
-            {
-                Steps = long.TryParse(c.Id, out var n) ? progress.GetValueOrDefault(n) : null,
-            }));
+            var asked = await questions.GetOpenSummariesAsync(project, ct);
+            return Results.Ok(all.Select(c => long.TryParse(c.Id, out var n)
+                ? Summary(c) with { Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n) }
+                : Summary(c)));
         });
 
         cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, CancellationToken ct) =>
@@ -139,6 +141,7 @@ public static partial class BoardApi
         });
 
         MapSteps(api);
+        MapQuestions(api);
 
         cards.MapPost("/{id}/comments", async (string project, string id, CommentBody req, NpgsqlDataSource db,
             ClaimsPrincipal user, CancellationToken ct) =>

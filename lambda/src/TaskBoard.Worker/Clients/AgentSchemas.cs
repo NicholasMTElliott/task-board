@@ -26,6 +26,32 @@ internal static class AgentSchemas
                 "type": "object",
                 "properties": {
                   "question": { "type": "string" },
+                  "header": { "type": "string" },
+                  "context": { "type": "string" },
+                  "multiSelect": { "type": "boolean" },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": { "file": { "type": "string" }, "caption": { "type": "string" } },
+                      "required": ["file"]
+                    }
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "description": { "type": "string" },
+                        "pros": { "type": "array", "items": { "type": "string" } },
+                        "cons": { "type": "array", "items": { "type": "string" } },
+                        "ramifications": { "type": "string" },
+                        "recommended": { "type": "boolean" }
+                      },
+                      "required": ["label"]
+                    }
+                  },
                   "recommendations": {
                     "type": "array",
                     "items": { "type": "string" }
@@ -104,12 +130,40 @@ internal static class AgentSchemas
                 "type": "object",
                 "properties": {
                   "question": { "type": "string" },
+                  "header": { "type": ["string", "null"] },
+                  "context": { "type": ["string", "null"] },
+                  "multiSelect": { "type": ["boolean", "null"] },
+                  "evidence": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": "object",
+                      "properties": { "file": { "type": "string" }, "caption": { "type": ["string", "null"] } },
+                      "required": ["file", "caption"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "options": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "description": { "type": ["string", "null"] },
+                        "pros": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "cons": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "ramifications": { "type": ["string", "null"] },
+                        "recommended": { "type": ["boolean", "null"] }
+                      },
+                      "required": ["label", "description", "pros", "cons", "ramifications", "recommended"],
+                      "additionalProperties": false
+                    }
+                  },
                   "recommendations": {
                     "type": ["array", "null"],
                     "items": { "type": "string" }
                   }
                 },
-                "required": ["question", "recommendations"],
+                "required": ["question", "header", "context", "multiSelect", "evidence", "options", "recommendations"],
                 "additionalProperties": false
               }
             },
@@ -192,6 +246,32 @@ internal static class AgentSchemas
                 "type": "object",
                 "properties": {
                   "question": { "type": "string" },
+                  "header": { "type": "string" },
+                  "context": { "type": "string" },
+                  "multiSelect": { "type": "boolean" },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": { "file": { "type": "string" }, "caption": { "type": "string" } },
+                      "required": ["file"]
+                    }
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "description": { "type": "string" },
+                        "pros": { "type": "array", "items": { "type": "string" } },
+                        "cons": { "type": "array", "items": { "type": "string" } },
+                        "ramifications": { "type": "string" },
+                        "recommended": { "type": "boolean" }
+                      },
+                      "required": ["label"]
+                    }
+                  },
                   "recommendations": {
                     "type": "array",
                     "items": { "type": "string" }
@@ -274,12 +354,40 @@ internal static class AgentSchemas
                 "type": "object",
                 "properties": {
                   "question": { "type": "string" },
+                  "header": { "type": ["string", "null"] },
+                  "context": { "type": ["string", "null"] },
+                  "multiSelect": { "type": ["boolean", "null"] },
+                  "evidence": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": "object",
+                      "properties": { "file": { "type": "string" }, "caption": { "type": ["string", "null"] } },
+                      "required": ["file", "caption"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "options": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "description": { "type": ["string", "null"] },
+                        "pros": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "cons": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "ramifications": { "type": ["string", "null"] },
+                        "recommended": { "type": ["boolean", "null"] }
+                      },
+                      "required": ["label", "description", "pros", "cons", "ramifications", "recommended"],
+                      "additionalProperties": false
+                    }
+                  },
                   "recommendations": {
                     "type": ["array", "null"],
                     "items": { "type": "string" }
                   }
                 },
-                "required": ["question", "recommendations"],
+                "required": ["question", "header", "context", "multiSelect", "evidence", "options", "recommendations"],
                 "additionalProperties": false
               }
             },

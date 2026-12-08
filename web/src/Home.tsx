@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, rankForOwner, stepLine, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, stepLine, type Lane } from "./board";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
@@ -28,7 +28,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                   <span className="decision-title">
                     <span className="ref">#{c.id}</span> {c.title}
                   </span>
-                  <span className="decision-ask">{askFor(c)}</span>
+                  <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c)}</span>
                   {stepLine(c) && <StepMeter card={c} />}
                   <span className="decision-where">{kindOf(c)} in {c.column}</span>
                 </a>

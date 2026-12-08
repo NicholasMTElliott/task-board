@@ -178,8 +178,16 @@ Each agent returns structured JSON output:
   "detail": "GitHub-flavored markdown summary",
   "questions": [
     {
-      "question": "What is the target component?",
-      "recommendations": ["Auth module", "API gateway"]
+      "question": "Which component should own the token check?",
+      "header": "Auth",
+      "context": "Both modules validate sessions today; the design doesn't say which wins.",
+      "evidence": [{ "file": "auth-flow.png", "caption": "Current call path" }],
+      "options": [
+        { "label": "Auth module", "description": "Keep it next to login.", "pros": ["One place for auth"],
+          "cons": ["Gateway can't reject early"], "ramifications": "Small change; gateway stays thin.", "recommended": true },
+        { "label": "API gateway", "pros": ["Rejects bad tokens early"], "cons": ["Needs the signing keys"],
+          "ramifications": "Gateway config grows; keys must be shared." }
+      ]
     }
   ]
 }

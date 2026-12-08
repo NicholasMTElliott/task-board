@@ -664,6 +664,8 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
     if (string.Equals(boardProvider, "db", StringComparison.OrdinalIgnoreCase))
     {
         builder.Services.AddSingleton<PgStepStore>();
+        builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
+        builder.Services.AddSingleton<QuestionRecorder>();
         builder.Services.AddSingleton(new FileArtifactStore(
             builder.Configuration[FileArtifactStore.SectionKey] is { Length: > 0 } artifactRoot
                 ? artifactRoot

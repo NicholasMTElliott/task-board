@@ -31,7 +31,8 @@ public sealed partial class StepLoopRunner(
     FileArtifactStore artifacts,
     StepCheckRunner checks,
     ILogger<StepLoopRunner> logger,
-    ICrossReferenceResolver? crossRefs = null)
+    ICrossReferenceResolver? crossRefs = null,
+    QuestionRecorder? questionRecorder = null)
 {
     public const string AutoAcceptedBy = "aiboard (auto)";
     private const long MaxPatchBytes = 5L * 1024 * 1024;
@@ -138,6 +139,19 @@ public sealed partial class StepLoopRunner(
                 ? "The agent has questions:\n" + string.Join("\n", (result.Questions ?? []).Select(q => "- " + q.Question))
                 : "The agent reported an error: " + (result.Detail ?? "(no detail)");
             await steps.FailAttemptAsync(attemptId, Truncate(text, 500), ct);
+            if (result.Outcome == AgentOutcome.NEEDS_INFO && questionRecorder is not null)
+            {
+                // Answering these rejects the failed attempt with the answers as the note → attempt n+1.
+                try
+                {
+                    await questionRecorder.RecordAsync(id, $"Step {current.Label}: {current.Title}", loopColumn, attemptId,
+                        result.Questions, worktree, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "Could not record owner questions for card {CardId}", cardId);
+                }
+            }
             // Owner answers by rejecting the failed attempt with a note; that queues attempt n+1.
             return await HaltAsync(cardId, state,
                 result.Outcome == AgentOutcome.NEEDS_INFO ? TransitionKeys.NeedsInfo : TransitionKeys.Error,

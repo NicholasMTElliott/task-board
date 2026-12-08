@@ -27,6 +27,7 @@ var connectionString = builder.Configuration["Database:ConnectionString"]
     ?? throw new InvalidOperationException("Database:ConnectionString is required.");
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
+builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(
     Path.Combine(builder.Environment.ContentRootPath, builder.Configuration[TaskBoard.Board.Artifacts.FileArtifactStore.SectionKey] ?? "artifacts")));
 builder.Services.AddSingleton(sp => WorkflowColumns.Load(

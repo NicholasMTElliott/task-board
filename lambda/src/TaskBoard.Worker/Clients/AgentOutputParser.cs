@@ -90,6 +90,18 @@ internal static class AgentOutputParser
         return new AgentResult(TryParseOutcomeFromText(stdout));
     }
 
+    private static string? Str(JsonElement el, string name) =>
+        el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString())
+            ? v.GetString()!.Trim() : null;
+
+    private static List<string>? StrList(JsonElement el, string name)
+    {
+        if (!el.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Array) return null;
+        var list = v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String)
+            .Select(x => x.GetString()!.Trim()).Where(x => x.Length > 0).ToList();
+        return list.Count > 0 ? list : null;
+    }
+
     internal static List<AgentQuestion>? ParseQuestions(JsonElement structured)
     {
         if (!structured.TryGetProperty("questions", out var questionsEl)
@@ -115,7 +127,32 @@ internal static class AgentOutputParser
                 }
             }
 
-            questions.Add(new AgentQuestion(q.GetString()!, recommendations));
+            var options = new List<QuestionOption>();
+            if (item.TryGetProperty("options", out var optsEl) && optsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var o in optsEl.EnumerateArray())
+                {
+                    if (o.ValueKind != JsonValueKind.Object || Str(o, "label") is not { Length: > 0 } label) continue;
+                    // MoveTo is deliberately not read: agents never choose card transitions.
+                    options.Add(new QuestionOption(label, Str(o, "description"), StrList(o, "pros"), StrList(o, "cons"),
+                        Str(o, "ramifications"), o.TryGetProperty("recommended", out var rec) && rec.ValueKind == JsonValueKind.True));
+                }
+            }
+
+            var evidence = new List<QuestionEvidenceRef>();
+            if (item.TryGetProperty("evidence", out var evEl) && evEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var e in evEl.EnumerateArray())
+                    if (e.ValueKind == JsonValueKind.Object && Str(e, "file") is { Length: > 0 } file)
+                        evidence.Add(new QuestionEvidenceRef(file, Str(e, "caption")));
+            }
+
+            questions.Add(new AgentQuestion(q.GetString()!, recommendations,
+                Header: Str(item, "header"),
+                Context: Str(item, "context"),
+                Options: options.Count > 0 ? options : null,
+                MultiSelect: item.TryGetProperty("multiSelect", out var ms) && ms.ValueKind == JsonValueKind.True,
+                Evidence: evidence.Count > 0 ? evidence : null));
         }
 
         return questions.Count > 0 ? questions : null;

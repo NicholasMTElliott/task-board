@@ -65,9 +65,43 @@ public sealed record UsageInfo(
     long? CacheCreationTokens = null,
     decimal? CostUsd = null);
 
+/// <summary>
+/// A question for the owner, shaped like a decision: what is being asked (<paramref name="Question"/>),
+/// a short chip label (<paramref name="Header"/>), the situation and what the agent found
+/// (<paramref name="Context"/>), evidence files under <c>.aiboard/evidence/</c>, and possible answers
+/// with pros, cons and consequences. The owner can always type their own answer instead.
+/// <paramref name="Recommendations"/> is the legacy plain-string form; it is folded into options.
+/// </summary>
 public sealed record AgentQuestion(
     string Question,
-    IReadOnlyList<string>? Recommendations = null);
+    IReadOnlyList<string>? Recommendations = null,
+    string? Header = null,
+    string? Context = null,
+    IReadOnlyList<QuestionOption>? Options = null,
+    bool MultiSelect = false,
+    IReadOnlyList<QuestionEvidenceRef>? Evidence = null)
+{
+    /// <summary>Options, or the legacy recommendations turned into label-only options.</summary>
+    public IReadOnlyList<QuestionOption> EffectiveOptions =>
+        Options is { Count: > 0 } ? Options
+        : (Recommendations ?? []).Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => new QuestionOption(r)).ToList();
+}
+
+/// <param name="MoveTo">
+/// Orchestrator-authored questions only (never parsed from agent output): choosing this option moves
+/// the card to this column instead of back to the agent.
+/// </param>
+public sealed record QuestionOption(
+    string Label,
+    string? Description = null,
+    IReadOnlyList<string>? Pros = null,
+    IReadOnlyList<string>? Cons = null,
+    string? Ramifications = null,
+    bool Recommended = false,
+    string? MoveTo = null);
+
+/// <summary>A file the agent wrote under <c>.aiboard/evidence/</c> to support a question.</summary>
+public sealed record QuestionEvidenceRef(string File, string? Caption = null);
 
 /// <summary>
 /// Structured directive from the agent for updating its managed step section

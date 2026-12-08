@@ -100,6 +100,20 @@ When every step is accepted the task moves on to code review.
 5. **Code review adds fix steps.** The reviewer looks at the whole branch. It does not hand back a vague "please fix"; each problem it finds becomes a new step (F-1, F-2, …) with its own done criteria and check, appended to the plan. The card goes back to the step loop and the fixes run like any other step. Then review runs again. A clean review sends the card to **Tested** for your final approval.
 6. **No endless loops.** After three rounds of fixes, review stops adding steps and asks you instead (**Review Questions**): send it back with guidance, or accept the work as it is.
 
+## Agent questions
+
+When an agent cannot continue without you, it asks the way a good colleague would: one decision at a time, with what you need to decide quickly.
+
+- **The question**, as one sentence, plus a one- to three-word topic ("Database").
+- **Context**: what the agent was doing, what it found, and why it cannot decide alone.
+- **Evidence**: screenshots, short logs or notes it saved, shown inline.
+- **Options**, two to four, each with a description, pros, cons, and what happens next if you pick it. The agent's recommendation comes first and is marked.
+- **Your own answer**: you can always ignore the options and type something else, or add a note to the option you picked.
+
+You answer all of a card's questions in one go. Your answers are posted on the card as your comment, so the next agent run reads them first, and the card goes straight back to the agent. If the question came from a step, your answers become the change request for that step's next attempt. Some questions come from the orchestrator itself, such as "accept as is, or review again?" after three rounds of code review. Their options can move the card directly, for example to final approval.
+
+The home screen shows the agent's first question instead of a generic prompt, so you can see what you're being asked before you open the card.
+
 ## UX tests
 
 The UI has Playwright tests that drive a real browser against the real API and Postgres. They check what matters for this owner: the queue order, that decisions lead with the bottom line, that sending things back requires a note, keyboard use, phone layout, dark mode, and WCAG AA (via axe), including colour contrast.

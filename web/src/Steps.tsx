@@ -308,7 +308,7 @@ function showEvidence(id: number) {
   el.focus({ preventScroll: true });
 }
 
-function EvidenceList({ project, evidence }: { project: string; evidence: Evidence[] }) {
+export function EvidenceList({ project, evidence }: { project: string; evidence: Evidence[] }) {
   if (evidence.length === 0) return <p className="quiet">No evidence attached.</p>;
   return (
     <ol className="evidence-list">

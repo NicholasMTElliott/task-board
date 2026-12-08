@@ -157,39 +157,38 @@ public static class StepFiles
         {
             if (items.Count >= MaxEvidenceItems) { problems.Add($"More than {MaxEvidenceItems} evidence items; the rest were ignored."); break; }
             var rel = it.File?.Trim() ?? "";
-            if (rel.Length == 0 || Path.IsPathRooted(rel) || rel.Split('/', '\\').Contains(".."))
-            {
-                problems.Add($"Evidence path '{rel}' was rejected (must be a relative path inside {EvidenceDir}).");
-                continue;
-            }
-            var full = Path.GetFullPath(Path.Combine(dir, rel));
-            if (!full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            {
-                problems.Add($"Evidence path '{rel}' points outside {EvidenceDir}.");
-                continue;
-            }
-            var info = new FileInfo(full);
-            if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
-            {
-                problems.Add($"Evidence file '{rel}' is missing.");
-                continue;
-            }
-            if (info.Length > MaxEvidenceBytes)
-            {
-                problems.Add($"Evidence file '{rel}' is over {MaxEvidenceBytes / (1024 * 1024)} MB.");
-                continue;
-            }
-            if (!Extensions.TryGetValue(info.Extension, out var t))
-            {
-                problems.Add($"Evidence file '{rel}' has an unsupported type ({info.Extension}). Use png, jpg, webp, gif, mp4, webm, md, txt or log.");
-                continue;
-            }
             int? criterion = it.Criterion is { } c && c >= 0 && c < criteriaCount ? c : null;
-            var caption = string.IsNullOrWhiteSpace(it.Caption) ? Path.GetFileName(rel) : Clip(it.Caption.Trim(), 300);
-            items.Add(new EvidenceItem(full, t.Kind, caption, criterion, t.Type));
+            var (item, problem) = ResolveEvidence(worktreePath, rel, it.Caption, criterion);
+            if (item is null) problems.Add(problem!);
+            else items.Add(item);
         }
         return (items, problems);
     }
 
-    private static string Clip(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+    /// <summary>
+    /// Validates one agent-named evidence file: relative, inside <c>.aiboard/evidence/</c>, not a link,
+    /// at most <see cref="MaxEvidenceBytes"/>, and an allowed type. Returns the item or a problem line.
+    /// </summary>
+    public static (EvidenceItem? Item, string? Problem) ResolveEvidence(string worktreePath, string rel, string? caption, int? criterion = null)
+    {
+        var dir = Path.GetFullPath(Path.Combine(worktreePath, EvidenceDir));
+        rel = rel.Trim();
+        if (rel.StartsWith(EvidenceDir + "/", StringComparison.Ordinal)) rel = rel[(EvidenceDir.Length + 1)..]; // tolerate full paths
+        if (rel.Length == 0 || Path.IsPathRooted(rel) || rel.Split('/', '\\').Contains(".."))
+            return (null, $"Evidence path '{rel}' was rejected (must be a relative path inside {EvidenceDir}).");
+        var full = Path.GetFullPath(Path.Combine(dir, rel));
+        if (!full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            return (null, $"Evidence path '{rel}' points outside {EvidenceDir}.");
+        var info = new FileInfo(full);
+        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            return (null, $"Evidence file '{rel}' is missing.");
+        if (info.Length > MaxEvidenceBytes)
+            return (null, $"Evidence file '{rel}' is over {MaxEvidenceBytes / (1024 * 1024)} MB.");
+        if (!Extensions.TryGetValue(info.Extension, out var t))
+            return (null, $"Evidence file '{rel}' has an unsupported type ({info.Extension}). Use png, jpg, webp, gif, mp4, webm, md, txt or log.");
+        var text = string.IsNullOrWhiteSpace(caption) ? Path.GetFileName(rel) : Clip(caption.Trim(), 300);
+        return (new EvidenceItem(full, t.Kind, text, criterion, t.Type), null);
+    }
+
+    internal static string Clip(string s, int max) => s.Length <= max ? s : s[..max] + "…";
 }
