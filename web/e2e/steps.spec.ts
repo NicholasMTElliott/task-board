@@ -118,6 +118,10 @@ test.describe("Step review", () => {
     await expect(owner.getByRole("status")).toContainText("redoes step 2 from the same starting point");
     expect(await seed.attemptStatus(a2)).toEqual({ status: "rejected", reject_note: "Make the greeting bold" });
     await expect.poll(() => seed.column(id)).toBe("Steps");
+    // Later agents (code review, fix steps) read comments, so the change request is one too.
+    const last = (await seed.comments(id)).at(-1)!;
+    expect(last.author_kind).toBe("human");
+    expect(last.body).toMatch(/^Change request for step 2 \(.+\): Make the greeting bold$/);
   });
 
   test("accepting works from the keyboard", async ({ owner, seed }) => {

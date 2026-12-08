@@ -112,14 +112,14 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     {
         await using var cmd = db.CreateCommand(
             """
-            SELECT a.attempt_id, s.step_id, c.card_id, c.project_id, a.status
+            SELECT a.attempt_id, s.step_id, c.card_id, c.project_id, a.status, s.label, s.title
             FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
             WHERE a.attempt_id = $1
             """);
         cmd.Parameters.AddWithValue(attemptId);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         return await r.ReadAsync(ct)
-            ? new AttemptOwner(r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetString(3), r.GetString(4))
+            ? new AttemptOwner(r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6))
             : null;
     }
 

@@ -35,7 +35,8 @@ public sealed record StepView(
 public sealed record StepProgress(int Done, int Total, string? CurrentLabel, string? CurrentTitle, string? CurrentStatus);
 
 /// <summary>Where an attempt lives, for authorisation checks (attempt → card → project).</summary>
-public sealed record AttemptOwner(long AttemptId, long StepId, long CardId, string ProjectId, string AttemptStatus);
+public sealed record AttemptOwner(long AttemptId, long StepId, long CardId, string ProjectId, string AttemptStatus,
+    string StepLabel = "", string StepTitle = "");
 
 public static class StepStatus
 {

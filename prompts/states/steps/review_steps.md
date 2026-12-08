@@ -3,6 +3,8 @@ You are reviewing task '{TaskName}' ({TaskId}). Its work was done as accepted st
 
 Review the whole change against the default branch (`git log` and `git diff` against the merge base). Look for problems that matter: bugs, missed requirements from the design, security issues, missing tests for new behaviour, and anything that will be hard to change later. Ignore style nits and personal preference.
 
+The owner's comments (change requests on steps, answers to questions) are later decisions than the design. Where they differ from the design, the owner's comment wins: do not ask to undo something the owner asked for. If you think an owner decision is risky, say so in `detail` and return NEEDS_INFO instead of writing a fix.
+
 Do not change any files except the one below. Do not run git write commands.
 
 ## Output

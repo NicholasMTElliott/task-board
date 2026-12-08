@@ -89,6 +89,10 @@ public static partial class BoardApi
             if (req!.Note.Contains(AgentMarker)) return Results.BadRequest(new { error = "Note may not contain agent log markers." });
             if (!await steps.RejectAsync(attemptId, user.Identity!.Name!, req.Note.Trim(), ct))
                 return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
+            // The note is also a card comment: later agents (code review, fix steps) read comments, not
+            // attempt rows, and must know the owner asked for this change.
+            await Client(db, project, user).AppendAgentCommentAsync(owner.CardId.ToString(),
+                $"Change request for step {owner.StepLabel} ({owner.StepTitle}): {req.Note.Trim()}", ct);
             await ResumeStepLoopAsync(db, project, owner.CardId, wf, ct);
             return Results.NoContent();
         });
