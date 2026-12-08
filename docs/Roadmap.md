@@ -235,7 +235,9 @@ The worker still treats our board like GitHub: it polls with long backoff, keeps
 | B7b | **Claude token file (D13).** Run agents with a long-lived setup token from `%USERPROFILE%\.aiboard\claude.env` instead of a copied sign-in. Needs: allowlist (only CLAUDE_CODE_OAUTH_TOKEN), per-run validation, strict format, redaction from logs/events/evidence, a decision on env exposure to agent subprocesses, and one real token-mode run. | A real card runs with only the token file; the token appears in no log, event or evidence. **Done.** |
 | B8 | **Only reviewed step commits merge (D14).** The attempt commit is saved before the push; a refused push blocks auto-accept; each step starts from the previous accepted commit; merge checks that chain, refuses unless the branch tip on origin is the last accepted step commit (repairing a stale tip the worker made), refuses while a step is open, and deletes the branch only if it has not moved. **Done.** | A worker killed between push and save cannot get unreviewed code merged. |
 
-**Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers.
+**Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers. **Done 2026-12-08:** a stub-agent card ran Backlog → Done (steps, a rework round, and a guarded merge to a real origin) in about 15 s; owner moves were picked up in about 0.1 s; the grep over `lambda/src`, `web/src` and `scripts` is empty.
+
+**Next:** stage UX1 (D15), from [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md).
 
 ### Phase 3: Safe by default
 

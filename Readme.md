@@ -20,6 +20,7 @@ Agents execute work in isolated git worktrees.
 | [docs/Roadmap.md](docs/Roadmap.md) | Where the project is going: web board, step-level evidence, worker pool, phases with proof |
 | [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
 | [docs/reviews/2026-12-07-ux-review.md](docs/reviews/2026-12-07-ux-review.md) | Independent UX review of the web board (ranked problems, step-card and home designs, theme options) and what was adopted |
+| [docs/reviews/2026-12-08-ux-review.md](docs/reviews/2026-12-08-ux-review.md) | Board-native UX re-review after Phase 2B: what our own data makes possible, ranked problems, inbox + Focus layout, delivery order |
 | [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, Playwright UX tests; run locally and publish |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
