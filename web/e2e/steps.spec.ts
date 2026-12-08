@@ -47,9 +47,13 @@ test.describe("Plan review (contract)", () => {
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Approve this plan?");
-    await expect(decide.locator(".plan-sum")).toContainText("3 steps, one commit each. 1 step waits for you");
+    // Step 2 is marked and step 3 has no check: two steps stop for the owner, not one.
+    await expect(decide.locator(".plan-sum")).toContainText(
+      "3 steps, one commit each. You review 2 of 3 steps: 1 marked by the plan, 1 with no automatic check.");
     await expect(decide.locator(".plan > li")).toHaveCount(3);
-    await expect(decide.locator(".plan > li").nth(1)).toContainText("You check this");
+    await expect(decide.locator(".plan > li").nth(0)).not.toContainText("Stops for you");
+    await expect(decide.locator(".plan > li").nth(1)).toContainText("Stops for you: marked");
+    await expect(decide.locator(".plan > li").nth(2)).toContainText("Stops for you: no automatic check");
     await expect(decide.locator(".plan > li").nth(2)).toContainText("No automatic check");
 
     await decide.getByRole("button", { name: "Send back with changes" }).click();
@@ -60,6 +64,85 @@ test.describe("Plan review (contract)", () => {
     await expect.poll(() => seed.column(id)).toBe("Steps");
     // Once approved, the decision box gives way to the step timeline.
     await expect(owner.getByRole("heading", { name: "Plan: Step 1 of 3" })).toBeVisible();
+  });
+
+  async function stagePlan(seed: Seed, steps: Parameters<Seed["steps"]>[1]) {
+    const id = await seed.card("Greeting feature", "Contract Review");
+    await seed.contract(id, "proposed");
+    await seed.steps(id, steps);
+    return id;
+  }
+
+  test("states the real stop count: marked steps, no-check steps, none, and every step", async ({ owner, seed }) => {
+    // A step that is both marked and has no check counts once, as marked. A blank check is no check.
+    const both = await stagePlan(seed, [{ title: "A", needsOwner: true, check: null }, { title: "B" }]);
+    await owner.goto(projectUrl(seed, both));
+    const sum = owner.getByRole("region", { name: "Decision" }).locator(".stop-count");
+    await expect(sum).toHaveText(/^You review 1 of 2 steps: 1 marked by the plan\. The rest are accepted when the server check passes\./);
+
+    const blank = await stagePlan(seed, [{ title: "A", check: "   " }, { title: "B" }]);
+    await owner.goto(projectUrl(seed, blank));
+    await expect(sum).toContainText("You review 1 of 2 steps: 1 with no automatic check.");
+
+    const none = await stagePlan(seed, [{ title: "A" }, { title: "B" }]);
+    await owner.goto(projectUrl(seed, none));
+    await expect(sum).toHaveText("No planned stops: each step is accepted when the server check passes. A failed check or a BLOCKER still stops for you.");
+    await expect(owner.locator(".plan-sum")).toContainText("Code review may add fix steps.");
+    await expect(owner.locator(".plan .tag-you")).toHaveCount(0);
+  });
+
+  test("switching to every step updates the copy at once and saves the mode", async ({ owner, seed }) => {
+    const id = await stagePlan(seed, [{ title: "A" }, { title: "B", needsOwner: true }, { title: "C" }]);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.getByRole("group", { name: "When do you check steps?" })).toBeVisible();
+    await expect(decide.getByLabel("Only planned stops")).toBeChecked();
+    await expect(decide.locator(".stop-count")).toContainText("You review 1 of 3 steps: 1 marked by the plan.");
+
+    await decide.getByLabel("Every step").check();
+    await expect(decide.locator(".stop-count")).toHaveText("You review all 3 steps, one at a time.");
+    await expect(decide.locator(".plan .tag-you")).toHaveText(Array(3).fill("Stops for you: every step"));
+    await expect.poll(() => seed.approvalMode(id)).toBe("every_step");
+    await owner.reload();
+    await expect(owner.getByLabel("Every step")).toBeChecked();
+    await expect(owner.locator(".stop-count")).toHaveText("You review all 3 steps, one at a time.");
+  });
+
+  test("a refused mode change goes back and says so", async ({ owner, seed }) => {
+    const id = await stagePlan(seed, [{ title: "A" }, { title: "B", needsOwner: true }]);
+    await owner.route("**/approval-mode", (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "The board is busy." }) }));
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByLabel("Every step").check();
+    await expect(decide.getByRole("alert")).toContainText("Could not change when you check steps: The board is busy.");
+    await expect(decide.getByLabel("Only planned stops")).toBeChecked();
+    await expect(decide.locator(".stop-count")).toContainText("You review 1 of 2 steps");
+    expect(await seed.approvalMode(id)).toBe("checkpoints");
+  });
+
+  test("the mode is operated with the arrow keys", async ({ owner, seed }) => {
+    const id = await stagePlan(seed, [{ title: "A" }, { title: "B", needsOwner: true }]);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByLabel("Only planned stops").focus();
+    await owner.keyboard.press("ArrowDown");
+    await expect(decide.getByLabel("Every step")).toBeChecked();
+    await expect(decide.locator(".stop-count")).toHaveText("You review all 2 steps, one at a time.");
+    await owner.keyboard.press("ArrowUp");
+    await expect(decide.getByLabel("Only planned stops")).toBeChecked();
+  });
+
+  test("the plan decision passes WCAG AA checks in light and dark and is photographed", async ({ owner, seed }) => {
+    const id = await stagePlan(seed, [{ title: "Add greet function", check: "dotnet test --filter Greet" },
+      { title: "Show greeting on home", needsOwner: true, proof: "Screenshot of home" }, { title: "Document greeting", check: null }]);
+    for (const scheme of ["light", "dark"] as const) {
+      await owner.emulateMedia({ colorScheme: scheme });
+      await owner.goto(projectUrl(seed, id));
+      await expect(owner.locator(".stop-count")).toBeVisible();
+      expect(await axe(owner)).toEqual([]);
+      if (scheme === "light") await owner.screenshot({ path: "test-results/screens/ux1-plan-mode.png", fullPage: true });
+    }
   });
 
   test("sending the plan back with a note returns it to the agent", async ({ owner, seed }) => {

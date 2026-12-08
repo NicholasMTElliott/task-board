@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
 import { useNoteDraft } from "./drafts";
 
@@ -33,17 +33,96 @@ export function stepHeading(steps: Step[], step: Step, attempt: Attempt): string
 export const currentStep = (steps: Step[]) => steps.find((s) => s.status !== "accepted") ?? null;
 export const lastAttempt = (step: Step | null) => step?.attempts.at(-1) ?? null;
 
+export type StopReason = "marked" | "no-check" | "every";
+/** `reasons[i]` = why step i stops for the owner, or null if it is accepted when its check passes. */
+export type PlanStops = { total: number; stops: number; marked: number; noCheck: number; reasons: (StopReason | null)[] };
+
+/**
+ * How many steps will stop for the owner. Mirrors the worker (StepLoopRunner): a step is accepted automatically
+ * only in checkpoints mode, when it is not marked for the owner and its check passes; a step with no check
+ * never passes one. A whitespace-only check counts as none; a marked step with no check counts once, as marked.
+ * (A failed check or a BLOCKER stops any step too, but that is only known after it runs.)
+ */
+export function planStops(steps: Pick<Step, "needsOwner" | "checkCommand">[], mode: StepsInfo["approvalMode"]): PlanStops {
+  const reasons = steps.map<StopReason | null>((s) =>
+    mode === "every_step" ? "every" : s.needsOwner ? "marked" : !s.checkCommand?.trim() ? "no-check" : null);
+  return {
+    total: steps.length,
+    stops: reasons.filter((r) => r !== null).length,
+    marked: reasons.filter((r) => r === "marked").length,
+    noCheck: reasons.filter((r) => r === "no-check").length,
+    reasons,
+  };
+}
+
+function stopSummary(p: PlanStops, mode: StepsInfo["approvalMode"]): string {
+  if (mode === "every_step") return p.total === 1 ? "You review the one step." : `You review all ${p.total} steps, one at a time.`;
+  if (p.stops === 0) {
+    return "No planned stops: each step is accepted when the server check passes. A failed check or a BLOCKER still stops for you.";
+  }
+  const parts = [p.marked > 0 && `${p.marked} marked by the plan`, p.noCheck > 0 && `${p.noCheck} with no automatic check`].filter(Boolean);
+  return `You review ${p.stops} of ${p.total} ${p.total === 1 ? "step" : "steps"}: ${parts.join(", ")}. `
+    + "The rest are accepted when the server check passes. A failed check or a BLOCKER also stops for you.";
+}
+
+const stopTag: Record<StopReason, string> = {
+  marked: "Stops for you: marked",
+  "no-check": "Stops for you: no automatic check",
+  every: "Stops for you: every step",
+};
+
+/** The approval mode, shown at once and reverted (with an alert) if the server refuses. */
+function useApprovalMode(project: string, cardId: string, saved: StepsInfo["approvalMode"], onChanged: () => void) {
+  const [mode, setShown] = useState(saved);
+  const [err, setErr] = useState("");
+  useEffect(() => setShown(saved), [saved]);
+  const setMode = async (next: StepsInfo["approvalMode"]) => {
+    const prev = mode;
+    setShown(next);
+    try {
+      setErr("");
+      await api.setApprovalMode(project, cardId, next);
+      onChanged();
+    } catch (x) {
+      setShown(prev);
+      setErr(`Could not change when you check steps: ${(x as Error).message}`);
+    }
+  };
+  return { mode, setMode, err };
+}
+
+function ApprovalModeControl({ mode, setMode, visibleLegend }: {
+  mode: StepsInfo["approvalMode"]; setMode: (m: StepsInfo["approvalMode"]) => void; visibleLegend: boolean;
+}) {
+  const name = useId();
+  return (
+    <fieldset className="mode">
+      <legend className={visibleLegend ? undefined : "visually-hidden"}>When do you check steps?</legend>
+      <label>
+        <input type="radio" name={name} checked={mode === "checkpoints"} onChange={() => setMode("checkpoints")} />
+        Only planned stops
+      </label>
+      <label>
+        <input type="radio" name={name} checked={mode === "every_step"} onChange={() => setMode("every_step")} />
+        Every step
+      </label>
+    </fieldset>
+  );
+}
+
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFailed }: {
+export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFailed, onModeChanged }: {
   project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
   /** The server refused or failed: re-read, so what is on screen is the current decision. */
   onFailed: (message: string) => void;
+  onModeChanged: () => void;
 }) {
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const flagged = info.steps.filter((s) => s.needsOwner).length;
+  const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
+  const stops = planStops(info.steps, mode);
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
@@ -71,17 +150,18 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFa
   return (
     <section className="decide" aria-label="Decision">
       <p className="ask">Approve this plan?</p>
+      <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend />
+      {modeErr && <p className="error" role="alert">{modeErr}</p>}
       <p className="plan-sum">
         {info.steps.length} {info.steps.length === 1 ? "step" : "steps"}, one commit each.{" "}
-        {flagged === 0
-          ? "No step waits for you; each is accepted when its check passes."
-          : `${flagged} ${flagged === 1 ? "step waits" : "steps wait"} for you; the rest are accepted when their check passes.`}
+        <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
+        Code review may add fix steps.
       </p>
       <ol className="plan">
-        {info.steps.map((s) => (
+        {info.steps.map((s, i) => (
           <li key={s.id}>
             <p className="plan-title">
-              {s.title} {s.needsOwner && <span className="tag tag-you">You check this</span>}
+              {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
             </p>
             <ul className="criteria">
               {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
@@ -182,38 +262,13 @@ export function StepTimeline({ project, cardId, info, onChanged, decidingStepId,
   working: boolean;
 }) {
   const current = currentStep(info.steps);
-  const [err, setErr] = useState("");
-  // Shown immediately; reverted if the server refuses.
-  const [mode, setModeShown] = useState(info.approvalMode);
-  useEffect(() => setModeShown(info.approvalMode), [info.approvalMode]);
-  const setMode = async (next: StepsInfo["approvalMode"]) => {
-    const prev = mode;
-    setModeShown(next);
-    try {
-      setErr("");
-      await api.setApprovalMode(project, cardId, next);
-      onChanged();
-    } catch (x) {
-      setModeShown(prev);
-      setErr(`Could not change when you check steps: ${(x as Error).message}`);
-    }
-  };
+  const { mode, setMode, err } = useApprovalMode(project, cardId, info.approvalMode, onChanged);
 
   return (
     <section aria-labelledby="steps-h">
       <div className="steps-head">
         <h2 id="steps-h">Plan: {planPosition(info.steps)}</h2>
-        <fieldset className="mode">
-          <legend className="visually-hidden">When do you check steps?</legend>
-          <label>
-            <input type="radio" name="mode" checked={mode === "checkpoints"} onChange={() => setMode("checkpoints")} />
-            Only flagged steps
-          </label>
-          <label>
-            <input type="radio" name="mode" checked={mode === "every_step"} onChange={() => setMode("every_step")} />
-            Every step
-          </label>
-        </fieldset>
+        <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />
       </div>
       {err && <p className="error" role="alert">{err}</p>}
       <ol className="steps">

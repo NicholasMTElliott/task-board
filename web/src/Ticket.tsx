@@ -131,7 +131,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       } else {
         const banner = stepsRes.res.status === "failed" && <RefreshBanner what="note" onRetry={retry} />;
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={submitted} onDone={decided} onFailed={refused} /></>;
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
           decision = (
