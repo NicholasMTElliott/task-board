@@ -4,7 +4,7 @@ The web board is where you see and approve work. It has three parts:
 
 | Part | Where | What it does |
 |---|---|---|
-| Board tables | Postgres, migration `V26__db_board.sql` | Projects, cards, people's comments, dependencies, parent/child links (run log: `card_event`, V34) |
+| Board tables | Postgres, migration `V26__db_board.sql` | Projects, cards, people's comments, dependencies, parent/child links (run log: `card_event`, V34; when a card entered its column: `column_entered_utc`, V38) |
 | API | `lambda/src/TaskBoard.Api` (`aiboard-api`) | Reads and changes cards for the UI. Every request must be signed in through Cloudflare Access |
 | UI | `web/` (React + TypeScript, Vite) | Home and ticket screens. Builds into the API's `wwwroot` |
 
@@ -14,19 +14,31 @@ The worker (`aiboard`) talks to the same tables (the Postgres board is the only 
 
 **Home** answers two questions: what is waiting on me, and what is moving.
 
-- *Waiting on you* lists cards in approval columns (`Designed`, `Tested`), question columns (`… Questions`), and `Error`. Each card shows the decision in plain words, such as "Approve and merge?".
+- *Waiting on you* lists cards in approval columns (`Designed`, `Tested`), question columns (`… Questions`), and `Error`. Each card shows the decision in plain words, such as "Approve and merge?", its priority tag when it has one, and how long it has waited ("waiting 3 h").
 - *In progress* lists cards an agent is working on first, tagged "Agent working" with the stage (for example "Agent working · design"), then cards queued for an agent, then stories waiting on their tasks. A card stays in its stage column while an agent runs it; the worker's claim on the card is what marks it as working. Two cards in the same column can therefore look different: one working, one queued.
-- *Backlog* is where new cards start. Nothing leaves the backlog without your approval ("Send to design").
+- *Backlog* is where new cards start. Nothing leaves the backlog without your approval ("Send to design"). "New card" stays first; more than five backlog cards fold behind a "Backlog cards (N)" summary so the lanes above stay in reach.
+
+**The order, and why the top card is first.** Cards that wait on you are sorted by urgency first: a failed run, then an agent's questions, then a step review (an agent is paused mid-task), then approvals. Among equally urgent cards the order is **priority**, then **how many open tasks depend on the card** (more first), then **who has waited longest**, then card number. The top card carries one line saying which factor put it ahead of the second card ("First: priority P1.", "First: 2 open tasks depend on this.", "First: waiting longest, since Tue 09:14."), so the order is never a mystery. With a single card the line says how long it has waited. "Waiting" counts from when the card entered its current column (a database trigger records it on every move; comments, section edits and field changes don't reset it). Cards from before that record was added show an approximate time taken from their last update. The dependency count includes every open dependent, whether or not the workflow makes agents wait for it, which is why the copy says "depend on this", not "releases". A step review tile reads "Step 2, attempt 2 is ready for you to check".
 
 **Ticket** puts the evidence and the decision first:
 
 1. *Card sections*, when the card has any: what agents wrote about it (the design, reviews). See below.
-2. The agent's latest entry, so you never decide blind.
-3. The question, a box for your answer or note, and the suggested moves.
+2. For approvals, the agent result that produced the decision (see "Proof" below), then the question, a box for your note, and the suggested moves. Plans, steps and questions show their own structured proof instead.
+3. Any prerequisite that isn't done, once, directly above the decision.
 4. *What happened*: one short entry per agent step or comment. Long entries collapse.
 5. *Details*: the description (the brief you wrote) and manual moves.
 
 Agent text is always shown as plain text, never as HTML. An agent that read a malicious file could try to inject markup; plain text makes that harmless.
+
+**Proof for the decision.** The line above "Approve the design?" or "Approve and merge?" is not "the latest thing an agent said". The API works out which result produced the decision from the workflow file (which state moves a card into this column, on which outcome) and the card's run-log events, and the page shows exactly that: for example the `create_design` step for a card in Designed, followed by a line "From: Step: create design · 10:14" and any gate warnings from the same run. Cache hits, shutdown and rate-limit notices and run notes are never a verdict. A card in `Error` shows its latest failure entry. If nothing recorded matches (for example events written before state names were kept), the box says "No agent result is recorded for this decision. Read What happened below before deciding." instead of guessing.
+
+**A decision never shows the wrong form.** The ticket loads the card, its questions and its steps separately. While a needed part is loading you see "Loading this decision…". If the first load fails you see the error and **Try again**, never a guess. If a later refresh fails, the form you were using stays, with "Couldn't refresh. Your answers are kept." and a retry button. The plain note-and-move form appears only once the card is confirmed to have no open questions, and never in plan or step review. Anything you typed (answers, the plan and step notes, the generic note) is kept in your browser tab's session storage, keyed by card, until it is sent; it survives a failed refresh and navigating away and back. If the agent replaces its questions while you type, the new ones show and your earlier text stays visible in a notice. Decisions that are a note and a move (approve, send back, accept as is, park) are one request that is refused if the card moved since you opened it; approving a plan is refused if the plan changed since you opened it. The "Move to…" control under Details only moves, and never posts your note.
+
+**After you decide.** The receipt stays in place ("Step 2 accepted.") with **Review next: #43 Title** focused, taken from the same order as the home screen, plus **Back to inbox**. With nothing left, focus goes to Back to inbox. Nothing opens by itself: you press Enter to continue, and the next ticket's heading is focused.
+
+**Prerequisites.** A card can wait on other cards. The ticket shows only prerequisites that are not done, using the same rule as the worker (done = in a terminal column or the policy's satisfied columns, or closed as completed). Each line says what is available on it, for example "#12 Import DB is in Tested: needs you: Approve and merge?". If the workflow's `dependencyPolicy` is enabled and names states to enforce, it reads "BLOCKER: agents won't run Ready for Implementation until these are done." Otherwise it reads "Depends on" with "Agents don't wait for it on this board." `workflow.steps.json` has no policy, so on that workflow it is only a note.
+
+**Done cards** say what merge was recorded: "Done. Merge recorded on mainline: merge commit a1b2c3d4e5f6 (accepted step tip d4e5f6a7b8c9)." The API reads the receipt the worker wrote after the push and, for a card with steps, requires it to name the current accepted tip, which is the same rule the merge runner applies. If there is none, the card says "Done · merge receipt unavailable (no receipt recorded)" or "(the receipt is for older work)". A card that never went through the merge state (a story that finished through its tasks, or one moved to Done by hand) says plain "Done.". The API never runs git; the worker checks the commit against the remote before it records a receipt.
 
 ### Card sections
 
@@ -63,7 +75,7 @@ If the tunnel or Access policy is ever misconfigured, the API still refuses anon
 
 Fastest: `pwsh scripts/start.ps1 -Workspace <repo>` does everything below and more (see [QUICKSTART.md](../QUICKSTART.md)). By hand:
 
-You need Postgres (`docker compose up -d postgres`, then `docker compose run --rm migrate`), the .NET 10 SDK, and Node 22+.
+You need Postgres (`docker compose up -d postgres`, then `docker compose run --rm migrate`), the .NET 10 SDK, and Node 22+. When upgrading, stop the worker and the API before running the migration (V34 and V38 convert or backfill data); V38 records `column_entered_utc` with the database's `NOW()`, which is the start time of the migration's transaction.
 
 ```powershell
 # 1. Build the UI into the API's wwwroot
@@ -120,8 +132,8 @@ Phase 2 splits a task into small steps, one commit each, so you check small piec
 
 1. **Plan.** After design, an agent writes a plan: a list of steps, each with "shall …" done criteria, a check command, and the proof it will show. The card waits in **Contract Review**. You approve the plan, or send it back with a note.
 2. **One step at a time.** The worker runs the agent on the next step only. It commits the result as "Step 2: …", saves the diff and the agent's screenshots/notes as evidence, then re-runs the step's check itself in a clean, offline container. The agent's own claim that tests passed is never what you see; the server's result is.
-3. **Accept or send back.** If a step is flagged ("You check this"), its check failed, or the agent raised a BLOCKER, the card waits in **Step Review**. The decision box leads with the agent's one-line verdict, then the check result, then callouts (blockers first), then each criterion with numbered links to the evidence that supports it. Sending a step back needs a note; the next attempt starts from the same commit as the first, with your note in the prompt. The note is also posted as a comment on the card ("Change request for step 2 (…): …"), because later agents such as code review read comments, not attempt records; the review prompt treats your comments as decisions that override the design. Rejected attempts stay reachable under `refs/aiboard/attempts/…`.
-4. **Approval mode.** "Only flagged steps" (default) accepts unflagged steps automatically when their check passes. "Every step" stops after each one. Switch per task from the plan header.
+3. **Accept or send back.** If a step is a planned stop (the plan marked it, or it has no automatic check), its check failed, or the agent raised a BLOCKER, the card waits in **Step Review**. The header reads "Step 2 of 3 · Attempt 2" (fix steps: "Fix F-1 (code review round 1)"). On a retry it leads with **You asked:** and your earlier note. The box then shows the agent's one-line verdict, the check result ("Check passed · exit 0") with a **Server check output** disclosure read from the database (never from an agent's caption), callouts (blockers first), and each criterion with numbered links to the evidence that supports it; **Back to criterion** returns focus. Evidence is labelled **From the server** (the diff, which an agent can't produce) or **Attached by the agent**; a log is never labelled as the server's, and an agent log identical to the check output is only hidden as a duplicate. **Compare with previous attempt (n−1)** shows that attempt's verdict, your note, its check and its evidence, with images loaded only when opened. Only **Accept step N** and **Request changes** show at first; Request changes opens the note box (focused) with **Send back with changes** and **Cancel**, and the text is kept if you cancel. A failed attempt shows its answer box straight away, since that is its only action. Sending a step back needs a note; the next attempt starts from the same commit as the first, with your note in the prompt. The note is also posted as a comment on the card ("Change request for step 2 (…): …"), because later agents such as code review read comments, not attempt records; the review prompt treats your comments as decisions that override the design. Rejected attempts stay reachable under `refs/aiboard/attempts/…`.
+4. **When do you check steps?** The plan review shows this choice as two radio buttons: **Only planned stops** (default) accepts a step automatically only when its check passes and the plan didn't mark it; a step with no check always stops for you. **Every step** stops after each one. The summary states the real count: "You review 2 of 4 steps: 1 marked by the plan, 1 with no automatic check. The rest are accepted when the server check passes. A failed check or a BLOCKER also stops for you.", with each step tagged "Stops for you: marked" or "Stops for you: no automatic check". Code review may add fix steps. The choice is saved at once and reverts with an alert if the server refuses; you can change it later from the step timeline.
 
 When every step is accepted the task moves on to code review.
 
@@ -159,6 +171,8 @@ You answer all of a card's questions in one go. Your answers are posted on the c
 
 The home screen shows the agent's first question instead of a generic prompt, so you can see what you're being asked before you open the card.
 
+All of a card's questions stay expanded; there is no one-at-a-time pager, so you can see everything you are being asked before you answer. What you type, including the options you tick, is kept in your tab until you send it. If a refresh fails it stays; if the agent replaces its questions, the new ones appear and your earlier notes are shown as text in a notice so you can copy what you still need.
+
 ## UX tests
 
 The UI has Playwright tests that drive a real browser against the real API and Postgres. They check what matters for this owner: the queue order, that decisions lead with the bottom line, that sending things back requires a note, keyboard use, phone layout, dark mode, and WCAG AA (via axe), including colour contrast.
@@ -175,4 +189,4 @@ Each test seeds its own throwaway project straight into the database and deletes
 ## What's not here yet
 
 - Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).
-- Editing a card's description, type, priority or estimate, and adding or deleting sections, from the web board. Priority and estimate are not shown on the ticket yet.
+- Editing a card's description, type, priority or estimate, and adding or deleting sections, from the web board. (The ticket header shows type, priority and estimate when set.)
