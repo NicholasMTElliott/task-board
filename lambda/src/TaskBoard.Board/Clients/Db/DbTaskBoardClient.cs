@@ -49,7 +49,7 @@ public sealed class DbTaskBoardClient(
     {
         if (!string.IsNullOrEmpty(boardId) && boardId != _options.Project)
             logger.LogWarning("Board id '{BoardId}' differs from DbBoard:Project '{Project}'; using the configured project.",
-                boardId, _options.Project);
+                LogText.Safe(boardId), _options.Project);
 
         await using var cmd = dataSource.CreateCommand(
             $"SELECT {CardColumns} FROM board_card WHERE project_id = $1 AND NOT (column_name = ANY($2)) ORDER BY card_id");
@@ -65,7 +65,7 @@ public sealed class DbTaskBoardClient(
     public async Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken cancellationToken)
     {
         await ExecCardUpdateAsync(cardId, "column_name = $3", columnId, cancellationToken);
-        logger.LogInformation("Moved card #{CardId} → {Column}", cardId, columnId);
+        logger.LogInformation("Moved card #{CardId} → {Column}", LogText.Safe(cardId), LogText.Safe(columnId));
     }
 
     /// <summary>
@@ -99,7 +99,7 @@ public sealed class DbTaskBoardClient(
             await cmd.ExecuteNonQueryAsync(ct);
         }
         await tx.CommitAsync(ct);
-        logger.LogInformation("Moved card #{CardId} → {Column}", cardId, column);
+        logger.LogInformation("Moved card #{CardId} → {Column}", id, LogText.Safe(column));
         return MoveOutcome.Moved;
     }
 
@@ -199,7 +199,7 @@ public sealed class DbTaskBoardClient(
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)priority ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)estimate ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
         var newId = (long)(await cmd.ExecuteScalarAsync(cancellationToken))!;
-        logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, request.Title, request.TargetColumn ?? _options.DefaultColumn);
+        logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, LogText.Safe(request.Title), LogText.Safe(request.TargetColumn ?? _options.DefaultColumn));
         return newId.ToString();
     }
 
