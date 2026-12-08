@@ -165,12 +165,117 @@ public sealed partial class StepLoopRunner(
         }
     }
 
+    /// <summary>The commit the previous live step left (its accepted commit, else its base), or null for the first step.</summary>
+    private async Task<string?> PreviousStepTipAsync(long cardId, StepView current, CancellationToken ct)
+    {
+        var previous = (await steps.GetStepsAsync(cardId, includeStale: false, ct))
+            .Where(s => s.Seq < current.Seq).OrderByDescending(s => s.Seq).FirstOrDefault();
+        if (previous is null) return null;
+        return StepChain.TipAfter(previous)
+            ?? throw new InvalidOperationException($"Step {previous.Label} has no recorded commit or base, so step {current.Label} has no starting point.");
+    }
+
+    private async Task<bool> HasOriginAsync(string repo, CancellationToken ct)
+    {
+        var (_, remotes, _) = await GitWorkspaceManager.RunGitAsync(repo, ["remote"], ct);
+        return remotes.Split('\n').Any(r => r.Trim() == "origin");
+    }
+
+    /// <summary>The default branch name when origin has it (fetched); null when it cannot be told (no origin/HEAD, empty origin).</summary>
+    private async Task<string?> TryDefaultBranchAsync(string repo, CancellationToken ct)
+    {
+        try
+        {
+            var name = await git.GetDefaultBranchAsync(repo, ct, workflowConfig.Rerun?.DefaultBranch);
+            return await TryRevParseAsync(repo, $"refs/remotes/origin/{name}", ct) is not null ? name : null;
+        }
+        catch (GitOperationException) { return null; }
+    }
+
+    private static async Task<string?> TryRevParseAsync(string repo, string rev, CancellationToken ct)
+    {
+        try
+        {
+            var (_, sha, _) = await GitWorkspaceManager.RunGitAsync(repo, ["rev-parse", "--verify", "-q", $"{rev}^{{commit}}"], ct);
+            return sha.Trim() is { Length: > 0 } s ? s : null;
+        }
+        catch (GitOperationException) { return null; }
+    }
+
+    private static async Task<bool> IsAncestorAsync(string repo, string ancestor, string descendant, CancellationToken ct)
+    {
+        try { await GitWorkspaceManager.RunGitAsync(repo, ["merge-base", "--is-ancestor", ancestor, descendant], ct); return true; }
+        catch (GitOperationException) { return false; }
+    }
+
+    /// <summary>
+    /// Before a rewind: if HEAD is a commit nobody recorded (not an attempt or base of this card) and not the target,
+    /// keep it under <c>refs/aiboard/recovery/{card}/{time}</c> and say so on the card. Nothing committed locally is lost.
+    /// </summary>
+    private async Task SaveRecoveryRefAsync(string worktree, string target, WorkflowState state, string cardId, long id, CancellationToken ct)
+    {
+        var head = await git.GetCurrentShaAsync(worktree, ct);
+        if (head is null || string.Equals(head, target, StringComparison.OrdinalIgnoreCase)) return;
+        var recorded = (await steps.GetStepsAsync(id, includeStale: true, ct)).SelectMany(s => s.Attempts)
+            .SelectMany(a => new[] { a.CommitSha, a.BaseSha }).Where(s => s is not null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (recorded.Contains(head)) return;
+        var recovery = $"refs/aiboard/recovery/{cardId}/{DateTime.UtcNow:yyyyMMddHHmmss}";
+        await GitWorkspaceManager.RunGitAsync(worktree, ["update-ref", recovery, head], ct);
+        logger.LogWarning("Card {CardId}: the worktree held an unrecorded commit {Head}; kept it as {Ref} before rewinding", cardId, head, recovery);
+        await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run,
+            $"The card's worktree held a commit the worker did not record (`{head[..Math.Min(12, head.Length)]}`). It is kept as `{recovery}` before the step starts from `{target[..Math.Min(12, target.Length)]}`.",
+            State: state.Name, Outcome: "warning"), ct);
+    }
+
+    /// <summary>Makes sure <paramref name="sha"/> exists in the repository, fetching the live card branch and the pushed attempt refs if it does not.</summary>
+    private async Task EnsureCommitLocalAsync(string worktree, string sha, string cardId, string branch, CancellationToken ct)
+    {
+        async Task<bool> ExistsAsync()
+        {
+            try { await GitWorkspaceManager.RunGitAsync(worktree, ["cat-file", "-e", $"{sha}^{{commit}}"], ct); return true; }
+            catch (GitOperationException) { return false; }
+        }
+        if (await ExistsAsync()) return;
+        // The live branch first (origin may refuse custom refs), then the attempt refs.
+        foreach (var refspec in new[] { $"+refs/heads/{branch}:refs/aiboard/fetched/{cardId}", $"+refs/aiboard/attempts/{cardId}/*:refs/aiboard/attempts/{cardId}/*" })
+        {
+            try { await GitWorkspaceManager.RunGitAsync(worktree, ["fetch", "origin", refspec], ct, 120); }
+            catch (GitOperationException ex) { logger.LogWarning(ex, "Could not fetch {Refspec} for card {CardId}", refspec, cardId); }
+            if (await ExistsAsync()) return;
+        }
+        if (!await ExistsAsync())
+            throw new InvalidOperationException(
+                $"The commit {sha[..Math.Min(12, sha.Length)]} that the previous step left is not in this repository and could not be fetched from origin. No step was started.");
+    }
+
     private async Task<AgentRunResult> RunAttemptAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
         WorkflowStep stepDef, StepView current, string loopColumn, string workspacePath, Action<long> started, CancellationToken ct)
     {
-        var branch = await git.FindBranchByPrefixAsync(workspacePath, cardId, ct)
+        // Fresh remote state first: the live card branch (a commit another worker pushed) and the default branch.
+        var hasOrigin = await HasOriginAsync(workspacePath, ct);
+        if (hasOrigin)
+        {
+            try { await git.FetchAsync(workspacePath, ct); }
+            catch (GitOperationException ex) { logger.LogWarning(ex, "Could not fetch origin before step {Label} of card {CardId}", current.Label, cardId); }
+        }
+        var existingBranch = await git.FindBranchByPrefixAsync(workspacePath, cardId, ct);
+        var branch = existingBranch
             ?? (SlugHelper.Sanitize(card.Title) is { Length: > 0 } slug ? $"aiboard/{cardId}-{slug}" : $"aiboard/{cardId}");
-        var worktree = await git.CreateWorktreeAsync(workspacePath, branch, ct);
+        string? defaultBranch = null;
+        if (hasOrigin && await TryDefaultBranchAsync(workspacePath, ct) is { } resolvedDefault) defaultBranch = resolvedDefault;
+        string worktree;
+        if (existingBranch is null && defaultBranch is not null)
+        {
+            // A new card branch starts at the fetched default branch, never at the workspace's current HEAD or topic branch.
+            try { worktree = await git.CreateWorktreeFromStartPointAsync(workspacePath, branch, $"origin/{defaultBranch}", ct); }
+            catch (GitOperationException ex)
+            {
+                logger.LogWarning(ex, "Could not start {Branch} at origin/{Default}; using the default worktree setup", branch, defaultBranch);
+                worktree = await git.CreateWorktreeAsync(workspacePath, branch, ct);
+            }
+        }
+        else
+            worktree = await git.CreateWorktreeAsync(workspacePath, branch, ct);
 
         var n = (current.Attempts.Count == 0 ? 0 : current.Attempts.Max(a => a.N)) + 1;
 
@@ -194,8 +299,34 @@ public sealed partial class StepLoopRunner(
         var stepBase = current.Attempts.OrderBy(a => a.N).Select(a => a.BaseSha).FirstOrDefault(s => s is not null);
         if (stepBase is not null)
         {
+            await SaveRecoveryRefAsync(worktree, stepBase, state, cardId, id, ct);
             await GitWorkspaceManager.RunGitAsync(worktree, ["reset", "--hard", stepBase], ct);
             await GitWorkspaceManager.RunGitAsync(worktree, ["clean", "-fd"], ct);
+        }
+        else if (await PreviousStepTipAsync(id, current, ct) is { } previousTip)
+        {
+            // D14: a step's first attempt starts from the commit the previous step left, never from whatever the
+            // worktree happens to hold (a fresh clone can get a foreign tip from the remote branch).
+            var head = await git.GetCurrentShaAsync(worktree, ct);
+            if (!string.Equals(head, previousTip, StringComparison.OrdinalIgnoreCase))
+            {
+                await EnsureCommitLocalAsync(worktree, previousTip, cardId, branch, ct);
+                logger.LogWarning("Card {CardId}: step {Label} would have started from {Head}; starting from the previous step's commit {Tip}",
+                    cardId, current.Label, head, previousTip);
+                await SaveRecoveryRefAsync(worktree, previousTip, state, cardId, id, ct);
+                await GitWorkspaceManager.RunGitAsync(worktree, ["reset", "--hard", previousTip], ct);
+                await GitWorkspaceManager.RunGitAsync(worktree, ["clean", "-fd"], ct);
+            }
+            stepBase = previousTip;
+        }
+        else if (defaultBranch is not null)
+        {
+            // The first step must start on the default branch: otherwise every step would pass review and the merge would refuse it.
+            var head = await git.GetCurrentShaAsync(worktree, ct);
+            if (head is not null && !await IsAncestorAsync(worktree, head, $"refs/remotes/origin/{defaultBranch}", ct))
+                throw new InvalidOperationException(
+                    $"Step {current.Label} would start from {head[..Math.Min(12, head.Length)]}, which is not on {defaultBranch}. "
+                    + $"The card branch {branch} has history that is not on {defaultBranch}. Remove or reset that branch, then run the step again. No step was started.");
         }
         var baseSha = stepBase ?? await git.GetCurrentShaAsync(worktree, ct);
 
@@ -265,8 +396,18 @@ public sealed partial class StepLoopRunner(
         {
             attemptRef = $"refs/aiboard/attempts/{cardId}/{current.Label}/{n}";
             await GitWorkspaceManager.RunGitAsync(worktree, ["update-ref", attemptRef, commitSha!], ct);
-            if (await PushAsync(worktree, branch, attemptRef, id, ct) is { } pushProblem)
-                allCallouts.Add(new Callout("CAUTION", pushProblem));
+            // D14: the commit is saved before anything is pushed, so a worker that dies after the push can
+            // still recognise the remote tip as its own.
+            await steps.RecordAttemptCommitAsync(attemptId, commitSha!, attemptRef, ct);
+        }
+        // Every attempt pushes the branch (also one that changed nothing), so a rejected commit never stays on the remote.
+        var pushProblems = await PushAsync(worktree, branch, committed ? attemptRef : null, id, ct);
+        if (pushProblems.Branch is { } branchProblem)
+            allCallouts.Add(new Callout("BLOCKER", branchProblem));
+        if (pushProblems.Ref is { } refProblem)
+            allCallouts.Add(new Callout("CAUTION", refProblem));
+        if (committed)
+        {
             (files, added, removed) = await NumstatAsync(worktree, baseSha!, commitSha!, ct);
         }
         else
@@ -386,33 +527,42 @@ public sealed partial class StepLoopRunner(
     /// Pushes the branch and the attempt ref. The branch is rewound on CYCLE, so this is a forced push —
     /// but only over a remote tip the worker made (an earlier attempt or step base of this card), pinned
     /// with an explicit lease. Anything else on the remote is someone else's work: the push is refused.
-    /// Returns a problem for the owner, or null.
+    /// A branch problem is a BLOCKER for the owner (the step is not on the branch, so merge would refuse); an
+    /// attempt-ref problem is only a CAUTION. The ref is pushed only after the branch push worked.
     /// </summary>
-    private async Task<string?> PushAsync(string worktree, string branch, string attemptRef, long cardId, CancellationToken ct)
+    private async Task<(string? Branch, string? Ref)> PushAsync(string worktree, string branch, string? attemptRef, long cardId, CancellationToken ct)
     {
         var (_, remotes, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["remote"], ct);
-        if (!remotes.Split('\n').Any(r => r.Trim() == "origin")) return null;
+        if (!remotes.Split('\n').Any(r => r.Trim() == "origin")) return (null, null);
+        const string NotOnBranch = " Accepting this step will not put it on the branch; merge will refuse until the branch matches.";
         try
         {
             var (_, listed, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["ls-remote", "origin", $"refs/heads/{branch}"], ct, 120);
             var remoteTip = listed.Split('\t', '\n')[0].Trim();
-            var ours = (await steps.GetStepsAsync(cardId, includeStale: true, ct))
-                .SelectMany(s => s.Attempts).SelectMany(a => new[] { a.CommitSha, a.BaseSha })
-                .Where(sha => sha is not null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var ours = (await steps.GetMergeExpectationAsync(cardId, ct)).OwnedShas;
             if (remoteTip.Length > 0 && !ours.Contains(remoteTip))
             {
                 logger.LogWarning("Not pushing {Branch}: the remote tip {Tip} was not made by the worker", branch, remoteTip);
-                return $"Not pushed: origin/{branch} has commits the worker didn't make ({remoteTip[..Math.Min(12, remoteTip.Length)]}). The attempt is kept locally.";
+                return ($"Not pushed: origin/{branch} has commits the worker didn't make ({remoteTip[..Math.Min(12, remoteTip.Length)]}). The attempt is kept locally." + NotOnBranch, null);
             }
             await GitWorkspaceManager.RunGitAsync(worktree,
                 ["push", $"--force-with-lease=refs/heads/{branch}:{remoteTip}", "-u", "origin", $"HEAD:refs/heads/{branch}"], ct, 120);
-            await GitWorkspaceManager.RunGitAsync(worktree, ["push", "origin", $"{attemptRef}:{attemptRef}"], ct, 120);
-            return null;
         }
         catch (GitOperationException ex)
         {
             logger.LogWarning(ex, "Push failed for {Branch}; the attempt is committed locally", branch);
-            return "Push to origin failed; the attempt is committed locally.";
+            return ("Push to origin failed; the attempt is committed locally." + NotOnBranch, null);
+        }
+        if (attemptRef is null) return (null, null);
+        try
+        {
+            await GitWorkspaceManager.RunGitAsync(worktree, ["push", "origin", $"{attemptRef}:{attemptRef}"], ct, 120);
+            return (null, null);
+        }
+        catch (GitOperationException ex)
+        {
+            logger.LogWarning(ex, "Pushing the attempt ref {Ref} failed; the branch was pushed", attemptRef);
+            return (null, "The attempt ref could not be pushed to origin; the branch itself was pushed.");
         }
     }
 

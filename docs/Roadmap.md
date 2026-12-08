@@ -233,6 +233,7 @@ The worker still treats our board like GitHub: it polls with long backoff, keeps
 | B6 | **One project key.** Run metrics use the project id; the old queue-mode claim table goes. **Done.** | Metrics for two projects stay separate. |
 | B7 | **Rebuild setup for our board.** A one-command local start (database, API, worker), `init` for a new project on our board, and a short QUICKSTART. **Done.** | A fresh clone reaches a working board by following QUICKSTART. |
 | B7b | **Claude token file (D13).** Run agents with a long-lived setup token from `%USERPROFILE%\.aiboard\claude.env` instead of a copied sign-in. Needs: allowlist (only CLAUDE_CODE_OAUTH_TOKEN), per-run validation, strict format, redaction from logs/events/evidence, a decision on env exposure to agent subprocesses, and one real token-mode run. | A real card runs with only the token file; the token appears in no log, event or evidence. **Done.** |
+| B8 | **Only reviewed step commits merge (D14).** The attempt commit is saved before the push; a refused push blocks auto-accept; each step starts from the previous accepted commit; merge checks that chain, refuses unless the branch tip on origin is the last accepted step commit (repairing a stale tip the worker made), refuses while a step is open, and deletes the branch only if it has not moved. **Done.** | A worker killed between push and save cannot get unreviewed code merged. |
 
 **Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers.
 

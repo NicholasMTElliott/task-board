@@ -224,6 +224,13 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     public async Task<StepView?> GetCurrentStepAsync(long cardId, CancellationToken ct) =>
         (await GetStepsAsync(cardId, includeStale: false, ct)).FirstOrDefault(s => s.Status != StepStatus.Accepted);
 
+    /// <summary>
+    /// Merge guard input: the verified step chain (see <see cref="StepChain"/>). Expected tip = the last link;
+    /// a step with no commit leaves its first-attempt base as the link.
+    /// </summary>
+    public async Task<MergeExpectation> GetMergeExpectationAsync(long cardId, CancellationToken ct) =>
+        StepChain.Evaluate(await GetStepsAsync(cardId, includeStale: true, ct));
+
     // ── attempt lifecycle (worker) ───────────────────────────────────────
 
     /// <summary>Starts attempt n+1 of a queued step. Carries the last rejection note as the owner's change request.</summary>
@@ -246,6 +253,21 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await Exec(conn, tx, ct, "UPDATE task_step SET status = 'running' WHERE step_id = $1", stepId);
         await tx.CommitAsync(ct);
         return id;
+    }
+
+    /// <summary>
+    /// Saves the attempt's commit before it is pushed, so a worker that dies after the push still knows
+    /// the remote tip is its own. Only a running or verifying attempt can be written; anything else throws.
+    /// </summary>
+    public async Task RecordAttemptCommitAsync(long attemptId, string commitSha, string attemptRef, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            "UPDATE step_attempt SET commit_sha = $2, attempt_ref = $3 WHERE attempt_id = $1 AND status IN ('running', 'verifying')");
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(commitSha);
+        cmd.Parameters.AddWithValue(attemptRef);
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0)
+            throw new InvalidOperationException($"Attempt {attemptId} is no longer running; its commit was not saved.");
     }
 
     public async Task RecordAttemptResultAsync(long attemptId, string? commitSha, string? attemptRef, string verdict, string? detail,

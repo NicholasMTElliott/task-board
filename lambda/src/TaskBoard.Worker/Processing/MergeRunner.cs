@@ -1,6 +1,7 @@
 using System.Text;
 using TaskBoard.Board.Claims;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Steps;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -15,7 +16,8 @@ public sealed class MergeRunner(
     IAgentExecutorResolver executorResolver,
     ILogger<MergeRunner> logger,
     DependencyGuard? dependencyGuard = null,
-    ICardEvents? cardEvents = null)
+    ICardEvents? cardEvents = null,
+    PgStepStore? stepStore = null)
 {
     private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
     private const int DefaultMaxRetries = 3;
@@ -79,7 +81,10 @@ public sealed class MergeRunner(
         if (workBranch is null)
         {
             // A worker may have died after pushing the merge and deleting the branch, before the transition.
-            if (await FindVerifiedMergeReceiptAsync(cardId, workspacePath, cancellationToken) is { } receipt)
+            // For a card with steps the receipt must cover the current accepted tip and no step may be open.
+            var (isStepCard, receiptExpected) = await ReceiptExpectationAsync(cardId, cancellationToken);
+            if ((!isStepCard || receiptExpected is not null)
+                && await FindVerifiedMergeReceiptAsync(cardId, workspacePath, cancellationToken, isStepCard, receiptExpected) is { } receipt)
             {
                 var done = $"The merge of this card was already pushed (merge commit `{receipt.Sha}` is on `{receipt.Branch}`). Finishing the transition.";
                 logger.LogInformation("Card {CardId}: merge receipt {Sha} is on {Branch}; completing", cardId, receipt.Sha, receipt.Branch);
@@ -104,18 +109,76 @@ public sealed class MergeRunner(
                 workspacePath, cancellationToken, workflowConfig.Rerun?.DefaultBranch);
             logger.LogInformation("Default branch: {DefaultBranch}, work branch: {WorkBranch}", defaultBranch, workBranch);
 
-            // 6. Check if already merged
-            if (await gitWorkspaceManager.IsAncestorAsync(workspacePath, workBranch, defaultBranch, cancellationToken))
+            // 5b. Step guard (D14): only the last accepted step commit may merge. Merge that SHA, not the ref.
+            string? expectedSha = null;
+
+            async Task<bool> IsMergedAsync() => expectedSha is null
+                ? await gitWorkspaceManager.IsAncestorAsync(workspacePath, workBranch, defaultBranch, cancellationToken)
+                : await gitWorkspaceManager.IsCommitOnRemoteBranchAsync(workspacePath, expectedSha, defaultBranch, cancellationToken);
+
+            // Runs the whole step guard (chain, tip, self-heal) and the already-merged check. Returns a finished result
+            // (refusal, or nothing left to merge), or null when the merge should go ahead with expectedSha. Runs before
+            // every merge attempt, so a retry never merges on an old verdict.
+            async Task<AgentRunResult> FinishAsync(AgentRunResult finished)
             {
-                logger.LogInformation("Branch {WorkBranch} already merged into {DefaultBranch}", workBranch, defaultBranch);
-                await CleanupBranchesAsync(workspacePath, workBranch, cancellationToken);
-                var detail = $"Branch `{workBranch}` is already merged into `{defaultBranch}`. Cleaned up branches.";
-                await PostComment(cardId, detail, card, state, runId, cancellationToken);
-                await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
-                return new AgentRunResult(AgentOutcome.COMPLETE, detail);
+                if (finished.Outcome == AgentOutcome.COMPLETE)
+                {
+                    await PostComment(cardId, finished.ErrorDetail ?? "Already merged.", card, state, runId, cancellationToken);
+                    await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
+                }
+                else
+                {
+                    await PostCommentBestEffort(cardId, state, runId, finished.ErrorDetail ?? "Not merged.", cancellationToken);
+                    await TransitionBestEffort(cardId, state, TransitionKeys.Error, cancellationToken);
+                }
+                return finished;
             }
 
+            // A Git failure while reading the remote state is a refusal (Error), never something the generic retry
+            // handler swallows. Caller cancellation still propagates.
+            async Task<AgentRunResult?> GuardAsync(bool refetch = false)
+            {
+                expectedSha = null;
+                try
+                {
+                    if (refetch) await gitWorkspaceManager.FetchAsync(workspacePath, cancellationToken);
+                    if (stepStore is null)
+                        logger.LogDebug("No step store: the step commit guard is off");
+                    else if (long.TryParse(cardId, out var numericCardId))
+                    {
+                        var guard = await CheckStepGuardAsync(numericCardId, cardId, workBranch, workspacePath, defaultBranch, cancellationToken);
+                        if (guard.Done is { } finished) return await FinishAsync(finished);
+                        expectedSha = guard.Expected;
+                    }
+
+                    // 6. Check if already merged. The receipt is written before the branch goes, here too.
+                    if (await IsMergedAsync())
+                    {
+                        logger.LogInformation("Branch {WorkBranch} already merged into {DefaultBranch}", workBranch, defaultBranch);
+                        var mergedTip = expectedSha ?? await TryResolveSha(workspacePath, $"refs/remotes/origin/{workBranch}", cancellationToken);
+                        var receipt = mergedTip is not null && await WriteReceiptAsync(cardId, state, runId, mergedTip, defaultBranch, expectedSha,
+                            $"Merge receipt: `{mergedTip}` is already on `{defaultBranch}`.", cancellationToken);
+                        var deleted = receipt && await CleanupBranchesAsync(workspacePath, workBranch, expectedSha, cancellationToken);
+                        var detail = $"Branch `{workBranch}` is already merged into `{defaultBranch}`. "
+                            + (deleted ? "Cleaned up branches." : $"The branch `{workBranch}` was kept ({(receipt ? "it could not be deleted safely" : "no receipt could be saved")}).");
+                        await PostComment(cardId, detail, card, state, runId, cancellationToken);
+                        await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
+                        return new AgentRunResult(AgentOutcome.COMPLETE, detail);
+                    }
+                    return null;
+                }
+                catch (GitOperationException ex)
+                {
+                    logger.LogWarning(ex, "Card {CardId}: Git could not read the remote state; refusing to merge", cardId);
+                    return await FinishAsync(new AgentRunResult(AgentOutcome.ERROR,
+                        $"Not merged. Git could not read the branch or its history from origin: {ex.Message}"));
+                }
+            }
+
+            if (await GuardAsync() is { } early) return early;
+
             // 7. Retry loop
+            var guardedAfterPush = false;
             for (var attempt = 1; attempt <= maxRetries; attempt++)
             {
                 logger.LogInformation("Merge attempt {Attempt}/{MaxRetries} for card {CardId}",
@@ -126,6 +189,14 @@ public sealed class MergeRunner(
 
                 try
                 {
+                    // A retry starts from fresh remote state and the full guard, whatever made the last attempt fail
+                    // (after a rejected push this was already done below).
+                    if (attempt > 1 && !guardedAfterPush)
+                    {
+                        if (await GuardAsync(refetch: true) is { } retryDone) return retryDone;
+                    }
+                    guardedAfterPush = false;
+
                     // A leftover merge worktree (a stopped run, or a failed attempt) still has the merge branch checked
                     // out, and git will not delete a checked-out branch: remove the registration first.
                     if (Directory.Exists(mergePath))
@@ -140,7 +211,7 @@ public sealed class MergeRunner(
                     // Merge work branch
                     var mergeMessage = $"Merge #{cardId}: {card.Title}";
                     var mergeResult = await gitWorkspaceManager.MergeNoFfAsync(
-                        mergePath, $"origin/{workBranch}", mergeMessage, cancellationToken);
+                        mergePath, expectedSha ?? $"origin/{workBranch}", mergeMessage, cancellationToken);
 
                     if (mergeResult == MergeStatus.Conflict)
                     {
@@ -181,30 +252,15 @@ public sealed class MergeRunner(
                         // The receipt must be durable before the work branch goes: a successor that finds no branch
                         // uses it to finish the transition instead of reporting an error.
                         var mergedSha = await gitWorkspaceManager.GetCurrentShaAsync(mergePath, cancellationToken);
-                        var receiptWritten = false;
-                        if (mergedSha is not null)
-                        {
-                            try
-                            {
-                                await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run,
-                                    $"Merge receipt: `{mergedSha}` pushed to `{defaultBranch}`.",
-                                    State: state.Name, RunId: runId, Outcome: "merge_receipt",
-                                    Data: new Dictionary<string, string>
-                                    {
-                                        ["merged_sha"] = mergedSha, ["merge_receipt"] = "true", ["branch"] = defaultBranch,
-                                    }), cancellationToken);
-                                receiptWritten = true;
-                            }
-                            catch (OperationCanceledException) { throw; }
-                            catch (Exception receiptEx)
-                            {
-                                logger.LogWarning(receiptEx, "Could not record the merge receipt for card {CardId}; keeping the work branch", cardId);
-                            }
-                        }
+                        var receiptWritten = mergedSha is not null && await WriteReceiptAsync(cardId, state, runId, mergedSha, defaultBranch,
+                            expectedSha, $"Merge receipt: `{mergedSha}` pushed to `{defaultBranch}`.", cancellationToken);
                         await CleanupMergeWorktreeAsync(workspacePath, mergePath, mergeBranch, cancellationToken);
-                        if (receiptWritten) await CleanupBranchesAsync(workspacePath, workBranch, cancellationToken);
+                        var branchDeleted = receiptWritten && await CleanupBranchesAsync(workspacePath, workBranch, expectedSha, cancellationToken);
 
-                        var detail = $"Merged `{workBranch}` into `{defaultBranch}` and pushed to origin.\nRemote branch `{workBranch}` deleted.";
+                        var detail = $"Merged `{workBranch}` into `{defaultBranch}` and pushed to origin.\n"
+                            + (branchDeleted
+                                ? $"Remote branch `{workBranch}` deleted."
+                                : $"Remote branch `{workBranch}` was kept ({(receiptWritten ? "it moved since the merge was checked, or could not be deleted" : "no receipt could be saved")}).");
                         await PostComment(cardId, detail, card, state, runId, cancellationToken);
                         await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
                         return new AgentRunResult(AgentOutcome.COMPLETE, detail);
@@ -214,18 +270,10 @@ public sealed class MergeRunner(
                     logger.LogWarning("Push failed for card {CardId} (main advanced), attempt {Attempt}/{MaxRetries}",
                         cardId, attempt, maxRetries);
                     await CleanupMergeWorktreeAsync(workspacePath, mergePath, mergeBranch, cancellationToken);
-
-                    // Re-fetch and check if someone else merged it
-                    await gitWorkspaceManager.FetchAsync(workspacePath, cancellationToken);
-                    if (await gitWorkspaceManager.IsAncestorAsync(workspacePath, workBranch, defaultBranch, cancellationToken))
-                    {
-                        logger.LogInformation("Branch {WorkBranch} was merged by another process", workBranch);
-                        await CleanupBranchesAsync(workspacePath, workBranch, cancellationToken);
-                        var detail = $"Branch `{workBranch}` was merged into `{defaultBranch}` by another process.";
-                        await PostComment(cardId, detail, card, state, runId, cancellationToken);
-                        await TransitionBestEffort(cardId, state, TransitionKeys.Complete, cancellationToken);
-                        return new AgentRunResult(AgentOutcome.COMPLETE, detail);
-                    }
+                    // Reconcile now, also after the last rejection: someone else may have merged it (COMPLETE), or the
+                    // branch may have moved (refused). Step cards run the full guard.
+                    if (await GuardAsync(refetch: true) is { } reconciled) return reconciled;
+                    guardedAfterPush = true;
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (ClaudeTokenUnavailableException)
@@ -262,6 +310,107 @@ public sealed class MergeRunner(
             return new AgentRunResult(AgentOutcome.ERROR, ex.Message);
         }
         } // using logger scope
+    }
+
+    /// <summary>
+    /// D14. For a card with steps, the branch tip on origin must be the last accepted step commit. A stale tip the worker
+    /// made itself is pushed back to the expected commit; anything else refuses. Returns the commit to merge, or a
+    /// finished result (refusal, or a merge already received).
+    /// </summary>
+    private async Task<(AgentRunResult? Done, string? Expected)> CheckStepGuardAsync(
+        long numericCardId, string cardId, string workBranch, string workspacePath, string defaultBranch, CancellationToken ct)
+    {
+        var plan = await stepStore!.GetMergeExpectationAsync(numericCardId, ct);
+        if (!plan.HasStepRows) return (null, null); // classic card: no step data
+
+        static AgentRunResult Refuse(string text) => new(AgentOutcome.ERROR, text);
+
+        if (!plan.HasLiveSteps)
+            return (Refuse("Not merged. This card's steps are out of date; re-run the contract."), null);
+        if (plan.UnacceptedLabel is { } open)
+            return (Refuse($"Not merged. Step {open} is not accepted yet. Accept or finish it, then approve again."), null);
+        if (plan.Problem is { } broken)
+            return (Refuse($"Not merged. The accepted steps do not form a chain: {broken}"), null);
+        if (plan.ExpectedSha is not { } expected || plan.FirstBase is not { } firstBase)
+            return (Refuse("Not merged. The card has steps but no starting commit or accepted step commit is recorded."), null);
+
+        // The first step must start on the default branch, so no foreign history rides along.
+        try
+        {
+            await GitWorkspaceManager.RunGitAsync(workspacePath,
+                ["merge-base", "--is-ancestor", firstBase, $"origin/{defaultBranch}"], ct);
+        }
+        catch (GitOperationException)
+        {
+            return (Refuse($"Not merged. Step {plan.FirstLabel} started from `{firstBase[..Math.Min(12, firstBase.Length)]}`, which is not on `{defaultBranch}`."), null);
+        }
+
+        // Git must agree with the record: each accepted commit's first parent is the base its attempt recorded
+        // (an intervening commit would ride along in a merge of the SHA even if the net diff hides it).
+        foreach (var link in plan.AcceptedLinks.Where(l => l.Commit is not null))
+        {
+            string? parent;
+            var commit = link.Commit!;
+            try
+            {
+                var (_, p, _) = await GitWorkspaceManager.RunGitAsync(workspacePath, ["rev-parse", "--verify", "-q", $"{commit}^"], ct);
+                parent = p.Trim();
+            }
+            catch (GitOperationException) { parent = null; }
+            if (!string.Equals(parent, link.Base, StringComparison.OrdinalIgnoreCase))
+                return (Refuse($"Not merged. Step {link.Label}: its commit `{commit[..Math.Min(12, commit.Length)]}` does not sit directly on its recorded start `{link.Base[..Math.Min(12, link.Base.Length)]}` "
+                    + $"(its parent is {(parent is null ? "unknown here" : "`" + parent[..Math.Min(12, parent.Length)] + "`")}). History that nobody reviewed may be in between."), null);
+        }
+
+        // Presence and tip come from origin itself, not from a tracking ref a fetch without pruning can leave behind.
+        // A failed lookup throws (the caller reports an error); an empty answer means the branch is gone.
+        var remoteRef = $"origin/{workBranch}";
+        var (_, listed, _) = await GitWorkspaceManager.RunGitAsync(workspacePath, ["ls-remote", "origin", $"refs/heads/{workBranch}"], ct, 120);
+        string? actual = listed.Split('\t', '\n')[0].Trim();
+        if (actual.Length == 0) actual = null;
+
+        var shortExpected = expected[..Math.Min(12, expected.Length)];
+        var fix = $"Push `{shortExpected}` to the branch or re-run the step, then approve again.";
+        if (actual is null)
+        {
+            if (await FindVerifiedMergeReceiptAsync(cardId, workspacePath, ct, requireExpected: true, expected) is { } receipt)
+                return (new AgentRunResult(AgentOutcome.COMPLETE,
+                    $"The merge of this card was already pushed (merge commit `{receipt.Sha}` is on `{receipt.Branch}`). Finishing the transition."), null);
+            return (Refuse($"Not merged: `{remoteRef}` does not exist, but the last accepted step commit is `{shortExpected}`. "
+                + "The branch has no accepted work on the remote. " + fix), null);
+        }
+
+        if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+        {
+            var message = $"Not merged: `{remoteRef}` is at `{actual[..Math.Min(12, actual.Length)]}`, but the last accepted step commit is `{shortExpected}`. "
+                + "The branch has work nobody accepted, or is missing accepted work. " + fix;
+            if (!plan.OwnedShas.Contains(actual) || !await CommitExistsLocallyAsync(workspacePath, expected, ct))
+                return (Refuse(message), null);
+
+            // A stale tip the worker made itself (an unaccepted or lost attempt): put the accepted commit back.
+            try
+            {
+                await GitWorkspaceManager.RunGitAsync(workspacePath,
+                    ["push", $"--force-with-lease=refs/heads/{workBranch}:{actual}", "origin", $"{expected}:refs/heads/{workBranch}"], ct, 120);
+                logger.LogWarning("Card {CardId}: reset {Ref} from {Actual} to the accepted step commit {Expected}", cardId, remoteRef, actual, expected);
+            }
+            catch (GitOperationException ex)
+            {
+                logger.LogWarning(ex, "Could not push the accepted step commit to {Ref}", remoteRef);
+                return (Refuse(message), null);
+            }
+        }
+        return (null, expected);
+    }
+
+    private static async Task<bool> CommitExistsLocallyAsync(string repoPath, string sha, CancellationToken ct)
+    {
+        try
+        {
+            await GitWorkspaceManager.RunGitAsync(repoPath, ["cat-file", "-e", $"{sha}^{{commit}}"], ct);
+            return true;
+        }
+        catch (GitOperationException) { return false; }
     }
 
     private async Task CreateMergeWorktreeAsync(
@@ -384,16 +533,26 @@ public sealed class MergeRunner(
     /// A receipt that cannot be verified (no fetch, unknown commit, branch moved away) counts as none.
     /// </summary>
     private async Task<(string Sha, string Branch)?> FindVerifiedMergeReceiptAsync(
-        string cardId, string workspacePath, CancellationToken ct)
+        string cardId, string workspacePath, CancellationToken ct, bool requireExpected = false, string? expected = null)
     {
         try
         {
             var events = await _events.ListAsync(cardId, ct);
+            // For a card with steps the receipt must name the accepted tip it merged (expected_sha), so a receipt
+            // from an earlier round of work never certifies newer work.
             var receipt = events.LastOrDefault(e => e.Kind == CardEventKind.Run
-                && e.Data.TryGetValue("merge_receipt", out var r) && r == "true" && e.Data.ContainsKey("merged_sha"));
+                && e.Data.TryGetValue("merge_receipt", out var r) && r == "true" && e.Data.ContainsKey("merged_sha")
+                && (!requireExpected || (expected is not null
+                    && e.Data.TryGetValue("expected_sha", out var tip) && string.Equals(tip, expected, StringComparison.OrdinalIgnoreCase))));
             if (receipt is null) return null;
             var sha = receipt.Data["merged_sha"];
             await gitWorkspaceManager.FetchAsync(workspacePath, ct);
+            if (requireExpected)
+            {
+                // The merged commit must actually contain the accepted tip.
+                try { await GitWorkspaceManager.RunGitAsync(workspacePath, ["merge-base", "--is-ancestor", expected!, sha], ct); }
+                catch (GitOperationException) { return null; }
+            }
             var branch = await gitWorkspaceManager.GetDefaultBranchAsync(workspacePath, ct, workflowConfig.Rerun?.DefaultBranch);
             return await gitWorkspaceManager.IsCommitOnRemoteBranchAsync(workspacePath, sha, branch, ct) ? (sha, branch) : null;
         }
@@ -403,6 +562,48 @@ public sealed class MergeRunner(
             logger.LogWarning(ex, "Could not verify a merge receipt for card {CardId}", cardId);
             return null;
         }
+    }
+
+    /// <summary>(isStepCard, the accepted tip a receipt must cover, or null when no receipt may be trusted).</summary>
+    private async Task<(bool IsStepCard, string? Expected)> ReceiptExpectationAsync(string cardId, CancellationToken ct)
+    {
+        if (stepStore is null || !long.TryParse(cardId, out var id)) return (false, null);
+        var plan = await stepStore.GetMergeExpectationAsync(id, ct);
+        if (!plan.HasStepRows) return (false, null);
+        return (true, plan.HasLiveSteps && plan.UnacceptedLabel is null && plan.Problem is null ? plan.ExpectedSha : null);
+    }
+
+    /// <summary>Saves the merge receipt (a run event). Returns false, after a warning, when it could not be saved.</summary>
+    private async Task<bool> WriteReceiptAsync(string cardId, WorkflowState state, string runId, string sha, string defaultBranch,
+        string? expectedSha, string text, CancellationToken ct)
+    {
+        try
+        {
+            var data = new Dictionary<string, string>
+            {
+                ["merged_sha"] = sha, ["merge_receipt"] = "true", ["branch"] = defaultBranch,
+            };
+            if (expectedSha is not null) data["expected_sha"] = expectedSha;
+            await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run, text,
+                State: state.Name, RunId: runId, Outcome: "merge_receipt", Data: data), ct);
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not record the merge receipt for card {CardId}; keeping the work branch", cardId);
+            return false;
+        }
+    }
+
+    private async Task<string?> TryResolveSha(string repoPath, string rev, CancellationToken ct)
+    {
+        try
+        {
+            var (_, sha, _) = await GitWorkspaceManager.RunGitAsync(repoPath, ["rev-parse", "--verify", "-q", $"{rev}^{{commit}}"], ct);
+            return sha.Trim() is { Length: > 0 } s ? s : null;
+        }
+        catch (GitOperationException) { return null; }
     }
 
     private async Task CleanupMergeWorktreeAsync(
@@ -419,18 +620,30 @@ public sealed class MergeRunner(
         }
     }
 
-    private async Task CleanupBranchesAsync(
-        string repoPath, string workBranch, CancellationToken cancellationToken)
+    /// <summary>
+    /// Deletes the work branch after a merge. With <paramref name="leaseSha"/> (cards with steps) the remote delete only
+    /// succeeds while the branch is still at that commit, so a push that landed after the guard is never deleted:
+    /// the branch is then kept (local copy too) and a warning is logged. The merge itself is already done.
+    /// </summary>
+    private async Task<bool> CleanupBranchesAsync(
+        string repoPath, string workBranch, string? leaseSha, CancellationToken cancellationToken)
     {
+        var remoteDeleted = true;
         // Delete remote work branch (best-effort)
         try
         {
-            await gitWorkspaceManager.DeleteRemoteBranchAsync(repoPath, workBranch, cancellationToken);
+            if (leaseSha is null)
+                await gitWorkspaceManager.DeleteRemoteBranchAsync(repoPath, workBranch, cancellationToken);
+            else
+                await GitWorkspaceManager.RunGitAsync(repoPath,
+                    ["push", $"--force-with-lease=refs/heads/{workBranch}:{leaseSha}", "origin", $":refs/heads/{workBranch}"], cancellationToken, 120);
             logger.LogInformation("Deleted remote branch {Branch}", workBranch);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning(ex, "Failed to delete remote branch {Branch} — may already be deleted", workBranch);
+            logger.LogWarning(ex, "Failed to delete remote branch {Branch} (it may already be deleted, or it moved since the merge was checked)", workBranch);
+            remoteDeleted = false;
+            if (leaseSha is not null) return false;
         }
 
         // Remove work branch worktree + local branch (best-effort)
@@ -443,6 +656,7 @@ public sealed class MergeRunner(
         {
             logger.LogWarning(ex, "Failed to clean up work branch worktree for {Branch}", workBranch);
         }
+        return remoteDeleted;
     }
 
     private async Task DeleteLocalBranchBestEffort(

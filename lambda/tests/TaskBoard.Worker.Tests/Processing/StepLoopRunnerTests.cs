@@ -414,8 +414,344 @@ public class StepLoopRunnerTests : IAsyncLifetime
         await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
         Assert.Equal(theirs, (await Git(origin, "rev-parse", branch)).Trim());
         var a2 = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts.Single();
-        Assert.Contains(a2.Callouts, c => c.Level == "CAUTION" && c.Text.StartsWith("Not pushed"));
+        // A push problem is a BLOCKER (D14): the step is not on the branch, so it is not accepted automatically.
+        Assert.Contains(a2.Callouts, c => c.Level == "BLOCKER" && c.Text.StartsWith("Not pushed") && c.Text.Contains("merge will refuse"));
         Assert.NotNull(a2.CommitSha);
+        Assert.Equal(StepStatus.Presented, a2.Status);
+        Assert.False(a2.AutoAccepted);
+        Assert.Equal("Step Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+    }
+
+    private static async Task<string> AddOriginAsync(Ctx ctx)
+    {
+        var dir = Path.GetDirectoryName(ctx.Repo)!;
+        await Git(dir, "init", "-q", "--bare", "origin.git");
+        var origin = Path.Combine(dir, "origin.git");
+        await Git(ctx.Repo, "remote", "add", "origin", origin);
+        return origin;
+    }
+
+    private async Task<(string CardId, long Id)> TwoStepCardAsync(Ctx ctx, bool firstNeedsOwner = false)
+    {
+        var ct = CancellationToken.None;
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Order", ""), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [
+            new StepSpec("One", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "", firstNeedsOwner),
+            new StepSpec("Two", ["shall create stub-steps/2.txt"], "test -f stub-steps/2.txt", "", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        return (cardId, id);
+    }
+
+    [Fact]
+    public async Task StepLoop_CrashBetweenPushAndSave_TheNextAttemptPushesOverTheDeadCommit()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await TwoStepCardAsync(ctx);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // step 1 pushed and auto-accepted
+        var a1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+
+        // Step 2's attempt committed and pushed, then the worker died before saving the result: simulated by a
+        // commit on origin recorded (as the new order does, before the push) on an attempt that is then requeued.
+        var step2 = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
+        var dead = await ctx.Steps.StartAttemptAsync(step2.Id, a1.CommitSha, ct);
+        var other = Path.Combine(Path.GetDirectoryName(ctx.Repo)!, "other");
+        await Git(Path.GetDirectoryName(ctx.Repo)!, "clone", "-q", "-b", branch, origin, "other");
+        await Git(other, "config", "user.email", "o@example.com");
+        await Git(other, "config", "user.name", "Other");
+        await File.WriteAllTextAsync(Path.Combine(other, "dead.txt"), "unreviewed\n");
+        await Git(other, "add", ".");
+        await Git(other, "commit", "-q", "-m", "dead attempt");
+        await Git(other, "push", "-q", "origin", branch);
+        var deadSha = (await Git(other, "rev-parse", "HEAD")).Trim();
+        await ctx.Steps.RecordAttemptCommitAsync(dead, deadSha, "refs/aiboard/attempts/x/2/1", ct);
+        await ctx.Steps.RequeueAsync(dead, "worker died", ct);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var attempts = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts;
+        var a2 = attempts.Last();
+        Assert.Equal(2, a2.N);
+        Assert.Equal(StepStatus.Accepted, a2.Status);
+        Assert.DoesNotContain(a2.Callouts, c => c.Level == "BLOCKER");
+        Assert.Equal(a2.CommitSha, (await Git(origin, "rev-parse", branch)).Trim());
+        Assert.NotEqual(deadSha, a2.CommitSha);
+    }
+
+    [Fact]
+    public async Task StepLoop_PushFailure_SavesTheCommit_AndIsABlocker_NotAutoAccepted()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await TwoStepCardAsync(ctx);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // step 1 pushes normally
+        // Reads still work (the lease lookup), pushes go nowhere: portable, no hooks.
+        await Git(ctx.Repo, "remote", "set-url", "--push", "origin", Path.Combine(Path.GetDirectoryName(origin)!, "no-such-origin.git"));
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var a2 = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts.Single();
+        Assert.Contains(a2.Callouts, c => c.Level == "BLOCKER" && c.Text.StartsWith("Push to origin failed") && c.Text.Contains("merge will refuse"));
+        Assert.NotNull(a2.CommitSha);
+        Assert.Equal(StepStatus.Presented, a2.Status);
+        Assert.False(a2.AutoAccepted);
+        Assert.Equal("Step Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+    }
+
+    [Fact]
+    public async Task StepLoop_OnlyTheAttemptRefPushFails_IsACaution_NotABlocker()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        await Git(origin, "config", "receive.hideRefs", "refs/aiboard"); // origin refuses updates to the attempt refs only
+        var (cardId, id) = await TwoStepCardAsync(ctx);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var a1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.Equal(a1.CommitSha, (await Git(origin, "rev-parse", branch)).Trim()); // the branch itself was pushed
+        Assert.Contains(a1.Callouts, c => c.Level == "CAUTION" && c.Text.Contains("attempt ref"));
+        Assert.DoesNotContain(a1.Callouts, c => c.Level == "BLOCKER");
+        Assert.Equal(StepStatus.Accepted, a1.Status); // a caution does not block auto-accept
+        Assert.True(a1.AutoAccepted);
+    }
+
+    [Fact]
+    public async Task StepLoop_TheCommitIsSavedBeforeThePush_SoItSurvivesAFailureRightAfterIt()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        var stepId = (await ctx.Steps.GetCurrentStepAsync(id, ct))!.Id;
+        // The result write (the step after the push) fails, as if the worker died right after pushing.
+        await using (var ddl = _ds!.CreateCommand(
+            "CREATE OR REPLACE FUNCTION test_b8_block_result() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'blocked by test'; END $$ LANGUAGE plpgsql"))
+            await ddl.ExecuteNonQueryAsync();
+        await using (var trg = _ds!.CreateCommand(
+            $"CREATE TRIGGER test_b8_block_{stepId} BEFORE UPDATE ON step_attempt FOR EACH ROW WHEN (NEW.status = 'verifying' AND NEW.step_id = {stepId}) EXECUTE FUNCTION test_b8_block_result()"))
+            await trg.ExecuteNonQueryAsync();
+        try
+        {
+            await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        }
+        finally
+        {
+            await using var drop = _ds!.CreateCommand($"DROP TRIGGER IF EXISTS test_b8_block_{stepId} ON step_attempt");
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        var pushed = (await Git(origin, "rev-parse", branch)).Trim();
+        var attempt = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        Assert.Equal(pushed, attempt.CommitSha); // saved before the push; the result write never happened
+        Assert.Equal(StepStatus.Failed, attempt.Status);
+    }
+
+    [Fact]
+    public async Task StepLoop_AStepStartsFromThePreviousAcceptedCommit_NotFromWhateverTheWorktreeHolds()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await TwoStepCardAsync(ctx);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // step 1 accepted
+        var a1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        var worktree = (await Git(ctx.Repo, "worktree", "list", "--porcelain")).Split('\n')
+            .Where(l => l.StartsWith("worktree ")).Select(l => l["worktree ".Length..].Trim()).Last();
+        // A foreign commit lands in the card's worktree (as a fresh clone of a foreign remote tip would).
+        await Git(worktree, "commit", "-q", "--allow-empty", "-m", "foreign tip");
+        var foreignSha = (await Git(worktree, "rev-parse", "HEAD")).Trim();
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var a2 = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts.Single();
+        Assert.Equal(a1.CommitSha, a2.BaseSha);
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.DoesNotContain("foreign tip", await Git(ctx.Repo, "log", "--format=%s", "main.." + branch));
+
+        // Nothing committed locally is lost: the displaced commit is kept under a recovery ref, and the card says so.
+        var recovery = (await Git(ctx.Repo, "for-each-ref", "--format=%(objectname) %(refname)", $"refs/aiboard/recovery/{cardId}/")).Trim();
+        Assert.StartsWith(foreignSha, recovery);
+        Assert.Contains(await ctx.Events.ListAsync(cardId, ct), e => e.Kind == CardEventKind.Run && e.Body.Contains("refs/aiboard/recovery/"));
+    }
+
+    [Fact]
+    public async Task StepLoop_ThePreviousCommitThatOnlyOriginHas_IsFetchedBeforeTheNextStep()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await TwoStepCardAsync(ctx);
+        // Another worker accepted step 1 with commit C and pushed it; this clone has never seen C and has a stale local branch.
+        var dir = Path.GetDirectoryName(ctx.Repo)!;
+        var elsewhere = Path.Combine(dir, "elsewhere");
+        Directory.CreateDirectory(elsewhere);
+        await Git(elsewhere, "init", "-q", "-b", "x");
+        await Git(elsewhere, "config", "user.email", "o@example.com");
+        await Git(elsewhere, "config", "user.name", "Other");
+        await File.WriteAllTextAsync(Path.Combine(elsewhere, "stub-steps-1.txt"), "step one elsewhere\n");
+        await Git(elsewhere, "add", ".");
+        await Git(elsewhere, "commit", "-q", "-m", "Step 1: elsewhere");
+        var c = (await Git(elsewhere, "rev-parse", "HEAD")).Trim();
+        var branch = $"aiboard/{id}-order";
+        await Git(elsewhere, "push", "-q", origin, $"HEAD:refs/heads/{branch}");
+        await Git(ctx.Repo, "branch", branch, "main");
+        var step1 = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
+        var attempt = await ctx.Steps.StartAttemptAsync(step1.Id, (await Git(ctx.Repo, "rev-parse", "main")).Trim(), ct);
+        await ctx.Steps.RecordAttemptCommitAsync(attempt, c, "refs/aiboard/attempts/x/1/1", ct);
+        await ctx.Steps.RecordAttemptResultAsync(attempt, c, "refs/aiboard/attempts/x/1/1", "done", null, [], 1, 1, 0, ct);
+        await ctx.Steps.PresentAsync(attempt, ct);
+        Assert.True(await ctx.Steps.AcceptAsync(attempt, "owner", auto: false, ct));
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var a2 = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts.Single();
+        Assert.Equal(c, a2.BaseSha);
+        Assert.Equal(StepStatus.Accepted, a2.Status);
+        Assert.Equal(a2.CommitSha, (await Git(origin, "rev-parse", branch)).Trim());
+    }
+
+    private async Task<string> OriginWithDefaultAsync(Ctx ctx)
+    {
+        var origin = await AddOriginAsync(ctx);
+        await Git(ctx.Repo, "push", "-q", "origin", "main");
+        await Git(ctx.Repo, "fetch", "-q", "origin");
+        await Git(ctx.Repo, "remote", "set-head", "origin", "main");
+        return origin;
+    }
+
+    [Fact]
+    public async Task StepLoop_ANewCardBranchStartsAtTheFetchedDefaultBranch_NotAtTheWorkspaceTopicBranch()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        await OriginWithDefaultAsync(ctx);
+        var mainSha = (await Git(ctx.Repo, "rev-parse", "main")).Trim();
+        await Git(ctx.Repo, "checkout", "-q", "-b", "topic");
+        await File.WriteAllTextAsync(Path.Combine(ctx.Repo, "topic.txt"), "not on main\n");
+        await Git(ctx.Repo, "add", ".");
+        await Git(ctx.Repo, "commit", "-q", "-m", "topic work");
+        var (cardId, id) = await ReadyCardAsync(ctx);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var a1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        Assert.Equal(mainSha, a1.BaseSha);
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.DoesNotContain("topic work", await Git(ctx.Repo, "log", "--format=%s", branch));
+    }
+
+    [Fact]
+    public async Task StepLoop_AReusedBranchThatIsNotOnTheDefaultBranch_HaltsBeforeAnyStepRuns()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        await OriginWithDefaultAsync(ctx);
+        await Git(ctx.Repo, "checkout", "-q", "-b", "topic");
+        await File.WriteAllTextAsync(Path.Combine(ctx.Repo, "topic.txt"), "not on main\n");
+        await Git(ctx.Repo, "add", ".");
+        await Git(ctx.Repo, "commit", "-q", "-m", "topic work");
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        await Git(ctx.Repo, "branch", $"aiboard/{id}-claims", "topic");
+
+        var result = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Contains("not on main", result.ErrorDetail);
+        Assert.Equal("Error", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Empty((await ctx.Steps.GetCurrentStepAsync(id, ct))!.Attempts);
+    }
+
+    [Fact]
+    public async Task StepLoop_TheCommitIsAlreadySavedWhenThePushReachesOrigin()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        // The push waits inside origin's pre-receive hook until the test has looked at the database.
+        var hook = Path.Combine(origin, "hooks", "pre-receive");
+        await File.WriteAllTextAsync(hook,
+            "#!/bin/sh\ntouch \"$GIT_DIR/pushing\"\nwhile [ ! -f \"$GIT_DIR/proceed\" ]; do sleep 1; done\nexit 0\n", ct);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var run = Task.Run(() => ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct));
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(90);
+            while (!File.Exists(Path.Combine(origin, "pushing")) && DateTime.UtcNow < deadline && !run.IsCompleted)
+                await Task.Delay(100, ct);
+            Assert.True(File.Exists(Path.Combine(origin, "pushing")), "the push never reached origin");
+
+            var attempt = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+            Assert.Equal(StepStatus.Running, attempt.Status); // the result is not written yet
+            Assert.NotNull(attempt.CommitSha);                // but the commit already is
+        }
+        finally
+        {
+            await File.WriteAllTextAsync(Path.Combine(origin, "proceed"), "", ct);
+        }
+        await run;
+    }
+
+    [Fact]
+    public async Task StepLoop_NoChangeAttemptAfterAPushedRejectedOne_MovesTheRemoteBackToTheBase()
+    {
+        var agent = new DeleteOutputExecutor();
+        var ctx = await TryCreateAsync(inner => { agent.Inner = inner; return agent; });
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = await AddOriginAsync(ctx);
+        var (cardId, id) = await TwoStepCardAsync(ctx, firstNeedsOwner: true);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct); // step 1 presented (owner flag), pushed
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        var first = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        Assert.Equal(first.CommitSha, (await Git(origin, "rev-parse", branch)).Trim());
+        Assert.True(await ctx.Steps.RejectAsync(first.Id, "owner", "not like this", ct));
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        agent.Delete = true;
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var second = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Last();
+        Assert.Equal(2, second.N);
+        Assert.Null(second.CommitSha);
+        Assert.Equal(first.BaseSha, (await Git(origin, "rev-parse", branch)).Trim()); // the rejected commit is off the remote
+        Assert.Contains(second.Callouts, c => c.Level == "NOTE");
+        Assert.DoesNotContain(second.Callouts, c => c.Level == "BLOCKER");
+    }
+
+    /// <summary>Runs the stub agent, then (when asked) removes what it wrote, so the attempt changes nothing.</summary>
+    private sealed class DeleteOutputExecutor : IAgentExecutor
+    {
+        public IAgentExecutor Inner { get; set; } = null!;
+        public bool Delete { get; set; }
+
+        public async Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            var result = await Inner.ExecuteAsync(context, cancellationToken);
+            var dir = Path.Combine(context.WorkspacePath, "stub-steps");
+            if (Delete && Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            return result;
+        }
     }
 
     [Fact]
