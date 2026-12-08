@@ -665,7 +665,7 @@ public sealed class MergeRunner(
     {
         try
         {
-            await GitWorkspaceManager.RunGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
+            await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
         }
         catch (GitOperationException) { /* branch doesn't exist — fine */ }
     }

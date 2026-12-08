@@ -29,6 +29,52 @@ public class GitWorkspaceManagerWorktreeRaceTests : IDisposable
     }
 
     [Fact]
+    public async Task GateKey_MainCheckoutAndLinkedWorktree_ResolveToTheSameGate()
+    {
+        var linked = await _git.CreateWorktreeAsync(_repoRoot, "aiboard/gate-key", CancellationToken.None);
+
+        var mainKey = await GitWorkspaceManager.ResolveGateKeyAsync(_repoRoot, CancellationToken.None);
+        var linkedKey = await GitWorkspaceManager.ResolveGateKeyAsync(linked, CancellationToken.None);
+
+        Assert.NotEqual(Path.GetFullPath(_repoRoot), Path.GetFullPath(linked));
+        Assert.Equal(mainKey, linkedKey);
+        Assert.EndsWith(".git", mainKey);
+    }
+
+    [Theory]
+    [InlineData("fatal: failed to read .git/worktrees/r10-3/commondir: Success", true)]
+    [InlineData("git worktree add x failed (exit 128): Preparing worktree\nfatal: failed to read .git/worktrees/c0/commondir: No such file or directory", true)]
+    [InlineData("fatal: 'x' is already checked out", false)]
+    [InlineData("fatal: failed to read .git/config", false)]
+    [InlineData(null, false)]
+    public void IsWorktreeRaceError_ClassifiesOnlyTheCommondirRace(string? message, bool expected)
+        => Assert.Equal(expected, GitWorkspaceManager.IsWorktreeRaceError(message));
+
+    [Fact]
+    public async Task PrepareRetry_AfterAFailedAddB_ReusesTheBranchItLeftBehind()
+    {
+        var path = Path.Combine(_repoRoot + "-worktrees", "retry-1");
+        Directory.CreateDirectory(path); // half-made directory from the failed attempt
+        await GitWorkspaceManager.RunGitAsync(_repoRoot, ["branch", "left-behind"], CancellationToken.None);
+
+        var args = await GitWorkspaceManager.PrepareRetryAsync(
+            _repoRoot, ["worktree", "add", path, "-b", "left-behind", "HEAD"], CancellationToken.None);
+
+        Assert.Equal(["worktree", "add", path, "left-behind"], args);
+        Assert.False(Directory.Exists(path));
+        await GitWorkspaceManager.RunWorktreeGitAsync(_repoRoot, args, CancellationToken.None);
+        Assert.True(Directory.Exists(path));
+    }
+
+    [Fact]
+    public async Task PrepareRetry_BranchNotCreated_KeepsTheOriginalArguments()
+    {
+        string[] original = ["worktree", "add", Path.Combine(_repoRoot + "-worktrees", "retry-2"), "-b", "never-made", "HEAD"];
+        var args = await GitWorkspaceManager.PrepareRetryAsync(_repoRoot, original, CancellationToken.None);
+        Assert.Equal(original, args);
+    }
+
+    [Fact]
     public async Task ParallelCandidateWorktreeCreation_NeverFails()
     {
         var rounds = int.TryParse(Environment.GetEnvironmentVariable("AIBOARD_TEST_WORKTREE_ROUNDS"), out var n) ? n : 10;

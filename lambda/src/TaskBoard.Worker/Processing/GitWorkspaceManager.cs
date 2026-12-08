@@ -49,16 +49,117 @@ public sealed class GitWorkspaceManager(
     // Concurrent `git worktree add|remove|prune|list` calls on one repository race on .git/worktrees/*
     // (git reads a sibling's half-written entry: "failed to read .git/worktrees/N/commondir"). Candidate fan-out
     // creates and removes several worktrees at once, so every `git worktree` call takes a per-repository gate.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> WorktreeGates =
-        new(StringComparer.OrdinalIgnoreCase);
+    // The gate is keyed on the repository's git common dir, so the main checkout and every linked worktree of one
+    // repository share a gate. Paths compare case-insensitively on Windows only.
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> WorktreeGates =
+        new(PathComparer);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> GateKeys =
+        new(PathComparer);
+
+    private static readonly TimeSpan UncancellableBudget = TimeSpan.FromSeconds(60);
+    private const int MaxWorktreeAttempts = 3;
+
+    /// <summary>The key of the gate that serializes <c>git worktree</c> calls for the repository holding <paramref name="repoPath"/>.</summary>
+    internal static async Task<string> ResolveGateKeyAsync(string repoPath, CancellationToken cancellationToken)
+    {
+        var input = Path.GetFullPath(repoPath);
+        if (GateKeys.TryGetValue(input, out var cached)) return cached;
+
+        string key;
+        try
+        {
+            var (_, stdout, _) = await RunGitAsync(
+                repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"], cancellationToken);
+            var common = stdout.Trim();
+            key = common.Length == 0
+                ? input
+                : Path.GetFullPath(common).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception)
+        {
+            return input; // not cached: a later call may succeed
+        }
+        GateKeys[input] = key;
+        return key;
+    }
+
+    /// <summary>True for git's "failed to read .git/worktrees/N/commondir" error, raised when another git process is mid-write.</summary>
+    internal static bool IsWorktreeRaceError(string? message) =>
+        message is not null
+        && message.Contains("failed to read", StringComparison.Ordinal)
+        && message.Contains(".git/worktrees/", StringComparison.Ordinal)
+        && message.Contains("commondir", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Runs a <c>git worktree</c> (or branch-delete) command under the per-repository gate. The gate is held until the
+    /// git process has exited. A call without a cancellable token gets a 60 s budget for the gate wait plus git.
+    /// A race error from another PROCESS (the gate only covers this one) is retried a few times with jitter.
+    /// </summary>
     internal static async Task<(int ExitCode, string Stdout, string Stderr)> RunWorktreeGitAsync(
         string repoPath, string[] args, CancellationToken cancellationToken)
     {
-        var gate = WorktreeGates.GetOrAdd(Path.GetFullPath(repoPath), _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken);
-        try { return await RunGitAsync(repoPath, args, cancellationToken); }
+        using var budget = cancellationToken.CanBeCanceled ? null : new CancellationTokenSource(UncancellableBudget);
+        var ct = budget?.Token ?? cancellationToken;
+
+        var key = await ResolveGateKeyAsync(repoPath, ct);
+        var gate = WorktreeGates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try { return await RunGitAsync(repoPath, args, ct); }
+                catch (GitOperationException ex) when (attempt < MaxWorktreeAttempts
+                    && IsWorktreeRaceError(ex.Message) && IsRetryableWorktreeCommand(args))
+                {
+                    await Task.Delay(Random.Shared.Next(20, 150), ct);
+                    args = await PrepareRetryAsync(repoPath, args, ct);
+                }
+            }
+        }
         finally { gate.Release(); }
+    }
+
+    private static bool IsRetryableWorktreeCommand(string[] args) =>
+        args.Length >= 2 && args[0] == "worktree" && args[1] is "add" or "remove" or "prune";
+
+    /// <summary>
+    /// A failed <c>worktree add -b</c> can leave its new branch and a half-made directory behind. Clear the
+    /// directory, prune, and retry as a plain add of the branch if it now exists.
+    /// </summary>
+    internal static async Task<string[]> PrepareRetryAsync(string repoPath, string[] args, CancellationToken ct)
+    {
+        if (args[1] != "add" || args.Length < 3) return args;
+
+        var path = args[2];
+        try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch (IOException) { }
+        try { await RunGitAsync(repoPath, ["worktree", "prune"], ct); }
+        catch (GitOperationException) { /* best effort; the retry reports a persistent failure */ }
+
+        var b = Array.IndexOf(args, "-b");
+        if (b < 0 || b + 1 >= args.Length) return args;
+        var branch = args[b + 1];
+        if (!await RefExistsAsync(repoPath, "refs/heads/" + branch, ct)) return args;
+        return ["worktree", "add", path, branch];
+    }
+
+    /// <summary>Ref-only existence check (<c>git show-ref --verify</c>): reads one ref, takes no worktree state.</summary>
+    internal static async Task<bool> RefExistsAsync(string repoPath, string fullRefName, CancellationToken ct)
+    {
+        try
+        {
+            await RunGitAsync(repoPath, ["show-ref", "--verify", "--quiet", fullRefName], ct);
+            return true;
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            return false;
+        }
     }
 
     // ── Worktree methods ──────────────────────────────────────────────
@@ -285,7 +386,7 @@ public sealed class GitWorkspaceManager(
         {
             try
             {
-                await RunGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
+                await RunWorktreeGitAsync(repoPath, ["branch", "-D", branchName], cancellationToken);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
@@ -323,8 +424,9 @@ public sealed class GitWorkspaceManager(
     private async Task<string?> FindLocalBranchAsync(
         string repoPath, string cardId, CancellationToken cancellationToken)
     {
+        // Ref-only listing (no worktree state is read, so it cannot race a concurrent `git worktree add`).
         var (_, sluggedOutput, _) = await RunGitAsync(
-            repoPath, ["branch", "--list", $"aiboard/{cardId}-*"], cancellationToken);
+            repoPath, ["for-each-ref", "--format=%(refname:short)", $"refs/heads/aiboard/{cardId}-*"], cancellationToken);
 
         var sluggedBranch = sluggedOutput
             .Split('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -397,8 +499,7 @@ public sealed class GitWorkspaceManager(
     internal async Task<bool> BranchExistsAsync(
         string repoPath, string branchName, CancellationToken cancellationToken)
     {
-        var (_, stdout, _) = await RunGitAsync(repoPath, ["branch", "--list", branchName], cancellationToken);
-        return !string.IsNullOrWhiteSpace(stdout);
+        return await RefExistsAsync(repoPath, "refs/heads/" + branchName, cancellationToken);
     }
 
     internal async Task<bool> RemoteBranchExistsAsync(
@@ -1381,7 +1482,7 @@ public sealed class GitWorkspaceManager(
         }
         catch (OperationCanceledException)
         {
-            try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+            try { process.Kill(entireProcessTree: true); process.WaitForExit(5000); } catch { /* best effort */ }
             if (cancellationToken.IsCancellationRequested) throw; // the caller cancelled (shutdown, lost claim): not a timeout
             throw new GitOperationException(
                 $"git {string.Join(' ', args)} timed out after {timeoutSeconds}s", -1);
