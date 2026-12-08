@@ -273,7 +273,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             cmd.Parameters.AddWithValue(id);
             await cmd.ExecuteNonQueryAsync();
         }
-        await ctx.Runner.RecoverAbandonedAsync(ctx.Project, ct);
+        await Guard(ctx).RecoverAbandonedAsync(ctx.Project, ct);
         Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
 
         await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
@@ -294,7 +294,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             cmd.Parameters.AddWithValue(id);
             await cmd.ExecuteNonQueryAsync();
         }
-        await ctx.Runner.RecoverAbandonedAsync(ctx.Project, CancellationToken.None);
+        await Guard(ctx).RecoverAbandonedAsync(ctx.Project, CancellationToken.None);
         Assert.Equal("Running Step", (await ctx.Board.GetCardAsync(cardId, CancellationToken.None)).ColumnId);
     }
 
@@ -491,7 +491,10 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private static WorkflowConfig LoadWorkflow()
+    private CardClaimGuard Guard(Ctx ctx) =>
+        new(new TaskBoard.Board.Claims.PgCardClaims(_ds!), LoadWorkflow(), NullLogger<CardClaimGuard>.Instance);
+
+    internal static WorkflowConfig LoadWorkflow()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "workflow.steps.json"))) dir = dir.Parent;

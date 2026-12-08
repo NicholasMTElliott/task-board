@@ -30,6 +30,25 @@ public sealed class PgCardClaims(NpgsqlDataSource db)
         return await cmd.ExecuteNonQueryAsync(ct) == 1;
     }
 
+    /// <summary>
+    /// Claims the card where it is (it must still be in <paramref name="column"/>), for runners that move
+    /// the card themselves. False if it moved or someone holds a live claim.
+    /// </summary>
+    public async Task<bool> TryClaimInPlaceAsync(long cardId, string column, string token, TimeSpan lease, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE board_card SET claim_token = $3, claim_expires_utc = NOW() + $4
+            WHERE card_id = $1 AND column_name = $2
+              AND (claim_token IS NULL OR claim_expires_utc IS NULL OR claim_expires_utc < NOW())
+            """);
+        cmd.Parameters.AddWithValue(cardId);
+        cmd.Parameters.AddWithValue(column);
+        cmd.Parameters.AddWithValue(token);
+        cmd.Parameters.AddWithValue(lease);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     /// <summary>Extends the lease. False if the claim is no longer ours.</summary>
     public async Task<bool> RenewAsync(long cardId, string token, TimeSpan lease, CancellationToken ct)
     {

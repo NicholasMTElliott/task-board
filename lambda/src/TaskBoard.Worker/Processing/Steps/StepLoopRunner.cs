@@ -70,21 +70,6 @@ public sealed partial class StepLoopRunner(
         return await RunClaimedAsync(card, cardId, id, state, role, loopColumn, workspacePath, ct);
     }
 
-    /// <summary>
-    /// Moves step-loop cards that a dead worker left in a running column (lease expired) back to their
-    /// loop column. The next pickup re-queues their unfinished attempt.
-    /// </summary>
-    public async Task RecoverAbandonedAsync(string projectId, CancellationToken ct)
-    {
-        foreach (var (key, state) in workflowConfig.States.Where(kv => kv.Value.GateType == GateTypes.StepLoop))
-        {
-            if (RunningColumn(state) is not { } running) continue;
-            var loop = workflowConfig.GetEffectiveColumn(key);
-            foreach (var card in await claims.RecoverAbandonedAsync(projectId, running, loop, ct))
-                logger.LogWarning("Card {CardId} was left in {Running} by a stopped worker; moved back to {Loop}", card, running, loop);
-        }
-    }
-
     private static string? RunningColumn(WorkflowState state) =>
         state.Transitions.TryGetValue(TransitionKeys.InProgress, out var t) ? t.Column : null;
 

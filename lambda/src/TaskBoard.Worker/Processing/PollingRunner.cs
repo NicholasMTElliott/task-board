@@ -13,7 +13,8 @@ public sealed class PollingRunner(
     ILogger<PollingRunner> logger,
     ShutdownCoordinator? shutdownCoordinator = null,
     DependencyGuard? dependencyGuard = null,
-    Steps.StepLoopRunner? stepLoopRunner = null)
+    Steps.StepLoopRunner? stepLoopRunner = null,
+    CardClaimGuard? claimGuard = null)
 {
     // Adaptive polling constants
     private const int MaxConsecutiveIdleCycles = 10;   // idle stretch before hitting max delay
@@ -23,6 +24,17 @@ public sealed class PollingRunner(
     private const int RateLimitDelaySeconds = 120;     // base board-API rate-limit backoff: 2 minutes
     private const int AgentRateLimitDelaySeconds = 1800;    // base agent rate-limit backoff: 30 minutes
     private const int MaxAgentRateLimitDelaySeconds = 7200; // cap: 2 hours
+
+    private async Task<AgentRunResult> DispatchAsync(BoardCard selected, WorkflowState? state, string boardId,
+        string workspacePath, CancellationToken cancellationToken) => state?.GateType switch
+    {
+        GateTypes.SystemMerge => await mergeRunner.ExecuteAsync(selected.Id, boardId, workspacePath, cancellationToken),
+        GateTypes.ChildrenComplete => await completionRunner.ExecuteAsync(selected.Id, boardId, workspacePath, cancellationToken),
+        GateTypes.StepLoop when stepLoopRunner is not null => await stepLoopRunner.ExecuteAsync(selected.Id, boardId, workspacePath, cancellationToken),
+        GateTypes.StepLoop => new AgentRunResult(AgentOutcome.ERROR,
+            "step_loop states need the DB board with a database (StepLoopRunner not registered)"),
+        _ => await agentRunner.ExecuteAsync(selected.Id, boardId, workspacePath, cancellationToken),
+    };
 
     public async Task RunAsync(
         string boardId,
@@ -51,13 +63,13 @@ public sealed class PollingRunner(
             totalCycles++;
             try
             {
-                if (stepLoopRunner is not null)
+                if (claimGuard is not null)
                 {
-                    // Cards a stopped worker left mid-step go back to their loop column for a retry.
-                    try { await stepLoopRunner.RecoverAbandonedAsync(boardId, cancellationToken); }
+                    // Cards a stopped worker left in a working column go back for a retry.
+                    try { await claimGuard.RecoverAbandonedAsync(boardId, cancellationToken); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        logger.LogWarning(ex, "Could not recover abandoned step-loop cards");
+                        logger.LogWarning(ex, "Could not recover abandoned cards");
                     }
                 }
 
@@ -125,19 +137,10 @@ public sealed class PollingRunner(
                         selected.Id, selected.Title, selected.ColumnId, totalCycles);
 
                     var selectedState = workflowConfig.ResolveState(selected);
-                    var result = selectedState?.GateType switch
-                    {
-                        GateTypes.SystemMerge => await mergeRunner.ExecuteAsync(
-                            selected.Id, boardId, workspacePath, cancellationToken),
-                        GateTypes.ChildrenComplete => await completionRunner.ExecuteAsync(
-                            selected.Id, boardId, workspacePath, cancellationToken),
-                        GateTypes.StepLoop when stepLoopRunner is not null => await stepLoopRunner.ExecuteAsync(
-                            selected.Id, boardId, workspacePath, cancellationToken),
-                        GateTypes.StepLoop => new AgentRunResult(AgentOutcome.ERROR,
-                            "step_loop states need the DB board with a database (StepLoopRunner not registered)"),
-                        _ => await agentRunner.ExecuteAsync(
-                            selected.Id, boardId, workspacePath, cancellationToken),
-                    };
+                    var result = claimGuard is null
+                        ? await DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken)
+                        : await claimGuard.RunAsync(selected, selectedState,
+                            () => DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken), cancellationToken);
 
                     logger.LogInformation(
                         "Card {CardId} completed: {Outcome}",

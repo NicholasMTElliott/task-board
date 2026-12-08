@@ -665,6 +665,7 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
     {
         builder.Services.AddSingleton<PgStepStore>();
         builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+        builder.Services.AddSingleton<CardClaimGuard>();
         builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
         builder.Services.AddSingleton<QuestionRecorder>();
         builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));
@@ -962,8 +963,31 @@ if (mode == "agent")
     var cardState = stateOverride is not null
         ? workflowConfigInstance.States.GetValueOrDefault(stateOverride)
         : (targetCard is not null ? workflowConfigInstance.ResolveState(targetCard) : null);
+    // DB board: claim the card like polling does, so a polling worker neither runs it at the same time
+    // nor "recovers" it from its working column while this run is still going.
+    var claimGuard = scope.ServiceProvider.GetService<CardClaimGuard>();
     try
     {
+        result = claimGuard is not null && targetCard is not null
+            ? await claimGuard.RunAsync(targetCard, cardState, RunDirectAsync, CancellationToken.None)
+            : await RunDirectAsync();
+    }
+    catch (RateLimitException rateLimitEx)
+    {
+        logger.LogWarning(rateLimitEx,
+            "Agent rate limited for card {CardId}. Card has been restored to its trigger column. " +
+            "Retry when the rate-limit window resets.",
+            cardId);
+        return;
+    }
+
+    logger.LogInformation("Agent run complete: outcome={Outcome}, error={ErrorDetail}",
+        result.Outcome, result.ErrorDetail ?? "(none)");
+    return;
+
+    async Task<AgentRunResult> RunDirectAsync()
+    {
+        AgentRunResult result;
         if (cardState is not null
             && string.Equals(cardState.GateType, GateTypes.SystemMerge, StringComparison.OrdinalIgnoreCase))
         {
@@ -988,19 +1012,8 @@ if (mode == "agent")
             var agentRunner = scope.ServiceProvider.GetRequiredService<AgentRunner>();
             result = await agentRunner.ExecuteAsync(cardId, boardId, workspacePath, CancellationToken.None);
         }
+        return result;
     }
-    catch (RateLimitException rateLimitEx)
-    {
-        logger.LogWarning(rateLimitEx,
-            "Agent rate limited for card {CardId}. Card has been restored to its trigger column. " +
-            "Retry when the rate-limit window resets.",
-            cardId);
-        return;
-    }
-
-    logger.LogInformation("Agent run complete: outcome={Outcome}, error={ErrorDetail}",
-        result.Outcome, result.ErrorDetail ?? "(none)");
-    return;
 }
 
 if (mode == "polling")
