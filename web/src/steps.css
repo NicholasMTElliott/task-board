@@ -38,7 +38,10 @@
 .chip-presented, .chip-failed { color: var(--on-you); background: var(--you); padding: 0.1rem 0.55rem; border-radius: 999px; font-weight: 700; }
 .chip-failed { background: var(--stop); color: var(--on-stop); }
 .chip-running, .chip-verifying { color: var(--agent); font-weight: 700; }
-.chip-stopped { color: var(--stop); font-weight: 700; }
+/* A stopped attempt retries by itself: the agent colour, not the red that means blocked (D11). */
+.chip-stopped { color: var(--agent); font-weight: 700; }
+.retry-note { margin: 0 0 0.4rem; color: var(--agent); font-weight: 700; }
+.mode-text { margin: 0; }
 .chip-accepted { color: var(--done); }
 .step-body { padding: 0 0 1rem 3.95rem; }
 .step-verdict { margin: 0 0 0.6rem; font-size: var(--step-1); }

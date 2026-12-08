@@ -70,12 +70,20 @@ export function askFor(card: CardSummary, columns: Column[] = []): string {
   }
   if (c === "Review Questions") return "Code review keeps finding problems. Send it back with guidance, or accept it as is.";
   if (c.endsWith("Questions")) return "The agent has questions. Write your answer, then send it back.";
-  if (c === "Error") return "The run failed. Read the last entry, then park it or move it to retry (Details).";
+  if (c === "Error") return "The run failed. Read what happened, then retry it from a stage or park it.";
   if (c === "Backlog") return "Ready for an agent to design?";
   return "";
 }
 
 export type Action = { label: string; to: string; primary?: boolean };
+
+/** Columns an Error card can be retried from: where an agent, the step loop or the merge picks a card up. */
+export const retryStages = (columns: Column[]): string[] =>
+  columns.filter((c) => c.gateType === "agent_run" || c.gateType === "step_loop" || c.gateType === "system_merge").map((c) => c.name);
+
+/** The stage the failed run was in, when it is one of the listed columns; otherwise nothing is preselected. */
+export const failedStage = (headline: Chunk | undefined, stages: string[]): string =>
+  headline?.state && stages.includes(headline.state) ? headline.state : "";
 
 /**
  * Suggested moves for a card, limited to columns that exist in the loaded workflow (the step
@@ -144,14 +152,18 @@ export function whereLine(card: CardSummary): string {
 /** "14:05" in the owner's locale, from an ISO time. */
 export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null };
+export type Chunk = {
+  title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null;
+  /** The workflow state the run was in (a run note from a failed run names where it failed); null for people's comments. */
+  state: string | null;
+};
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
 export function toChunk(e: HistoryEntry): Chunk {
   const when = new Date(e.createdAt);
   // Plain text only (agent output is untrusted, HTML comments and all); drop markdown bold markers that read as noise.
   const raw = e.body.replaceAll("**", "").trim();
-  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false, eventId: null };
+  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false, eventId: null, state: null };
 
   const kind = e.kind;
   const step = (e.step ?? "").replaceAll("_", " ");
@@ -170,7 +182,40 @@ export function toChunk(e: HistoryEntry): Chunk {
     rate_limit_notice: "Rate limited",
     cross_card_notification: "Note from another card",
   };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null, state: e.state ?? null };
+}
+
+/** Consecutive identical lines become one line followed by "… (repeated N times)" (N = how many there were). */
+export function foldRepeats(text: string): string {
+  const out: string[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; ) {
+    let j = i + 1;
+    while (j < lines.length && lines[j] === lines[i] && lines[i].trim() !== "") j++;
+    out.push(lines[i]);
+    if (j - i > 1) out.push(`… (repeated ${j - i} times)`);
+    i = j;
+  }
+  return out.join("\n");
+}
+
+const STACK_LINE = /^\s+at\s/;
+/** Shown stack lines before the rest folds. */
+const STACK_SHOWN = 2;
+
+/**
+ * A failure's text for reading: repeats folded, and stack lines (`   at Loader.Read (…)`) after the first two moved out,
+ * so the cause reads first. `stack` holds the folded lines in order; plain text.
+ */
+export function foldError(text: string): { text: string; stack: string[] } {
+  const kept: string[] = [];
+  const stack: string[] = [];
+  let seen = 0;
+  for (const line of foldRepeats(text).split("\n")) {
+    if (STACK_LINE.test(line) && ++seen > STACK_SHOWN) stack.push(line);
+    else kept.push(line);
+  }
+  return { text: kept.join("\n").trim(), stack };
 }
 
 // Agent comments open with routing lines the owner never needs ("implementer in Implementing
@@ -211,8 +256,9 @@ export function outcomeLine(lane: Lane, merge: MergeReceipt | null | undefined):
 }
 
 /** What the owner sees after a move, so they never have to infer whether it worked. */
-export function receiptFor(to: string, posted: boolean): string {
+export function receiptFor(to: string, posted: boolean, from?: string): string {
   const sent = posted ? "Answer sent. " : "";
+  if (from === "Error" && to !== "Backlog") return `${sent}Retrying from ${to}. The agent picks the card up again.`;
   if (to === "Ready for Contract") return `${sent}Design approved. An agent now splits the work into small steps for you to approve.`;
   if (to.startsWith("Ready for ")) {
     const stage = to.slice("Ready for ".length).toLowerCase();

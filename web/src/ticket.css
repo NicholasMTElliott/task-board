@@ -72,6 +72,29 @@
   font-family: inherit; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 70ch;
 }
 .comment-box { margin-top: 1rem; }
+.add-comment { margin-top: 1rem; border-top: 1px solid var(--rule); }
+.add-comment > summary { cursor: pointer; font-weight: 700; display: flex; align-items: center; min-height: var(--tap-min, 44px); }
+
+/* Recovery: a missing card, a failed run (retry stage, trace), a link that looks like a button. */
+a.button {
+  display: inline-flex; align-items: center; justify-content: center; font: inherit; padding: 0.55rem 1rem; border-radius: 6px;
+  border: 1px solid var(--ink); background: var(--surface); color: var(--ink); text-decoration: none; min-height: var(--tap-min, 0px);
+}
+a.button.primary { background: var(--you); border-color: var(--you); color: var(--on-you); font-weight: 700; }
+.missing-card h1, .missing-title { font-size: var(--step-1); margin: 1rem 0 0.5rem; }
+.retry-stage { display: block; margin: 0.9rem 0 0.5rem; }
+.retry-stage select {
+  display: block; margin-top: 0.3rem; width: 100%; max-width: 24rem; padding: 0.5rem; border-radius: 6px;
+  border: 1px solid var(--control); background: var(--surface); font-weight: 400; min-height: var(--tap-min, 0px);
+}
+.error-text .verdict { overflow-wrap: anywhere; }
+.stack-fold { margin: 0.4rem 0 0.8rem; }
+.stack-fold > summary { cursor: pointer; font-weight: 700; display: flex; align-items: center; min-height: var(--tap-min, 44px); }
+.row .row-meta { margin-top: 0.15rem; }
+@media (max-width: 40rem) {
+  /* Back and Dismiss on the receipt are two separate targets, never touching. */
+  .receipt-next { gap: 0.75rem 1.25rem; }
+}
 .details { margin-top: 2rem; border-top: 1px solid var(--rule); padding-top: 1rem; }
 .details summary { cursor: pointer; font-weight: 700; color: var(--muted); }
 .details .agent-text { margin: 0.75rem 0; padding: 1rem; background: var(--surface); border-radius: 6px; }

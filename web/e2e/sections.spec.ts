@@ -353,7 +353,7 @@ test.describe("Card sections", () => {
   test("phone: the conflict compare fits, buttons are 44 px, and it passes axe in both themes @phone @phone-only", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // Focus has no sections
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My careful rewrite on a phone.");
     await seed.changeSection(id, "design", DESIGN + "\n" + "y".repeat(300));

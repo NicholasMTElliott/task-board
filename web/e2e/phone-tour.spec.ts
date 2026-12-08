@@ -160,12 +160,14 @@ test.describe("Phone tour", () => {
     await owner.locator(".lane-done summary").click();
     await shot(owner, "home-done-expanded", "Home with Backlog and Done both expanded.");
 
-    // New card form
-    await owner.getByRole("button", { name: "New card" }).click();
+    // New card page (+ Card in the top bar opens it on its own screen)
+    await owner.locator(".add-card").click();
+    await expect(owner.getByRole("heading", { level: 1, name: "New card" })).toBeFocused();
     await expect(owner.getByRole("group", { name: "Card type" })).toBeVisible();
-    await shot(owner, "new-card-form", "The New card form open on Home (card type radios, title, description).");
-    await owner.getByLabel(/title/i).first().fill(LONG_TITLE).catch(() => notes.push("New card: could not find a Title field to fill for the filled-in shot."));
-    await shot(owner, "new-card-form-filled", "New card form with a long title typed in.");
+    await shot(owner, "new-card-page", "The New card page (+ Card in the top bar): card type radios, title, description, Add to backlog and Cancel.");
+    await owner.getByLabel("Title").fill(LONG_TITLE);
+    await shot(owner, "new-card-page-filled", "New card page with a long title typed in.");
+    await owner.getByRole("button", { name: "Cancel" }).click();
 
     // ---------------------------------------------------------------- Tickets
     await seed.reset();
@@ -178,7 +180,12 @@ test.describe("Phone tour", () => {
     await seed.event(des, "gate", "Gate passed.", { step: "gate_check", state: "Ready for Design", outcome: "COMPLETE", runId: "r1" });
     await seed.waiting(des, ago(4));
     await openTicket(owner, seed, des);
-    await shot(owner, "ticket-design-approval", "Ticket in Designed: design approval decision box, verdict, card sections above it.");
+    await shot(owner, "ticket-design-approval", "Ticket in Designed (Focus on a phone): the question, a three-line result, Read design, and the pinned bar.");
+
+    // The Full card has the sections, history and details; Focus has none of them.
+    await owner.goto(projectUrl(seed, des) + "/full");
+    await expect(owner.locator("h1")).toBeVisible();
+    await shot(owner, "ticket-design-full-card", "The same card as the Full card: card sections above the decision, then the decision, history and details.");
 
     // Sections: all expanded, then editor open
     await owner.locator("details.section").evaluateAll((els) => els.forEach((e) => ((e as HTMLDetailsElement).open = true)));
@@ -187,11 +194,25 @@ test.describe("Phone tour", () => {
     await expect(owner.getByRole("textbox", { name: "Edit Design" })).toBeVisible();
     await shot(owner, "ticket-section-editor", "Section editor open on the Design section (textarea, Save, Cancel).");
 
+    // Unsaved edit blocks the decision on the Full card
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill(AGENT_TEXT.split("\n\n")[0] + "\n\nMy rewrite: keep the first version to CSV only.");
+    await expect(owner.locator("#dirty-edit-reason")).toBeVisible();
+    await shot(owner, "ticket-unsaved-edit-blocks", "Full card with an unsaved edit to Design: the decision buttons are disabled with the reason, and Go to your edit.");
+
+    // Section conflict: the section changed while the owner was editing
+    await seed.changeSection(des, "design", AGENT_TEXT + "\n\nAdded by someone else: also read the rejects table first.");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toBeVisible();
+    await shot(owner, "ticket-section-conflict", "Section conflict: the latest saved text (changed passages marked Added / Removed) above the owner's draft, Save my draft / Discard my draft.");
+    await owner.getByRole("button", { name: "Discard my draft" }).click();
+
     // History expanded
-    await owner.getByRole("button", { name: "Cancel" }).click();
     await seed.comment(des, "Please keep the first version small. Skip Excel for now.");
     await seed.event(des, "cache_hit", "**Step: estimate_ticket** - cache hit\n\nSkipped: inputs unchanged since run `r0`. Prior result reused.", { step: "estimate_ticket", state: "Ready for Design", outcome: "COMPLETE", runId: "r2" });
-    await openTicket(owner, seed, des);
+    await owner.goto(projectUrl(seed, des) + "/full");
+    await owner.reload();
+    await expect(owner.locator("h1")).toBeVisible();
+    await owner.locator("details.history-wrap").evaluate((e) => ((e as HTMLDetailsElement).open = true));
     await owner.locator(".history details").evaluateAll((els) => els.forEach((e) => ((e as HTMLDetailsElement).open = true)));
     await shot(owner, "ticket-history-expanded", "'What happened' history expanded with a long agent entry opened, a person's comment, a gate check and a reused-result entry.");
 
@@ -230,10 +251,24 @@ test.describe("Phone tour", () => {
     await owner.getByRole("region", { name: "Decision" }).locator("details").evaluateAll((els) => els.forEach((e) => ((e as HTMLDetailsElement).open = true)));
     await shot(owner, "ticket-step-review-details-open", "Same step review with the decision box's collapsible parts (check output, diff, log) opened.");
 
+    // Evidence viewer (from the strip on the first screen)
+    await openTicket(owner, seed, stepId);
+    await owner.getByRole("button", { name: /Agent image: Home with the progress at the top/ }).click();
+    await expect(owner.getByRole("dialog")).toBeVisible();
+    await shot(owner, "evidence-viewer-image", "Full-screen evidence viewer on an agent image: provenance (Step 2 of 3 · Attempt 2), caption, criterion, Actual size, Open original, Close.");
+    await owner.keyboard.press("Escape");
+    await expect(owner.getByRole("dialog")).toHaveCount(0);
+    await owner.getByRole("button", { name: /Server diff:/ }).click();
+    await expect(owner.getByRole("dialog")).toBeVisible();
+    await shot(owner, "evidence-viewer-diff", "Evidence viewer on the server's diff: plain text with Wrap lines on.");
+    await owner.keyboard.press("Escape");
+    await expect(owner.getByRole("dialog")).toHaveCount(0);
+
     // Receipt with Review next
     const other = await seed.card("Approve the exporter rewrite", "Tested", { priority: "P1" });
     await openTicket(owner, seed, stepId);
     const accept = owner.getByRole("button", { name: /^Accept step 2/ });
+    await accept.waitFor({ timeout: 5000 }).catch(() => {});
     if (await accept.count()) {
       await accept.click();
       await expect(owner.getByRole("link", { name: /^Review next:/ })).toBeVisible();
@@ -245,7 +280,7 @@ test.describe("Phone tour", () => {
     const lone = await seed.card("Greeter CLI", "Designed");
     await seed.event(lone, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await openTicket(owner, seed, lone);
-    const approve = owner.getByRole("region", { name: "Decision" }).getByRole("button").first();
+    const approve = owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Approve, plan the steps" });
     await approve.click();
     await expect(owner.locator(".receipt")).toBeVisible();
     await shot(owner, "receipt-empty-queue", "Receipt after the last decision: 'Nothing else needs you right now', Back to inbox.");
@@ -271,7 +306,8 @@ test.describe("Phone tour", () => {
     await shot(owner, "ticket-agent-questions", "Ticket in Design Questions: 3 questions (single-select with pros/cons/recommended and evidence image, multi-select, free text).");
     await owner.getByRole("radio", { name: /SQLite file/ }).check();
     await owner.getByRole("button", { name: /^Send answers?$/ }).click();
-    await shot(owner, "ticket-agent-questions-error", "Questions after pressing Send with unanswered questions: inline alert 'Answer ... first'.");
+    await expect(owner.locator("fieldset.question").nth(1)).toBeFocused();
+    await shot(owner, "ticket-agent-questions-error", "Question progress: '1 of 3 answered' and the jump row, after pressing Send with unanswered questions: the alert 'Answer Formats, Naming first.' and focus on the first unanswered question (Formats).");
 
     // Tested
     await seed.reset();
@@ -283,9 +319,9 @@ test.describe("Phone tour", () => {
 
     // Error
     const failed = await seed.card("Nightly sync job fails with a connection reset after the database upgrade", "Error", { priority: "P0" });
-    await seed.event(failed, "run", "The agent crashed: out of memory while loading the 2 GB export.\n\n" + "at Loader.Read (src/import/loader.ts:88)\n".repeat(6), { state: "Ready for Design", outcome: "error", runId: "r1" });
+    await seed.event(failed, "run", "The agent crashed: out of memory while loading the 2 GB export.\nretrying…\nretrying…\nretrying…\nretrying…\n" + ["Loader.Read (src/import/loader.ts:88)", "Pipeline.Run (src/import/pipeline.ts:41)", "Worker.Handle (src/worker.ts:230)", "Queue.Next (src/queue.ts:19)", "main (src/index.ts:7)"].map((l) => `    at ${l}`).join("\n"), { state: "Ready for Design", outcome: "error", runId: "r1" });
     await openTicket(owner, seed, failed);
-    await shot(owner, "ticket-error", "Ticket in Error: the failure and the owner's options to retry or send back.");
+    await shot(owner, "ticket-error", "Ticket in Error: the cause first (repeated lines folded, stack trace behind Show stack trace), Choose retry stage preselected from the failed run, Park in backlog and Retry from the stage in the bar.");
 
     // Done with receipt
     const done = await seed.card("Shipped greeting feature", "Done");
@@ -343,7 +379,8 @@ test.describe("Phone tour", () => {
     await owner.goto(projectUrl(seed, "999999999"));
     await owner.reload();
     await owner.waitForTimeout(800);
-    await shot(owner, "ticket-not-found", "Route to a card id that does not exist.");
+    await expect(owner.getByRole("link", { name: "Back to inbox" })).toBeFocused();
+    await shot(owner, "ticket-not-found", "Route to a card id that does not exist: 'Card #N isn't on this board.' with Back to inbox focused (no Try again).");
 
     // ---------------------------------------------------------------- Index
     const lines = [

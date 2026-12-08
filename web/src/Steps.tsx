@@ -390,8 +390,10 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
 
 // ── timeline ─────────────────────────────────────────────────────────
 
-export function StepTimeline({ project, cardId, info, onChanged, decidingStepId, working }: {
+export function StepTimeline({ project, cardId, info, onChanged, decidingStepId, working, finished = false }: {
   project: string; cardId: string; info: StepsInfo; onChanged: () => void; decidingStepId?: number;
+  /** The card is Done: how steps were checked is history, shown as text instead of a control. */
+  finished?: boolean;
   /** The card has a live worker claim. A running step without one means the worker stopped. */
   working: boolean;
 }) {
@@ -402,7 +404,9 @@ export function StepTimeline({ project, cardId, info, onChanged, decidingStepId,
     <section aria-labelledby="steps-h">
       <div className="steps-head">
         <h2 id="steps-h">Plan: {planPosition(info.steps)}</h2>
-        <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />
+        {finished
+          ? <p className="mode-text quiet">{mode === "every_step" ? "Every step was checked by you." : "Steps were checked at planned stops only."}</p>
+          : <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />}
       </div>
       {err && <p className="error" role="alert">{err}</p>}
       <ol className="steps">
@@ -436,6 +440,7 @@ function StepRow({ project, step, open, shownAbove, working }: {
           </span>
         </summary>
         <div className="step-body">
+          {stopped && <p className="retry-note">Will retry automatically.</p>}
           {shownAbove && <p className="quiet">Details are in the decision above.</p>}
           {!shownAbove && a?.verdict && <p className="step-verdict">{a.verdict}</p>}
           {!a && (

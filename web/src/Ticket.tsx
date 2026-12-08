@@ -9,7 +9,7 @@ import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
 import { useFocusLayout } from "./viewport";
-import { actionsFor, askFor, clock, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
+import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
   project: string; cardId: string; columns: Column[]; user: string;
@@ -24,8 +24,10 @@ type Props = {
   onChanged: () => void;
 };
 
-export function Ticket({ project, cardId, columns, user, queue, focusHeading, view, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const missingRef = useRef<HTMLAnchorElement>(null);
+  const [retryTo, setRetryTo] = useState<string | null>(null);
   const nextRef = useRef<HTMLAnchorElement>(null);
   const headingFocused = useRef(false);
   // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
@@ -65,6 +67,12 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
   // Section editors with unsaved text (a draft restored after a reload counts). Approving, planning and step decisions wait on it.
   const dirty = useDirtySections(detail?.sections);
 
+  // The server said there is no such card (not a network failure): that screen shows even when an older read is on hand.
+  const missing = cardRes.res.status === "failed" && cardRes.res.code === 404;
+  useEffect(() => {
+    if (missing) missingRef.current?.focus();
+  }, [missing]);
+
   const { reload: reloadCard } = cardRes;
   const { reload: reloadSteps } = stepsRes;
   const { reload: reloadQuestions } = questionsRes;
@@ -98,12 +106,27 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
     return () => clearInterval(t);
   }, [load]);
 
+  if (missing) {
+    return (
+      <section className="ticket missing-card" aria-label="Card not found">
+        <h1 className="missing-title">Card #{cardId} isn't on this board.</h1>
+        <p className="quiet">It may have been deleted, or the link may be for another project.</p>
+        <p className="actions">
+          <a ref={missingRef} className="button primary" href={`#/p/${project}`}>Back to inbox</a>
+        </p>
+      </section>
+    );
+  }
   if (!detail) {
     return cardRes.res.status === "failed"
       ? (
-        <p className="error" role="alert">
-          {cardRes.res.error} <button onClick={() => load()}>Try again</button> <a href={`#/p/${project}`}>Back to board</a>
-        </p>
+        <section className="ticket load-failed" aria-label="Card could not load">
+          <p className="error" role="alert">{cardRes.res.error}</p>
+          <p className="actions">
+            <a className="button" href={`#/p/${project}`}>Back to inbox</a>
+            <button className="primary" onClick={() => load()}>Try again</button>
+          </p>
+        </section>
       )
       : <p className="quiet">Loading…</p>;
   }
@@ -238,7 +261,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
       const posted = note.trim().length > 0;
       await api.decide(project, cardId, card.column, to, note.trim(), card.waitingSince);
       clearNote();
-      decided(receiptFor(to, posted));
+      decided(receiptFor(to, posted, card.column));
     } catch (x) {
       setActionErr((x as Error).message);
       refused((x as Error).message); // a refusal means the card changed: show what it is waiting on now
@@ -265,12 +288,17 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
   const designText = detail.sections?.find((s) => s.key === "design")?.content;
   const readMore = [
     ...(card.column === "Designed" && designText ? [{ label: "Read design", text: designText }] : []),
-    ...(card.column === "Backlog" && detail.body ? [{ label: "Read full brief", text: detail.body }] : []),
   ];
+  // An Error card is retried from a stage: the one the failed run was in when it is a real column, else the owner picks.
+  const stages = retryStages(columns);
+  const retryPlan = card.column === "Error"
+    ? { stages, value: retryTo ?? failedStage(headline, stages), onChange: setRetryTo }
+    : undefined;
   const genericNode = showDecide && (
     <GenericDecision verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
       ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy} blockReason={blockReason}
-      actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} />
+      actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} retry={retryPlan}
+      brief={focus && card.column === "Backlog" && detail.body ? detail.body : undefined} />
   );
   const dismissReceipt = () => { setReceipt(""); headingRef.current?.focus(); };
 
@@ -362,27 +390,38 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
         <section aria-labelledby="children-h">
           <h2 id="children-h">{kindOf(card) === "Epic" ? "Stories" : "Tasks"}</h2>
           <ul className="run-list">
-            {detail.children.map((c) => (
-              <li key={c.id}>
-                <a className="row" href={`#/p/${project}/c/${c.id}`}>
-                  <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
-                </a>
-              </li>
-            ))}
+            {detail.children.map((c) => {
+              // Status comes from the project's card list; a child it doesn't list shows no tag rather than a guess.
+              const known = cards?.find((x) => x.id === c.id);
+              const childLane = known ? laneOf(known, columns) : null;
+              return (
+                <li key={c.id}>
+                  <a className="row" href={`#/p/${project}/c/${c.id}`}>
+                    <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
+                    {known && childLane && (
+                      <span className="row-meta">
+                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known) : laneText[childLane]}</span>
+                        <span className="row-kind">in {known.column}</span>
+                      </span>
+                    )}
+                  </a>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
 
       {steps && steps.steps.length > 0 && !planDecision && (
         <StepTimeline project={project} cardId={cardId} info={steps} onChanged={reloadSteps} working={!!card.working}
-          decidingStepId={stepShown ? stepNow!.id : undefined} />
+          decidingStepId={stepShown ? stepNow!.id : undefined} finished={lane === "done"} />
       )}
 
-      <History chunks={chunks} collapsed={lane === "done"} />
+      <History chunks={chunks} collapsed={lane === "done" || phone} />
 
       <section aria-labelledby="comment-h">
         <h2 id="comment-h" className="visually-hidden">Comment</h2>
-        <CommentBox project={project} cardId={cardId} onPosted={load} />
+        <CommentBox project={project} cardId={cardId} onPosted={load} folded={phone} />
       </section>
 
       <details className="details">
@@ -530,10 +569,10 @@ function MoveTo({ columns, current, disabled, onMove }: {
   );
 }
 
-function CommentBox({ project, cardId, onPosted }: { project: string; cardId: string; onPosted: () => void }) {
+function CommentBox({ project, cardId, onPosted, folded = false }: { project: string; cardId: string; onPosted: () => void; folded?: boolean }) {
   const [text, setText] = useState("");
   const [err, setErr] = useState("");
-  return (
+  const form = (
     <form
       className="comment-box"
       onSubmit={async (e) => {
@@ -549,11 +588,13 @@ function CommentBox({ project, cardId, onPosted }: { project: string; cardId: st
       }}
     >
       <label>
-        Add a comment
-        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={2} />
+        {folded ? "Comment" : "Add a comment"}
+        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={folded ? 4 : 2} />
       </label>
       {err && <p className="error">{err}</p>}
       <button disabled={!text.trim()}>Post comment</button>
     </form>
   );
+  // On a phone the field stays out of the way until asked for; text typed before folding it again is kept (the form stays mounted).
+  return folded ? <details className="add-comment"><summary>Add a comment</summary>{form}</details> : form;
 }
