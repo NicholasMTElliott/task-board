@@ -27,7 +27,7 @@ public sealed record CardRefDto(string Id, string? Title, string? Column = null)
 public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
     CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy,
-    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof);
+    IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null);
 /// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
@@ -106,7 +106,7 @@ public static partial class BoardApi
         });
 
         cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
-            TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
+            TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -122,6 +122,9 @@ public static partial class BoardApi
                 var open = (await questions.GetOpenAsync(long.Parse(card.Id), ct)).Count > 0;
                 var proof = DecisionProof.Resolve(wf, card.ColumnId, open, events,
                     sections.Select(s => s.Key).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                var merge = wf.TerminalColumns.Contains(card.ColumnId)
+                    ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct))
+                    : null;
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
@@ -129,7 +132,7 @@ public static partial class BoardApi
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList(),
-                    sections.Select(ToDto).ToList(), proof));
+                    sections.Select(ToDto).ToList(), proof, merge));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {

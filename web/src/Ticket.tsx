@@ -98,7 +98,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const gateChunks = proofChunks.slice(1);
   const verdict = headline ? splitVerdict(headline.text) : null;
   const missingProof = proof?.status === "missing" || (proof?.status === "events" && !headline);
-  const done = outcomeLine(card, chunks, lane);
+  const done = outcomeLine(lane, detail.merge);
   const stepNow = steps ? currentStep(steps.steps) : null;
   const attemptNow = lastAttempt(stepNow);
   // A decision was submitted: show the receipt, re-read everything, then let the right form (if any) appear.

@@ -104,6 +104,17 @@ export class Seed {
     );
   }
 
+  /** The merge receipt MergeRunner writes after the push (a run event); `expected` is the accepted step tip it covers. */
+  async receipt(cardId: string, o: { sha: string; expected?: string; branch?: string }) {
+    const data: Record<string, string> = { merged_sha: o.sha, merge_receipt: "true", branch: o.branch ?? "mainline" };
+    if (o.expected) data.expected_sha = o.expected;
+    await this.event(cardId, "run", "Merged the work branch and pushed.", { state: "Approved", outcome: "merge_receipt", runId: "r-merge", data });
+  }
+
+  async commitSha(attemptId: number): Promise<string> {
+    return (await this.db.query("SELECT commit_sha FROM step_attempt WHERE attempt_id = $1", [attemptId])).rows[0].commit_sha;
+  }
+
   /**
    * A worker's claim on the card, the way PgCardClaims writes it: lease NOW()+secondsLeft (negative = expired),
    * claimed_column = the card's current column. The card shows as working only while the lease is live.

@@ -43,7 +43,13 @@ export type HistoryEntry = {
  * `events`: `eventIds` (headline first, then gate events of the same run); `structured`: plan, step and question decisions
  * carry their own proof; `missing`: nothing recorded matches; `none`: the column asks nothing of the owner.
  */
-export type DecisionProof = { status: "events" | "structured" | "missing" | "none"; eventIds: number[]; sectionKey: string | null };
+/** The merge of a finished card, resolved by the server. Null unless the card is in a terminal column. */
+export type MergeReceipt = {
+  status: "recorded" | "unavailable";
+  reason: "no_receipt" | "older_tip" | "not_merged" | null;
+  branch: string | null; mergedSha: string | null; acceptedSha: string | null; recordedAt: string | null;
+};
+export type DecisionProof ={ status: "events" | "structured" | "missing" | "none"; eventIds: number[]; sectionKey: string | null };
 export type CardRef = { id: string; title: string | null; column?: string | null };
 /** One agent-written (or owner-edited) part of a card. `contentHash` is sent back as `baseHash` when editing. */
 export type Section = {
@@ -60,6 +66,7 @@ export type CardDetail = {
   children: CardRef[];
   blockedBy: CardRef[];
   decisionProof: DecisionProof;
+  merge: MergeReceipt | null;
 };
 
 export type Evidence = {

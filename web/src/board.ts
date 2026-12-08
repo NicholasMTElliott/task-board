@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, HistoryEntry } from "./api";
+import type { CardSummary, Column, HistoryEntry, MergeReceipt } from "./api";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
 
@@ -184,12 +184,21 @@ export function splitVerdict(text: string): { verdict: string; rest: string } {
   return { verdict: lines[0], rest: lines.slice(1).join("\n") };
 }
 
-/** Bottom line for finished cards, e.g. "Merged to mainline." */
-export function outcomeLine(card: CardSummary, chunks: Chunk[], lane: Lane): string {
+const short = (sha: string) => sha.slice(0, 12);
+
+/**
+ * Bottom line for finished cards, from the merge the server resolved (the worker's receipt, matched to the accepted tip),
+ * never from text. "not_merged" (no merge ever ran) is plain "Done.".
+ */
+export function outcomeLine(lane: Lane, merge: MergeReceipt | null | undefined): string {
   if (lane !== "done") return "";
-  // Only the worker's own events count; a person writing "merged into mainline" in a comment must not set the banner.
-  const merge = [...chunks].reverse().find((c) => c.isAgent && /merge complete|merged into/i.test(c.text));
-  return merge ? "Done. Merged to mainline." : `Done (${card.column}).`;
+  if (!merge || merge.reason === "not_merged") return "Done.";
+  if (merge.status === "recorded" && merge.mergedSha) {
+    const tip = merge.acceptedSha ? ` (accepted step tip ${short(merge.acceptedSha)})` : "";
+    return `Done. Merge recorded on ${merge.branch ?? "the default branch"}: merge commit ${short(merge.mergedSha)}${tip}.`;
+  }
+  const why = merge.reason === "older_tip" ? "the receipt is for older work" : "no receipt recorded";
+  return `Done · merge receipt unavailable (${why}).`;
 }
 
 /** What the owner sees after a move, so they never have to infer whether it worked. */
