@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CardSummary, type Column, type Project } from "./api";
 import { Home } from "./Home";
 import { Ticket } from "./Ticket";
-import { laneOf } from "./board";
+import { laneOf, rankForOwner } from "./board";
 
 // Routes (hash): #/            → first project
 //                #/p/{project} → project home
@@ -27,8 +27,15 @@ export function App() {
   const [user, setUser] = useState("");
   const [error, setError] = useState("");
 
+  // True once the owner has navigated inside the app (a link or the back button), as opposed to
+  // opening a page cold. The ticket moves focus to its heading only after in-app navigation.
+  const navigated = useRef(false);
+
   useEffect(() => {
-    const onHash = () => setRoute(parseHash());
+    const onHash = () => {
+      navigated.current = true;
+      setRoute(parseHash());
+    };
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
   }, []);
@@ -57,7 +64,9 @@ export function App() {
     return () => clearInterval(t);
   }, [refresh]);
 
-  const needYou = cards.filter((c) => laneOf(c, columns) === "you").length;
+  // The owner's queue, in the order Home shows it: what "Review next" on a ticket points into.
+  const queue = rankForOwner((cardsFor === project ? cards : []).filter((c) => laneOf(c, columns) === "you"));
+  const needYou = queue.length;
 
   return (
     <div className="shell">
@@ -97,7 +106,8 @@ export function App() {
         {project && route.card && (
           // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
           // response for the previous card can never be sent to or shown on this one.
-          <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user} onChanged={refresh} />
+          <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
+            queue={queue} focusHeading={navigated.current} onChanged={refresh} />
         )}
       </main>
     </div>

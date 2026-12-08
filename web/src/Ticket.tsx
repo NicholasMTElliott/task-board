@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { api, type Column } from "./api";
+import { api, type CardSummary, type Column } from "./api";
 import { useNoteDraft, useQuestionDrafts } from "./drafts";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
@@ -7,9 +7,19 @@ import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt } from "./Steps";
 import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
 
-type Props = { project: string; cardId: string; columns: Column[]; user: string; onChanged: () => void };
+type Props = {
+  project: string; cardId: string; columns: Column[]; user: string;
+  /** The owner's queue in Home's order; "Review next" is its first card that isn't this one. */
+  queue: CardSummary[];
+  /** The owner got here by navigating inside the app: move focus to the heading once the card has loaded. */
+  focusHeading: boolean;
+  onChanged: () => void;
+};
 
-export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, focusHeading, onChanged }: Props) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const nextRef = useRef<HTMLAnchorElement>(null);
+  const headingFocused = useRef(false);
   const [actionErr, setActionErr] = useState("");
   const [receipt, setReceipt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -42,6 +52,20 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
 
   const refused = (message: string) => { setRefusal(message); load(); };
 
+  // The heading isn't rendered while the card loads, so focus waits for the first successful load.
+  const loaded = detail !== undefined;
+  useEffect(() => {
+    if (focusHeading && loaded && !headingFocused.current) {
+      headingFocused.current = true;
+      headingRef.current?.focus();
+    }
+  }, [focusHeading, loaded]);
+
+  // A decision was recorded: keep the receipt and put focus on what to do next.
+  useEffect(() => {
+    if (receipt) nextRef.current?.focus();
+  }, [receipt]);
+
   useEffect(() => {
     load();
     const t = setInterval(() => document.visibilityState === "visible" && load(), 10_000);
@@ -60,6 +84,7 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const loadErr = cardRes.res.status === "failed" ? cardRes.res.error : "";
 
   const card = detail.card;
+  const next = queue.find((c) => c.id !== card.id);
   const lane = laneOf(card, columns);
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
@@ -181,7 +206,7 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
 
       <header className="ticket-head">
         <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : laneText[lane]}</span>
-        <h1>
+        <h1 ref={headingRef} tabIndex={-1}>
           <span className="ref">#{card.id}</span> {card.title}
         </h1>
         <p className="where">{kindOf(card)} in {card.column}</p>
@@ -204,9 +229,18 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       )}
 
       {receipt && (
-        <p className="receipt" role="status">
-          {receipt} <button className="link" onClick={() => setReceipt("")}>Dismiss</button>
-        </p>
+        <div className="receipt">
+          <p role="status">{receipt}</p>
+          <p className="receipt-next">
+            {/* One node whose text and target follow the live queue, so focus on it survives a poll. */}
+            <a ref={nextRef} key="primary" className="next-link" href={next ? `#/p/${project}/c/${next.id}` : `#/p/${project}`}>
+              {next ? `Review next: #${next.id} ${next.title}` : "Back to inbox"}
+            </a>
+            {!next && <span className="receipt-empty"> Nothing else needs you right now.</span>}
+            {next && <a key="secondary" className="inbox-link" href={`#/p/${project}`}>Back to inbox</a>}
+            <button className="link" onClick={() => { setReceipt(""); headingRef.current?.focus(); }}>Dismiss</button>
+          </p>
+        </div>
       )}
 
       {done && <p className="outcome">{done}</p>}
