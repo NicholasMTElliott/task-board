@@ -146,7 +146,7 @@ export function Ticket({ project, cardId, columns, onChanged }: Props) {
           </label>
           {actionErr && <p className="error" role="alert">{actionErr}</p>}
           <div className="actions">
-            {actionsFor(card).map((a) => (
+            {actionsFor(card, columns).map((a) => (
               <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy} onClick={() => move(a.to, answering && a.primary)}>
                 {answering && a.primary ? "Send answer" : a.label}
               </button>

@@ -48,3 +48,17 @@ test.describe("Ticket: decide in one place", () => {
     expect(await axe(owner)).toEqual([]);
   });
 });
+
+test.describe("Ticket: actions follow the workflow", () => {
+  test("approving a design in the step workflow goes to planning, not straight to building", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.comment(id, "<!-- aiboard-log kind:step step:create_design -->\nDesign: add a CLI in src/cli.js.");
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".ask")).toHaveText("Approve the design?");
+    await expect(decide.getByRole("button", { name: "Approve, start building" })).toHaveCount(0);
+    await decide.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect(owner.getByRole("status")).toContainText("Design approved. An agent now splits the work into small steps");
+    await expect.poll(() => seed.column(id)).toBe("Ready for Contract");
+  });
+});

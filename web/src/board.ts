@@ -41,7 +41,7 @@ export const laneText: Record<Lane, string> = {
 /** Plain-language question the owner answers for a card in their lane. */
 export function askFor(card: CardSummary): string {
   const c = card.column;
-  if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design and start building?";
+  if (c === "Designed") return isStory(card) ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
   if (c === "Step Review") return "A step is ready for you to check.";
@@ -54,8 +54,17 @@ export function askFor(card: CardSummary): string {
 
 export type Action = { label: string; to: string; primary?: boolean };
 
-/** Suggested moves for a card. Every move is still checked by the API against the workflow. */
-export function actionsFor(card: CardSummary): Action[] {
+/**
+ * Suggested moves for a card, limited to columns that exist in the loaded workflow (the step
+ * workflow approves a design into "Ready for Contract"; the classic one into implementation).
+ * Every move is still checked by the API.
+ */
+export function actionsFor(card: CardSummary, columns: Column[] = []): Action[] {
+  const has = (name: string) => columns.length === 0 || columns.some((c) => c.name === name);
+  return suggested(card, has).filter((a) => has(a.to));
+}
+
+function suggested(card: CardSummary, has: (name: string) => boolean): Action[] {
   switch (card.column) {
     case "Backlog":
       return [{ label: "Send to design", to: "Ready for Design", primary: true }];
@@ -63,7 +72,9 @@ export function actionsFor(card: CardSummary): Action[] {
       return [
         isStory(card)
           ? { label: "Approve, split into tasks", to: "Ready for Tasking", primary: true }
-          : { label: "Approve, start building", to: "Ready for Implementation", primary: true },
+          : has("Ready for Contract")
+            ? { label: "Approve, plan the steps", to: "Ready for Contract", primary: true }
+            : { label: "Approve, start building", to: "Ready for Implementation", primary: true },
         { label: "Redo design", to: "Ready for Design" },
       ];
     case "Design Questions":
@@ -73,7 +84,9 @@ export function actionsFor(card: CardSummary): Action[] {
     case "Tested":
       return [
         { label: "Approve and merge", to: "Approved", primary: true },
-        { label: "Send back to build", to: "Ready for Implementation" },
+        has("Steps")
+          ? { label: "Send back to code review", to: "Ready for Code Review" }
+          : { label: "Send back to build", to: "Ready for Implementation" },
       ];
     case "Review Questions":
       return [
@@ -159,6 +172,7 @@ export function outcomeLine(card: CardSummary, chunks: Chunk[], lane: Lane): str
 /** What the owner sees after a move, so they never have to infer whether it worked. */
 export function receiptFor(to: string, posted: boolean): string {
   const sent = posted ? "Answer sent. " : "";
+  if (to === "Ready for Contract") return `${sent}Design approved. An agent now splits the work into small steps for you to approve.`;
   if (to.startsWith("Ready for ")) {
     const stage = to.slice("Ready for ".length).toLowerCase();
     return `${sent}Queued for ${stage}. Next update when the agent finishes ${stage}.`;
