@@ -226,11 +226,12 @@ The worker still treats our board like GitHub: it polls with long backoff, keeps
 | # | Slice | Proof |
 |---|---|---|
 | B1 | **Instant pickup.** Postgres notifies the worker when a card moves; slow polling stays only as a safety net. | Click Accept; the log shows the next step starting within a couple of seconds. |
-| B2 | **Remove GitHub, Trello and the queue path.** Board clients, `gh` checks, `scaffold-board`, the board-shape probe, GitHub `init` templates, PGMQ / Lambda / Cloudflare Worker. Tests use an in-memory board. | Build and tests pass; no board code mentions GitHub or Trello. |
+| B2 | **Remove GitHub, Trello and the queue path.** Board clients, `gh` checks, `scaffold-board`, the board-shape probe, PGMQ / Lambda / Cloudflare Worker, and the GitHub-era setup tools (`--mode init` and its templates, the `/aiboard` skill, release zips + QUICKSTART). Tests use an in-memory board. | Build and tests pass; no board code mentions GitHub or Trello. |
 | B3 | **Run log out of comments.** Agent output, step results, cache hits and halts become typed card events; comments are only conversation. No more `aiboard-log` markers. | The ticket history looks the same; the marker is gone from the code. |
 | B4 | **Working state is a flag, not a column.** A card stays in its stage while a worker runs it (the claim shows it). The workflow file loses its "-ing" columns. | The board has one column per stage; kill a worker and the card is retried. |
 | B5 | **Typed card data.** Design, plan, estimate, type and priority get their own columns or tables instead of description sections and labels; the rerun cache hashes those. | A design edit re-runs exactly the steps that depend on it. |
 | B6 | **One project key.** Run metrics use the project id; the old queue-mode claim table goes. | Metrics for two projects stay separate. |
+| B7 | **Rebuild setup for our board.** A one-command local start (database, API, worker), `init` for a new project on our board, and a short QUICKSTART. | A fresh clone reaches a working board by following QUICKSTART. |
 
 **Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers.
 

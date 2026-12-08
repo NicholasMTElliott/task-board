@@ -115,6 +115,66 @@ public class PollingRunnerTests
         await boardClient.Received().MoveCardToColumnAsync("2", "Designing", Arg.Any<CancellationToken>());
     }
 
+    /// <summary>
+    /// A card whose run leaves it in its column must not starve the next eligible card: it is deferred
+    /// and selection moves on.
+    /// </summary>
+    [Fact]
+    public async Task RunAsync_CardThatDoesNotMove_IsDeferred_SoNextCardRuns()
+    {
+        var boardClient = Substitute.For<ITaskBoardClient>();
+        IReadOnlyList<BoardCard> cards = new List<BoardCard>
+        {
+            MakeCard("1", "Ready for Design"),
+            MakeCard("2", "Ready for Design"),
+        };
+        boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+            .Returns(Task.FromResult(cards));
+        // The mock board never moves anything: both cards stay where they were picked from.
+        boardClient.GetCardAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci => Task.FromResult(MakeCard(ci.Arg<string>(), "Ready for Design")));
+        boardClient.GetCardCommentsAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<CardComment>>(new List<CardComment>()));
+
+        var agentRunner = new AgentRunner(
+            boardClient,
+            AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
+            new TaskFileManager(NullLogger<TaskFileManager>.Instance),
+            new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance),
+            TestConfig,
+            new StubCrossReferenceResolver(),
+            new AgentIdentity("Agent", "TestMachine"),
+            new UpdateFileProcessor(boardClient, TestConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            NullRunStore.Instance,
+            new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
+            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            NullLogger<AgentRunner>.Instance);
+
+        var mergeRunner = new MergeRunner(
+            boardClient,
+            new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance),
+            TestConfig,
+            new AgentIdentity("Agent", "TestMachine"),
+            Substitute.For<ICrossReferenceResolver>(),
+            Substitute.For<IAgentExecutorResolver>(),
+            NullLogger<MergeRunner>.Instance);
+
+        var pollingRunner = new PollingRunner(
+            boardClient,
+            agentRunner,
+            mergeRunner,
+            new CompletionRunner(boardClient, new StubCrossReferenceResolver(), TestConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<CompletionRunner>.Instance),
+            TestConfig,
+            AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
+            NullLogger<PollingRunner>.Instance);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await pollingRunner.RunAsync(BoardId, Workspace, TimeSpan.FromMilliseconds(50), cts.Token);
+
+        await boardClient.Received().MoveCardToColumnAsync("1", "Designing", Arg.Any<CancellationToken>());
+        await boardClient.Received().MoveCardToColumnAsync("2", "Designing", Arg.Any<CancellationToken>());
+    }
+
     [Fact]
     public async Task RunAsync_CancellationToken_StopsLoopCleanly()
     {

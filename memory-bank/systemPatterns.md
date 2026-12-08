@@ -23,7 +23,7 @@ dotnet run -- --mode polling --board-id 1 --workspace .
     ↓ picks highest-priority card (via priority field)
     ↓ runs AgentRunner.ExecuteAsync() same as agent mode
 ```
-DB board: `PgBoardChanges` (V32 trigger `board_card_changed` on INSERT / UPDATE OF column_name, claim_token → `pg_notify('aiboard_board', project_id)`; one LISTEN connection, reconnect every 5s on failure, one pending signal so changes during a run aren't lost). `PollingRunner` idles on `WaitAsync(SafetyPollInterval=60s)` instead of exponential backoff, and after a run waits on `WaitAsync(pollInterval)` (returns at once when the run moved a card). Other providers keep the adaptive backoff.
+DB board: `PgBoardChanges` (V32 trigger `board_card_changed` on INSERT / UPDATE OF column_name, claim_token → `pg_notify('aiboard_board', project_id)`; one LISTEN connection on its own non-pooled `NpgsqlDataSource` (Program.cs DI), reconnect every 5s on failure, one pending signal so changes during a run aren't lost). `PollingRunner` uses `DbBoard:Project` as the project for listener + claim recovery; polling mode on the DB board defaults `--board-id` to it and fails at startup if they differ. Idles on `WaitAsync(SafetyPollInterval=60s)` instead of exponential backoff; after a run waits `min(pollInterval, SafetyPollInterval)`. A card whose run throws, returns `CardClaimGuard.ClaimedElsewhere`, or is still in its picked-from column (re-read via `GetCardAsync`; read failure = moved) is deferred for `SafetyPollInterval` (selection skips it; expired entries dropped) so it can't busy-loop or starve other cards. Other providers keep the adaptive backoff.
 
 ### Metrics Mode
 ```

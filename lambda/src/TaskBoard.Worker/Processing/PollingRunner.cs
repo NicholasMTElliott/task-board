@@ -15,7 +15,8 @@ public sealed class PollingRunner(
     DependencyGuard? dependencyGuard = null,
     Steps.StepLoopRunner? stepLoopRunner = null,
     CardClaimGuard? claimGuard = null,
-    TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null)
+    TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null,
+    Microsoft.Extensions.Options.IOptions<DbBoardOptions>? dbBoardOptions = null)
 {
     /// <summary>With change notifications, polling is only a safety net for a missed notification.</summary>
     public static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(60);
@@ -28,6 +29,9 @@ public sealed class PollingRunner(
     private const int RateLimitDelaySeconds = 120;     // base board-API rate-limit backoff: 2 minutes
     private const int AgentRateLimitDelaySeconds = 1800;    // base agent rate-limit backoff: 30 minutes
     private const int MaxAgentRateLimitDelaySeconds = 7200; // cap: 2 hours
+
+    /// <summary>Cards that ran without leaving their column, skipped until the time shown (stops a busy loop).</summary>
+    private readonly Dictionary<string, DateTime> _deferred = new(StringComparer.Ordinal);
 
     private async Task<AgentRunResult> DispatchAsync(BoardCard selected, WorkflowState? state, string boardId,
         string workspacePath, CancellationToken cancellationToken) => state?.GateType switch
@@ -46,9 +50,13 @@ public sealed class PollingRunner(
         TimeSpan pollInterval,
         CancellationToken cancellationToken)
     {
+        // The DB board scans DbBoard:Project whatever the board id says; listen and recover for that project.
+        var project = (claimGuard is not null || boardChanges is not null)
+            && dbBoardOptions?.Value.Project is { Length: > 0 } configured ? configured : boardId;
+
         if (boardChanges is not null)
         {
-            boardChanges.Start(boardId);
+            boardChanges.Start(project);
             logger.LogInformation("Polling started: woken by board changes, safety poll every {Seconds}s",
                 SafetyPollInterval.TotalSeconds);
         }
@@ -79,7 +87,7 @@ public sealed class PollingRunner(
                 if (claimGuard is not null)
                 {
                     // Cards a stopped worker left in a working column go back for a retry.
-                    try { await claimGuard.RecoverAbandonedAsync(boardId, cancellationToken); }
+                    try { await claimGuard.RecoverAbandonedAsync(project, cancellationToken); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         logger.LogWarning(ex, "Could not recover abandoned cards");
@@ -88,6 +96,10 @@ public sealed class PollingRunner(
 
                 var cards = await boardClient.GetBoardCardsAsync(boardId, cancellationToken, workflowConfig.GetPollingExcludedColumnNames());
                 var selectionResult = CardSelector.SelectAll(cards, workflowConfig, executorResolver.AvailableProviders);
+                var now = DateTime.UtcNow;
+                foreach (var expired in _deferred.Where(d => d.Value <= now).Select(d => d.Key).ToList())
+                    _deferred.Remove(expired);
+                var eligible = selectionResult.Eligible.Where(c => !_deferred.ContainsKey(c.Id)).ToList();
 
                 foreach (var skipped in selectionResult.SkippedDueToProviders)
                 {
@@ -100,14 +112,14 @@ public sealed class PollingRunner(
                 BoardCard? selected = null;
                 if (dependencyGuard is null)
                 {
-                    selected = selectionResult.Eligible.FirstOrDefault();
+                    selected = eligible.FirstOrDefault();
                 }
                 else
                 {
                     // Per-cycle blocker hydration cache: two enforced cards
                     // sharing a blocker only fetch the blocker's card body once.
                     var blockerCardCache = new Dictionary<string, BoardCard>(StringComparer.Ordinal);
-                    foreach (var candidate in selectionResult.Eligible)
+                    foreach (var candidate in eligible)
                     {
                         var candidateState = workflowConfig.ResolveState(candidate);
                         if (candidateState is null)
@@ -160,10 +172,20 @@ public sealed class PollingRunner(
                         selected.Id, selected.Title, selected.ColumnId, totalCycles);
 
                     var selectedState = workflowConfig.ResolveState(selected);
-                    var result = claimGuard is null
-                        ? await DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken)
-                        : await claimGuard.RunAsync(selected, selectedState,
-                            () => DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken), cancellationToken);
+                    AgentRunResult result;
+                    try
+                    {
+                        result = claimGuard is null
+                            ? await DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken)
+                            : await claimGuard.RunAsync(selected, selectedState,
+                                () => DispatchAsync(selected, selectedState, boardId, workspacePath, cancellationToken), cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitException)
+                    {
+                        // A run that throws leaves the card in place; let other cards go first.
+                        _deferred[selected.Id] = DateTime.UtcNow + SafetyPollInterval;
+                        throw;
+                    }
 
                     logger.LogInformation(
                         "Card {CardId} completed: {Outcome}",
@@ -174,10 +196,17 @@ public sealed class PollingRunner(
                     else
                         consecutiveErrors = 0;
 
+                    if (await MadeNoProgressAsync(selected, result, cancellationToken))
+                    {
+                        logger.LogInformation("Card {CardId} did not leave '{Column}'; skipping it for {Seconds}s",
+                            selected.Id, selected.ColumnId, SafetyPollInterval.TotalSeconds);
+                        _deferred[selected.Id] = DateTime.UtcNow + SafetyPollInterval;
+                    }
+
                     // After completing work, poll again quickly to pick up any queued cards. With change
                     // notifications the run's own card move has already signalled, so this returns at once;
                     // if nothing moved (e.g. another worker holds the card) it waits instead of spinning.
-                    if (boardChanges is not null) await boardChanges.WaitAsync(pollInterval, idleToken);
+                    if (boardChanges is not null) await boardChanges.WaitAsync(pollInterval < SafetyPollInterval ? pollInterval : SafetyPollInterval, idleToken);
                     else await Task.Delay(pollInterval, idleToken);
                 }
             }
@@ -215,6 +244,24 @@ public sealed class PollingRunner(
 
         var stopReason = shutdownCoordinator?.IsShutdownRequested == true ? "graceful shutdown" : "cancellation";
         logger.LogInformation("Polling stopped after {TotalCycles} cycles ({StopReason})", totalCycles, stopReason);
+    }
+
+    /// <summary>
+    /// True when another worker holds the card, or it is still in the column it was picked from.
+    /// A failed re-read counts as "moved".
+    /// </summary>
+    private async Task<bool> MadeNoProgressAsync(BoardCard picked, AgentRunResult result, CancellationToken ct)
+    {
+        if (result.ErrorDetail == CardClaimGuard.ClaimedElsewhere) return true;
+        try
+        {
+            var now = await boardClient.GetCardAsync(picked.Id, ct);
+            return now is not null && string.Equals(now.ColumnId, picked.ColumnId, StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
     }
 
     /// <summary>

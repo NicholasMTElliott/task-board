@@ -666,7 +666,10 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
         builder.Services.AddSingleton<PgStepStore>();
         builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
         builder.Services.AddSingleton<CardClaimGuard>();
-        builder.Services.AddSingleton<TaskBoard.Board.Clients.Db.PgBoardChanges>();
+        // LISTEN holds a connection for the whole run: give it its own non-pooled data source.
+        builder.Services.AddSingleton(sp => new TaskBoard.Board.Clients.Db.PgBoardChanges(
+            NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(dbConnectionString) { Pooling = false }.ConnectionString),
+            sp.GetRequiredService<ILogger<TaskBoard.Board.Clients.Db.PgBoardChanges>>()));
         builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
         builder.Services.AddSingleton<QuestionRecorder>();
         builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));
@@ -917,7 +920,8 @@ if (detectedProviders.Contains("docker-claude-qwen"))
 
 // ── 8. Resolve shared runtime parameters from merged configuration ───────────
 var boardId = builder.Configuration["BoardId"]
-    ?? (boardProvider == "github" ? builder.Configuration["GitHubProjects:ProjectNumber"] : null);
+    ?? (boardProvider == "github" ? builder.Configuration["GitHubProjects:ProjectNumber"]
+        : boardProvider == "db" ? builder.Configuration[$"{DbBoardOptions.SectionName}:Project"] : null);
 
 var workspacePathRaw = builder.Configuration["AgentWorkspacePath"];
 var workspacePath = workspacePathRaw is not null ? CliDefinitions.ResolvePath(workspacePathRaw) : null;
@@ -1029,6 +1033,18 @@ if (mode == "polling")
     {
         LogMissingConfig("AgentWorkspacePath (or --workspace) — required for polling mode");
         return;
+    }
+
+    if (boardProvider == "db")
+    {
+        var dbProject = builder.Configuration[$"{DbBoardOptions.SectionName}:Project"];
+        if (!string.Equals(boardId, dbProject, StringComparison.Ordinal))
+        {
+            logger.LogError(
+                "--board-id '{BoardId}' does not match DbBoard:Project '{Project}'. The DB board polls only DbBoard:Project; " +
+                "pass the same value or omit --board-id.", boardId, dbProject);
+            return;
+        }
     }
 
     var pollIntervalStr = builder.Configuration["PollIntervalSeconds"];

@@ -26,19 +26,32 @@ public class PgBoardChangesTests : IAsyncLifetime
         await _ds.DisposeAsync();
     }
 
+    /// <summary>False when the database is unreachable (test returns early). Fails if it is up but V32 is missing.</summary>
     private async Task<bool> DbUpAsync()
     {
+        var ds = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
+            ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true");
+        bool hasTrigger;
         try
         {
-            _ds = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-                ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true");
-            await using var cmd = _ds.CreateCommand("SELECT 1 FROM pg_trigger WHERE tgname = 'board_card_changed'");
-            return await cmd.ExecuteScalarAsync() is not null;
+            await using var cmd = ds.CreateCommand("SELECT 1 FROM pg_trigger WHERE tgname = 'board_card_changed'");
+            hasTrigger = await cmd.ExecuteScalarAsync() is not null;
         }
         catch
         {
+            await ds.DisposeAsync();
             return false;
         }
+        _ds = ds;
+        Assert.True(hasTrigger, "Database is reachable but the V32 trigger board_card_changed is missing; run migrations.");
+        return true;
+    }
+
+    private async Task ExecAsync(string sql, long card)
+    {
+        await using var cmd = _ds!.CreateCommand(sql);
+        cmd.Parameters.AddWithValue(card);
+        await cmd.ExecuteNonQueryAsync();
     }
 
     private async Task<long> CardAsync(string project)
@@ -113,5 +126,53 @@ public class PgBoardChangesTests : IAsyncLifetime
         await Task.Delay(300);
         Assert.True(await changes.WaitAsync(TimeSpan.Zero, CancellationToken.None)); // remembered
         Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None)); // one signal, not a backlog
+    }
+
+    [Fact]
+    public async Task ClaimRelease_WakesTheWaiter()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await ExecAsync("UPDATE board_card SET claim_token = 't', claim_expires_utc = NOW() + interval '1 minute' WHERE card_id = $1", card);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        await ExecAsync("UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL WHERE card_id = $1", card);
+        Assert.True(await changes.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LeaseRenewal_DoesNotWakeIt()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await ExecAsync("UPDATE board_card SET claim_token = 't', claim_expires_utc = NOW() + interval '1 minute' WHERE card_id = $1", card);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        await ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() + interval '2 minutes' WHERE card_id = $1", card);
+        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RolledBackMove_DoesNotWakeIt()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        await using (var conn = await _ds!.OpenConnectionAsync())
+        await using (var tx = await conn.BeginTransactionAsync())
+        {
+            await using var cmd = new NpgsqlCommand("UPDATE board_card SET column_name = 'Ready for Design' WHERE card_id = $1", conn, tx);
+            cmd.Parameters.AddWithValue(card);
+            await cmd.ExecuteNonQueryAsync();
+            await tx.RollbackAsync();
+        }
+        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
     }
 }
