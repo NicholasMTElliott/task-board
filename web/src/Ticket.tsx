@@ -15,8 +15,10 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const [busy, setBusy] = useState(false);
   // Bumped when the owner submits a decision: responses to requests made before it are dropped.
   const epoch = useRef(0);
-  const bump = useCallback(() => { epoch.current++; }, []);
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "generic");
+  // A server refusal (the card or plan changed under the owner) stays visible even if its form is replaced.
+  const [refusal, setRefusal] = useState("");
+  const submitted = useCallback(() => { epoch.current++; setRefusal(""); }, []);
   // After a decision the old form must not come back while the card is re-read.
   const [settling, setSettling] = useState(false);
 
@@ -37,6 +39,8 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const load = useCallback((): Promise<void> =>
     Promise.all([reloadSteps(), reloadQuestions(), reloadCard()]).then(() => undefined),
   [reloadCard, reloadSteps, reloadQuestions]);
+
+  const refused = (message: string) => { setRefusal(message); load(); };
 
   useEffect(() => {
     load();
@@ -90,7 +94,7 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
-          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={bump} onDone={decided} />
+          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
     } else if (lane === "you" && questionsRes.res.status !== "ok") {
@@ -102,14 +106,14 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       } else {
         const banner = stepsRes.res.status === "failed" && <RefreshBanner what="note" onRetry={retry} />;
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={bump} onDone={decided} /></>;
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} onSubmit={submitted} onDone={decided} onFailed={refused} /></>;
         } else if (stepDecision) {
           stepShown = true;
           decision = (
             <>
               {banner}
               <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                onSubmit={bump} onDone={decided} />
+                onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
         } else {
@@ -135,19 +139,17 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
     }
     setBusy(true);
     setActionErr("");
-    bump();
-    let posted = false;
+    submitted();
     try {
-      if (note.trim()) {
-        await api.comment(project, cardId, note.trim());
-        clearNote(); // posted; a failed move below must not post it again on retry
-        posted = true;
-      }
-      await api.move(project, cardId, to);
+      // The note and the move are one request: either both happen or neither, and it is refused
+      // if the card left the column the owner was looking at.
+      const posted = note.trim().length > 0;
+      await api.decide(project, cardId, card.column, to, note.trim());
+      clearNote();
       decided(receiptFor(to, posted));
     } catch (x) {
-      const msg = (x as Error).message;
-      setActionErr(posted ? `Answer saved, but moving the card failed: ${msg} Retry the button to move it.` : msg);
+      setActionErr((x as Error).message);
+      refused((x as Error).message); // a refusal means the card changed: show what it is waiting on now
     } finally {
       setBusy(false);
     }
@@ -157,7 +159,7 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
   const manualMove = async (to: string) => {
     setBusy(true);
     setActionErr("");
-    bump();
+    submitted();
     try {
       await api.move(project, cardId, to);
       decided(receiptFor(to, false));
@@ -195,6 +197,11 @@ export function Ticket({ project, cardId, columns, user, onChanged }: Props) {
       {loadErr && <p className="banner error" role="alert">Can't refresh: {loadErr}. Showing the last loaded version.</p>}
 
       {actionErr && !showDecide && <p className="error" role="alert">{actionErr}</p>}
+      {refusal && !(showDecide && actionErr === refusal) && (
+        <p className="banner error refusal" aria-live="polite">
+          {refusal} <button className="link" onClick={() => setRefusal("")}>Dismiss</button>
+        </p>
+      )}
 
       {receipt && (
         <p className="receipt" role="status">

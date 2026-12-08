@@ -27,8 +27,10 @@ export const lastAttempt = (step: Step | null) => step?.attempts.at(-1) ?? null;
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, onSubmit, onDone }: {
+export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** The server refused or failed: re-read, so what is on screen is the current decision. */
+  onFailed: (message: string) => void;
 }) {
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
@@ -44,7 +46,7 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone }: {
     setErr("");
     onSubmit();
     try {
-      if (approve) await api.approveContract(project, cardId);
+      if (approve) await api.approveContract(project, cardId, info.steps.map((s) => s.id));
       else await api.rejectContract(project, cardId, note.trim());
       clearNote();
       onDone(approve
@@ -52,6 +54,7 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone }: {
         : "Sent back. The agent will rewrite the plan using your note.");
     } catch (x) {
       setErr((x as Error).message);
+      onFailed((x as Error).message);
     } finally {
       setBusy(false);
     }
@@ -95,8 +98,9 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone }: {
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone }: {
+export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; step: Step; attempt: Attempt; onSubmit: () => void; onDone: (receipt: string) => void;
+  onFailed: (message: string) => void;
 }) {
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
@@ -120,6 +124,7 @@ export function StepDecision({ project, cardId, step, attempt, onSubmit, onDone 
         : `Sent back. The agent redoes step ${step.label} from the same starting point, with your note.`);
     } catch (x) {
       setErr((x as Error).message);
+      onFailed((x as Error).message);
     } finally {
       setBusy(false);
     }

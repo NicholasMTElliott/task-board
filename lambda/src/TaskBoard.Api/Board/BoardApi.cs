@@ -31,12 +31,18 @@ public sealed record CreateCardBody(string Title, string? Body, string? Column, 
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
 public sealed record EditSectionBody(string Content, string BaseHash);
 public sealed record MoveCardBody(string Column);
+/// <summary>An owner decision from the column they saw (<c>FromColumn</c>) to <c>To</c>, with an optional note posted as their comment.</summary>
+public sealed record DecideBody(string FromColumn, string To, string? Note);
 public sealed record CommentBody(string Body);
 
 /// <summary>Minimal-API endpoints for the web board. All routes require an authenticated Access user.</summary>
 public static partial class BoardApi
 {
     public const string WorkingMessage = "An agent is working on this card. Wait for it to finish.";
+    public const string MovedMessage = "This card moved since you opened it. Its current decision is shown now.";
+    public const string OpenQuestionsMessage = "This card has open questions. Answer them in the questions form.";
+    public const string PlanChangedMessage = "The plan changed since you opened it. The new plan is shown now.";
+    public const int MaxNoteLength = 4000;
     public const string StaleSectionMessage = "This section changed since you opened it. Reload to see the latest text.";
 
     private static readonly HashSet<string> TypedKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -52,6 +58,8 @@ public static partial class BoardApi
         {
             try { return await next(ctx); }
             catch (TaskBoard.Board.CardWorkingException) { return Results.Conflict(new { error = WorkingMessage }); }
+            catch (TaskBoard.Board.CardMovedException) { return Results.Conflict(new { error = MovedMessage }); }
+            catch (TaskBoard.Board.OpenQuestionsException) { return Results.Conflict(new { error = OpenQuestionsMessage }); }
         });
 
         api.MapGet("/me", (ClaimsPrincipal user) => Results.Ok(new { name = user.Identity!.Name }));
@@ -192,6 +200,26 @@ public static partial class BoardApi
                     TaskBoard.Board.MoveOutcome.Working => Results.Conflict(new { error = WorkingMessage }),
                     _ => Results.NotFound(),
                 };
+            }
+            catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
+            {
+                return Results.NotFound();
+            }
+        });
+
+        // Decisions that are a note and a move (approve, send back, accept as is, park): one transaction,
+        // refused if the card moved since the owner opened it. "Move to…" stays on /move.
+        cards.MapPost("/{id}/decide", async (string project, string id, DecideBody req, NpgsqlDataSource db,
+            WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
+        {
+            if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
+            if (string.IsNullOrWhiteSpace(req?.FromColumn)) return Results.BadRequest(new { error = "Say which column you were looking at." });
+            if (!wf.Contains(req.To)) return Results.BadRequest(new { error = $"Unknown column '{req.To}'." });
+            if (req.Note is { Length: > MaxNoteLength }) return Results.BadRequest(new { error = $"The note is longer than {MaxNoteLength} characters." });
+            try
+            {
+                await Client(db, project, user).DecideAsync(id, req.FromColumn, req.To, req.Note, ct);
+                return Results.NoContent();
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {

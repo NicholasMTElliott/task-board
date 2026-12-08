@@ -180,6 +180,52 @@ test.describe("Decision loading", () => {
     expect(await owner.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("aiboard:")))).toEqual([]);
   });
 
+  test("a plan replaced before approval is refused with a message and the new plan shows", async ({ owner, seed }) => {
+    const id = await seed.card("Greeting feature", "Contract Review");
+    await seed.contract(id, "proposed");
+    await seed.steps(id, [{ title: "Add greet function" }]);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.locator(".plan > li")).toHaveCount(1);
+
+    await seed.replaceSteps(id, [{ title: "Add greet function, tested" }, { title: "Show it on home" }]); // re-proposed behind the page
+    await decide.getByRole("button", { name: "Approve plan" }).click();
+    await expect(owner.locator(".refusal")).toContainText("The plan changed since you opened it. The new plan is shown now.");
+    await expect(decide.locator(".plan > li")).toHaveCount(2);
+    expect(await seed.column(id)).toBe("Contract Review");
+
+    await decide.getByRole("button", { name: "Approve plan" }).click(); // the new plan, now on screen, is approved
+    await expect(owner.getByRole("status")).toContainText("Plan approved.");
+    await expect.poll(() => seed.column(id)).toBe("Steps");
+  });
+
+  test("a decision on a card that moved since it was opened is refused and writes nothing", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
+
+    await seed.moveCard(id, "Ready for Design"); // another tab sent it back
+    await decide.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect(owner.locator(".refusal")).toContainText("This card moved since you opened it. Its current decision is shown now.");
+    expect(await seed.column(id)).toBe("Ready for Design");
+    expect(await seed.comments(id)).toEqual([]); // the note was not posted without its move
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0);
+  });
+
+  test("approving with a note posts the note and moves the card together", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design" });
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByLabel("Note for the agent (optional)").fill("Keep it small.");
+    await decide.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect(owner.getByRole("status")).toContainText("Answer sent. Design approved.");
+    await expect.poll(() => seed.column(id)).toBe("Ready for Contract");
+    expect((await seed.comments(id)).map((c) => c.body)).toEqual(["Keep it small."]);
+  });
+
   test("phone: the retry state fits the screen @phone", async ({ owner, seed }) => {
     const { id } = await stageQuestions(seed);
     await owner.route(questionsUrl, fail);

@@ -120,8 +120,12 @@ export const api = {
   steps: (project: string, id: string) => call<StepsInfo>("GET", `${p(project)}/cards/${encodeURIComponent(id)}/steps`),
   setApprovalMode: (project: string, id: string, mode: StepsInfo["approvalMode"]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/approval-mode`, { mode }),
-  approveContract: (project: string, id: string) =>
-    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`),
+  /** A decision that is a note and a move, in one transaction; refused (409) if the card left `fromColumn`. */
+  decide: (project: string, id: string, fromColumn: string, to: string, note: string) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`, { fromColumn, to, note: note || null }),
+  /** `stepIds` = the plan the owner was shown; the server refuses (409) if the plan was replaced since. */
+  approveContract: (project: string, id: string, stepIds: number[]) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`, { stepIds }),
   rejectContract: (project: string, id: string, note: string) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/reject`, { note }),
   acceptAttempt: (project: string, attemptId: number) => call<void>("POST", `${p(project)}/attempts/${attemptId}/accept`),

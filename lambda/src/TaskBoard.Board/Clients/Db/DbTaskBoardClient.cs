@@ -102,6 +102,24 @@ public sealed class DbTaskBoardClient(
     }
 
     /// <summary>
+    /// An owner decision with a note: the optional comment (author = <c>DbBoard:AgentUser</c>, the signed-in user for
+    /// the API) and the move in one transaction. Refused if the card is no longer in <paramref name="fromColumn"/>
+    /// (<see cref="CardMovedException"/>), has open questions (<see cref="OpenQuestionsException"/>), or a worker is
+    /// running it (<see cref="CardWorkingException"/>); then nothing is written. Not on the interface; only the API uses it.
+    /// </summary>
+    public async Task DecideAsync(string cardId, string fromColumn, string toColumn, string? note, CancellationToken ct)
+    {
+        var id = ParseId(cardId);
+        var effect = new CardEffect(MoveTo: toColumn, Comment: string.IsNullOrWhiteSpace(note) ? null : note.Trim(),
+            CommentAuthor: _options.AgentUser, ExpectColumn: fromColumn, RefuseOpenQuestions: true, Project: _options.Project);
+        await using var conn = await dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await effect.ApplyAsync(conn, tx, id, ct);
+        await tx.CommitAsync(ct);
+        logger.LogInformation("Decided card #{CardId}: {From} → {To}", cardId, fromColumn, toColumn);
+    }
+
+    /// <summary>
     /// Adds a person's comment (author = <c>DbBoard:AgentUser</c>, which for the web API is the signed-in user).
     /// Not on <see cref="ITaskBoardClient"/>: the worker writes run output as card events, never comments.
     /// </summary>

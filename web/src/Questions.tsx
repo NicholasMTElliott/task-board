@@ -7,10 +7,10 @@ import type { Draft, QuestionDrafts } from "./drafts";
 // options with pros, cons and what happens next. The owner can always type their own answer.
 // All agent text renders as plain text.
 
-export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit, onDone }: {
+export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; questions: Question[]; drafts: QuestionDrafts;
   /** Called when a send starts: the page drops responses to requests made before it. */
-  onSubmit: () => void; onDone: (receipt: string) => void;
+  onSubmit: () => void; onDone: (receipt: string) => void; onFailed: (message: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -39,6 +39,7 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
         : "Answers sent.");
     } catch (x) {
       setErr((x as Error).message);
+      onFailed((x as Error).message);
     } finally {
       setBusy(false);
     }

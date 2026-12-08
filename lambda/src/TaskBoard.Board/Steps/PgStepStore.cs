@@ -422,7 +422,13 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// Approves or rejects a proposed contract, applying <paramref name="then"/> in the same transaction.
     /// False (nothing changed) if there is no proposed contract — e.g. another tab decided first.
     /// </summary>
-    public async Task<bool> DecideContractAsync(long cardId, bool approve, CardEffect then, CancellationToken ct)
+    /// <param name="expectedStepIds">
+    /// The steps the owner was shown. When given, they must equal the card's non-stale steps, else
+    /// <see cref="PlanChangedException"/> (a re-proposal replaced the plan after the owner opened it). The check runs
+    /// after the conditional update, in the same transaction, so a refusal rolls the decision back.
+    /// </param>
+    public async Task<bool> DecideContractAsync(long cardId, bool approve, CardEffect then, CancellationToken ct,
+        IReadOnlyCollection<long>? expectedStepIds = null)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -432,6 +438,17 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             cmd.Parameters.AddWithValue(cardId);
             cmd.Parameters.AddWithValue(approve ? "approved" : "rejected");
             if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
+        }
+        if (expectedStepIds is not null)
+        {
+            var current = new HashSet<long>();
+            await using (var cmd = new NpgsqlCommand("SELECT step_id FROM task_step WHERE card_id = $1 AND NOT stale", conn, tx))
+            {
+                cmd.Parameters.AddWithValue(cardId);
+                await using var r = await cmd.ExecuteReaderAsync(ct);
+                while (await r.ReadAsync(ct)) current.Add(r.GetInt64(0));
+            }
+            if (!current.SetEquals(expectedStepIds)) throw new PlanChangedException(cardId);
         }
         await then.ApplyAsync(conn, tx, cardId, ct);
         await tx.CommitAsync(ct);

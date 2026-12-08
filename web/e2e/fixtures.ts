@@ -118,6 +118,11 @@ export class Seed {
     return (await this.db.query("SELECT column_name FROM board_card WHERE card_id = $1", [cardId])).rows[0].column_name;
   }
 
+  /** Another tab or an agent moves the card behind the page's back. */
+  async moveCard(cardId: string, column: string) {
+    await this.db.query("UPDATE board_card SET column_name = $2 WHERE card_id = $1", [cardId, column]);
+  }
+
   async contract(cardId: string, status: "proposed" | "approved" | "rejected" | null) {
     await this.db.query("UPDATE board_card SET contract_status = $2 WHERE card_id = $1", [cardId, status]);
   }

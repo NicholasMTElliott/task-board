@@ -9,6 +9,7 @@ namespace TaskBoard.Api.Board;
 public sealed record StepsDto(string ApprovalMode, string? ContractStatus, IReadOnlyList<StepView> Steps);
 public sealed record ApprovalModeBody(string Mode);
 public sealed record NoteBody(string? Note);
+public sealed record ApproveContractBody(IReadOnlyList<long>? StepIds);
 
 /// <summary>
 /// Phase 2 step endpoints: read a task's steps/attempts/evidence, decide on presented attempts
@@ -45,13 +46,27 @@ public static partial class BoardApi
             return Results.NoContent();
         });
 
-        p.MapPost("/cards/{id}/contract/approve", async (string project, string id, NpgsqlDataSource db,
+        // Body is optional. With stepIds, the approval is refused if the plan the owner was shown is no longer the plan.
+        p.MapPost("/cards/{id}/contract/approve", async (string project, string id, HttpRequest http, NpgsqlDataSource db,
             PgStepStore steps, WorkflowColumns wf, CancellationToken ct) =>
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             if (wf.StepLoopColumn is null) return Results.Problem("Workflow has no step_loop state.");
-            if (!await steps.DecideContractAsync(cardId, approve: true, new CardEffect(MoveTo: wf.StepLoopColumn), ct))
-                return Results.Conflict(new { error = "There is no proposed contract to approve." });
+            ApproveContractBody? req = null;
+            if (http.ContentLength > 0 || http.Headers.TransferEncoding.Count > 0)
+            {
+                try { req = await http.ReadFromJsonAsync<ApproveContractBody>(ct); }
+                catch (System.Text.Json.JsonException) { return Results.BadRequest(new { error = "The body must be JSON like {\"stepIds\": [1, 2]}." }); }
+            }
+            try
+            {
+                if (!await steps.DecideContractAsync(cardId, approve: true, new CardEffect(MoveTo: wf.StepLoopColumn), ct, req?.StepIds))
+                    return Results.Conflict(new { error = "There is no proposed contract to approve." });
+            }
+            catch (TaskBoard.Board.PlanChangedException)
+            {
+                return Results.Conflict(new { error = PlanChangedMessage });
+            }
             return Results.NoContent();
         });
 
