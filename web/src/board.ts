@@ -126,7 +126,16 @@ export function kindOf(card: CardSummary): string {
   return "Task";
 }
 
-export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
+/** "Task · P1 · Estimate 3 · in Step Review" (priority and estimate only when set); "Task in Tested" with neither. */
+export function whereLine(card: CardSummary): string {
+  const extra = [card.priority, card.estimate !== null && card.estimate !== undefined ? `Estimate ${card.estimate}` : null]
+    .filter((x): x is string => !!x);
+  return extra.length === 0
+    ? `${kindOf(card)} in ${card.column}`
+    : `${[kindOf(card), ...extra].join(" · ")} · in ${card.column}`;
+}
+
+export type Chunk ={ title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
 export function toChunk(e: HistoryEntry): Chunk {

@@ -56,6 +56,7 @@ test.describe("Plan review (contract)", () => {
     await expect(decide.locator(".plan > li").nth(2)).toContainText("Stops for you: no automatic check");
     await expect(decide.locator(".plan > li").nth(2)).toContainText("No automatic check");
 
+    await decide.getByRole("button", { name: "Request changes" }).click();
     await decide.getByRole("button", { name: "Send back with changes" }).click();
     await expect(decide.getByRole("alert")).toHaveText("Say what to change first.");
 
@@ -151,6 +152,7 @@ test.describe("Plan review (contract)", () => {
     await seed.steps(id, [{ title: "Do everything at once" }]);
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByRole("button", { name: "Request changes" }).click();
     await decide.getByLabel("What to change").fill("Split this into smaller steps");
     await decide.getByRole("button", { name: "Send back with changes" }).click();
     await expect(owner.getByRole("status")).toContainText("rewrite the plan");
@@ -197,6 +199,7 @@ test.describe("Step review", () => {
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
 
+    await decide.getByRole("button", { name: "Request changes" }).click();
     await decide.getByRole("button", { name: "Send back with changes" }).click();
     await expect(decide.getByRole("alert")).toHaveText("Say what to change first.");
     expect((await seed.attemptStatus(a2)).status).toBe("presented");
@@ -335,6 +338,43 @@ test.describe("Step review", () => {
     }
   });
 
+  test("only Accept and Request changes show at first; the note box opens focused and keeps its text", async ({ owner, seed }) => {
+    const { id } = await stageStepReview(seed);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.getByRole("button", { name: "Accept step 2" })).toBeVisible();
+    await expect(decide.getByRole("button", { name: "Send back with changes" })).toHaveCount(0);
+    await expect(decide.getByLabel("What to change")).toHaveCount(0);
+
+    await decide.getByRole("button", { name: "Request changes" }).click();
+    const box = decide.getByLabel("What to change");
+    await expect(box).toBeFocused();
+    await box.fill("Make the greeting bold");
+    await decide.getByRole("button", { name: "Cancel" }).click();
+    await expect(decide.getByLabel("What to change")).toHaveCount(0);
+    await expect(decide.getByRole("button", { name: "Request changes" })).toBeFocused();
+
+    await owner.keyboard.press("Enter");
+    await expect(decide.getByLabel("What to change")).toHaveValue("Make the greeting bold");
+    await expect(decide.getByRole("button", { name: "Send back with changes" })).toBeVisible();
+  });
+
+  test("the plan decision reveals its note box the same way", async ({ owner, seed }) => {
+    const id = await seed.card("Greeting feature", "Contract Review");
+    await seed.contract(id, "proposed");
+    await seed.steps(id, [{ title: "Add greet function" }]);
+    await owner.goto(projectUrl(seed, id));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await expect(decide.getByLabel("What to change")).toHaveCount(0);
+    await expect(decide.getByRole("button", { name: "Approve plan" })).toBeVisible();
+    await decide.getByRole("button", { name: "Request changes" }).click();
+    await expect(decide.getByLabel("What to change")).toBeFocused();
+    await decide.getByLabel("What to change").fill("Smaller steps");
+    await decide.getByRole("button", { name: "Cancel" }).click();
+    await decide.getByRole("button", { name: "Request changes" }).click();
+    await expect(decide.getByLabel("What to change")).toHaveValue("Smaller steps");
+  });
+
   test("a stopped step asks for an answer instead of offering accept", async ({ owner, seed }) => {
     const id = await seed.card("Unclear step", "Step Review");
     const [s] = await seed.steps(id, [{ title: "Wire the thing", status: "failed" }]);
@@ -343,6 +383,9 @@ test.describe("Step review", () => {
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Step 1 stopped. What should the agent do?");
     await expect(decide.getByRole("button", { name: /Accept/ })).toHaveCount(0);
+    // Answering is its only action, so the box is already there.
+    await expect(decide.getByLabel("Your answer for the agent")).toBeVisible();
+    await expect(decide.getByRole("button", { name: "Request changes" })).toHaveCount(0);
     await decide.getByRole("button", { name: "Retry with this answer" }).click();
     await expect(decide.getByRole("alert")).toHaveText("Tell the agent what to do differently.");
   });

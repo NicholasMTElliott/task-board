@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
 import { useNoteDraft } from "./drafts";
 
@@ -123,6 +123,7 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFa
   const [err, setErr] = useState("");
   const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
   const stops = planStops(info.steps, mode);
+  const reveal = useReveal(note.trim() !== "");
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
@@ -171,17 +172,48 @@ export function ContractDecision({ project, cardId, info, onSubmit, onDone, onFa
           </li>
         ))}
       </ol>
-      <label className="note">
-        What to change (needed to send it back)
-        <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-      </label>
+      {reveal.open && (
+        <label className="note">
+          What to change (needed to send it back)
+          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
+        </label>
+      )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
         <button className="primary" disabled={busy} onClick={() => act(true)}>Approve plan</button>
-        <button disabled={busy} onClick={() => act(false)}>Send back with changes</button>
+        <RequestChangesButtons reveal={reveal} busy={busy} onSend={() => act(false)} />
       </div>
     </section>
   );
+}
+
+/** "Request changes" reveals the note box (focused); the text is kept if the owner cancels and comes back. */
+function useReveal(startOpen: boolean) {
+  const [open, setOpen] = useState(startOpen);
+  const textRef = useRef<HTMLTextAreaElement>(null);
+  const requestRef = useRef<HTMLButtonElement>(null);
+  const focusNext = useRef<"text" | "request" | null>(null);
+  useEffect(() => {
+    if (focusNext.current === "text") textRef.current?.focus();
+    else if (focusNext.current === "request") requestRef.current?.focus();
+    focusNext.current = null;
+  }, [open]);
+  return {
+    open, textRef, requestRef,
+    show: () => { focusNext.current = "text"; setOpen(true); },
+    hide: () => { focusNext.current = "request"; setOpen(false); },
+  };
+}
+
+function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<typeof useReveal>; busy: boolean; onSend: () => void }) {
+  return reveal.open
+    ? (
+      <>
+        <button disabled={busy} onClick={onSend}>Send back with changes</button>
+        <button type="button" disabled={busy} onClick={reveal.hide}>Cancel</button>
+      </>
+    )
+    : <button ref={reveal.requestRef} type="button" disabled={busy} onClick={reveal.show}>Request changes</button>;
 }
 
 // ── step decision ────────────────────────────────────────────────────
@@ -195,6 +227,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, onSubmit
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
+  const reveal = useReveal(note.trim() !== "");
 
   const act = async (accept: boolean) => {
     if (!accept && !note.trim()) {
@@ -239,16 +272,19 @@ export function StepDecision({ project, cardId, step, attempt, heading, onSubmit
           <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
         </LazyDisclosure>
       )}
-      <label className="note">
-        {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
-        <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-      </label>
+      {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
+      {(failed || reveal.open) && (
+        <label className="note">
+          {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
+          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
+        </label>
+      )}
       {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
         {!failed && <button className="primary" disabled={busy} onClick={() => act(true)}>Accept step {step.label}</button>}
-        <button className={failed ? "primary" : ""} disabled={busy} onClick={() => act(false)}>
-          {failed ? "Retry with this answer" : "Send back with changes"}
-        </button>
+        {failed
+          ? <button className="primary" disabled={busy} onClick={() => act(false)}>Retry with this answer</button>
+          : <RequestChangesButtons reveal={reveal} busy={busy} onSend={() => act(false)} />}
       </div>
     </section>
   );
@@ -296,8 +332,10 @@ function StepRow({ project, step, open, shownAbove, working }: {
             {step.title}
             {step.kind === "fix" && <span className="step-origin">Fix from code review{step.reworkRound ? `, round ${step.reworkRound}` : ""}</span>}
           </span>
-          <span className={`chip chip-${stopped ? "stopped" : step.status}`}>{status}</span>
-          {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
+          <span className="step-status">
+            <span className={`chip chip-${stopped ? "stopped" : step.status}`}>{status}</span>
+            {a && a.checkStatus && a.checkStatus !== "none" && <CheckBadge attempt={a} />}
+          </span>
         </summary>
         <div className="step-body">
           {shownAbove && <p className="quiet">Details are in the decision above.</p>}

@@ -5,7 +5,7 @@ import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
-import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, workingTag, type Chunk } from "./board";
+import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
   project: string; cardId: string; columns: Column[]; user: string;
@@ -210,7 +210,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
         <h1 ref={headingRef} tabIndex={-1}>
           <span className="ref">#{card.id}</span> {card.title}
         </h1>
-        <p className="where">{kindOf(card)} in {card.column}</p>
+        <p className="where">{whereLine(card)}</p>
       </header>
 
       {card.working && (

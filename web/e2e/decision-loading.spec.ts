@@ -120,6 +120,7 @@ test.describe("Decision loading", () => {
     await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByRole("button", { name: "Request changes" }).click();
     await decide.getByLabel("What to change").fill("Split this up");
     await owner.route(stepsUrl, fail);
     await owner.clock.runFor(10_500);

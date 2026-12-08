@@ -37,9 +37,12 @@ test.describe("Theme and layout", () => {
   });
 
   test("phone: no sideways scrolling and the main action is reachable @phone", async ({ owner, seed }) => {
-    const id = await seed.card("A fairly long task title that has to wrap on a small screen", "Step Review");
-    const [s] = await seed.steps(id, [{ title: "Show greeting on the home page for returning visitors", needsOwner: true, status: "presented" }]);
-    const a = await seed.attempt(s, { status: "presented", verdict: "Greeting shows.", checkOutput: "x".repeat(400) });
+    const id = await seed.card("A fairly long task title that has to wrap on a small screen", "Step Review", { priority: "P1", estimate: 3 });
+    const [s] = await seed.steps(id, [
+      { title: "Show greeting on the home page for returning visitors", needsOwner: true, status: "presented" },
+      { title: "Document the greeting" },
+    ]);
+    const a = await seed.attempt(s, { status: "presented", verdict: "Greeting shows.", checkOutput: "x".repeat(400), checkExitCode: 0 });
     await seed.evidence(a, "image", "Home", samplePng(1200, 700), "image/png", 0);
     await seed.evidence(a, "log", "Check output", "y".repeat(3000), "text/plain");
 
@@ -49,11 +52,54 @@ test.describe("Theme and layout", () => {
       const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(overflow, `horizontal overflow on ${url}`).toBeLessThanOrEqual(0);
     }
-    const accept = owner.getByRole("button", { name: "Accept step 1" });
+
+    const decide = owner.getByRole("region", { name: "Decision" });
+    // The first screen holds the question and the check result; the large text is the question, not the title.
+    await expect(decide.locator(".ask")).toBeInViewport();
+    await expect(decide.locator(".check-line")).toBeInViewport();
+    const isPhone = (owner.viewportSize()?.width ?? 1280) <= 640; // this test also runs in the desktop project
+    if (isPhone) {
+      const sizes = await owner.evaluate(() => ({
+        h1: parseFloat(getComputedStyle(document.querySelector(".ticket-head h1")!).fontSize),
+        ask: parseFloat(getComputedStyle(document.querySelector(".decide .ask")!).fontSize),
+      }));
+      expect(sizes.h1).toBeLessThan(sizes.ask);
+    }
+    await expect(owner.locator(".ticket-head .where")).toHaveText("Task · P1 · Estimate 3 · in Step Review");
+
+    // The evidence comes before the buttons, and no note box sits between them until it is asked for.
+    const accept = decide.getByRole("button", { name: "Accept step 1" });
+    const img = await decide.locator(".evidence-list img").boundingBox();
+    const box = await accept.boundingBox();
+    expect(img!.y, "first evidence image is above Accept").toBeLessThan(box!.y);
+    await expect(decide.locator("textarea")).toHaveCount(0);
     await accept.scrollIntoViewIfNeeded();
     await expect(accept).toBeInViewport();
-    const box = await accept.boundingBox();
     expect(box!.height, "touch target height").toBeGreaterThanOrEqual(40);
-    await owner.screenshot({ path: "test-results/screens/step-review-phone.png", fullPage: true });
+    await expect(decide.getByRole("button", { name: "Request changes" })).toBeVisible();
+
+    // A timeline row's status chip sits on its own row, clear of the step number.
+    for (const row of await owner.locator(".steps > li > details > summary").all()) {
+      const label = await row.locator(".step-label").boundingBox();
+      const status = await row.locator(".step-status").boundingBox();
+      if (isPhone) expect(status!.y, "status is below the label row").toBeGreaterThanOrEqual(label!.y + label!.height - 1);
+      else expect(status!.x, "status does not overlap the label").toBeGreaterThanOrEqual(label!.x + label!.width);
+    }
+    await owner.screenshot({ path: "test-results/screens/ux1-step-review-phone.png", fullPage: true });
+  });
+
+  test("phone: at 200% text size Home and Step Review still do not scroll sideways @phone", async ({ owner, seed }) => {
+    const id = await seed.card("A fairly long task title that has to wrap on a small screen", "Step Review", { priority: "P1" });
+    const [s] = await seed.steps(id, [{ title: "Show greeting on the home page", needsOwner: true, status: "presented" }]);
+    const a = await seed.attempt(s, { status: "presented", verdict: "Greeting shows.", checkOutput: "ok", checkExitCode: 0 });
+    await seed.evidence(a, "image", "Home", samplePng(1200, 700), "image/png", 0);
+    await seed.card("Approve me", "Tested", { priority: "P0" });
+    for (const url of [projectUrl(seed), projectUrl(seed, id)]) {
+      await owner.goto(url);
+      await owner.evaluate(() => { document.documentElement.style.fontSize = "200%"; }); // CSSOM: the CSP forbids <style> tags
+      await owner.waitForLoadState("networkidle");
+      const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      expect(overflow, `horizontal overflow at 200% on ${url}`).toBeLessThanOrEqual(0);
+    }
   });
 });

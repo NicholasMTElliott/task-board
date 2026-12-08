@@ -95,3 +95,81 @@ test.describe("Home: step progress", () => {
     expect(await axe(owner)).toEqual([]);
   });
 });
+
+test.describe("Home: priority and backlog", () => {
+  test("tiles and rows carry the card's priority as words; cards without one have no tag", async ({ owner, seed }) => {
+    const high = await seed.card("Approve high priority", "Tested", { priority: "P0" });
+    await seed.card("Approve no priority", "Tested");
+    await seed.card("Queued work", "Ready for Design", { priority: "P2" });
+    await seed.card("Someday", "Backlog", { priority: "P3" });
+    await owner.goto(projectUrl(seed));
+    const tile = owner.locator(".decision", { hasText: "Approve high priority" });
+    await expect(tile.locator(".prio")).toHaveText("Priority P0");
+    await expect(tile.locator(".decision-where")).toContainText("Task in Tested");
+    await expect(owner.locator(".decision", { hasText: "Approve no priority" }).locator(".prio")).toHaveCount(0);
+    await expect(owner.locator(".row", { hasText: "Queued work" }).locator(".prio")).toHaveText("Priority P2");
+    await expect(owner.locator(".row", { hasText: "Someday" }).locator(".prio")).toHaveText("Priority P3");
+    await expect(owner.locator(".decision.next .ref")).toHaveText(`#${high}`);
+  });
+
+  test("more than five backlog cards collapse; New card stays first and reachable", async ({ owner, seed }) => {
+    for (let i = 1; i <= 8; i++) await seed.card(`Idea ${i}`, "Backlog", i === 1 ? { priority: "P1" } : {});
+    await seed.card("Approve me", "Tested", { priority: "P1" });
+    await owner.goto(projectUrl(seed));
+    const lane = owner.locator(".lane-backlog");
+    const summary = lane.locator("summary", { hasText: "Backlog cards (8)" });
+    await expect(summary).toBeVisible();
+    await expect(lane.locator(".run-list")).toBeHidden();
+    // New card comes before the summary and still works while the list is closed.
+    const newCard = lane.getByRole("button", { name: "New card" });
+    const before = await newCard.boundingBox();
+    const sum = await summary.boundingBox();
+    expect(before!.y).toBeLessThan(sum!.y);
+    await owner.screenshot({ path: "test-results/screens/ux1-home-priority-backlog.png", fullPage: true });
+
+    await summary.focus();
+    await owner.keyboard.press("Enter");
+    await expect(lane.locator(".row")).toHaveCount(8);
+    await expect(lane.locator(".row", { hasText: "Idea 1" }).locator(".prio")).toHaveText("Priority P1");
+    expect(await axe(owner)).toEqual([]);
+  });
+
+  test("five or fewer backlog cards are listed without a summary", async ({ owner, seed }) => {
+    for (let i = 1; i <= 5; i++) await seed.card(`Idea ${i}`, "Backlog");
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".lane-backlog .row")).toHaveCount(5);
+    await expect(owner.locator(".lane-backlog .row").first()).toBeVisible();
+    await expect(owner.locator(".lane-backlog summary")).toHaveCount(0);
+  });
+
+  test("a backlog of many cards passes WCAG AA in dark mode", async ({ owner, seed }) => {
+    for (let i = 1; i <= 7; i++) await seed.card(`Idea ${i}`, "Backlog", { priority: "P2" });
+    await seed.card("Approve me", "Tested", { priority: "P1" });
+    await owner.emulateMedia({ colorScheme: "dark" });
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".decision.next .prio")).toBeVisible();
+    expect(await axe(owner)).toEqual([]);
+  });
+
+  test("New card asks for a Card type, with Task selected", async ({ owner, seed }) => {
+    await owner.goto(projectUrl(seed));
+    await owner.getByRole("button", { name: "New card" }).click();
+    const group = owner.getByRole("group", { name: "Card type" });
+    await expect(group).toBeVisible();
+    await expect(group.getByRole("radio", { name: /^Task/ })).toBeChecked();
+    await expect(owner.getByRole("group", { name: "Size" })).toHaveCount(0);
+    expect(await axe(owner)).toEqual([]);
+    await owner.screenshot({ path: "test-results/screens/ux1-new-card.png", fullPage: true });
+  });
+});
+
+test.describe("Ticket head", () => {
+  test("says the kind, priority and estimate when the card has them", async ({ owner, seed }) => {
+    const rich = await seed.card("Rich card", "Tested", { priority: "P1", estimate: 3 });
+    const plain = await seed.card("Plain card", "Tested");
+    await owner.goto(projectUrl(seed, rich));
+    await expect(owner.locator(".ticket-head .where")).toHaveText("Task · P1 · Estimate 3 · in Tested");
+    await owner.goto(projectUrl(seed, plain));
+    await expect(owner.locator(".ticket-head .where")).toHaveText("Task in Tested");
+  });
+});

@@ -149,6 +149,9 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .row-meta { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
 .row-kind { color: var(--muted); font-size: var(--step--1); }
 .lane-done summary { cursor: pointer; color: var(--muted); font-weight: 700; }
+.backlog-more { margin-top: 0.75rem; }
+.backlog-more > summary { cursor: pointer; color: var(--muted); font-weight: 700; }
+.prio { font-size: var(--step--1); font-weight: 700; border: 1px solid var(--muted); color: var(--ink); border-radius: 4px; padding: 0 0.4rem; margin-right: 0.5rem; }
 
 .new-card, .first-project {
   background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1rem 1.1rem; margin-top: 0.5rem;
@@ -166,6 +169,13 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .ticket-head h1 { margin-top: 0.5rem; }
 .ticket-head h1:focus { outline: none; } /* focused by script after navigating; not a control */
 .where { color: var(--muted); margin: 0; }
+@media (max-width: 40rem) {
+  /* The question is the large text: the title steps down, and the kind/column line joins the tag row. */
+  .ticket-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.6rem; }
+  .ticket-head .tag { order: 1; }
+  .ticket-head .where { order: 2; font-size: var(--step--1); }
+  .ticket-head h1 { order: 3; flex-basis: 100%; margin: 0.2rem 0 0; font-size: var(--step-1); }
+}
 
 .decide {
   background: var(--surface); border: 2px solid var(--you); border-radius: 10px; padding: 1.1rem 1.25rem;
@@ -250,7 +260,8 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 .mode label { font-weight: 400; display: flex; gap: 0.35rem; margin: 0; }
 .steps { list-style: none; margin: 0.5rem 0 0; padding: 0; border-top: 1px solid var(--rule); }
 .step { border-bottom: 1px solid var(--rule); }
-.step > details > summary { display: grid; grid-template-columns: 3.2rem 1fr auto auto; gap: 0.75rem; align-items: baseline; padding: 0.7rem 0; cursor: pointer; list-style: none; }
+.step > details > summary { display: grid; grid-template-columns: 3.2rem 1fr auto; gap: 0.75rem; align-items: baseline; padding: 0.7rem 0; cursor: pointer; list-style: none; }
+.step-status { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: baseline; justify-content: flex-end; }
 .step > details > summary::-webkit-details-marker { display: none; }
 .step-label { font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 700; }
 .step-title { font-weight: 700; }
@@ -289,6 +300,7 @@ button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; t
 .attempts details > summary { cursor: pointer; }
 @media (max-width: 40rem) {
   .step > details > summary { grid-template-columns: 2.4rem 1fr; }
+  .step-status { grid-column: 2 / -1; justify-content: flex-start; }
   .step-body { padding-left: 0; }
 }
 .step-origin { display: block; font-weight: 400; color: var(--muted); font-size: var(--step--1); }
