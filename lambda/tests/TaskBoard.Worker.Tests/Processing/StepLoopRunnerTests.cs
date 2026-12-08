@@ -9,6 +9,7 @@ using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Processing.Steps;
 
 namespace TaskBoard.Worker.Tests.Processing;
@@ -91,7 +92,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
         var commands = new List<string>();
         var hook = new CheckHook();
-        var checks = new StepCheckRunner(new StepLoopOptions(), new FakeTenant(), NullLogger<StepCheckRunner>.Instance)
+        var checks = new StepCheckRunner(new StepLoopOptions(), TestProject.Key, NullLogger<StepCheckRunner>.Instance)
         {
             // Fake docker: the check is "test -f X"; evaluate it inside the clean checkout (cwd).
             Run = async (exe, args, cwd, timeout, ct) =>
@@ -120,7 +121,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             new UpdateFileProcessor(board, config, identity, NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<AgentRunner>.Instance,
             stepStore: steps, questionRecorder: recorder, cardEvents: events);
         return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events) { Hook = hook };
     }
@@ -601,12 +602,5 @@ public class StepLoopRunnerTests : IAsyncLifetime
             Directory.Delete(dir, recursive: true);
         }
         catch { /* temp dir; best effort */ }
-    }
-
-    private sealed class FakeTenant : ITenantIdentifier
-    {
-        public string Value => "db:test";
-        public string Provider => "db";
-        public string ShortHash => "deadbeef";
     }
 }

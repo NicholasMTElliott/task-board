@@ -18,7 +18,7 @@ public class DockerClaudeAgentExecutorContractTests : AgentExecutorContractTests
         // which is fine for the contract tests that only exercise the post-process branches.
         return new DockerClaudeAgentExecutor(
             options,
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerClaudeAgentExecutor>.Instance,
             mountBuilder: null,
             processRunner: processRunner);

@@ -8,11 +8,11 @@ namespace TaskBoard.Worker.Processing;
 
 /// <summary>
 /// PostgreSQL implementation of IRunStore using raw Npgsql queries.
-/// Follows the CardClaimService pattern: NpgsqlDataSource, parameterized queries, connection-per-call.
+/// Raw Npgsql: NpgsqlDataSource, parameterized queries, connection-per-call.
 /// </summary>
 public sealed class PgRunStore(
     NpgsqlDataSource dataSource,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<PgRunStore> logger) : IRunStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -25,10 +25,10 @@ public sealed class PgRunStore(
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO agent_run (tenant_id, run_id, card_id, state_name, agent_identity, git_branch, total_steps, started_at_utc)
+            INSERT INTO agent_run (project_id, run_id, card_id, state_name, agent_identity, git_branch, total_steps, started_at_utc)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(run.RunId);
         cmd.Parameters.AddWithValue(run.CardId);
         cmd.Parameters.AddWithValue(run.StateName);
@@ -45,8 +45,8 @@ public sealed class PgRunStore(
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE agent_run SET completed_steps = $3 WHERE tenant_id = $1 AND run_id = $2";
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.CommandText = "UPDATE agent_run SET completed_steps = $3 WHERE project_id = $1 AND run_id = $2";
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(completedSteps);
         await cmd.ExecuteNonQueryAsync(ct);
@@ -58,9 +58,9 @@ public sealed class PgRunStore(
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             UPDATE agent_run SET outcome = $3, error_detail = $4, failure_reason = $5, completed_at_utc = NOW()
-            WHERE tenant_id = $1 AND run_id = $2
+            WHERE project_id = $1 AND run_id = $2
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(outcome.ToString());
         cmd.Parameters.AddWithValue(errorDetail is null ? DBNull.Value : (object)errorDetail);
@@ -83,7 +83,7 @@ public sealed class PgRunStore(
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO step_result
-                (tenant_id, run_id, card_id, state_name, step_name, step_index, role, model,
+                (project_id, run_id, card_id, state_name, step_name, step_index, role, model,
                  outcome, summary, detail, reference_content, conversation_log,
                  questions, requested_steps, started_at_utc, completed_at_utc, session_exec_ms,
                  provider, candidate_group_id, candidate_index,
@@ -98,9 +98,9 @@ public sealed class PgRunStore(
                     $31, $32, $33, $34,
                     $35, $36, $37, $38, $39, $40,
                     $41::jsonb)
-            ON CONFLICT (tenant_id, run_id, step_name) DO NOTHING
+            ON CONFLICT (project_id, run_id, step_name) DO NOTHING
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(result.RunId);
         cmd.Parameters.AddWithValue(result.CardId);
         cmd.Parameters.AddWithValue(result.StateName);
@@ -187,12 +187,12 @@ public sealed class PgRunStore(
             SET selected = $4,
                 quality_score = $5,
                 evaluator_reasoning = $6
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND run_id = $2
               AND candidate_group_id = $3
               AND candidate_index = $7
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(candidateGroupId);
         cmd.Parameters.AddWithValue(selected);
@@ -221,12 +221,12 @@ public sealed class PgRunStore(
                    fast_path_hit, structurer_fallback_used, evaluator_prompt_chars, winner_regressed,
                    execution_kind, output_summary
             FROM step_result
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND card_id = $2
               AND ($3::text IS NULL OR state_name = $3)
             ORDER BY completed_at_utc DESC
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName is null ? DBNull.Value : (object)stateName);
 
@@ -251,13 +251,13 @@ public sealed class PgRunStore(
             FROM step_result sr
             INNER JOIN (
                 SELECT run_id FROM agent_run
-                WHERE tenant_id = $1 AND card_id = $2 AND state_name = $3
+                WHERE project_id = $1 AND card_id = $2 AND state_name = $3
                 ORDER BY started_at_utc DESC LIMIT 1
             ) ar ON sr.run_id = ar.run_id
-            WHERE sr.tenant_id = $1
+            WHERE sr.project_id = $1
             ORDER BY sr.step_index
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName);
 
@@ -364,8 +364,8 @@ public sealed class PgRunStore(
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE agent_run SET estimate = $3 WHERE tenant_id = $1 AND run_id = $2";
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.CommandText = "UPDATE agent_run SET estimate = $3 WHERE project_id = $1 AND run_id = $2";
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(estimate);
         await cmd.ExecuteNonQueryAsync(ct);
@@ -377,8 +377,8 @@ public sealed class PgRunStore(
     {
         await using var conn = await dataSource.OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "UPDATE agent_run SET session_startup_ms = $3 WHERE tenant_id = $1 AND run_id = $2";
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.CommandText = "UPDATE agent_run SET session_startup_ms = $3 WHERE project_id = $1 AND run_id = $2";
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(startupMs);
         await cmd.ExecuteNonQueryAsync(ct);
@@ -394,9 +394,9 @@ public sealed class PgRunStore(
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 UPDATE agent_run SET rate_limit_events = rate_limit_events + 1
-                WHERE tenant_id = $1 AND run_id = $2
+                WHERE project_id = $1 AND run_id = $2
                 """;
-            cmd.Parameters.AddWithValue(tenant.Value);
+            cmd.Parameters.AddWithValue(project.Id);
             cmd.Parameters.AddWithValue(runId);
             await cmd.ExecuteNonQueryAsync(ct);
         }
@@ -418,12 +418,12 @@ public sealed class PgRunStore(
             cmd.CommandText = """
                 UPDATE step_result
                 SET winner_regressed = true
-                WHERE tenant_id = $1
+                WHERE project_id = $1
                   AND run_id = $2
                   AND selected = true
                   AND candidate_group_id IS NOT NULL
                 """;
-            cmd.Parameters.AddWithValue(tenant.Value);
+            cmd.Parameters.AddWithValue(project.Id);
             cmd.Parameters.AddWithValue(runId);
             var updated = await cmd.ExecuteNonQueryAsync(ct);
             logger.LogInformation(
@@ -468,7 +468,7 @@ public sealed class PgRunStore(
         cmd.CommandText = """
             SELECT COUNT(*)::INT
             FROM step_result
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND card_id = $2
               AND state_name = $3
               AND (
@@ -481,7 +481,7 @@ public sealed class PgRunStore(
                       AND candidate_index = 0)
               )
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName);
         cmd.Parameters.AddWithValue(stepName);
@@ -521,9 +521,9 @@ public sealed class PgRunStore(
                    ar.estimate
             FROM step_result sr
             LEFT JOIN agent_run ar
-                ON ar.tenant_id = sr.tenant_id
+                ON ar.project_id = sr.project_id
                AND ar.run_id = sr.run_id
-            WHERE sr.tenant_id = $1
+            WHERE sr.project_id = $1
               AND sr.card_id = $2
               AND sr.state_name = $3
               AND sr.step_name = $4
@@ -532,7 +532,7 @@ public sealed class PgRunStore(
             ORDER BY sr.completed_at_utc DESC
             LIMIT 1
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName);
         cmd.Parameters.AddWithValue(stepName);
@@ -555,7 +555,7 @@ public sealed class PgRunStore(
     public async Task<string?> GetEarliestStateEntryShaAsync(
         string cardId, string stateName, CancellationToken ct)
     {
-        // Earliest captured SHA for this (tenant, card, state) — the first
+        // Earliest captured SHA for this (project, card, state) — the first
         // run's value, copied forward by every subsequent run via
         // SetStateEntryShaAsync. Returns null when no prior run has captured
         // a SHA yet.
@@ -564,14 +564,14 @@ public sealed class PgRunStore(
         cmd.CommandText = """
             SELECT state_entry_canonical_sha
             FROM agent_run
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND card_id = $2
               AND state_name = $3
               AND state_entry_canonical_sha IS NOT NULL
             ORDER BY started_at_utc ASC
             LIMIT 1
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName);
 
@@ -589,11 +589,11 @@ public sealed class PgRunStore(
         cmd.CommandText = """
             UPDATE agent_run
             SET state_entry_canonical_sha = $3
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND run_id = $2
               AND state_entry_canonical_sha IS NULL
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(sha);
         await cmd.ExecuteNonQueryAsync(ct);
@@ -604,7 +604,7 @@ public sealed class PgRunStore(
     {
         // Approach D: a mainline merge advanced the gate-check diff base
         // (= the merge-base between the card branch and mainline). Broadcast
-        // the new SHA to every run row for this (tenant, card, state) so the
+        // the new SHA to every run row for this (project, card, state) so the
         // "earliest" lookup that later re-runs use tracks the current
         // merge-base, not the stale pre-merge SHA the first run captured.
         // Unconditional overwrite (unlike SetStateEntryShaAsync): the merged
@@ -614,11 +614,11 @@ public sealed class PgRunStore(
         cmd.CommandText = """
             UPDATE agent_run
             SET state_entry_canonical_sha = $4
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND card_id = $2
               AND state_name = $3
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(stateName);
         cmd.Parameters.AddWithValue(sha);

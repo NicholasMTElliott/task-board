@@ -1,3 +1,5 @@
+using TaskBoard.Worker.Clients;
+
 namespace TaskBoard.Worker.Processing;
 
 /// <summary>
@@ -7,6 +9,7 @@ namespace TaskBoard.Worker.Processing;
 /// </summary>
 public sealed class MetricsRunner(
     IMetricsStore metricsStore,
+    ProjectKey project,
     ILogger<MetricsRunner> logger)
 {
     public async Task RunAsync(string? cardId, DateTimeOffset? since, CancellationToken ct)
@@ -22,7 +25,7 @@ public sealed class MetricsRunner(
             ? $"since {since.Value:yyyy-MM-dd HH:mm} UTC"
             : "all time";
         var cardLabel = cardId is not null ? $" (card #{cardId})" : "";
-        Console.WriteLine($"=== aiboard metrics — {sinceLabel}{cardLabel} ===");
+        Console.WriteLine($"=== aiboard metrics — project {project.Id} — {sinceLabel}{cardLabel} ===");
         Console.WriteLine();
 
         try

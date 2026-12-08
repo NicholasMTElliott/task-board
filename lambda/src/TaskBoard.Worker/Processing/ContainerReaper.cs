@@ -21,11 +21,12 @@ public interface IContainerReaper
 /// (<c>aiboard-chk-…</c>) and the session container (<c>aiboard-{hash}-{card}</c>). Operator support
 /// containers (<c>aiboard-postgres</c>, <c>aiboard-grafana</c>) never match. Only containers created before
 /// the new holder's claim are removed, by container id.
+/// Containers named with the pre-upgrade hash (<see cref="ProjectKey.LegacyHash"/>) are matched too.
 /// Limits: this Docker host only; host (<c>--unsafe</c>) executors leave CLI processes it cannot stop; two
 /// databases on one host that share a project slug and card id share container names.
 /// </summary>
 public sealed class DockerContainerReaper(
-    ITenantIdentifier tenant,
+    ProjectKey project,
     IEnumerable<string> containerNamePrefixes,
     ILogger<DockerContainerReaper> logger,
     ProcessRunnerDelegate? processRunner = null) : IContainerReaper
@@ -41,9 +42,13 @@ public sealed class DockerContainerReaper(
         .Distinct(StringComparer.Ordinal)
         .ToArray();
 
-    /// <summary>The pattern a container name must match to belong to this tenant and card.</summary>
-    internal static Regex NamePattern(IEnumerable<string> prefixes, string tenantHash, string cardId) =>
-        new($"^(?:{string.Join("|", prefixes.Select(Regex.Escape))})(?:-struct)?-{Regex.Escape(tenantHash)}-{Regex.Escape(cardId)}(?:-|$)",
+    /// <summary>The pattern a container name must match to belong to this project and card.</summary>
+    internal static Regex NamePattern(IEnumerable<string> prefixes, string projectHash, string cardId) =>
+        NamePattern(prefixes, [projectHash], cardId);
+
+    /// <summary>Same, accepting any of several project hashes (current and pre-upgrade).</summary>
+    internal static Regex NamePattern(IEnumerable<string> prefixes, IEnumerable<string> projectHashes, string cardId) =>
+        new($"^(?:{string.Join("|", prefixes.Select(Regex.Escape))})(?:-struct)?-(?:{string.Join("|", projectHashes.Distinct().Select(Regex.Escape))})-{Regex.Escape(cardId)}(?:-|$)",
             RegexOptions.CultureInvariant);
 
     /// <summary>One listed container: immutable id, name, creation time (null when the time could not be read).</summary>
@@ -82,7 +87,7 @@ public sealed class DockerContainerReaper(
     {
         try
         {
-            var pattern = NamePattern(_prefixes, tenant.ShortHash, cardId);
+            var pattern = NamePattern(_prefixes, [project.ShortHash, project.LegacyHash], cardId);
             // No name filter: Docker's name filter would hide any configured prefix it does not match; the regex decides.
             var (code, stdout, stderr) = await _run("docker",
                 ["ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}"],

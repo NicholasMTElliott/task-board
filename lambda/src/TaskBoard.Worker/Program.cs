@@ -425,7 +425,7 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
 });
 
 // Pre-flight config validation — flags missing DbBoard/Database keys and unsupported BoardProvider
-// before tenant resolution would throw with a less-informative message. Uses a temporary
+// before project key resolution would throw with a less-informative message. Uses a temporary
 // console logger since the host isn't built yet.
 {
     // Dispose the factory (flushes the console logger's queue) BEFORE exiting, or the errors are lost.
@@ -443,14 +443,14 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
         Environment.Exit(1);
 }
 
-// Tenant identifier: scopes all DB rows and Docker container names to this
+// Project key: scopes all run-data DB rows and Docker container names to this
 // project so multiple projects can share one Postgres instance.
 // Resolved eagerly so any missing required config fails fast at startup
-// (before the host starts and before any rows could be written untenanted).
+// (before the host starts and before any rows could be written without a project).
 {
     var dbBoardOpts = builder.Configuration.GetSection(DbBoardOptions.SectionName).Get<DbBoardOptions>();
-    var tenant = TenantIdentifierFactory.Create(dbBoardOpts);
-    builder.Services.AddSingleton(tenant);
+    var project = ProjectKey.FromOptions(dbBoardOpts);
+    builder.Services.AddSingleton(project);
 }
 
 // Generate agent identity for this process instance
@@ -523,7 +523,7 @@ builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.
 if (detectedProviders.Contains("docker"))
 {
     builder.Services.AddSingleton<IContainerReaper>(sp => new DockerContainerReaper(
-        sp.GetRequiredService<ITenantIdentifier>(),
+        sp.GetRequiredService<ProjectKey>(),
         [
             sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
             sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
@@ -550,8 +550,8 @@ using var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Program");
 
 {
-    var resolvedTenant = host.Services.GetRequiredService<ITenantIdentifier>();
-    logger.LogInformation("Tenant: {Tenant} (hash={Hash})", resolvedTenant.Value, resolvedTenant.ShortHash);
+    var resolvedProject = host.Services.GetRequiredService<ProjectKey>();
+    logger.LogInformation("Project: {Project} (container tag {Hash})", resolvedProject.Id, resolvedProject.ShortHash);
 }
 
 void LogMissingConfig(string requiredKeys)

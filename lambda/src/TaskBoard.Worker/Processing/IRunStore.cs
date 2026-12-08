@@ -67,7 +67,7 @@ public interface IRunStore
 
     /// <summary>
     /// Returns the most recent <c>outcome = 'COMPLETE'</c> step_result for
-    /// the (tenant, card, state, step) cache key, plus its <c>input_hash</c>,
+    /// the (project, card, state, step) cache key, plus its <c>input_hash</c>,
     /// <c>section_output_hash</c>, and <c>id</c> for cache-decision matching.
     /// Returns null when no matching COMPLETE row exists.
     /// <para>
@@ -82,7 +82,7 @@ public interface IRunStore
 
     /// <summary>
     /// Returns the earliest non-null <c>state_entry_canonical_sha</c> across
-    /// every <c>agent_run</c> row for <c>(tenant, card, state)</c> — the
+    /// every <c>agent_run</c> row for <c>(project, card, state)</c> — the
     /// gate-check diff base (the merge-base between the card branch and
     /// mainline). Captured the FIRST time this card entered this state, then
     /// copied forward by subsequent runs so the gate sees cumulative committed
@@ -109,7 +109,7 @@ public interface IRunStore
 
     /// <summary>
     /// Sets <c>agent_run.state_entry_canonical_sha</c> to <paramref name="sha"/>
-    /// for EVERY <c>agent_run</c> row of <c>(tenant, card, state)</c>. Called
+    /// for EVERY <c>agent_run</c> row of <c>(project, card, state)</c>. Called
     /// after a mainline merge advances the gate-check diff base (Approach D) so
     /// later re-runs that don't themselves merge still carry the up-to-date base
     /// forward via <see cref="GetEarliestStateEntryShaAsync"/> rather than the

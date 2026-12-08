@@ -154,7 +154,7 @@ public class DockerCodexAgentExecutorLiveTests
                 NullLogger<DockerCodexMountBuilder>.Instance);
             var executor = new DockerCodexAgentExecutor(
                 options,
-                TestTenant.Instance,
+                TestProject.Key,
                 NullLogger<DockerCodexAgentExecutor>.Instance,
                 mountBuilder);
 

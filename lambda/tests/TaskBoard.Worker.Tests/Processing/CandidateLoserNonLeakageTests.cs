@@ -195,7 +195,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
             new UpdateFileProcessor(boardClient, workflow.Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
             store,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance);
 
         var runResult = await runner.ExecuteAsync(TestCardId, BoardId, _repoRoot, CancellationToken.None);
@@ -373,7 +373,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
             new UpdateFileProcessor(boardClient, workflow.Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             candidateExecutor: candidateExecutor,
             cardEvents: events,

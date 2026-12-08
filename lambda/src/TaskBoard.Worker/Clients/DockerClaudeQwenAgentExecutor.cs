@@ -24,7 +24,7 @@ namespace TaskBoard.Worker.Clients;
 /// </remarks>
 public sealed class DockerClaudeQwenAgentExecutor(
     IOptions<DockerClaudeQwenAgentOptions> options,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<DockerClaudeQwenAgentExecutor> logger,
     DockerClaudeQwenMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
@@ -356,7 +356,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
     internal string BuildContainerName(string cardId)
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        return $"{_options.ContainerNamePrefix}-{tenant.ShortHash}-{cardId}-{suffix}";
+        return $"{_options.ContainerNamePrefix}-{project.ShortHash}-{cardId}-{suffix}";
     }
 
     internal string[] BuildDockerArgumentList(

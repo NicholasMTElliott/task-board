@@ -730,7 +730,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
             ImageName = "aiboard-test:latest",
             PromptMountPoint = "/mnt/prompts",
         });
-        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<DockerClaudeAgentExecutor>.Instance);
+        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
@@ -751,7 +751,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     public async Task BuildDockerArgumentList_WithMountContext_SetsWorkingDirectory()
     {
         var opts = Options.Create(new DockerClaudeAgentOptions { ImageName = "aiboard-test:latest" });
-        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<DockerClaudeAgentExecutor>.Instance);
+        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
@@ -769,7 +769,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     public async Task BuildDockerArgumentList_WithMountContext_InjectsGitOptionalLocksEnvVar()
     {
         var opts = Options.Create(new DockerClaudeAgentOptions { ImageName = "aiboard-test:latest" });
-        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<DockerClaudeAgentExecutor>.Instance);
+        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
@@ -787,7 +787,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     public void BuildDockerArgumentList_WithoutMountContext_NoWorkingDirectoryFlag()
     {
         var opts = Options.Create(new DockerClaudeAgentOptions { ImageName = "aiboard-test:latest" });
-        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<DockerClaudeAgentExecutor>.Instance);
+        var executor = new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
 
         var args = executor.BuildDockerArgumentList("test-container", "/host/prompts", [], mountContext: null);
 
@@ -844,7 +844,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
                 NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             dockerOptions: new DockerClaudeAgentOptions { ReuseContainer = true, CredentialPath = "nonexistent-path" },
             mountBuilder: Builder);

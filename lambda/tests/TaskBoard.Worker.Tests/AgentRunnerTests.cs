@@ -54,7 +54,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
     }
@@ -273,7 +273,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, BuildWorkflowConfig().Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
 
@@ -587,7 +587,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
         SetupBoardCards("list-multi");
@@ -618,7 +618,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
     }
@@ -631,7 +631,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
     }
@@ -651,7 +651,7 @@ public class AgentRunnerTests : IDisposable
                 NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
     }
@@ -778,7 +778,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
         SetupBoardCards("list-multi");
@@ -812,7 +812,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
         SetupBoardCards("list-multi");
@@ -959,7 +959,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
 
@@ -1009,7 +1009,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
 
@@ -1117,7 +1117,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
 
@@ -1143,7 +1143,7 @@ public class AgentRunnerTests : IDisposable
             new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             cardEvents: _events);
 

@@ -29,7 +29,7 @@ namespace TaskBoard.Worker.Clients;
 /// </remarks>
 public sealed class DockerCodexAgentExecutor(
     IOptions<DockerCodexAgentOptions> options,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<DockerCodexAgentExecutor> logger,
     DockerCodexMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
@@ -418,7 +418,7 @@ public sealed class DockerCodexAgentExecutor(
     internal string BuildContainerName(string cardId)
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        return $"{_options.ContainerNamePrefix}-{tenant.ShortHash}-{cardId}-{suffix}";
+        return $"{_options.ContainerNamePrefix}-{project.ShortHash}-{cardId}-{suffix}";
     }
 
     /// <summary>

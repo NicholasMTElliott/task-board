@@ -36,9 +36,6 @@ public sealed record CommentBody(string Body);
 /// <summary>Minimal-API endpoints for the web board. All routes require an authenticated Access user.</summary>
 public static partial class BoardApi
 {
-    [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,62}$")]
-    private static partial Regex ProjectSlug();
-
     public const string WorkingMessage = "An agent is working on this card. Wait for it to finish.";
     public const string StaleSectionMessage = "This section changed since you opened it. Reload to see the latest text.";
 
@@ -72,7 +69,7 @@ public static partial class BoardApi
 
         api.MapPost("/projects", async (CreateProjectRequest req, NpgsqlDataSource db, CancellationToken ct) =>
         {
-            if (!ProjectSlug().IsMatch(req.Id ?? ""))
+            if (!TaskBoard.Board.ProjectSlug.IsValid(req.Id ?? ""))
                 return Results.BadRequest(new { error = "Project id must be lowercase letters, digits, and dashes." });
             await using var cmd = db.CreateCommand(
                 "INSERT INTO board_project (project_id, name) VALUES ($1, $2) ON CONFLICT (project_id) DO NOTHING");
@@ -294,7 +291,7 @@ public static partial class BoardApi
 
     private static async Task<IResult?> RequireProjectAsync(NpgsqlDataSource db, string project, CancellationToken ct)
     {
-        if (!ProjectSlug().IsMatch(project)) return Results.NotFound();
+        if (!TaskBoard.Board.ProjectSlug.IsValid(project)) return Results.NotFound();
         await using var cmd = db.CreateCommand("SELECT 1 FROM board_project WHERE project_id = $1");
         cmd.Parameters.AddWithValue(project);
         return await cmd.ExecuteScalarAsync(ct) is null ? Results.NotFound() : null;

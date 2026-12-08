@@ -107,7 +107,7 @@ The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cach
 | `InactivityTimeoutSeconds` | `1200` | Stuck detector; kills the process when no stdout/stderr has appeared for N seconds. Set null to disable. |
 | `DisableAttributionHeader` | `true` | Sets `CLAUDE_CODE_ATTRIBUTION_HEADER=0` so the CLI doesn't change request headers per call (which busts the prefix cache). Recommended on per the model card. |
 | `DisableNonessentialTraffic` | `true` | Sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so the CLI doesn't ping `api.anthropic.com` for telemetry / feature flags. |
-| `ContainerNamePrefix` | `aiboard-cq` | Prefix on container names: `aiboard-cq-{tenantHash}-{cardId}-{rand}`. |
+| `ContainerNamePrefix` | `aiboard-cq` | Prefix on container names: `aiboard-cq-{projectHash}-{cardId}-{rand}`. |
 | `RateLimitPatterns` | `[]` | Operator-extensible stderr substrings, merged with the built-in Anthropic patterns. |
 | `PerformanceVolumes` | `[]` | Workspace-relative dependency/cache directories to shadow with Docker named volumes. Use only for reproducible folders such as `node_modules`, `.pnpm-store`, `.gradle`, `target`, or `.godot/imported`. |
 | `PerformanceVolumeOwner` | `agent:agent` | Owner applied the first time a performance volume is initialized. Empty skips ownership initialization. |

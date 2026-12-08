@@ -20,7 +20,7 @@ public sealed partial class AgentRunner(
     UpdateFileProcessor updateFileProcessor,
     IRunStore runStore,
     ImageDownloader imageDownloader,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<AgentRunner> logger,
     DockerClaudeAgentOptions? dockerOptions = null,
     DockerClaudeMountBuilder? mountBuilder = null,
@@ -189,7 +189,7 @@ public sealed partial class AgentRunner(
             // merge-base between the card branch and mainline, so the gate sees
             // the card's own committed work (and any merge-conflict resolutions)
             // but NOT mainline's progress that was merged in along the way.
-            //   • First run for (tenant, card, state): runStartCanonicalSha
+            //   • First run for (project, card, state): runStartCanonicalSha
             //     (HEAD after the optional merge step) — equals the merge-base
             //     when the branch was freshly cut from mainline.
             //   • Re-runs (Questions answered, gate fail, etc.): copy forward
@@ -380,7 +380,7 @@ public sealed partial class AgentRunner(
 
             // Now that the agent_run row exists, persist the state-entry SHA
             // resolved above. Done after CreateRunAsync because SetStateEntryShaAsync
-            // is an UPDATE keyed on (tenant, run_id) — running it before the row
+            // is an UPDATE keyed on (project, run_id) — running it before the row
             // exists silently no-ops and the SHA is lost.
             if (stateEntrySha is not null)
             {
@@ -2536,7 +2536,7 @@ public sealed partial class AgentRunner(
         if (executor is not ISessionableAgentExecutor sessionableExecutor)
             return null;
 
-        var containerName = $"aiboard-{tenant.ShortHash}-{cardId}";
+        var containerName = $"aiboard-{project.ShortHash}-{cardId}";
         var imageName = dockerOptions?.ImageName ?? "aiboard-agent:latest";
         var request = new SessionRequest(
             CardId: cardId,

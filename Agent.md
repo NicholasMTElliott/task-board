@@ -141,7 +141,7 @@ Most operators will only edit a small subset of keys. A complete annotated examp
     "Project": "my-project"                      // required; the project slug (also the --board-id default)
   },
 
-  // tenant_id format = "db:{project}" — partitions all DB rows so multiple projects can share one Postgres
+  // project_id = the board project id — keys all run data so multiple projects can share one Postgres
 
   // === Agent executor configs ===
 
@@ -689,7 +689,7 @@ If your step is `gitBehavior: discard`, do NOT route the evaluator to `code_revi
    Per-candidate rows are updated with `selected`, `quality_score`, `evaluator_reasoning`.
 5. **All-error shortcut**: only all-`ERROR` candidate groups skip the evaluator. `NEEDS_INFO` is ranked with `COMPLETE` because a real blocker can be the best result.
 
-**Score sanitisation**: scores outside `[0, 10]` are dropped to null (kept `reasoning`); duplicate `index` entries are deduped last-write-wins. The V19 partial UNIQUE index on `(tenant_id, candidate_group_id, candidate_index)` ensures a runtime bug that double-saves a candidate row fails loudly at the DB.
+**Score sanitisation**: scores outside `[0, 10]` are dropped to null (kept `reasoning`); duplicate `index` entries are deduped last-write-wins. The V19 partial UNIQUE index on `(project_id, candidate_group_id, candidate_index)` ensures a runtime bug that double-saves a candidate row fails loudly at the DB.
 
 **Metrics** — query `v_provider_role_metrics` (or use `--mode metrics`):
 
@@ -881,7 +881,7 @@ Facts that hold regardless:
 
 ## 12. Operational notes worth knowing
 
-- **Multi-tenant DB partitioning.** Every per-tenant table carries `tenant_id TEXT NOT NULL` (format `db:{project}`). Two projects can share one Postgres without colliding. Resolved fail-fast at startup from `DbBoard:Project`.
+- **Several projects, one database.** Run tables carry `project_id` (the board project id, FK to `board_project`, cascade on delete). Two projects can share one Postgres without colliding. Resolved fail-fast at startup from `DbBoard:Project`.
 
 - **Graceful shutdown.** Polling mode honors two-phase Ctrl+C. First press finishes the current card; second press force-quits. On shutdown the runner releases its claim and the card stays in its stage; the next pickup retries it in place (no restore move).
 

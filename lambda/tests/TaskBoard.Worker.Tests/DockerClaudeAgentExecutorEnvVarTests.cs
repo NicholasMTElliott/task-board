@@ -16,7 +16,7 @@ public class DockerClaudeAgentExecutorEnvVarTests
     private static DockerClaudeAgentExecutor CreateExecutor() =>
         new(
             Options.Create(new DockerClaudeAgentOptions { ImageName = "test:latest" }),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerClaudeAgentExecutor>.Instance);
 
     private static DockerMountContext MakeMountContext(

@@ -94,7 +94,7 @@ public static partial class BoardApi
         p.MapGet("/artifacts/{sha}", async (string project, string sha, PgStepStore steps,
             TaskBoard.Board.Questions.PgQuestionStore questions, FileArtifactStore store, HttpContext http, CancellationToken ct) =>
         {
-            if (!ProjectSlug().IsMatch(project) || !FileArtifactStore.IsSha256(sha)) return Results.NotFound();
+            if (!TaskBoard.Board.ProjectSlug.IsValid(project) || !FileArtifactStore.IsSha256(sha)) return Results.NotFound();
             var type = await steps.GetArtifactContentTypeAsync(project, sha, ct)
                 ?? await questions.GetEvidenceContentTypeAsync(project, sha, ct);
             if (type is null) return Results.NotFound(); // not evidence in this project
@@ -109,7 +109,7 @@ public static partial class BoardApi
 
     private static async Task<long?> RequireCardAsync(NpgsqlDataSource db, string project, string id, CancellationToken ct)
     {
-        if (!ProjectSlug().IsMatch(project) || !long.TryParse(id, out var cardId)) return null;
+        if (!TaskBoard.Board.ProjectSlug.IsValid(project) || !long.TryParse(id, out var cardId)) return null;
         await using var cmd = db.CreateCommand("SELECT 1 FROM board_card WHERE card_id = $1 AND project_id = $2");
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(project);

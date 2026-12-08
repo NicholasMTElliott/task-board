@@ -150,7 +150,7 @@ public class AgentRunnerSessionTests : IDisposable
                 NullLogger<UpdateFileProcessor>.Instance),
             _runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             dockerOptions);
     }
@@ -603,7 +603,7 @@ public class AgentRunnerSessionTests : IDisposable
         // Assert: request has correct card ID, run ID, and container name convention
         Assert.NotNull(capturedRequest);
         Assert.Equal(CardId, capturedRequest!.CardId);
-        // Container name format: aiboard-{tenantShortHash}-{cardId}
+        // Container name format: aiboard-{projectHash}-{cardId}
         Assert.StartsWith("aiboard-", capturedRequest.ContainerName);
         Assert.EndsWith($"-{CardId}", capturedRequest.ContainerName);
         Assert.False(string.IsNullOrEmpty(capturedRequest.RunId));
@@ -788,7 +788,7 @@ public class AgentRunnerSessionIntegrationTests : IDisposable
                 NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
             new DockerClaudeAgentOptions { ReuseContainer = true });
 

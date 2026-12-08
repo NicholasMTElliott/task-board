@@ -24,7 +24,7 @@ public class DockerOpenCodeAgentExecutorEnvVarTests
                 ImageName = "test:latest",
                 NetworkMode = "llm-net",
             }),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
     private static DockerMountContext MakeMountContext(
@@ -122,7 +122,7 @@ public class DockerOpenCodeAgentExecutorEnvVarTests
         };
         var executor = new DockerOpenCodeAgentExecutor(
             Options.Create(options),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
         var args = executor.BuildDockerArgumentList(
@@ -150,7 +150,7 @@ public class DockerOpenCodeAgentExecutorEnvVarTests
         };
         var executor = new DockerOpenCodeAgentExecutor(
             Options.Create(options),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
         var args = executor.BuildDockerArgumentList(

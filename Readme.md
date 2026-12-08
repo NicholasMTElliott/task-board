@@ -415,13 +415,13 @@ Press **Ctrl+C twice** to force quit immediately (the card stays in its column; 
 
 ---
 
-## Multi-Tenant Database
+## Several projects, one database
 
-Multiple projects can share one Postgres instance without conflicting. Every per-tenant table (`agent_run`, `step_result`) carries a `tenant_id` column as the leading PK; metrics views project it; stores filter on it.
+Multiple projects can share one Postgres instance without conflicting. The run tables (`agent_run`, `step_result`, `card_dependency_wait`) carry a `project_id` column (the board project id, a foreign key to `board_project` that cascades on delete); metrics views project it; stores filter on it.
 
-The tenant identifier is `db:{project}`, resolved from `DbBoard:Project` at startup. A missing value fails startup with a diagnostic naming the key. Each worker process is single-tenant: to run two projects against one DB, run two processes with different `.aiboard/` configs.
+The key is `DbBoard:Project`, resolved at startup. A missing or invalid value fails startup with a diagnostic naming the key. Each worker process runs one project: to run two projects against one DB, run two processes with different `.aiboard/` configs.
 
-Docker container names also embed an 8-char tenant hash (`aiboard-{hash}-{cardId}-…`) so concurrent runs across tenants with the same numeric card ID never collide.
+Docker container names embed an 8-char project hash (`aiboard-{hash}-{cardId}-…`) so the orphan reaper only touches one project's containers.
 
 ---
 

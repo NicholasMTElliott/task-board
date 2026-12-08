@@ -144,7 +144,7 @@ Both patterns above support per-step `providerParams` to override the executor's
 | `MountHostDockerSocket` | `false` | When true, bind-mounts the host Docker daemon socket into the sandbox. Use with a project overlay that installs Docker CLI / Compose when Codex must run Docker-backed verification commands. Grants host-Docker control. |
 | `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
 | `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |
-| `ContainerNamePrefix` | `aiboard-cdx` | Per-run name prefix (`{prefix}-{tenant}-{cardId}-{rand}`) |
+| `ContainerNamePrefix` | `aiboard-cdx` | Per-run name prefix (`{prefix}-{projectHash}-{cardId}-{rand}`) |
 | `TimeoutSeconds` | `7200` | Hard wall-clock cap |
 | `InactivityTimeoutSeconds` | `1200` | "Stuck" detection threshold; null disables |
 | `Yolo` | `true` | Container is the sandbox, so default is permissive — see "Why yolo by default" below |

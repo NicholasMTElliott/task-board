@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using TaskBoard.Worker.Processing;
+using TaskBoard.Worker.Tests.Helpers;
 
 namespace TaskBoard.Worker.Tests.Processing;
 
@@ -14,7 +15,7 @@ public class MetricsRunnerTests
     [Fact]
     public async Task RunAsync_WithNullMetricsStore_PrintsConfigurationMessage()
     {
-        var runner = new MetricsRunner(NullMetricsStore.Instance, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(NullMetricsStore.Instance, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));
@@ -29,11 +30,12 @@ public class MetricsRunnerTests
     public async Task RunAsync_WithEmptyStore_PrintsNoDataMessages()
     {
         var store = new StubMetricsStore();
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));
 
+        Assert.Contains("project test", output); // header names the project
         Assert.Contains("Run Summary", output);
         Assert.Contains("0", output); // total runs
         Assert.Contains("No completed runs found", output);
@@ -52,7 +54,7 @@ public class MetricsRunnerTests
                     DateTimeOffset.UtcNow, 7200, 3600, 3600, 2, 4)
             ]
         };
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));
@@ -66,7 +68,7 @@ public class MetricsRunnerTests
     {
         var since = DateTimeOffset.UtcNow.AddDays(-7);
         var store = new StubMetricsStore();
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, since, CancellationToken.None));
@@ -78,7 +80,7 @@ public class MetricsRunnerTests
     public async Task RunAsync_WithCardId_IncludesCardIdInHeader()
     {
         var store = new StubMetricsStore();
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync("42", null, CancellationToken.None));
@@ -93,7 +95,7 @@ public class MetricsRunnerTests
         {
             Rework = [new CardRework("55", "Ready for Implementation", 3, 2)]
         };
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));
@@ -110,7 +112,7 @@ public class MetricsRunnerTests
         {
             Summary = new RunSummary(10, 8, 1, 1, 0, 80.0)
         };
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));
@@ -130,7 +132,7 @@ public class MetricsRunnerTests
                 Last7d: new CycleTimePerPoint(7200, 0),
                 Last30d: new CycleTimePerPoint(5400, 300))
         };
-        var runner = new MetricsRunner(store, NullLogger<MetricsRunner>.Instance);
+        var runner = new MetricsRunner(store, TestProject.Key, NullLogger<MetricsRunner>.Instance);
 
         var output = await CaptureConsoleAsync(
             () => runner.RunAsync(null, null, CancellationToken.None));

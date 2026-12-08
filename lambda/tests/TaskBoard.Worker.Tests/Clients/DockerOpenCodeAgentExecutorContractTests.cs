@@ -27,7 +27,7 @@ public class DockerOpenCodeAgentExecutorContractTests : AgentExecutorContractTes
         // which is fine for contract tests that only exercise post-process branches.
         return new DockerOpenCodeAgentExecutor(
             options,
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance,
             mountBuilder: null,
             processRunner: processRunner);

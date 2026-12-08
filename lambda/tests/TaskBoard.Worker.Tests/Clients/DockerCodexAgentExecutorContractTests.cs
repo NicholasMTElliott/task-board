@@ -20,7 +20,7 @@ public class DockerCodexAgentExecutorContractTests : AgentExecutorContractTests
         });
         return new DockerCodexAgentExecutor(
             options,
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerCodexAgentExecutor>.Instance,
             mountBuilder: null,
             processRunner: processRunner);

@@ -22,7 +22,7 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
                 ImageName = "aiboard-cq-test:latest",
                 TimeoutSeconds = 30,
             }),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerClaudeQwenAgentExecutor>.Instance,
             mountBuilder: null,
             processRunner: runner);
@@ -315,7 +315,7 @@ public class ClaudeQwenSignatureTests
     [InlineData("connection refused on port 8080", "Network")]
     [InlineData("upstream server returned model_not_found", "Model")]
     [InlineData("context length 200000 exceeds limit", "Model")]
-    [InlineData("invalid_api_key for tenant", "Auth")]
+    [InlineData("invalid_api_key for account", "Auth")]
     [InlineData("Please set ANTHROPIC_API_KEY", "Auth")]
     // 404 is its own "Path" category: a 404 reaching the CLI means the proxy
     // AND backend are running (otherwise we'd see ENOTFOUND or 502), so it's

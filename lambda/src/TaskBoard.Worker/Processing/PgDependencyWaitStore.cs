@@ -6,7 +6,7 @@ namespace TaskBoard.Worker.Processing;
 
 public sealed class PgDependencyWaitStore(
     NpgsqlDataSource dataSource,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<PgDependencyWaitStore> logger) : IDependencyWaitStore
 {
     public async Task RecordBlockedAsync(
@@ -24,17 +24,17 @@ public sealed class PgDependencyWaitStore(
             upsert.Transaction = tx;
             upsert.CommandText = """
                 INSERT INTO card_dependency_wait
-                    (tenant_id, card_id, blocker_card_id, source, first_seen_at_utc, last_seen_at_utc,
+                    (project_id, card_id, blocker_card_id, source, first_seen_at_utc, last_seen_at_utc,
                      resolved_at_utc, last_blocker_title, last_blocker_column)
                 VALUES ($1, $2, $3, $4, NOW(), NOW(), NULL, $5, $6)
-                ON CONFLICT (tenant_id, card_id, blocker_card_id, source)
+                ON CONFLICT (project_id, card_id, blocker_card_id, source)
                 DO UPDATE SET
                     last_seen_at_utc = NOW(),
                     resolved_at_utc = NULL,
                     last_blocker_title = EXCLUDED.last_blocker_title,
                     last_blocker_column = EXCLUDED.last_blocker_column
                 """;
-            upsert.Parameters.AddWithValue(tenant.Value);
+            upsert.Parameters.AddWithValue(project.Id);
             upsert.Parameters.AddWithValue(cardId);
             upsert.Parameters.AddWithValue(blocker.CardId);
             upsert.Parameters.AddWithValue(source);
@@ -48,13 +48,13 @@ public sealed class PgDependencyWaitStore(
         resolve.CommandText = """
             UPDATE card_dependency_wait
             SET resolved_at_utc = NOW()
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND card_id = $2
               AND source = $3
               AND resolved_at_utc IS NULL
               AND NOT (blocker_card_id = ANY($4))
             """;
-        resolve.Parameters.AddWithValue(tenant.Value);
+        resolve.Parameters.AddWithValue(project.Id);
         resolve.Parameters.AddWithValue(cardId);
         resolve.Parameters.AddWithValue(source);
         // Bind explicitly as text[] — Npgsql infers it from string[] today, but

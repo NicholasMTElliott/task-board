@@ -144,7 +144,7 @@ Run-log entries are chronological. Every step writes a fresh event per run; noth
 - Line 1: step name · attempt number · outcome
 - Line 2: agent given+family name on machine · provider / model · run ID short
 
-**Attempt counting:** `step_result` row count for `(tenant, card, state, step) WHERE candidate_index IS NULL OR candidate_index = 0`, +1. One row per attempt regardless of candidate fan-out. Multi-slot fallback within one run counts each slot try as an attempt. Confirmed semantics: "attempt 1 of run, candidate 1 of 5". A re-run after the operator answers becomes "attempt 2," with its own candidate set. Cache hits also increment the counter (a cache hit is a real attempt, just with a no-op outcome).
+**Attempt counting:** `step_result` row count for `(project, card, state, step) WHERE candidate_index IS NULL OR candidate_index = 0`, +1. One row per attempt regardless of candidate fan-out. Multi-slot fallback within one run counts each slot try as an attempt. Confirmed semantics: "attempt 1 of run, candidate 1 of 5". A re-run after the operator answers becomes "attempt 2," with its own candidate set. Cache hits also increment the counter (a cache hit is a real attempt, just with a no-op outcome).
 
 **Multi-candidate variant.** Each candidate writes its own `candidate` event (`data` carries `slot`, `candidate`, `provider`):
 
@@ -193,7 +193,7 @@ V36 did the same for the card body: each step's marked block inside the managed 
 2. **Parser** — `section_update` extracted in `AgentOutputParser.ParseResult` and surfaced on `AgentResult` as an optional record.
 3. **Section store** — `ICardSections` / `PgCardSections` (V36 `card_section`). `WriteAgentAsync` upserts by key and keeps the position; the owner edit is one conditional `UPDATE` that needs the section's current hash and a card that is not being worked. `SectionContent.Build` renders a `section_update` to text; `CardDocument.Render` renders the brief and sections for the task file and for `{TaskBody}` in gate prompts.
 4. **Run-log events** — all run-log output is written as `card_event` rows through `ICardEvents.AddAsync` (append, or replace by key for status notices). The worker has no comment-writing API; `board_comment` is people only.
-5. **Attempt counter** — `IRunStore.GetStepAttemptCountAsync(tenant, card, state, step) → int`, computed as `COUNT(*) WHERE candidate_index IS NULL OR candidate_index = 0`.
+5. **Attempt counter** — `IRunStore.GetStepAttemptCountAsync(project, card, state, step) → int`, computed as `COUNT(*) WHERE candidate_index IS NULL OR candidate_index = 0`.
 6. **System prompt updates** — all roles are told: a section is current truth, concise, not a journal; when to `leave` vs `replace` vs `append_with_revision_notes`; the task file is read-only; keep the owner's edits.
 7. **Workflow config** — top-level `rerun` block: `rerun.defaultBranch` (null: auto-detect via `git symbolic-ref --short refs/remotes/origin/HEAD` at startup) and `rerun.diff.summaryThresholdBytes` (Problem 4 threshold, default 51200). Per step: `section` (default the step name), `reads` (default every visible section) and `writesDescriptionSection` (default true; gates and evaluators never write).
 8. **Persistence** — `step_result.section_output_hash` (the step's own section hash after the run), the raw `section_update` JSON (`section_update_json`, for replay and debugging), and the cache metadata.
@@ -210,7 +210,7 @@ V36 did the same for the card body: each step's marked block inside the managed 
 
 ## Problem 1 — Deterministic Skip Detection
 
-**Approach:** persist `(tenant, card, state, step) → (input_hash, section_output_hash, completed_at, output_summary, source_run_id)` on every COMPLETE. On step entry: compute the current input hash; if it matches the persisted record, the prior outcome was COMPLETE, and the section the step wrote still exists, skip the LLM call.
+**Approach:** persist `(project, card, state, step) → (input_hash, section_output_hash, completed_at, output_summary, source_run_id)` on every COMPLETE. On step entry: compute the current input hash; if it matches the persisted record, the prior outcome was COMPLETE, and the section the step wrote still exists, skip the LLM call.
 
 This replaces `RerunPreambleBuilder`. The LLM no longer decides whether a step can skip. The orchestrator decides mechanically.
 
@@ -284,9 +284,9 @@ The test runs the state five times, moving the card back to Ready for Design bet
 **Two changes:**
 
 1. **Diff base shift.** Each `agent_run` row stores a `state_entry_canonical_sha` — the gate-check diff base, which is the **merge-base between the card branch and mainline**. The gate diffs `state_entry_canonical_sha → worktree HEAD`, so it sees the card's own committed work (and any merge-conflict resolutions) but not mainline's progress merged in along the way.
-   - **First claim** for `(tenant, card, state)`: the SHA is read from the canonical worktree's HEAD after the optional merge step — equal to the merge-base when the branch was freshly cut from mainline.
+   - **First claim** for `(project, card, state)`: the SHA is read from the canonical worktree's HEAD after the optional merge step — equal to the merge-base when the branch was freshly cut from mainline.
    - **Re-runs** in the same state copy the value forward from the earliest matching run, so a re-run gate sees cumulative committed work across runs, not just this run's possibly-empty diff.
-   - **Mainline merge into the branch (Approach D):** the orchestrator merges `origin/<default-branch>` into existing card branches before each non-discard run. Whenever it does, that run advances `state_entry_canonical_sha` to the merged mainline SHA (the new merge-base) and broadcasts it to every `agent_run` row for `(tenant, card, state)` (`IRunStore.UpdateStateEntryShaForCardStateAsync`). Without this, the stale pre-merge SHA would surface every merged-in mainline commit as an "unrequested change" and the gate rejects work that was actually in scope. The "up to date" case still reports `origin/<default-branch>`'s SHA so a re-run can advance a stale base without merging anything.
+   - **Mainline merge into the branch (Approach D):** the orchestrator merges `origin/<default-branch>` into existing card branches before each non-discard run. Whenever it does, that run advances `state_entry_canonical_sha` to the merged mainline SHA (the new merge-base) and broadcasts it to every `agent_run` row for `(project, card, state)` (`IRunStore.UpdateStateEntryShaForCardStateAsync`). Without this, the stale pre-merge SHA would surface every merged-in mainline commit as an "unrequested change" and the gate rejects work that was actually in scope. The "up to date" case still reports `origin/<default-branch>`'s SHA so a re-run can advance a stale base without merging anything.
    - If the column is ever null on a run that needs it, the gate falls back to `runStartCanonicalSha` (this run's HEAD after the merge step). Default branch is read via `git symbolic-ref --short refs/remotes/origin/HEAD` or the `rerun.defaultBranch` override; aiboard hard-fails with an operator hint if neither is set (`git remote set-head origin --auto` to fix). This mechanism is provider-agnostic — it relies only on a `origin` remote with a discoverable default branch, not on GitHub.
 2. **Persisted-step-record consumption.** Gate prompt receives the `step_result` records for the current state across all runs (or a digested view of them), so a step that completed in a prior run — or bail-skipped via Problem 1's cache — is visible to the gate as "yes, this happened, here's the prior output." The gate stops rejecting on "this run's comments don't show all the required actions."
 

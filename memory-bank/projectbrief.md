@@ -33,7 +33,7 @@ A single founder/operator can place a card in a "Ready for" column on their kanb
 - Optional specialist-reviewer steps triggered by gate checks
 - Blocking dependencies between tickets; blocked cards are skipped/refused until blockers are satisfied
 - Multi-agent candidate evaluation: parallel candidate branches per step with evaluator-selected promotion
-- Single active project per worker process (`DbBoard:Project`); multi-tenant DB partitioning lets multiple projects share one Postgres instance
+- Single active project per worker process (`DbBoard:Project`); run data keyed by project id, so multiple projects share one Postgres instance
 
 ### Out of Scope (v1)
 - SLA timers / retry policies

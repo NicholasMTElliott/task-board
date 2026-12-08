@@ -10,7 +10,7 @@ namespace TaskBoard.Worker.Clients;
 /// </summary>
 public sealed class DockerClaudeAgentExecutor(
     IOptions<DockerClaudeAgentOptions> options,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<DockerClaudeAgentExecutor> logger,
     DockerClaudeMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
@@ -343,7 +343,7 @@ public sealed class DockerClaudeAgentExecutor(
     internal string BuildContainerName(string cardId)
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        return $"{_options.ContainerNamePrefix}-{tenant.ShortHash}-{cardId}-{suffix}";
+        return $"{_options.ContainerNamePrefix}-{project.ShortHash}-{cardId}-{suffix}";
     }
 
     /// <summary>

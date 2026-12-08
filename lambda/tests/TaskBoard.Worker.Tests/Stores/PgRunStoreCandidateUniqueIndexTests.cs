@@ -10,7 +10,7 @@ namespace TaskBoard.Worker.Tests.Stores;
 /// <summary>
 /// Integration test for the V19 partial UNIQUE index
 /// <c>uq_step_result_candidate_slot</c>. The index guards
-/// <c>(tenant_id, candidate_group_id, candidate_index)</c> for candidate rows
+/// <c>(project_id, candidate_group_id, candidate_index)</c> for candidate rows
 /// only. Without it, a runtime bug that retried a candidate save with a
 /// different <c>step_name</c> (bypassing the V17 ON CONFLICT clause keyed on
 /// run_id+step_name) would silently produce two rows for the same candidate
@@ -25,33 +25,11 @@ namespace TaskBoard.Worker.Tests.Stores;
 /// </remarks>
 public class PgRunStoreCandidateUniqueIndexTests
 {
-    private const string DefaultConnectionString =
-        "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
-
-    private static string ConnectionString =>
-        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION") ?? DefaultConnectionString;
-
-    private static async Task<NpgsqlDataSource?> TryConnectAsync()
-    {
-        try
-        {
-            var dataSource = NpgsqlDataSource.Create(ConnectionString);
-            await using var conn = await dataSource.OpenConnectionAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT 1";
-            await cmd.ExecuteScalarAsync();
-            return dataSource;
-        }
-        catch
-        {
-            return null;
-        }
-    }
 
     [Fact]
     public async Task DuplicateCandidateSlot_FailsWithUniqueViolation()
     {
-        var dataSource = await TryConnectAsync();
+        var dataSource = await TestDb.TryOpenAsync();
         if (dataSource is null)
         {
             // Skip — environment doesn't have a reachable Postgres. The whole
@@ -62,8 +40,10 @@ public class PgRunStoreCandidateUniqueIndexTests
 
         await using (dataSource)
         {
-            var tenant = new TestTenant();
-            var store = new PgRunStore(dataSource, tenant, NullLogger<PgRunStore>.Instance);
+            var projectId = $"test-{Guid.NewGuid().ToString("N")[..8]}";
+            await TestDb.EnsureProjectAsync(dataSource, projectId);
+            var project = new ProjectKey(projectId);
+            var store = new PgRunStore(dataSource, project, NullLogger<PgRunStore>.Instance);
 
             // Seed an agent_run so the FK on step_result holds. Run id includes
             // a fresh GUID so concurrent test runs don't trip over each other.
@@ -87,7 +67,7 @@ public class PgRunStoreCandidateUniqueIndexTests
                     stepName: "step:cand-0:claude-cli");
                 await store.SaveStepResultAsync(first, CancellationToken.None);
 
-                // Second row with the SAME (tenant_id, candidate_group_id,
+                // Second row with the SAME (project_id, candidate_group_id,
                 // candidate_index) but a DIFFERENT step_name. The
                 // step_name-keyed ON CONFLICT in SaveStepResult does not catch
                 // this; the V19 partial UNIQUE index must.
@@ -108,12 +88,8 @@ public class PgRunStoreCandidateUniqueIndexTests
             {
                 // Best-effort cleanup. Test rows are uniquely keyed so leftovers
                 // don't poison subsequent runs, but tidiness wins.
-                await using var conn = await dataSource.OpenConnectionAsync();
-                await using var del = conn.CreateCommand();
-                del.CommandText = "DELETE FROM agent_run WHERE tenant_id = $1 AND run_id = $2";
-                del.Parameters.AddWithValue(tenant.Value);
-                del.Parameters.AddWithValue(runId);
-                try { await del.ExecuteNonQueryAsync(); } catch { /* ignore */ }
+                
+                try { await TestDb.DeleteProjectAsync(dataSource, projectId); } catch { /* ignore */ }
             }
         }
     }
@@ -127,13 +103,15 @@ public class PgRunStoreCandidateUniqueIndexTests
         // already has. Two non-candidate rows with the same step_name still hit
         // the V17 ON CONFLICT path, but we want to prove the V19 index isn't
         // somehow broadening the constraint to NULL rows.
-        var dataSource = await TryConnectAsync();
+        var dataSource = await TestDb.TryOpenAsync();
         if (dataSource is null) return;
 
         await using (dataSource)
         {
-            var tenant = new TestTenant();
-            var store = new PgRunStore(dataSource, tenant, NullLogger<PgRunStore>.Instance);
+            var projectId = $"test-{Guid.NewGuid().ToString("N")[..8]}";
+            await TestDb.EnsureProjectAsync(dataSource, projectId);
+            var project = new ProjectKey(projectId);
+            var store = new PgRunStore(dataSource, project, NullLogger<PgRunStore>.Instance);
 
             var runId = $"v19-nonc-{Guid.NewGuid():N}";
             var cardId = $"v19-card-{Guid.NewGuid():N}";
@@ -156,12 +134,8 @@ public class PgRunStoreCandidateUniqueIndexTests
             }
             finally
             {
-                await using var conn = await dataSource.OpenConnectionAsync();
-                await using var del = conn.CreateCommand();
-                del.CommandText = "DELETE FROM agent_run WHERE tenant_id = $1 AND run_id = $2";
-                del.Parameters.AddWithValue(tenant.Value);
-                del.Parameters.AddWithValue(runId);
-                try { await del.ExecuteNonQueryAsync(); } catch { /* ignore */ }
+                
+                try { await TestDb.DeleteProjectAsync(dataSource, projectId); } catch { /* ignore */ }
             }
         }
     }

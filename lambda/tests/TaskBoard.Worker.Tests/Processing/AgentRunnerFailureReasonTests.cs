@@ -96,7 +96,7 @@ public class AgentRunnerFailureReasonTests : IDisposable
             _runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(),
                 NullLogger<ImageDownloader>.Instance),
-            TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+            TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance);
     }
 

@@ -34,7 +34,7 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
 
     private NpgsqlDataSource? _ds;
     private readonly string _project = "proof-" + Guid.NewGuid().ToString("N")[..10];
-    private readonly ProofTenant _tenant = new("db:proof-" + Guid.NewGuid().ToString("N")[..10]);
+    private ProjectKey Key => new(_project);
     private readonly List<string> _dirs = [];
 
     public Task InitializeAsync() => Task.CompletedTask;
@@ -43,8 +43,6 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
     {
         if (_ds is not null)
         {
-            await Exec("DELETE FROM step_result WHERE tenant_id = $1", _tenant.Value);
-            await Exec("DELETE FROM agent_run WHERE tenant_id = $1", _tenant.Value);
             await Exec("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1", _project);
             await _ds.DisposeAsync();
         }
@@ -62,12 +60,6 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
         await cmd.ExecuteNonQueryAsync();
     }
 
-    private sealed class ProofTenant(string value) : ITenantIdentifier
-    {
-        public string Value => value;
-        public string Provider => "db";
-        public string ShortHash => "proof0000";
-    }
 
     /// <summary>Answers by step; records which steps called it, in order.</summary>
     private sealed class RecordingExecutor : IAgentExecutor
@@ -153,7 +145,7 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
         var board = new DbTaskBoardClient(_ds!, options, NullLogger<DbTaskBoardClient>.Instance);
         var sections = new PgCardSections(_ds!, options, NullLogger<PgCardSections>.Instance);
         var events = new PgCardEvents(_ds!, options);
-        var runStore = new PgRunStore(_ds!, _tenant, NullLogger<PgRunStore>.Instance);
+        var runStore = new PgRunStore(_ds!, Key, NullLogger<PgRunStore>.Instance);
         var config = LoadClassicDesignFixture();
         var executor = new RecordingExecutor();
         var identity = new AgentIdentity("Proof", "HOST");
@@ -165,7 +157,7 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
             new UpdateFileProcessor(board, config, identity, NullLogger<UpdateFileProcessor>.Instance, cardEvents: events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            _tenant, NullLogger<AgentRunner>.Instance,
+            Key, NullLogger<AgentRunner>.Instance,
             cacheGate: new RerunCacheGate(runStore, NullLogger<RerunCacheGate>.Instance),
             cardEvents: events, cardSections: sections);
         var guard = new CardClaimGuard(new PgCardClaims(_ds!), identity, NullLogger<CardClaimGuard>.Instance);
@@ -250,11 +242,11 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
         await using var cmd = _ds!.CreateCommand(
             """
             SELECT r.run_id, s.step_name, s.execution_kind
-            FROM agent_run r JOIN step_result s ON s.tenant_id = r.tenant_id AND s.run_id = r.run_id
-            WHERE r.tenant_id = $1 AND r.card_id = $2 AND s.candidate_group_id IS NULL
+            FROM agent_run r JOIN step_result s ON s.project_id = r.project_id AND s.run_id = r.run_id
+            WHERE r.project_id = $1 AND r.card_id = $2 AND s.candidate_group_id IS NULL
             ORDER BY r.started_at_utc, r.run_id
             """);
-        cmd.Parameters.AddWithValue(_tenant.Value);
+        cmd.Parameters.AddWithValue(_project);
         cmd.Parameters.AddWithValue(cardId);
         string? lastRun = null;
         await using var reader = await cmd.ExecuteReaderAsync();

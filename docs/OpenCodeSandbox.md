@@ -106,7 +106,7 @@ Having the executor registered is not the same as using it — nothing routes to
 | `EnableStructurer` | `true` | When the agent's first invocation produces non-empty output that fails to parse as the Agent Contract JSON, run a one-shot follow-up call against `StructurerModelName` (no-think Qwen by default) asking it to extract the outcome from the prior narrative. Set to `false` to revert to the v0.0.22 behaviour: re-prompt the same model with a stricter instruction block. |
 | `StructurerModelName` | `qwen3.6-35b-a3b` | Model alias used by the recovery structurer. Defaults to the no-think variant — structuring is a fast mechanical extraction task where chain-of-thought is unhelpful. |
 | `StructurerTimeoutSeconds` | `180` | Hard wall-clock cap for the structurer subprocess. Tight by design: extraction over a few-KB narrative should take seconds on a warm llama-server. |
-| `ContainerNamePrefix` | `aiboard-oc` | Prefix for generated container names (shape: `aiboard-oc-{tenantHash}-{cardId}-{rand}`). Keep the `aiboard-` prefix so orphaned-container detection still matches. |
+| `ContainerNamePrefix` | `aiboard-oc` | Prefix for generated container names (shape: `aiboard-oc-{projectHash}-{cardId}-{rand}`). Keep the `aiboard-` prefix so orphaned-container detection still matches. |
 | `RateLimitPatterns` | `[]` | Additional stderr substrings that should be treated as rate-limit signals, merged with the built-in Anthropic patterns. |
 | `PerformanceVolumes` | `[]` | Workspace-relative dependency/cache directories to shadow with Docker named volumes. Use only for reproducible folders such as `node_modules`, `.pnpm-store`, `.gradle`, `target`, or `.godot/imported`. |
 | `PerformanceVolumeOwner` | `agent:agent` | Owner applied the first time a performance volume is initialized. Empty skips ownership initialization. |
@@ -234,7 +234,7 @@ The most common parse failure for thinking-variant Qwen on heavy-reasoning roles
 
 When the first attempt produces non-empty output that fails to parse, the executor runs a **one-shot structurer call** before the retry loop kicks in:
 
-1. Spawns a separate Docker container (`{ContainerNamePrefix}-struct-{tenant}-{cardId}-{rand}`) using the same image and llm-server connection.
+1. Spawns a separate Docker container (`{ContainerNamePrefix}-struct-{projectHash}-{cardId}-{rand}`) using the same image and llm-server connection.
 2. Pins the model to `StructurerModelName` (default: `qwen3.6-35b-a3b`, the no-think variant — structuring is a mechanical extraction task where reasoning is counterproductive).
 3. Sends a tight prompt: "Below is an agent's free-form narrative. Extract ONLY a JSON object matching this schema." No tools, no system prompt, no chain-of-thought.
 4. If the structurer returns parseable JSON, the executor returns it as the recovered result with a marker in `ConversationLog` (`Recovered via no-think structurer`).

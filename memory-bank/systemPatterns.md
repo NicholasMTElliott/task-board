@@ -109,7 +109,7 @@ Provider-agnostic interface for all board operations:
 
 Implementation: `DbTaskBoardClient` (Postgres). Tests use NSubstitute or the real DB board; no in-memory board.
 
-**DB board (`BoardProvider=db`, the only board).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`, V36 typed columns `card_type` TEXT NULL (`^[a-z][a-z0-9_-]{0,31}$`, NULL = untyped), `priority` TEXT NULL (`P0`–`P9`), `estimate` NUMERIC(8,2) NULL (≥0)), `card_section` (V36: `(card_id, section_key)` PK, `content`, `content_hash` sha256 set by trigger `card_section_hash`, `position`, `updated_by`, `updated_kind` agent|owner, `source_step`, `source_run_id`; cascades with the card), `board_comment` (people only), `card_event` (V34: worker run log), `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, no default project, `StartupConfigValidator`). Tenant `db:{Project}`; `--board-id` (any mode) defaults to the project slug, mismatch refused. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId` + typed keys `type`/`priority`/`estimate` (set after `fields`; estimate formatted `3`, `2.5`), so filters, `copyFields`, `updateParentSum` work unchanged; typed members `BoardCard.CardType/Priority/Estimate` are the API. `CardFields` (`Clients/CardFields.cs`) parses (`ParseType` lower-cases, `ParsePriority` upper-cases, `ParseEstimate` invariant, ≤999999.99; `ArgumentException` with plain message). `SetFieldAsync`/`ClearFieldAsync`/`CreateCardAsync.FieldValues`: typed names (any case) → columns, others → `fields`; clearing `type` → NULL. `CreateCardRequest.CardType` = type key (wins over a `type` key). Labels starting `type:` (create, `AddLabelAsync`) → `ArgumentException("Card type is a field now: set 'type'.")`. V36 migrated `type:*` labels and `priority`/`estimate` fields to columns. Project row auto-created on first `CreateCardAsync`.
+**DB board (`BoardProvider=db`, the only board).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`, V36 typed columns `card_type` TEXT NULL (`^[a-z][a-z0-9_-]{0,31}$`, NULL = untyped), `priority` TEXT NULL (`P0`–`P9`), `estimate` NUMERIC(8,2) NULL (≥0)), `card_section` (V36: `(card_id, section_key)` PK, `content`, `content_hash` sha256 set by trigger `card_section_hash`, `position`, `updated_by`, `updated_kind` agent|owner, `source_step`, `source_run_id`; cascades with the card), `board_comment` (people only), `card_event` (V34: worker run log), `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, no default project, `StartupConfigValidator`). Project key = `DbBoard:Project`; `--board-id` (any mode) defaults to the project slug, mismatch refused. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId` + typed keys `type`/`priority`/`estimate` (set after `fields`; estimate formatted `3`, `2.5`), so filters, `copyFields`, `updateParentSum` work unchanged; typed members `BoardCard.CardType/Priority/Estimate` are the API. `CardFields` (`Clients/CardFields.cs`) parses (`ParseType` lower-cases, `ParsePriority` upper-cases, `ParseEstimate` invariant, ≤999999.99; `ArgumentException` with plain message). `SetFieldAsync`/`ClearFieldAsync`/`CreateCardAsync.FieldValues`: typed names (any case) → columns, others → `fields`; clearing `type` → NULL. `CreateCardRequest.CardType` = type key (wins over a `type` key). Labels starting `type:` (create, `AddLabelAsync`) → `ArgumentException("Card type is a field now: set 'type'.")`. V36 migrated `type:*` labels and `priority`/`estimate` fields to columns. Project row auto-created on first `CreateCardAsync`.
 
 **Project layout.** `lambda/src/TaskBoard.Board` (class lib): `ITaskBoardClient`, `ICardDependencyClient`, `ICrossReferenceResolver`, `CardReference`, `Clients/Db/*`; namespaces kept as `TaskBoard.Worker.*`. Referenced by Worker and Api. Api must not reference Worker (Worker content/appsettings would flow into Api output).
 
@@ -203,7 +203,7 @@ Agent executors are registered via `AgentExecutorResolver` which resolves by pro
 - Standalone class (no inheritance from `ClaudeAgentExecutor`) — differences in process surface are too large
 - Options bound to `DockerClaudeAgentOptions` (derives from `DockerAgentOptionsBase`); shared Docker-runtime settings (network/CPU/memory limits, reuse, host Docker socket mount, additional mounts) live on the base so Docker executors share them
 - System prompt file translated: host directory mounted read-only at `DockerClaudeAgentOptions.PromptMountPoint` (`/mnt/aiboard/prompts`); container path computed from `Path.GetFileName`
-- Container named `{prefix}-{tenantHash}-{cardId}-{random8}` (prefix: `aiboard-run`); random suffix prevents collisions, `--rm` cleans up on normal exit
+- Container named `{prefix}-{projectHash}-{cardId}-{random8}` (prefix: `aiboard-run`); random suffix prevents collisions, `--rm` cleans up on normal exit
 - On timeout (`TimeoutException`) or cancellation (`OperationCanceledException`), `ExecuteAsync` issues explicit `docker stop -t 30` (30s SIGTERM grace, then SIGKILL) followed by `docker rm -f` fallback; cleanup is best-effort (never throws, never masks original exception); uses `CancellationToken.None` since caller token may already be cancelled
 - Exit codes classified: Docker daemon errors (125/126/127/137) vs. Claude CLI errors (0–124) via `IsDockerExitCode`
 - `CLAUDECODE` env var stripped from subprocess environment
@@ -370,25 +370,8 @@ Ready for Design → Designed → Ready for Implementation → ... → Approved 
 - If siblings are pending → writes a replace-keyed `completion_progress` event on the parent (one per card, moved to bottom). The all-complete event carries `data.final="true"`; `PgCardEvents` never replaces a final event with a non-final one (single conditional upsert, no lock), so a slow worker's stale "k/N" cannot undo the completion. `CompletionRunner` marks its all-done event final too.
 - `CompletionRunner` still exists for other `children_complete` use cases but is not used in the story-to-task flow
 
-### Multi-Tenant DB Partitioning
-Multiple projects can share one Postgres instance without colliding or blending data. Every per-tenant table carries a `tenant_id` column as the leading PK; every store query filters on it.
-
-**`ITenantIdentifier`** — process-lifetime singleton resolved once at DI registration:
-- `Value` — canonical `db:{project}` string
-- `Provider` — bare prefix (`db`)
-- `ShortHash` — 8-char lowercase hex of `SHA256(Value)`; used where the full string is too long or character-restricted (Docker container names)
-
-**`TenantIdentifierFactory.Create`** — fail-fast: requires `DbBoard:Project`; throws `InvalidOperationException` naming the missing key.
-
-Resolved during service registration in `Program.cs` so missing required config aborts startup before the host runs (no untenanted rows can be written).
-
-**Tables partitioned:** `agent_run`, `step_result` have `tenant_id TEXT NOT NULL` as the leading PK column. Indexes lead with `tenant_id`. `step_result` FK is composite `(tenant_id, run_id) → agent_run(tenant_id, run_id)`.
-
-**Views (V16):** `v_run_metrics`, `v_step_duration`, `v_card_metrics`, `v_card_rework` all project `tenant_id` so callers can scope queries.
-
-**Stores:** `PgRunStore`, `PgMetricsStore` inject `ITenantIdentifier`; every INSERT carries `tenant_id`, every SELECT/UPDATE filters on it (including run-id-keyed updates — prevents cross-tenant clobbering).
-
-**Docker container naming:** `DockerClaudeAgentExecutor.BuildContainerName` emits `{prefix}-{tenantHash}-{cardId}-{rand}`; `AgentRunner` session container is `aiboard-{tenantHash}-{cardId}`. Two tenants with the same numeric `card_id` produce different container names. Orphaned-container detection still matches the `aiboard-` prefix.
+### Project key
+Run data is keyed by `board_project.project_id`. `ProjectKey` (`Clients/ProjectKey.cs`): `Id` (slug, validated by `TaskBoard.Board.ProjectSlug`), `ShortHash` (8 hex of SHA-256(Id); container names only). Singleton from `DbBoard:Project` (`ProjectKey.FromOptions`, fail-fast naming the key). Tables `agent_run`, `step_result`, `card_dependency_wait` carry `project_id` (V37, leading PK/index column); `agent_run.project_id` FK → `board_project` `ON DELETE CASCADE`; `step_result` FK `(project_id, run_id)` cascades; deleting a project deletes its run history. Views project `project_id`; `PgRunStore`/`PgMetricsStore`/`PgDependencyWaitStore` filter on it (including run-id-keyed writes). Container names `{prefix}-{ShortHash}-{cardId}-{rand}`; `card_id` is globally unique, so the hash only scopes the B4 `ContainerReaper` to one project. Grafana filters every panel by its Project variable. Proof: `MetricsProjectSeparationTests`.
 
 
 **Migration path:** V15 drops & recreates tables (no data preserved by design); V16 recreates the four metrics views.
@@ -468,7 +451,7 @@ Applies to `--mode polling` (not agent mode — single card, exits naturally).
 | ClaudeAgentExecutor | Claude CLI subprocess with `--json-schema` structured output |
 | DockerClaudeAgentExecutor | Claude CLI inside `docker run -i --rm`; provider key `docker-claude-cli`; auto-registered when Docker daemon detected |
 | DockerCodexAgentExecutor | OpenAI Codex CLI inside `docker run -i --rm --init`; provider key `docker-codex`; auto-registered when Docker daemon detected. Image `aiboard-codex-sandbox:latest` from `docker/codex-sandbox/Dockerfile`. Container isolation makes `Yolo=true` the default; `NetworkMode=host` provides outbound HTTPS to `api.openai.com`. Auth uses a per-run staged copy of host `~/.codex/`: allowlisted top-level credential files (`auth.json`, `config.toml`, `cap_sid`, `version.json`, `.personality_migration`) mount read-only under the agent-owned `/home/agent/.codex`; runtime state files (`models_cache.json`, `state_*.sqlite*`, `logs_*.sqlite*`, `sandbox.log`, `history.jsonl`) are neither copied nor mounted. Heavy subdirs (`sessions`, `log`, `screenshots`) are excluded; surviving subdirs are not mounted. `installation_id` is supplied via `CODEX_INSTALLATION_ID`, generated at `<UserProfile>/.aiboard/codex_installation_id` unless `DockerCodexAgentOptions.InstallationId` overrides it; the sandbox entrypoint writes it into agent-owned `~/.codex/installation_id`. Parser behavior is shared with host Codex via `CodexOutputParser` (agent_message fallback, stdout-over-exit recovery except infra exit codes 125/126/127/137, version-drift warnings). |
-| DockerOpenCodeAgentExecutor | OpenCode CLI inside `docker run -i --rm` targeting a local OpenAI-compatible llama.cpp server; default `ProviderBaseUrl=http://llama-server:8080/v1`, network `llm-net`, provider key `docker-opencode`. Sandbox bakes Qwen virtual models `qwen3.6-35b-a3b` and `qwen3.6-35b-a3b-think` under `@ai-sdk/openai-compatible`; per-call `AgentExecutionContext.Model` becomes `OPENCODE_MODEL_NAME` in `opencode.json`; `small_model` is the `-think` variant. Inherits `TimeoutSeconds=7200` and `InactivityTimeoutSeconds=1200`. `OpenCodeOutputParser` handles prompt-engineered JSON with bounded retry-on-malformed-output; exhausted retries return `{outcome: ERROR}` with raw stdout. `CliFailureHintDetector.OpenCodeSignatures` covers Network / Config / Model / Auth / Path. Fatal hint categories (`Network`, `Auth`, `Config`, `Path`) throw `CliInfrastructureException` immediately; `Model` remains retryable. No-think structurer fallback is enabled by `DockerOpenCodeAgentOptions.EnableStructurer=true`: on first-attempt unparseable output, a one-shot `{ContainerNamePrefix}-struct-{tenantHash}-{cardId}-{rand}` container runs `StructurerModelName=qwen3.6-35b-a3b` with `StructurerTimeoutSeconds=180`; recovered results set `StructurerFallbackUsed=true` and add a conversation marker. Structurer failures fall through to the normal retry loop. |
+| DockerOpenCodeAgentExecutor | OpenCode CLI inside `docker run -i --rm` targeting a local OpenAI-compatible llama.cpp server; default `ProviderBaseUrl=http://llama-server:8080/v1`, network `llm-net`, provider key `docker-opencode`. Sandbox bakes Qwen virtual models `qwen3.6-35b-a3b` and `qwen3.6-35b-a3b-think` under `@ai-sdk/openai-compatible`; per-call `AgentExecutionContext.Model` becomes `OPENCODE_MODEL_NAME` in `opencode.json`; `small_model` is the `-think` variant. Inherits `TimeoutSeconds=7200` and `InactivityTimeoutSeconds=1200`. `OpenCodeOutputParser` handles prompt-engineered JSON with bounded retry-on-malformed-output; exhausted retries return `{outcome: ERROR}` with raw stdout. `CliFailureHintDetector.OpenCodeSignatures` covers Network / Config / Model / Auth / Path. Fatal hint categories (`Network`, `Auth`, `Config`, `Path`) throw `CliInfrastructureException` immediately; `Model` remains retryable. No-think structurer fallback is enabled by `DockerOpenCodeAgentOptions.EnableStructurer=true`: on first-attempt unparseable output, a one-shot `{ContainerNamePrefix}-struct-{projectHash}-{cardId}-{rand}` container runs `StructurerModelName=qwen3.6-35b-a3b` with `StructurerTimeoutSeconds=180`; recovered results set `StructurerFallbackUsed=true` and add a conversation marker. Structurer failures fall through to the normal retry loop. |
 | DockerClaudeQwenAgentExecutor | Third Qwen-target executor: Claude CLI inside `docker run -i --rm` redirected to the local llama.cpp proxy (default `http://llama-server:8080` — bare host:port, no `/v1` suffix; the Anthropic Messages adapter inside the CLI appends `/v1/messages` itself); provider key `docker-claude-qwen`; auto-registered when Docker detected. Reuses `aiboard-agent-sandbox:latest` (the existing Claude image) — the Qwen redirect is purely runtime env-var work. Same Claude CLI invocation as `DockerClaudeAgentExecutor` (`--json-schema`, NDJSON parsing via `AgentOutputParser.ParseStreamOutput`, exit-code classification, rate-limit detection) with the **headline benefit** that `--json-schema` is enforced server-side: the proxy translates the schema to a tool-call constraint that llama.cpp's `qwen3_coder` jinja template constrains during generation. Per-call model selection via `AgentExecutionContext.Model` → `ANTHROPIC_MODEL` env var, same per-role mechanism as `docker-opencode`. Stderr hint detection via `CliFailureHintDetector.ClaudeQwenSignatures` (Network / Model / Auth / Config / Schema categories with Anthropic-style hint texts). Lives alongside `docker-opencode` so candidate evaluation can A/B them on the same task. No session reuse implemented (each step spawns a fresh container — fine for the candidate-evaluation use case where worktree mounts differ per candidate anyway). |
 | DockerMountBuilderBase / DockerClaudeMountBuilder / DockerCodexMountBuilder / DockerOpenCodeMountBuilder / DockerClaudeQwenMountBuilder | Builds shared workspace/`.git` bind mounts plus provider-specific extras. Claude copies host `~/.claude` to a per-run RW staging mount at `/home/agent/.claude`. Codex copies only `auth.json`, `config.toml`, `cap_sid`, `version.json`, and `.personality_migration` from `~/.codex`, mounts each file read-only under `/home/agent/.codex/{filename}`, excludes `sessions`/`log`/`screenshots`, never mutates the host directory, never mounts subdirs, and provides `installation_id` via `CODEX_INSTALLATION_ID` plus sandbox entrypoint write. OpenCode adds no credential mounts; connection is env-only. Claude→Qwen writes a synthetic `~/.claude` (onboarding settings + dummy credentials) and never mounts the operator's real Anthropic credentials. All builders inject provider env through `DockerMountContext.EnvironmentVariables`. |
 | DockerMountContext | Disposable context: mount list, env vars (`GIT_OPTIONAL_LOCKS=0` plus provider-specific vars), path translation map, temp file cleanup |
@@ -485,9 +468,9 @@ Applies to `--mode polling` (not agent mode — single card, exits naturally).
 | TaskFileManager | Write board cards as `.aiboard/tasks/{id}.md` files + comments files. `WriteCommentsFileAsync(…, comments, events, …)`: Reviewer Directives = people's comments (verbatim); Agent History = `card_event`s except `candidate` (HTML comments and conversation-log blocks stripped). Downstream agents never see loser/candidate audit output. |
 | UpdateFileProcessor | Processes `.aiboard/updates/` files for child ticket creation, dependency linking, and cross-card comments |
 | CrossReferenceResolver | Parse card references, fetch dependent cards |
-| ITenantIdentifier / TenantIdentifierFactory | Process-lifetime tenant identity (`db:{project}`); fail-fast resolution from `DbBoard:Project`; injected into all per-tenant DB stores and Docker container naming |
-| IRunStore / PgRunStore | Agent run and step result persistence (PostgreSQL); writes/reads scoped to `tenant_id` |
-| IMetricsStore / PgMetricsStore | Read-only analytical queries over agent_run + step_result; scoped to `tenant_id` |
+| ProjectKey | Process-lifetime project key (`Id` = `DbBoard:Project`, `ShortHash` for container names); fail-fast `ProjectKey.FromOptions`; injected into run-data stores, executors, `ContainerReaper`, `StepCheckRunner`, `MetricsRunner` |
+| IRunStore / PgRunStore | Agent run and step result persistence (PostgreSQL); writes/reads scoped to `project_id` |
+| IMetricsStore / PgMetricsStore | Read-only analytical queries over agent_run + step_result; scoped to `project_id` |
 | MetricsRunner | CLI metrics mode: queries IMetricsStore and formats output for `--mode metrics` |
 | SinceParser | Parses `--since` time strings (e.g., `7d`, `24h`, `1w`) into UTC DateTime offsets |
 | PrerequisiteValidator | Startup validation of providers (git, Docker, orphan containers, Postgres) and prompt files |
@@ -648,13 +631,13 @@ Schema (additions to `WorkflowRole` JSON):
 
 ## Database Tables
 
-All per-tenant tables carry `tenant_id TEXT NOT NULL` as the leading PK column. Format: `db:{project}`.
+Run tables carry `project_id TEXT NOT NULL`. `agent_run` (PK `(project_id, run_id)`) and `card_dependency_wait` FK → `board_project` `ON DELETE CASCADE`; `step_result` (PK `id`) reaches `board_project` only through its composite FK `(project_id, run_id)` → `agent_run` (cascade). Value: the project slug.
 
 ### agent_run (run tracking)
 | Column | Description |
 |--------|-------------|
-| tenant_id | Tenant scope (PK with run_id) |
-| run_id | TEXT (PK with tenant_id) |
+| project_id | Project id (PK with run_id; FK → `board_project`) |
+| run_id | TEXT (PK with project_id) |
 | card_id | Card ID |
 | agent_identity | Session display name (`"FamilyName on MachineName"`) at the time the run started; TEXT, display-only |
 | state_name | Workflow state that triggered the run |
@@ -666,15 +649,15 @@ All per-tenant tables carry `tenant_id TEXT NOT NULL` as the leading PK column. 
 | session_startup_ms | Time (ms) to create and start the Docker container for a session-based run (nullable; NULL = no session) |
 | rate_limit_events | INT NOT NULL DEFAULT 0; incremented by `IRunStore.IncrementRateLimitEventsAsync` whenever `AgentRunner` catches a `RateLimitException` (V22) |
 
-Indexes: `(tenant_id, card_id)`, `(tenant_id, card_id, state_name)`, `(tenant_id, started_at_utc)`.
+Indexes: `(project_id, card_id)`, `(project_id, card_id, state_name)`, `(project_id, started_at_utc)`.
 
 ### step_result (step tracking)
 | Column | Description |
 |--------|-------------|
-| tenant_id | Tenant scope |
+| project_id | Project id (part of composite FK `(project_id, run_id)` → `agent_run`; PK is `id`) |
 | id | UUID (PK) |
-| run_id | FK component to agent_run (composite `(tenant_id, run_id)`) |
-| step_name | Step name within the run; unique within `(tenant_id, run_id)` |
+| run_id | FK component to agent_run (composite `(project_id, run_id)`) |
+| step_name | Step name within the run; unique within `(project_id, run_id)` |
 | role | Agent role executed |
 | outcome | Step outcome |
 | detail | Step output detail (nullable) |
@@ -698,21 +681,21 @@ Indexes: `(tenant_id, card_id)`, `(tenant_id, card_id, state_name)`, `(tenant_id
 ### SQL Views (metrics)
 | View | Description |
 |------|-------------|
-| `v_run_metrics` | One row per completed run; projects `tenant_id`; derived `duration_seconds`, `is_complete`, `is_error`, `is_rate_limited`; `is_rate_limited` uses `failure_reason = 'RATE_LIMIT'` |
-| `v_step_duration` | One row per completed step; projects `tenant_id`; `duration_seconds` derived |
-| `v_card_metrics` | Per-`(tenant_id, card_id)` aggregates: cycle time, working time, waiting time |
-| `v_card_rework` | `(tenant_id, card_id, state_name)` re-entered more than once; `WHERE outcome IS NOT NULL` to exclude in-progress runs |
+| `v_run_metrics` | One row per completed run; projects `project_id`; derived `duration_seconds`, `is_complete`, `is_error`, `is_rate_limited`; `is_rate_limited` uses `failure_reason = 'RATE_LIMIT'` |
+| `v_step_duration` | One row per completed step; projects `project_id`; `duration_seconds` derived |
+| `v_card_metrics` | Per-`(project_id, card_id)` aggregates: cycle time, working time, waiting time |
+| `v_card_rework` | `(project_id, card_id, state_name)` re-entered more than once; `WHERE outcome IS NOT NULL` to exclude in-progress runs |
 | `v_provider_role_metrics` | Aggregates per-`(role, provider)` candidate runs: wins, win rate, avg quality score, avg duration, cost/token/cache aggregates, and structurer fallback rate |
 | `v_evaluator_reliability` | Per-`(evaluator-role, evaluator-provider)` regression rate. LEFT JOIN of evaluator rows to selected candidate siblings on `(run_id, state_name)`; `regression_rate_percent` = share where the winner has `winner_regressed = true` |
 | `v_cache_hit_rate` | Per-`(state, step, role, provider)` deterministic-cache hit rate from `execution_kind in ('full_run','cache_hit')`; low rate on frequently re-run steps indicates input-bundle drift |
 | `v_slot_outcomes` | Per-`(state, step, slot)` aggregate of slot wins/failures for slot-order tuning |
 
-`PgMetricsStore` queries always include `WHERE tenant_id = $1` so a single process only sees its own tenant's data.
+`PgMetricsStore` queries always include `WHERE project_id = $1` so a single process only sees its own project's data.
 
 ### card_dependency_wait (observational)
 | Column | Description |
 |--------|-------------|
-| tenant_id | Tenant scope |
+| project_id | Project id (FK → `board_project`) |
 | card_id | Blocked card |
 | blocker_card_id | Blocking card |
 | source | guard source (`polling`, `agent`, `merge`) |

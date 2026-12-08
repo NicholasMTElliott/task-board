@@ -20,7 +20,7 @@ public sealed record CheckResult(string Status, int? ExitCode, string Output);
 /// locked-down container (no network, no capabilities, no credentials). The agent's own claim
 /// that tests passed is never trusted; this result is what the owner sees as PASS/FAIL.
 /// </summary>
-public sealed class StepCheckRunner(StepLoopOptions options, ITenantIdentifier tenant, ILogger<StepCheckRunner> logger)
+public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project, ILogger<StepCheckRunner> logger)
 {
     public const int OutputTailChars = 8000;
 
@@ -102,7 +102,7 @@ public sealed class StepCheckRunner(StepLoopOptions options, ITenantIdentifier t
 
         var suffix = Guid.NewGuid().ToString("N")[..8];
         var checkout = Path.Combine(Path.GetTempPath(), "aiboard-check", $"{containerTag}-{suffix}");
-        var container = $"aiboard-chk-{tenant.ShortHash}-{containerTag}-{suffix}";
+        var container = $"aiboard-chk-{project.ShortHash}-{containerTag}-{suffix}";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(checkout)!);

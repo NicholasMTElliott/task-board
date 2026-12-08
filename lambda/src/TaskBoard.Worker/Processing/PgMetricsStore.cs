@@ -5,13 +5,12 @@ namespace TaskBoard.Worker.Processing;
 
 /// <summary>
 /// PostgreSQL implementation of IMetricsStore.
-/// Queries the v_run_metrics, v_step_duration, v_card_metrics, and v_card_rework views
-/// created by migration V12, plus direct agent_run queries for cycle-time-per-point.
+/// Scoped to one project (project_id). Queries the base tables (agent_run, step_result), not the metrics views.
 /// All queries accept an optional DateTimeOffset cutoff for time-window filtering.
 /// </summary>
 public sealed class PgMetricsStore(
     NpgsqlDataSource dataSource,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<PgMetricsStore> logger) : IMetricsStore
 {
     public async Task<RunSummary> GetRunSummaryAsync(DateTimeOffset? since, CancellationToken ct)
@@ -26,11 +25,11 @@ public sealed class PgMetricsStore(
                 COUNT(*) FILTER (WHERE outcome = 'ERROR')                            AS error_runs,
                 COUNT(*) FILTER (WHERE failure_reason = 'RATE_LIMIT')               AS rate_limited_runs
             FROM agent_run
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND completed_at_utc IS NOT NULL
               AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -64,14 +63,14 @@ public sealed class PgMetricsStore(
                 COUNT(*)                                                             AS total_runs,
                 MAX(estimate)                                                        AS estimate
             FROM agent_run
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND completed_at_utc IS NOT NULL
               AND ($2::text IS NULL OR card_id = $2)
               AND ($3::timestamptz IS NULL OR started_at_utc >= $3)
             GROUP BY card_id
             ORDER BY MIN(started_at_utc) DESC
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(cardId is not null ? (object)cardId : DBNull.Value);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
@@ -108,13 +107,13 @@ public sealed class PgMetricsStore(
                 model,
                 EXTRACT(EPOCH FROM (completed_at_utc - started_at_utc)) AS duration_seconds
             FROM step_result
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND completed_at_utc IS NOT NULL
               AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             ORDER BY duration_seconds DESC
             LIMIT $3
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
         cmd.Parameters.AddWithValue(top);
 
@@ -142,14 +141,14 @@ public sealed class PgMetricsStore(
         cmd.CommandText = """
             SELECT card_id, state_name, COUNT(*) AS entry_count, COUNT(*) - 1 AS rework_count
             FROM agent_run
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND outcome IS NOT NULL
               AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             GROUP BY card_id, state_name
             HAVING COUNT(*) > 1
             ORDER BY rework_count DESC, card_id
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         var results = new List<CardRework>();
@@ -216,14 +215,14 @@ public sealed class PgMetricsStore(
                         COUNT(*)
                 END                                                         AS structurer_fallback_rate
             FROM step_result
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND candidate_group_id IS NOT NULL
               AND completed_at_utc IS NOT NULL
               AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             GROUP BY role, provider
             ORDER BY role, provider
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         var results = new List<ProviderRoleMetric>();
@@ -270,17 +269,17 @@ public sealed class PgMetricsStore(
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             WITH evaluator_steps AS (
-                SELECT tenant_id, run_id, state_name, step_index, slot_index, role, provider, started_at_utc
+                SELECT project_id, run_id, state_name, step_index, slot_index, role, provider, started_at_utc
                 FROM step_result
-                WHERE tenant_id = $1
+                WHERE project_id = $1
                   AND step_name LIKE '%:evaluator'
                   AND candidate_group_id IS NULL
                   AND outcome = 'COMPLETE'
                   AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             ), winners AS (
-                SELECT tenant_id, run_id, state_name, step_index, slot_index, winner_regressed
+                SELECT project_id, run_id, state_name, step_index, slot_index, winner_regressed
                 FROM step_result
-                WHERE tenant_id = $1
+                WHERE project_id = $1
                   AND selected = true
                   AND candidate_group_id IS NOT NULL
                   AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
@@ -298,7 +297,7 @@ public sealed class PgMetricsStore(
                 END                                                         AS regression_rate_percent
             FROM evaluator_steps e
             LEFT JOIN winners w
-                   ON w.tenant_id  = e.tenant_id
+                   ON w.project_id  = e.project_id
                   AND w.run_id     = e.run_id
                   AND w.state_name = e.state_name
                   AND w.step_index = e.step_index
@@ -306,7 +305,7 @@ public sealed class PgMetricsStore(
             GROUP BY e.role, e.provider
             ORDER BY e.role, e.provider
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         var results = new List<EvaluatorReliabilityRecord>();
@@ -347,14 +346,14 @@ public sealed class PgMetricsStore(
                         COUNT(*)
                 END                                                       AS hit_rate_percent
             FROM step_result
-            WHERE tenant_id = $1
+            WHERE project_id = $1
               AND completed_at_utc IS NOT NULL
               AND execution_kind IN ('full_run', 'cache_hit')
               AND ($2::timestamptz IS NULL OR started_at_utc >= $2)
             GROUP BY state_name, step_name, role, provider
             ORDER BY state_name, step_name, role, provider
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         var results = new List<CacheHitRateRecord>();
@@ -395,11 +394,11 @@ public sealed class PgMetricsStore(
                     b.selected AS b_selected
                 FROM step_result a
                 JOIN step_result b
-                  ON a.tenant_id = b.tenant_id
+                  ON a.project_id = b.project_id
                  AND a.candidate_group_id = b.candidate_group_id
                  AND a.role = b.role
                  AND a.provider < b.provider
-                WHERE a.tenant_id = $1
+                WHERE a.project_id = $1
                   AND a.candidate_group_id IS NOT NULL
                   AND a.completed_at_utc IS NOT NULL
                   AND b.completed_at_utc IS NOT NULL
@@ -417,7 +416,7 @@ public sealed class PgMetricsStore(
             GROUP BY role, provider_a, provider_b
             ORDER BY role, provider_a, provider_b
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         var results = new List<HeadToHeadRecord>();
@@ -451,7 +450,7 @@ public sealed class PgMetricsStore(
                     card_id,
                     estimate
                 FROM agent_run
-                WHERE tenant_id = $1
+                WHERE project_id = $1
                   AND outcome IS NOT NULL
                   AND completed_at_utc IS NOT NULL
                   AND estimate IS NOT NULL
@@ -466,7 +465,7 @@ public sealed class PgMetricsStore(
                         AS cycle_time_seconds
                 FROM agent_run ar
                 JOIN latest_estimate le ON ar.card_id = le.card_id
-                WHERE ar.tenant_id = $1
+                WHERE ar.project_id = $1
                   AND ar.completed_at_utc IS NOT NULL
                   AND ($2::timestamptz IS NULL OR ar.started_at_utc >= $2)
                 GROUP BY ar.card_id, le.estimate
@@ -481,7 +480,7 @@ public sealed class PgMetricsStore(
                 COALESCE(STDDEV(cycle_time_per_point), 0) AS stddev_seconds_per_point
             FROM per_point
             """;
-        cmd.Parameters.AddWithValue(tenant.Value);
+        cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(since.HasValue ? (object)since.Value : DBNull.Value);
 
         await using var reader = await cmd.ExecuteReaderAsync(ct);

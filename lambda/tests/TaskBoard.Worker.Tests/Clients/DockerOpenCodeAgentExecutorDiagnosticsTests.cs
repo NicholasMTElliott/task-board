@@ -31,7 +31,7 @@ public class DockerOpenCodeAgentExecutorDiagnosticsTests
                 StructurerTimeoutSeconds = 5,
                 PerformanceVolumes = performanceVolumes ?? [],
             }),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance,
             mountBuilder: null,
             processRunner: runner);
@@ -489,7 +489,7 @@ public class DockerOpenCodeAgentExecutorDiagnosticsTests
     {
         var executor = new DockerOpenCodeAgentExecutor(
             Options.Create(new DockerOpenCodeAgentOptions()),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
         var args = executor.BuildDockerArgumentList(
@@ -507,7 +507,7 @@ public class DockerOpenCodeAgentExecutorDiagnosticsTests
     {
         var executor = new DockerOpenCodeAgentExecutor(
             Options.Create(new DockerOpenCodeAgentOptions()),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
         var args = executor.BuildDockerArgumentList(
@@ -550,17 +550,17 @@ public class DockerOpenCodeAgentExecutorDiagnosticsTests
     }
 
     [Fact]
-    public void BuildContainerName_IncludesTenantHashAndOcPrefix()
+    public void BuildContainerName_IncludesProjectHashAndOcPrefix()
     {
         var executor = new DockerOpenCodeAgentExecutor(
             Options.Create(new DockerOpenCodeAgentOptions()),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerOpenCodeAgentExecutor>.Instance);
 
         var name = executor.BuildContainerName("42");
 
-        // Expected shape: aiboard-oc-{tenantHash}-{cardId}-{rand8}
-        Assert.StartsWith("aiboard-oc-deadbeef-42-", name);
+        // Expected shape: aiboard-oc-{projectHash}-{cardId}-{rand8}
+        Assert.StartsWith($"aiboard-oc-{Helpers.TestProject.Key.ShortHash}-42-", name);
     }
 
     // ── No-think Qwen structurer fallback (v0.0.22+) ───────────────────────

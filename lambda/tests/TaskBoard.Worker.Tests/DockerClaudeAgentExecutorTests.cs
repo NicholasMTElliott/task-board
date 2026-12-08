@@ -34,7 +34,7 @@ public class DockerClaudeAgentExecutorTests
             MountHostDockerSocket = mountHostDockerSocket,
             PerformanceVolumes = performanceVolumes ?? [],
         });
-        return new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
+        return new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<DockerClaudeAgentExecutor>.Instance);
     }
 
@@ -557,7 +557,7 @@ public class DockerClaudeAgentExecutorTests
         var executor = CreateExecutor();
         var name = executor.BuildContainerName("42");
 
-        // Format: {prefix}-{tenantHash}-{cardId}-{random8}
+        // Format: {prefix}-{projectHash}-{cardId}-{random8}
         Assert.StartsWith("aiboard-run-", name);
         Assert.Contains("-42-", name);
     }

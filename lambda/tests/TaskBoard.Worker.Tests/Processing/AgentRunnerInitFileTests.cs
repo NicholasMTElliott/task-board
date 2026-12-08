@@ -128,7 +128,7 @@ public class AgentRunnerInitFileTests : IDisposable
                 NullLogger<UpdateFileProcessor>.Instance),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance);
     }
 

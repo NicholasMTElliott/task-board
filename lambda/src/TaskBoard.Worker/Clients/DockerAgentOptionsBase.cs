@@ -19,7 +19,7 @@ public abstract class DockerAgentOptionsBase
     /// </summary>
     public string ImageName { get; set; } = "";
 
-    /// <summary>Prefix for auto-generated container names: {prefix}-{tenantHash}-{cardId}-{suffix}.</summary>
+    /// <summary>Prefix for auto-generated container names: {prefix}-{projectHash}-{cardId}-{suffix}.</summary>
     public string ContainerNamePrefix { get; set; } = "aiboard-run";
 
     /// <summary>

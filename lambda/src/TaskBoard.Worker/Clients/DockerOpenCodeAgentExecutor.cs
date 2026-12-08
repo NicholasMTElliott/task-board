@@ -27,7 +27,7 @@ namespace TaskBoard.Worker.Clients;
 /// </remarks>
 public sealed class DockerOpenCodeAgentExecutor(
     IOptions<DockerOpenCodeAgentOptions> options,
-    ITenantIdentifier tenant,
+    ProjectKey project,
     ILogger<DockerOpenCodeAgentExecutor> logger,
     DockerOpenCodeMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
@@ -473,7 +473,7 @@ public sealed class DockerOpenCodeAgentExecutor(
     internal string BuildContainerName(string cardId)
     {
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        return $"{_options.ContainerNamePrefix}-{tenant.ShortHash}-{cardId}-{suffix}";
+        return $"{_options.ContainerNamePrefix}-{project.ShortHash}-{cardId}-{suffix}";
     }
 
     internal string[] BuildDockerArgumentList(
@@ -854,7 +854,7 @@ public sealed class DockerOpenCodeAgentExecutor(
         // detection and operator-side `docker ps` filters still see the
         // session container's normal naming.
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        return $"{_options.ContainerNamePrefix}-struct-{tenant.ShortHash}-{cardId}-{suffix}";
+        return $"{_options.ContainerNamePrefix}-struct-{project.ShortHash}-{cardId}-{suffix}";
     }
 
     /// <summary>

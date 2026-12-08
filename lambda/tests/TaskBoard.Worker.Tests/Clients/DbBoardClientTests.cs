@@ -313,12 +313,4 @@ public class DbBoardClientTests : IAsyncLifetime
         Assert.Contains("DbBoard:Project", finding.Message);
         Assert.Contains("Database:ConnectionString", finding.Message);
     }
-
-    [Fact]
-    public void TenantFactory_Db_UsesProjectSlug()
-    {
-        var tenant = TenantIdentifierFactory.Create(new DbBoardOptions { Project = "whitehole" });
-        Assert.Equal("db:whitehole", tenant.Value);
-        Assert.Throws<InvalidOperationException>(() => TenantIdentifierFactory.Create(null));
-    }
 }

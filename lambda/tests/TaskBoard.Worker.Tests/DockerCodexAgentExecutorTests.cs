@@ -38,7 +38,7 @@ public class DockerCodexAgentExecutorTests
         });
         return new DockerCodexAgentExecutor(
             opts,
-            Helpers.TestTenant.Instance,
+            Helpers.TestProject.Key,
             NullLogger<DockerCodexAgentExecutor>.Instance);
     }
 
@@ -162,16 +162,16 @@ public class DockerCodexAgentExecutorTests
     // ── BuildContainerName ───────────────────────────────────────────────────
 
     [Fact]
-    public void BuildContainerName_HasPrefixTenantCardSuffix()
+    public void BuildContainerName_HasPrefixProjectHashCardSuffix()
     {
         var executor = CreateExecutor();
         var name = executor.BuildContainerName("42");
 
         Assert.StartsWith("aiboard-cdx-", name);
-        Assert.Contains("-deadbeef-", name); // TestTenant.ShortHash
+        Assert.Contains($"-{Helpers.TestProject.Key.ShortHash}-", name);
         Assert.Contains("-42-", name);
-        // Total: aiboard-cdx-deadbeef-42-XXXXXXXX (8 hex)
-        Assert.True(name.Length > "aiboard-cdx-deadbeef-42-".Length);
+        // Total: aiboard-cdx-{projectHash}-42-XXXXXXXX (8 hex)
+        Assert.True(name.Length > $"aiboard-cdx-{Helpers.TestProject.Key.ShortHash}-42-".Length);
     }
 
     [Fact]

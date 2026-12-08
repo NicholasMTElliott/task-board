@@ -8,7 +8,7 @@ public sealed class DbBoardOptions
 {
     public const string SectionName = "DbBoard";
 
-    /// <summary>Project slug (board_project.project_id). Also the tenant identifier and the polling board id.</summary>
+    /// <summary>Project slug (board_project.project_id). Also the run-data key and the polling board id.</summary>
     public string Project { get; init; } = "";
 
     /// <summary>Display name used when the project row is first created. Defaults to <see cref="Project"/>.</summary>
