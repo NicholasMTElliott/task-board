@@ -14,8 +14,12 @@ public sealed class PollingRunner(
     ShutdownCoordinator? shutdownCoordinator = null,
     DependencyGuard? dependencyGuard = null,
     Steps.StepLoopRunner? stepLoopRunner = null,
-    CardClaimGuard? claimGuard = null)
+    CardClaimGuard? claimGuard = null,
+    TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null)
 {
+    /// <summary>With change notifications, polling is only a safety net for a missed notification.</summary>
+    public static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(60);
+
     // Adaptive polling constants
     private const int MaxConsecutiveIdleCycles = 10;   // idle stretch before hitting max delay
     private const double IdleBackoffMultiplier = 1.5;  // each idle cycle multiplies delay
@@ -42,9 +46,18 @@ public sealed class PollingRunner(
         TimeSpan pollInterval,
         CancellationToken cancellationToken)
     {
-        logger.LogInformation(
-            "Polling started, base interval={IntervalSeconds}s (adaptive backoff enabled)",
-            pollInterval.TotalSeconds);
+        if (boardChanges is not null)
+        {
+            boardChanges.Start(boardId);
+            logger.LogInformation("Polling started: woken by board changes, safety poll every {Seconds}s",
+                SafetyPollInterval.TotalSeconds);
+        }
+        else
+        {
+            logger.LogInformation(
+                "Polling started, base interval={IntervalSeconds}s (adaptive backoff enabled)",
+                pollInterval.TotalSeconds);
+        }
 
         var totalCycles = 0;
         var consecutiveErrors = 0;
@@ -122,11 +135,21 @@ public sealed class PollingRunner(
                 if (selected is null)
                 {
                     consecutiveIdleCycles++;
-                    var idleDelay = ComputeIdleDelay(pollInterval, consecutiveIdleCycles);
-                    logger.LogInformation(
-                        "No eligible cards found (cycle {Cycle}, idle streak {IdleStreak}), waiting {DelaySec}s",
-                        totalCycles, consecutiveIdleCycles, idleDelay.TotalSeconds);
-                    await Task.Delay(idleDelay, idleToken);
+                    if (boardChanges is not null)
+                    {
+                        // Our own board tells us when something moves; no backoff needed.
+                        if (consecutiveIdleCycles == 1)
+                            logger.LogInformation("No eligible cards (cycle {Cycle}); waiting for a board change", totalCycles);
+                        await boardChanges.WaitAsync(SafetyPollInterval, idleToken);
+                    }
+                    else
+                    {
+                        var idleDelay = ComputeIdleDelay(pollInterval, consecutiveIdleCycles);
+                        logger.LogInformation(
+                            "No eligible cards found (cycle {Cycle}, idle streak {IdleStreak}), waiting {DelaySec}s",
+                            totalCycles, consecutiveIdleCycles, idleDelay.TotalSeconds);
+                        await Task.Delay(idleDelay, idleToken);
+                    }
                 }
                 else
                 {
@@ -151,8 +174,11 @@ public sealed class PollingRunner(
                     else
                         consecutiveErrors = 0;
 
-                    // After completing work, poll again quickly to pick up any queued cards
-                    await Task.Delay(pollInterval, idleToken);
+                    // After completing work, poll again quickly to pick up any queued cards. With change
+                    // notifications the run's own card move has already signalled, so this returns at once;
+                    // if nothing moved (e.g. another worker holds the card) it waits instead of spinning.
+                    if (boardChanges is not null) await boardChanges.WaitAsync(pollInterval, idleToken);
+                    else await Task.Delay(pollInterval, idleToken);
                 }
             }
             catch (OperationCanceledException)

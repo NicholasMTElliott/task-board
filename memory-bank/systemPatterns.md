@@ -23,6 +23,7 @@ dotnet run -- --mode polling --board-id 1 --workspace .
     ↓ picks highest-priority card (via priority field)
     ↓ runs AgentRunner.ExecuteAsync() same as agent mode
 ```
+DB board: `PgBoardChanges` (V32 trigger `board_card_changed` on INSERT / UPDATE OF column_name, claim_token → `pg_notify('aiboard_board', project_id)`; one LISTEN connection, reconnect every 5s on failure, one pending signal so changes during a run aren't lost). `PollingRunner` idles on `WaitAsync(SafetyPollInterval=60s)` instead of exponential backoff, and after a run waits on `WaitAsync(pollInterval)` (returns at once when the run moved a card). Other providers keep the adaptive backoff.
 
 ### Metrics Mode
 ```

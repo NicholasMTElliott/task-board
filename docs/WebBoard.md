@@ -75,6 +75,8 @@ aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
 
 `--board-id` is the project's short name.
 
+The worker doesn't poll on a timer. The database tells it the moment a card moves, for example when you click Accept, so the next step starts within a second or two. It still checks once a minute in case a notification is missed.
+
 The worker saves step evidence (screenshots, diffs, logs) and the API serves it, so both must use the same folder. By default both use `%LOCALAPPDATA%/aiboard/artifacts` (`~/.local/share/aiboard/artifacts` on Linux). To put it elsewhere, set `Artifacts:Root` to the same **absolute** path on both; a relative path is refused because each process would resolve it differently.
 
 ## Publish it (Cloudflare)

@@ -15,3 +15,4 @@ One line per owner decision. Newest last. Plan: [Roadmap.md](Roadmap.md).
 | D9 | 2026-12-07 | Agents run only in hardened Docker containers. Host access only through deterministic, pinned broker scripts — never an LLM with a host shell. |
 | D10 | 2026-12-07 | Drop Docker Sandboxes (`sbx`). Hardened plain Docker + egress allowlist is enough; subscription tokens go in via an env file kept outside the repo. Avoids enabling Windows Hypervisor Platform. |
 | D11 | 2026-12-07 | Theme: keep cool slate + cobalt "needs you" + teal "working" with the review's contrast fixes; add a dark mode in the same family (follows the OS setting). |
+| D12 | 2026-12-07 | Drop GitHub Projects and Trello board support, and the webhook queue path (PGMQ / Lambda / Cloudflare Worker). The worker, workflow format and storage are built for our own board only. GitHub stays only as a git remote. |

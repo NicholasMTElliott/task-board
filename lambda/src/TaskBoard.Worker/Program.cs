@@ -666,6 +666,7 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
         builder.Services.AddSingleton<PgStepStore>();
         builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
         builder.Services.AddSingleton<CardClaimGuard>();
+        builder.Services.AddSingleton<TaskBoard.Board.Clients.Db.PgBoardChanges>();
         builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
         builder.Services.AddSingleton<QuestionRecorder>();
         builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));

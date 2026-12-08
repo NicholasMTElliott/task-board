@@ -1,0 +1,117 @@
+using System.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using TaskBoard.Board.Clients.Db;
+
+namespace TaskBoard.Worker.Tests.Processing;
+
+/// <summary>The worker wakes within moments of a card move in its project (V32 trigger). Real Postgres.</summary>
+public class PgBoardChangesTests : IAsyncLifetime
+{
+    private NpgsqlDataSource? _ds;
+    private readonly string _project = "test-" + Guid.NewGuid().ToString("N")[..10];
+    private readonly string _other = "test-" + Guid.NewGuid().ToString("N")[..10];
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
+    {
+        if (_ds is null) return;
+        foreach (var p in new[] { _project, _other })
+        {
+            await using var cmd = _ds.CreateCommand("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1");
+            cmd.Parameters.AddWithValue(p);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await _ds.DisposeAsync();
+    }
+
+    private async Task<bool> DbUpAsync()
+    {
+        try
+        {
+            _ds = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
+                ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true");
+            await using var cmd = _ds.CreateCommand("SELECT 1 FROM pg_trigger WHERE tgname = 'board_card_changed'");
+            return await cmd.ExecuteScalarAsync() is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<long> CardAsync(string project)
+    {
+        await using (var p = _ds!.CreateCommand("INSERT INTO board_project (project_id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING"))
+        {
+            p.Parameters.AddWithValue(project);
+            await p.ExecuteNonQueryAsync();
+        }
+        await using var cmd = _ds.CreateCommand(
+            "INSERT INTO board_card (project_id, title, column_name) VALUES ($1, 'c', 'Backlog') RETURNING card_id");
+        cmd.Parameters.AddWithValue(project);
+        return (long)(await cmd.ExecuteScalarAsync())!;
+    }
+
+    private async Task MoveAsync(long card, string column)
+    {
+        await using var cmd = _ds!.CreateCommand("UPDATE board_card SET column_name = $2 WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(card);
+        cmd.Parameters.AddWithValue(column);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static async Task ListeningAsync(PgBoardChanges changes)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!changes.Listening && sw.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        Assert.True(changes.Listening);
+        await changes.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None); // drain the connect signal
+    }
+
+    [Fact]
+    public async Task CardMoveInTheProject_WakesTheWaiter_Promptly()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        var sw = Stopwatch.StartNew();
+        var wait = changes.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        await MoveAsync(card, "Ready for Design");
+        Assert.True(await wait);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"woke after {sw.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public async Task OtherProjectsAndNoChange_DoNotWakeIt()
+    {
+        if (!await DbUpAsync()) return;
+        var foreign = await CardAsync(_other);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        await MoveAsync(foreign, "Ready for Design");
+        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ChangeWhileBusy_IsNotLost()
+    {
+        if (!await DbUpAsync()) return;
+        var card = await CardAsync(_project);
+        await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
+        changes.Start(_project);
+        await ListeningAsync(changes);
+
+        await MoveAsync(card, "Ready for Design"); // nobody waiting: the worker is busy
+        await MoveAsync(card, "Designing");
+        await Task.Delay(300);
+        Assert.True(await changes.WaitAsync(TimeSpan.Zero, CancellationToken.None)); // remembered
+        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None)); // one signal, not a backlog
+    }
+}
