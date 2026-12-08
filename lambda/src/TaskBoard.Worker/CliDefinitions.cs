@@ -23,10 +23,14 @@ internal static class CliDefinitions
         // docker-* providers are usable.
         ["--unsafe"] = "Unsafe",
 
+        // init mode: overwrite a different DbBoard:Project already recorded in the workspace's .aiboard/appsettings.json.
+        ["--force"] = "Force",
+
         // General
         ["--agent-executor"] = "AgentExecutor",
         ["--workflow-config"] = "WorkflowConfigPath",
         ["--board-id"] = "BoardId",
+        ["--project"] = "DbBoard:Project",
         ["--workspace"] = "AgentWorkspacePath",
         ["--worktree-base"] = "WorktreeBasePath",
         ["--poll-interval"] = "PollIntervalSeconds",
@@ -75,6 +79,7 @@ internal static class CliDefinitions
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "--unsafe",
+            "--force",
         };
 
     /// <summary>
@@ -173,6 +178,7 @@ internal static class CliDefinitions
         Console.WriteLine("  aiboard --mode metrics [--card-id 3] [--since 7d]");
         Console.WriteLine("  aiboard --mode validation     (read-only check of workflow config and prompts)");
         Console.WriteLine("  aiboard --mode diagnose --card-id 3        (explain why a card isn't being picked up)");
+        Console.WriteLine("  aiboard --mode init --project my-app --workspace ./my-app [--force]   (create the board project, record it in the repo)");
         Console.WriteLine("  aiboard --config project-a.json --mode polling");
         Console.WriteLine("  aiboard                               (uses ./.aiboard/appsettings.json + ./.aiboard/workflow.json)");
         Console.WriteLine();
@@ -194,13 +200,15 @@ internal static class CliDefinitions
         Console.WriteLine();
 
         WriteSection("General", [
-            ("--mode <mode>",             "Execution mode: agent, polling, metrics, validation, diagnose", null),
+            ("--mode <mode>",             "Execution mode: agent, polling, metrics, validation, diagnose, init", null),
             ("--card-id <id>",            "Card number (required for agent + diagnose modes)", null),
             ("--state <stateId>",         "Override state key for agent mode dispatch (bypasses filter-based resolution)", null),
             ("--config <path>",           "Additional JSON config file to layer in",           null),
             ("--prompt-root <path>",      "Base directory for prompt file resolution",         "exe directory"),
             ("--agent-executor <name>",   "Agent executor: stub, docker-claude-cli, docker-codex, docker-opencode, docker-claude-qwen", "stub"),
             ("--workflow-config <path>",  "Path to workflow JSON file",                        "workflow.json (.aiboard/ or exe dir)"),
+            ("--project <slug>",          "Board project (sets DbBoard:Project): lowercase letters, digits, dashes", null),
+            ("--force",                   "init: replace a different project already recorded in <workspace>/.aiboard/appsettings.json", "off"),
             ("--board-id <id>",           "DB board project slug (defaults to DbBoard:Project; must match it if given)", null),
             ("--workspace <path>",        "Agent workspace / repository path",                 null),
             ("--worktree-base <path>",    "Base path for git worktrees",                       null),

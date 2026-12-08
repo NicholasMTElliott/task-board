@@ -64,8 +64,9 @@ public class StepLoopRunnerTests : IAsyncLifetime
             await using (var cmd = _ds.CreateCommand("SELECT 1 FROM task_step LIMIT 1"))
                 await cmd.ExecuteScalarAsync();
         }
-        catch
+        catch (Exception e)
         {
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return null;
         }
 

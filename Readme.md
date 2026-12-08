@@ -16,6 +16,7 @@ Agents execute work in isolated git worktrees.
 
 | Doc | What it covers |
 |---|---|
+| [QUICKSTART.md](QUICKSTART.md) | From a source clone to a board where an agent moves a card: `pwsh scripts/start.ps1`, options, stopping, troubleshooting |
 | [docs/Roadmap.md](docs/Roadmap.md) | Where the project is going: web board, step-level evidence, worker pool, phases with proof |
 | [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
 | [docs/reviews/2026-12-07-ux-review.md](docs/reviews/2026-12-07-ux-review.md) | Independent UX review of the web board (ranked problems, step-card and home designs, theme options) and what was adopted |
@@ -288,31 +289,23 @@ See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkt
 
 If you're an AI coding agent configuring this system, read **[Agent.md](Agent.md)** first. It covers the architecture, the JSON schemas for `appsettings.json` and `workflow.*.json`, every agent executor and model with pros/cons and when-to-use guidance, the role catalog, and multi-agent candidate evaluation.
 
-Setup is being rebuilt (Roadmap B7). Until then, [docs/WebBoard.md](docs/WebBoard.md) is the guide to running the board, API and worker.
+Start with [QUICKSTART.md](QUICKSTART.md); [docs/WebBoard.md](docs/WebBoard.md) explains the board, API and worker in depth.
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+### One command
 
-- .NET 10 SDK
-- Node 22+ (web UI)
-- Docker (Postgres and agent sandboxes)
-- `claude` CLI installed and authenticated (for the Claude sandbox)
-
-### Start the database
+Needs PowerShell 7.4+, Docker (running), the .NET 10 SDK, Node 22+ and git. Full walkthrough: [QUICKSTART.md](QUICKSTART.md).
 
 ```powershell
-docker compose up -d postgres
-docker compose run --rm migrate
+pwsh scripts/start.ps1 -Workspace C:\code\your-repo
 ```
 
-This launches PostgreSQL on `localhost:5432` and applies the Flyway migrations. `docker compose up -d` also starts a Grafana instance on `http://localhost:3000` (admin/admin) with a pre-provisioned metrics dashboard.
+It starts Postgres and applies migrations, builds the UI, API and worker, creates the board project for the repo (`--mode init`), starts the API on `127.0.0.1:5080` and a polling worker with the stub agent, and prints the dev-login link. Add `-Executor docker-claude-cli` for real Claude runs. Ctrl+C once lets the worker finish its card. Without `-Workspace` you get the board and no agents.
 
-### Start the API and the worker
-
-Follow [docs/WebBoard.md](docs/WebBoard.md): build the UI, start the API with the dev login, then start the worker against the same database.
+By hand (what the script does): `docker compose up -d postgres`, `docker compose run --rm migrate`, then the steps in [docs/WebBoard.md](docs/WebBoard.md).
 
 ### Build the agent sandbox image (optional)
 
@@ -379,7 +372,7 @@ No separate image build needed — reuses the Claude sandbox built above. Pair w
 ### Run an agent on a card
 
 ```powershell
-$env:DbBoard__Project = "my-project"
+$env:DbBoard__Project = "my-project"   # or pass --project my-project
 $env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
 $env:WorkflowConfigPath = "./workflow.steps.json"
 

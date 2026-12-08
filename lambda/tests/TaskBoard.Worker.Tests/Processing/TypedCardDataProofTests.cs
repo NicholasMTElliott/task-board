@@ -121,8 +121,9 @@ public class TypedCardDataProofTests(ITestOutputHelper output) : IAsyncLifetime
             await cmd.ExecuteScalarAsync();
             return true;
         }
-        catch
+        catch (Exception e)
         {
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return false;
         }
     }

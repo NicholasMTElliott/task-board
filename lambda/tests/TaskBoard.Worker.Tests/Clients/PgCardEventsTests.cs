@@ -48,8 +48,9 @@ public class PgCardEventsTests : IAsyncLifetime
             return new Ctx(new DbTaskBoardClient(ds, opts, NullLogger<DbTaskBoardClient>.Instance),
                 new PgCardEvents(ds, opts), project, opts);
         }
-        catch
+        catch (Exception e)
         {
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return null;
         }
     }

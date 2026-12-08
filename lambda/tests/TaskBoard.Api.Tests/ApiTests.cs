@@ -21,6 +21,23 @@ public sealed class TestKeys : IAccessSigningKeys
         Task.FromResult<IReadOnlyList<SecurityKey>>([Good]);
 }
 
+public sealed class CapturingLoggerProvider(List<string> sink) : Microsoft.Extensions.Logging.ILoggerProvider
+{
+    public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => new Capture(sink);
+    public void Dispose() { }
+
+    private sealed class Capture(List<string> sink) : Microsoft.Extensions.Logging.ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId,
+            TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            lock (sink) sink.Add(formatter(state, exception));
+        }
+    }
+}
+
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     public const string Team = "test-team.cloudflareaccess.com";
@@ -30,8 +47,17 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
+    /// <summary>AIBOARD_TEST_REQUIRE_DB=1 (CI): an unusable test database fails the test instead of skipping it.</summary>
+    public static void FailIfDbRequired(Exception cause)
+    {
+        if (Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1")
+            throw new InvalidOperationException("AIBOARD_TEST_REQUIRE_DB=1 but the test database is not usable: " + cause.Message, cause);
+    }
+
     public string HostEnvironment { get; init; } = "Production";
     public string? DevUser { get; init; }
+    public string? DevKey { get; init; }
+    public List<string> Logs { get; } = [];
     public string[] Allowed { get; init; } = ["owner@example.com"];
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -40,10 +66,15 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("CloudflareAccess:TeamDomain", Team);
         builder.UseSetting("CloudflareAccess:Audience", Aud);
         if (DevUser is not null) builder.UseSetting("CloudflareAccess:DevUser", DevUser);
+        if (DevKey is not null) builder.UseSetting("CloudflareAccess:DevKey", DevKey);
         for (var i = 0; i < Allowed.Length; i++) builder.UseSetting($"CloudflareAccess:AllowedEmails:{i}", Allowed[i]);
         builder.UseSetting("Database:ConnectionString", ConnectionString);
         builder.UseSetting("WorkflowConfigPath", Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../workflow.steps.json")));
-        builder.ConfigureTestServices(s => s.AddSingleton<IAccessSigningKeys, TestKeys>());
+        builder.ConfigureTestServices(s =>
+        {
+            s.AddSingleton<IAccessSigningKeys, TestKeys>();
+            s.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(new CapturingLoggerProvider(Logs));
+        });
     }
 
     public static string Token(string? email = "owner@example.com", string aud = Aud, string issuer = "https://" + Team,
@@ -206,6 +237,47 @@ public class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
     }
 }
 
+public class DevKeyLoggingTests
+{
+    [Fact]
+    public async Task ConfiguredDevKey_IsNeverLogged()
+    {
+        const string key = "configured-key-0123456789abcdef";
+        await using var f = new ApiFactory { HostEnvironment = "Development", DevUser = "dev@local", DevKey = key };
+        using var c = f.CreateClient();
+        string[] logs;
+        lock (f.Logs) logs = f.Logs.ToArray();
+        Assert.Contains(logs, l => l.Contains("Dev login enabled"));
+        Assert.DoesNotContain(logs, l => l.Contains(key));
+        // The key still works.
+        var login = await c.GetAsync($"/dev-login?key={key}");
+        Assert.NotEqual(HttpStatusCode.NotFound, login.StatusCode);
+    }
+
+    [Fact]
+    public async Task DevLoginRequest_DoesNotLogTheKeyFromTheQueryString()
+    {
+        const string key = "configured-key-0123456789abcdef";
+        await using var f = new ApiFactory { HostEnvironment = "Development", DevUser = "dev@local", DevKey = key };
+        using var c = f.CreateClient(new() { AllowAutoRedirect = false });
+        var login = await c.GetAsync($"/dev-login?key={key}");
+        Assert.NotEqual(HttpStatusCode.NotFound, login.StatusCode);
+        string[] logs;
+        lock (f.Logs) logs = f.Logs.ToArray();
+        Assert.DoesNotContain(logs, l => l.Contains(key));
+    }
+
+    [Fact]
+    public void GeneratedDevKey_IsLoggedSoTheOperatorCanUseIt()
+    {
+        using var f = new ApiFactory { HostEnvironment = "Development", DevUser = "dev@local" };
+        using var c = f.CreateClient();
+        string[] logs;
+        lock (f.Logs) logs = f.Logs.ToArray();
+        Assert.Contains(logs, l => l.Contains("/dev-login?key="));
+    }
+}
+
 public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
 {
     private static async Task<bool> DbUpAsync()
@@ -217,7 +289,11 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
             await cmd.ExecuteScalarAsync();
             return true;
         }
-        catch { return false; }
+        catch (Exception e)
+        {
+            ApiFactory.FailIfDbRequired(e);
+            return false;
+        }
     }
 
     [Fact]
@@ -350,7 +426,11 @@ public class SectionsApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
             await cmd.ExecuteScalarAsync();
             return true;
         }
-        catch { return false; }
+        catch (Exception e)
+        {
+            ApiFactory.FailIfDbRequired(e);
+            return false;
+        }
     }
 
     private static async Task DropProjectAsync(string project)

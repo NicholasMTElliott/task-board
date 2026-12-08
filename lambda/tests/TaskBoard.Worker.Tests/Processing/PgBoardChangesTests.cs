@@ -37,9 +37,10 @@ public class PgBoardChangesTests : IAsyncLifetime
             await using var cmd = ds.CreateCommand("SELECT 1 FROM pg_trigger WHERE tgname = 'board_card_changed'");
             hasTrigger = await cmd.ExecuteScalarAsync() is not null;
         }
-        catch
+        catch (Exception e)
         {
             await ds.DisposeAsync();
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return false;
         }
         _ds = ds;

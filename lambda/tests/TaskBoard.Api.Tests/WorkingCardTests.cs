@@ -28,7 +28,11 @@ public class WorkingCardTests(ApiFactory factory) : IClassFixture<ApiFactory>
             await cmd.ExecuteScalarAsync();
             return true;
         }
-        catch { return false; }
+        catch (Exception e)
+        {
+            ApiFactory.FailIfDbRequired(e);
+            return false;
+        }
     }
 
     private sealed class Fixture : IAsyncDisposable

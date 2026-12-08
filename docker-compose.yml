@@ -6,8 +6,9 @@ services:
       POSTGRES_USER: aiboard
       POSTGRES_PASSWORD: aiboard
       POSTGRES_DB: aiboard
-    ports:
-      - "5432:5432"
+    ports:  # loopback only
+      - "127.0.0.1:5432:5432"
+      - "[::1]:5432:5432"  # localhost resolves to ::1 first; without this each new connection waits ~2 s
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,7 +18,7 @@ services:
       retries: 10
 
   migrate:
-    image: redgate/flyway:latest
+    image: redgate/flyway:13
     container_name: aiboard-migrate
     depends_on:
       postgres:
@@ -39,8 +40,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "3000:3000"
+    ports:  # loopback only
+      - "127.0.0.1:3000:3000"
+      - "[::1]:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using TaskBoard.Worker;
 
 namespace TaskBoard.Worker.Tests;
@@ -271,7 +272,6 @@ public class CliDefinitionsTests
 
     [Theory]
     [InlineData("--install")]
-    [InlineData("--force")]
     [InlineData("--apply")]
     [InlineData("--template")]
     [InlineData("--board-provider")]
@@ -286,8 +286,38 @@ public class CliDefinitionsTests
     }
 
     [Fact]
-    public void BareBooleanFlags_OnlyUnsafe()
+    public void BareBooleanFlags_AreUnsafeAndForce()
     {
-        Assert.Equal(["--unsafe"], CliDefinitions.BareBooleanFlags);
+        Assert.Equal(["--unsafe", "--force"], CliDefinitions.BareBooleanFlags.OrderByDescending(f => f));
+    }
+
+    [Fact]
+    public void ProjectFlag_MapsToDbBoardProject_InConfiguration()
+    {
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddCommandLine(["--project", "my-app"], CliDefinitions.SwitchMappings)
+            .Build();
+        Assert.Equal("my-app", config["DbBoard:Project"]);
+    }
+
+    [Fact]
+    public void ForceFlag_BareFormIsNormalisedAndBindsTrue()
+    {
+        var args = CliDefinitions.NormalizeBareBooleanFlags(["--mode", "init", "--force"]);
+        Assert.Empty(CliDefinitions.ValidateKnownFlags(args).UnknownFlags);
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddCommandLine(args, CliDefinitions.SwitchMappings)
+            .Build();
+        Assert.Equal("true", config["Force"]);
+    }
+
+    [Fact]
+    public void ProjectFlag_OverridesLowerLayers()
+    {
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["DbBoard:Project"] = "from-file" })
+            .AddCommandLine(["--project", "from-cli"], CliDefinitions.SwitchMappings)
+            .Build();
+        Assert.Equal("from-cli", config["DbBoard:Project"]);
     }
 }

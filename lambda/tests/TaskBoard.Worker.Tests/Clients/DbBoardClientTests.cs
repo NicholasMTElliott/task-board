@@ -54,8 +54,9 @@ public class DbBoardClientTests : IAsyncLifetime
                 new DbCrossReferenceResolver(ds, opts),
                 project);
         }
-        catch
+        catch (Exception e)
         {
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return null;
         }
     }

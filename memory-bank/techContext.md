@@ -42,7 +42,13 @@ Agent executor selection: `AgentExecutor` supports `stub`, `docker-claude-cli`, 
 
 ### Local Execution
 - Config via `appsettings*.json`, `.aiboard/`, env vars (`DbBoard__Project`, `Database__ConnectionString`, `WorkflowConfigPath`, `AgentExecutor`); template `/.env.example`.
-- Run: `dotnet run --project lambda/src/TaskBoard.Worker -- --mode agent --card-id N --workspace .`. Setup details: docs/WebBoard.md (rebuild tracked as Roadmap B7).
+- One command (source clone): `pwsh scripts/start.ps1 [-Workspace <repo>] [-Project <slug>] [-Executor stub|docker-*] [-Port 5080] [-DevUser] [-NoBrowser] [-Smoke]`; `#Requires -Version 7.4`. Steps: prereqs (git, docker, dotnet 10, node 22) → `docker compose up -d postgres` + `run --rm migrate` → `npm ci` (if lock newer) + `npm run build` → `dotnet build` API+worker → `aiboard --mode init --project --workspace` → API → worker. Doc: QUICKSTART.md.
+- Project slug: `-Project`, else `DbBoard.Project` read from `<ws>/.aiboard/appsettings.json`, else folder name slugged (`^[a-z0-9][a-z0-9-]{0,62}$`). Worker gets `--project`, never `--config` of the target repo.
+- Processes: built binaries (`bin/Debug/net10.0/aiboard-api`, `aiboard`), cwd = API dir / repo root; child env only (`Start-Process -Environment`): `Urls=http://127.0.0.1:<port>`, `ASPNETCORE_URLS`/`DOTNET_URLS` cleared, `CloudflareAccess__DevUser/DevKey`, absolute `WorkflowConfigPath`. API record `~/.aiboard/run/api-<port>.json` (pid, start time, dev key); live+healthy → reused (skips UI/API build), not stopped on exit. Logs `~/.aiboard/logs/` (pruned >7 d). Ctrl+C: worker finishes card, then script stops API only if it started it.
+- `-Smoke`: port 5098, temp git repo, stub, background polling worker; card Backlog → Ready for Design → Designed via API (dev cookie), 120 s; cleanup (project rows, temp repo, API) in `finally`; exit 0 = PASS. CI job `quickstart-smoke`.
+- CI (`.github/workflows/ci.yml`): jobs `build-and-test` (compose Postgres + migrate, `AIBOARD_TEST_REQUIRE_DB=1` → DB tests fail instead of skip), `web-e2e` (API pre-built, Playwright, uploads report on failure), `quickstart-smoke`; `timeout-minutes: 30`.
+- Compose: Postgres `127.0.0.1:5432`, Grafana `127.0.0.1:3000` (loopback only); Flyway pinned `redgate/flyway:13`; container names fixed (one stack per machine).
+- Manual: `dotnet run --project lambda/src/TaskBoard.Worker -- --mode agent --card-id N --project <slug> --workspace .`. Details: docs/WebBoard.md.
 
 ### Migration Tooling
 - Flyway via Docker (`redgate/flyway`) for SQL-first schema migrations

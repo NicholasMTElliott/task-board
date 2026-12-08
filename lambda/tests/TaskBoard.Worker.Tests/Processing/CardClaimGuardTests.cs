@@ -42,8 +42,9 @@ public class CardClaimGuardTests : IAsyncLifetime
             await using var cmd = _ds.CreateCommand("SELECT claim_token FROM board_card LIMIT 1");
             await cmd.ExecuteScalarAsync();
         }
-        catch
+        catch (Exception e)
         {
+            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
             return null;
         }
         var board = new DbTaskBoardClient(_ds, Options.Create(new DbBoardOptions { Project = _project }), NullLogger<DbTaskBoardClient>.Instance);

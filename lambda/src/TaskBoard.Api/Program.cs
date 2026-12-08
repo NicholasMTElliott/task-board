@@ -86,7 +86,11 @@ app.MapGet("/healthz", () => Results.Ok("ok")).AllowAnonymous();
 if (devLogin)
 {
     var key = app.Services.GetRequiredService<DevLoginKey>();
-    app.Logger.LogWarning("Dev login enabled for {User}. Open http://127.0.0.1:5080/dev-login?key={Key}", access.DevUser, key.Value);
+    // A key from config was chosen by whoever started the API (e.g. start.ps1): never write it to the log.
+    if (string.IsNullOrWhiteSpace(access.DevKey))
+        app.Logger.LogWarning("Dev login enabled for {User}. Open http://127.0.0.1:5080/dev-login?key={Key}", access.DevUser, key.Value);
+    else
+        app.Logger.LogWarning("Dev login enabled for {User} with the configured dev key (not logged).", access.DevUser);
     app.MapGet("/dev-login", (string? key, HttpContext ctx, DevLoginKey expected) =>
     {
         if (!expected.Matches(key)) return Results.NotFound();

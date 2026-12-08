@@ -61,7 +61,9 @@ If the tunnel or Access policy is ever misconfigured, the API still refuses anon
 
 ## Run it locally
 
-You need Postgres (`docker compose up -d postgres migrate`), the .NET 10 SDK, and Node 22+.
+Fastest: `pwsh scripts/start.ps1 -Workspace <repo>` does everything below and more (see [QUICKSTART.md](../QUICKSTART.md)). By hand:
+
+You need Postgres (`docker compose up -d postgres`, then `docker compose run --rm migrate`), the .NET 10 SDK, and Node 22+.
 
 ```powershell
 # 1. Build the UI into the API's wwwroot
@@ -82,14 +84,16 @@ For UI work with hot reload, keep the API running and use `npm run dev` in `web/
 
 ## Run agents against it
 
+`start.ps1` does this for you. Once per project, `aiboard --mode init --project my-project --workspace C:/path/to/repo` creates the board project and the repo's `.aiboard/appsettings.json`. Then:
+
 ```powershell
 $env:DbBoard__Project = "my-project"
 $env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
 $env:WorkflowConfigPath = "./workflow.steps.json"  # a leading "." means relative to the current directory; run from the repo root
-aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
+aiboard --mode polling --project my-project --workspace C:/path/to/repo
 ```
 
-`--board-id` is the project's short name.
+`--project` is the project's short name (the same as `DbBoard:Project`). The worker refuses to start if that project is not on the board.
 
 The API and the worker both default to `workflow.steps.json`. To use the classic design, implement, test workflow instead, set `WorkflowConfigPath` to `workflow.classic.json` in both the API and the worker.
 

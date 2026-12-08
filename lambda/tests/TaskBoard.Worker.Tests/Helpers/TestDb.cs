@@ -9,7 +9,18 @@ internal static class TestDb
         Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
-    /// <summary>Opens a data source, or returns null when Postgres is unreachable (tests skip).</summary>
+    /// <summary>True when AIBOARD_TEST_REQUIRE_DB=1: an unreachable database fails the test instead of skipping it (CI).</summary>
+    public static bool RequireDb => Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1";
+
+    /// <summary>Call from the catch of a DB probe: throws when the DB is required, else lets the caller skip.</summary>
+    public static void FailIfRequired(Exception cause)
+    {
+        if (RequireDb)
+            throw new InvalidOperationException(
+                "AIBOARD_TEST_REQUIRE_DB=1 but the test database is not usable: " + cause.Message, cause);
+    }
+
+    /// <summary>Opens a data source, or returns null when Postgres is unreachable (tests skip; fail when AIBOARD_TEST_REQUIRE_DB=1).</summary>
     public static async Task<NpgsqlDataSource?> TryOpenAsync()
     {
         try
@@ -18,8 +29,9 @@ internal static class TestDb
             await using var conn = await ds.OpenConnectionAsync();
             return ds;
         }
-        catch
+        catch (Exception e)
         {
+            FailIfRequired(e);
             return null;
         }
     }

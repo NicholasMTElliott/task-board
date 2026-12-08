@@ -2,7 +2,7 @@
 
 ## Local Setup
 
-Start with `docs/WebBoard.md` to run the board locally. Setup is being rebuilt (Roadmap B7). For sandbox images, see the sandbox docs linked from `README.md`.
+Follow `QUICKSTART.md` to run the board locally (`pwsh scripts/start.ps1`). `docs/WebBoard.md` explains how it works. For sandbox images, see the sandbox docs linked from `README.md`.
 
 ## Tests
 

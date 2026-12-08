@@ -96,7 +96,7 @@ The schema is enforced server-side when the executor supports it: Claude CLI's `
 
 ## 4. Configuration files and their precedence
 
-Setup is being rebuilt (Roadmap B7). Until then, see [docs/WebBoard.md](docs/WebBoard.md) for running the board, API and worker locally.
+Local setup: `pwsh scripts/start.ps1 -Workspace <repo>` (see [QUICKSTART.md](QUICKSTART.md)). It runs `aiboard --mode init --project <slug> --workspace <repo>` to create the board project and write `DbBoard.Project` to `<repo>/.aiboard/appsettings.json`, then starts the API and a polling worker. By hand: [docs/WebBoard.md](docs/WebBoard.md).
 
 Sources merge to produce the runtime configuration. **Later overrides earlier on key collision.**
 
@@ -857,7 +857,7 @@ Sections are suppressed when their underlying tables are empty.
 
 ## 11. Setting up a brand-new project
 
-Setup is being rebuilt (Roadmap B7): a one-command local start and an `init` for new projects. Until then, follow [docs/WebBoard.md](docs/WebBoard.md) to start Postgres, the API and the worker.
+Setup: `pwsh scripts/start.ps1 -Workspace <repo> [-Project <slug>] [-Executor <key>]` ([QUICKSTART.md](QUICKSTART.md)). `--mode init --project <slug> --workspace <repo> [--force]` creates the `board_project` row and `<repo>/.aiboard/appsettings.json` (`DbBoard.Project`); it is idempotent and refuses a different existing project without `--force`. `--project <slug>` sets `DbBoard:Project` in every mode; agent and polling refuse a project that does not exist. `start.ps1` passes `--project`, never `--config` of the target repo, so a repo's tracked config cannot set worker security options. Details: [docs/WebBoard.md](docs/WebBoard.md).
 
 Facts that hold regardless:
 

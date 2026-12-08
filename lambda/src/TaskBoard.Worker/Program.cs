@@ -121,6 +121,13 @@ configSources.Add($"  cli    command-line arguments  [{(args.Length == 0 ? "none
     }
 }
 
+// ── init: create the board project and record it in the repo. Needs no host, no Docker, no workflow. ──
+if (string.Equals(builder.Configuration["Mode"], "init", StringComparison.OrdinalIgnoreCase))
+{
+    Environment.ExitCode = await InitRunner.RunAsync(builder.Configuration, Console.Out, Console.Error, CancellationToken.None);
+    return;
+}
+
 // ── 3. Resolve prompt base directory ─────────────────────────────────────────
 var promptBaseDir = promptRootArg is not null
     ? CliDefinitions.ResolvePath(promptRootArg)
@@ -710,6 +717,20 @@ void LogMissingConfig(string requiredKeys)
         return;
     }
     logger.LogInformation("PostgreSQL connection verified");
+
+    // A project that is not on the board would be polled forever, empty: refuse (agent, polling, diagnose).
+    if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" or "diagnose")
+    {
+        var missing = await ProjectGuard.CheckAsync(
+            host.Services.GetRequiredService<NpgsqlDataSource>(),
+            host.Services.GetRequiredService<ProjectKey>(), CancellationToken.None);
+        if (missing is not null)
+        {
+            logger.LogError("{Message}", missing);
+            Environment.ExitCode = 1;
+            return;
+        }
+    }
 }
 
 logger.LogInformation("Agent identity: {AgentName}", agentIdentity.DisplayName);
@@ -989,8 +1010,8 @@ if (mode == "metrics")
 // No recognized mode — show diagnostic + help
 LogMissingConfig(
     mode is null
-        ? "Mode (or --mode) — must be agent, polling, metrics, validation, or diagnose"
-        : $"Mode='{mode}' is not recognized — must be agent, polling, metrics, validation, or diagnose");
+        ? "Mode (or --mode) — must be agent, polling, metrics, validation, diagnose, or init"
+        : $"Mode='{mode}' is not recognized — must be agent, polling, metrics, validation, diagnose, or init");
 Environment.ExitCode = 1;
 CliDefinitions.PrintHelp();
 

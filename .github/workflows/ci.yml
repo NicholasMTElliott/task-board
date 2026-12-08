@@ -8,14 +8,85 @@ on:
 permissions:
   contents: read
 
+# Postgres comes from the same docker-compose.yml that QUICKSTART uses, so there is one setup path to keep working.
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # DB tests fail (not skip) when Postgres is missing.
+      AIBOARD_TEST_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
       - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7  # v5
         with:
           dotnet-version: '10.0.x'
+      - name: Start Postgres and migrate
+        run: |
+          docker compose up -d postgres
+          docker compose run --rm migrate
       - run: dotnet restore task-board.sln
       - run: dotnet build task-board.sln --configuration Release --no-restore
       - run: dotnet test task-board.sln --configuration Release --no-restore --no-build --verbosity normal
+
+  web-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7  # v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Start Postgres and migrate
+        run: |
+          docker compose up -d postgres
+          docker compose run --rm migrate
+      # Build first so Playwright's webServer start (dotnet run) does not spend its timeout compiling.
+      - run: dotnet build lambda/src/TaskBoard.Api --configuration Debug
+      - name: Install web dependencies and Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run e2e (builds the UI into wwwroot first)
+        working-directory: web
+        run: npm run test:e2e
+      - name: Upload Playwright output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: playwright
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+
+  quickstart-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7  # v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: QUICKSTART smoke
+        shell: pwsh
+        run: pwsh scripts/start.ps1 -Smoke
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: smoke-logs
+          path: ~/.aiboard/logs/
+          if-no-files-found: ignore
