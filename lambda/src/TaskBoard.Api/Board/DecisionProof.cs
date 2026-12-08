@@ -63,7 +63,7 @@ public static class DecisionProof
         // A gate that failed too often escalates to the NEEDS_INFO column with no structured questions: its "escalated"
         // gate event is the proof when it is newer than any step result that led here.
         var escalation = events
-            .Where(e => Is(e.Kind, CardEventKind.Gate) && e.Outcome is not null && Is(e.Outcome, "escalated")
+            .Where(e => Is(e.Kind, CardEventKind.Gate) && e.Outcome is not null && (Is(e.Outcome, "escalated") || Is(e.Outcome, "NEEDS_INFO"))
                 && producers.Any(p => p.Outcomes.Contains("NEEDS_INFO") && StateIs(e.State, p.State)))
             .OrderBy(e => e.CreatedAt).ThenBy(e => e.Id).LastOrDefault();
         if (escalation is not null && (headline is null || Later(escalation, headline)))

@@ -183,6 +183,18 @@ public class DecisionProofTests
     }
 
     [Fact]
+    public void QuestionsColumn_AfterAnEscalation_ALaterOrdinaryGateNeedsInfoWins()
+    {
+        var design = Ev("step", "Ready for Design", "create_design", "r1", "COMPLETE", 1);
+        var escalated = Ev("gate", "Ready for Design", "gate_check", "r1", "escalated", 2);
+        var later = Ev("gate", "Ready for Design", "gate_check", "r2", "NEEDS_INFO", 8);
+        Assert.Equal([later.Id], Resolve(Steps, "Design Questions", false, design, escalated, later).EventIds);
+        // ...and the other way round the escalation stays the newest.
+        var earlier = Ev("gate", "Ready for Design", "gate_check", "r0", "NEEDS_INFO", 0);
+        Assert.Equal([escalated.Id], Resolve(Steps, "Design Questions", false, earlier, design, escalated).EventIds);
+    }
+
+    [Fact]
     public void Error_AfterAnUnresolvedMergeConflict_UsesTheRunResultEventTheWorkerWrites()
     {
         // MergeRunner: kind run, outcome "result", state = the system_merge state's name.

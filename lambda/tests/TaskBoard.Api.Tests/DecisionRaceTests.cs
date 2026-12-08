@@ -62,6 +62,19 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
                     claimed_by = 'Cairns on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1
                 """, card, token);
 
+        /// <summary>Waits until at least <paramref name="n"/> sessions are blocked on a lock held by another session.</summary>
+        public async Task WaitForBlockedSessionsAsync(int n)
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                var blocked = (long)(await ScalarAsync(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0"))!;
+                if (blocked >= n) return;
+                await Task.Delay(50);
+            }
+            throw new TimeoutException($"Fewer than {n} sessions became blocked.");
+        }
+
         public async Task<string> WaitingSinceAsync(long card)
         {
             var doc = await Http.GetFromJsonAsync<JsonElement>($"/api/projects/{Project}/cards/{card}");
@@ -242,7 +255,9 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
         await steps.ProposeContractAsync(card, [Spec], default);
         var shown = (await steps.GetStepsAsync(card, false, default)).Select(s => s.Id).ToArray();
 
-        // Hold the card so both paths start while it is locked, then let them go together.
+        // Hold the card; both paths start and queue behind it. Release only once both are really waiting, so they
+        // are granted together: with the old lock order that is a certain deadlock (the proposal holds a share lock
+        // from its inserts and wants the update lock; the approval holds the update lock and wants the full lock).
         await using var conn = await f.Db.OpenConnectionAsync();
         await using var tx = await conn.BeginTransactionAsync();
         await using (var lockCmd = new NpgsqlCommand("SELECT 1 FROM board_card WHERE card_id = $1 FOR UPDATE", conn, tx))
@@ -256,7 +271,7 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
             catch (PlanChangedException) { return false; }
         });
         var propose = Task.Run(() => steps.ProposeContractAsync(card, [Spec, Spec], default));
-        await Task.Delay(300);
+        await f.WaitForBlockedSessionsAsync(2);
         await tx.CommitAsync();
 
         var all = Task.WhenAll(approve, propose);
@@ -267,6 +282,65 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
         // Approve first, then the re-proposal reopens the plan; or the re-proposal first and the approval of the old plan is refused.
         Assert.Equal("proposed", status);
         Assert.Equal(2, (await steps.GetStepsAsync(card, false, default)).Count);
+    }
+
+    [Fact]
+    public async Task FixRoundAppend_And_Repropose_Overlapping_BothFinish()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var card = await f.CardAsync("Ready for Code Review");
+        var steps = new PgStepStore(f.Db);
+        await steps.ProposeContractAsync(card, [Spec], default);
+
+        // A row lock on the planned step stalls the proposal right after it took the card lock (its delete waits).
+        await using var conn = await f.Db.OpenConnectionAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+        await using (var hold = new NpgsqlCommand("SELECT 1 FROM task_step WHERE card_id = $1 FOR UPDATE", conn, tx))
+        {
+            hold.Parameters.AddWithValue(card);
+            await hold.ExecuteScalarAsync();
+        }
+        var propose = Task.Run(() => steps.ProposeContractAsync(card, [Spec, Spec], default));
+        await f.WaitForBlockedSessionsAsync(1);
+        // The fix append now allocates its sequence number. Without the card lock first it reserves (card, seq) and waits
+        // for the card the proposal holds, while the proposal waits for that same sequence number.
+        var append = Task.Run(() => steps.AppendFixRoundAsync(card, [Spec], default));
+        await f.WaitForBlockedSessionsAsync(2);
+        await tx.CommitAsync();
+
+        var all = Task.WhenAll(propose, append);
+        Assert.Same(all, await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(20))));
+        await all;
+        Assert.Equal(3, (await steps.GetStepsAsync(card, false, default)).Count);
+    }
+
+    [Fact]
+    public async Task FixRoundAppend_UnderAnExpiredClaim_WritesNothing()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var card = await f.CardAsync("Ready for Code Review");
+        var steps = new PgStepStore(f.Db);
+        await steps.ProposeContractAsync(card, [Spec], default);
+        await f.ClaimAsync(card, "mine");
+        await f.ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() - interval '1 second' WHERE card_id = $1", card);
+        using (ClaimFence.Enter(card, "mine"))
+            await Assert.ThrowsAsync<ClaimLostException>(() => steps.AppendFixRoundAsync(card, [Spec], default));
+        Assert.Single(await steps.GetStepsAsync(card, false, default));
+    }
+
+    [Fact]
+    public async Task Ask_UnderAnExpiredButUnreplacedClaim_WritesNothing()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var card = await f.CardAsync("Steps");
+        await f.ClaimAsync(card, "mine");
+        await f.ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() - interval '1 second' WHERE card_id = $1", card);
+        using (ClaimFence.Enter(card, "mine"))
+            await Assert.ThrowsAsync<ClaimLostException>(() => new PgQuestionStore(f.Db).AskAsync(card, "Steps", "Steps", null, [Question], default));
+        Assert.Equal(0, await f.OpenQuestionCountAsync(card));
     }
 
     // ── 5. project scoping in SQL ────────────────────────────────────────
@@ -306,6 +380,25 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
         protected override bool TryComputeLength(out long length) { length = -1; return false; }
     }
 
+    private sealed class BodyMayFollow : Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature
+    {
+        public bool CanHaveBody => true;
+    }
+
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("{\"stepIds\":[1]}", true)]
+    public async Task HasRequestBody_WhenTheServerSaysABodyMayFollow_ChecksThereIsOne_AndLeavesItReadable(string payload, bool expected)
+    {
+        // HTTP/2: headers without END_STREAM, then an empty terminating DATA frame. The server reports CanHaveBody = true.
+        var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        ctx.Features.Set<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>(new BodyMayFollow());
+        ctx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(payload));
+        Assert.Equal(expected, await TaskBoard.Api.Board.BoardApi.HasRequestBodyAsync(ctx.Request, default));
+        using var reader = new StreamReader(ctx.Request.Body);
+        Assert.Equal(payload, await reader.ReadToEndAsync()); // nothing was consumed
+    }
+
     [Fact]
     public async Task ContractApprove_BodyWithoutContentLength_IsRead_NotTreatedAsBodyless()
     {
@@ -317,18 +410,28 @@ public class DecisionRaceTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var url = $"/api/projects/{f.Project}/cards/{card}/contract/approve";
 
         // The body names a plan that is not this one. If it were ignored, this would approve.
-        var stale = new HttpRequestMessage(HttpMethod.Post, url) { Content = new UnknownLengthJson("""{"stepIds":[1]}""", "application/json") };
-        Assert.Null(stale.Content.Headers.ContentLength);
+        // HTTP/2 framing where the test server supports it (no Content-Length, body in DATA frames).
+        HttpRequestMessage Post(HttpContent? content) =>
+            new(HttpMethod.Post, url) { Content = content, Version = new Version(2, 0), VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+
+        // The body names a step id no plan can have (ids are positive). If it were ignored, this would approve.
+        var stale = Post(new UnknownLengthJson("""{"stepIds":[-1]}""", "application/json"));
+        Assert.Null(stale.Content!.Headers.ContentLength);
         await AssertConflict(await f.Http.SendAsync(stale), "The plan changed since you opened it");
         Assert.Equal("Contract Review", await f.ColumnAsync(card));
 
         // A body that is not JSON is refused, not ignored.
-        var text = new HttpRequestMessage(HttpMethod.Post, url) { Content = new UnknownLengthJson("hello", "text/plain") };
-        Assert.Equal(HttpStatusCode.UnsupportedMediaType, (await f.Http.SendAsync(text)).StatusCode);
+        Assert.Equal(HttpStatusCode.UnsupportedMediaType, (await f.Http.SendAsync(Post(new UnknownLengthJson("hello", "text/plain")))).StatusCode);
         Assert.Equal("Contract Review", await f.ColumnAsync(card));
 
-        // No body at all is still the legacy approval.
-        Assert.Equal(HttpStatusCode.NoContent, (await f.Http.PostAsync(url, null)).StatusCode);
+        // A stream that ends with no bytes and has no content type (an empty terminating DATA frame) is bodyless: the legacy approval.
+        Assert.Equal(HttpStatusCode.NoContent, (await f.Http.SendAsync(Post(new UnknownLengthJson("")))).StatusCode);
         Assert.Equal("Steps", await f.ColumnAsync(card));
+
+        // No body at all is the legacy approval too.
+        var second = await f.CardAsync("Contract Review");
+        await f.ExecAsync("UPDATE board_card SET contract_status = 'proposed' WHERE card_id = $1", second);
+        await new PgStepStore(f.Db).ProposeContractAsync(second, [Spec], default);
+        Assert.Equal(HttpStatusCode.NoContent, (await f.Http.PostAsync($"/api/projects/{f.Project}/cards/{second}/contract/approve", null)).StatusCode);
     }
 }

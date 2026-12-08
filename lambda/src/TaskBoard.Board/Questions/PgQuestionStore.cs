@@ -54,7 +54,7 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
         // Lock the card first (the order owner decisions use): a decision that already checked "no open questions"
         // and moved the card commits before this insert, and a worker that lost its claim in the meantime
         // (lease over, or the owner moved the card) writes nothing.
-        await LockCardForAskAsync(conn, tx, cardId, ct);
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         await using (var cmd = new NpgsqlCommand("UPDATE card_question SET status = 'withdrawn' WHERE card_id = $1 AND status = 'open'", conn, tx))
         {
             cmd.Parameters.AddWithValue(cardId);
@@ -85,22 +85,6 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
         }
         await tx.CommitAsync(ct);
         return batch;
-    }
-
-    /// <summary>
-    /// Locks the card row. Under a <see cref="Claims.ClaimFence"/> for this card the worker must still hold its claim:
-    /// same token, and the working flag still set (an owner move clears it while the lock stays).
-    /// </summary>
-    private static async Task LockCardForAskAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, CancellationToken ct)
-    {
-        await using var cmd = new NpgsqlCommand(
-            "SELECT claim_token, claimed_column FROM board_card WHERE card_id = $1 FOR UPDATE", conn, tx);
-        cmd.Parameters.AddWithValue(cardId);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct)) throw new KeyNotFoundException($"Card #{cardId} not found.");
-        if (Claims.ClaimFence.For(cardId) is { } fence
-            && (r.IsDBNull(0) || r.GetString(0) != fence.Token || r.IsDBNull(1)))
-            throw new Claims.ClaimLostException(cardId);
     }
 
     /// <summary>Open questions on a card, in the order asked.</summary>

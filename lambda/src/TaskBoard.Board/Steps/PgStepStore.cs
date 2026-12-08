@@ -45,10 +45,12 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             """
             SELECT e.attempt_id, e.evidence_id, e.seq, e.kind, e.caption, e.criterion_index, e.artifact_sha256, e.content_type, e.bytes
             FROM step_evidence e JOIN step_attempt a ON a.attempt_id = e.attempt_id
-            WHERE a.step_id = ANY($1) ORDER BY e.attempt_id, e.seq
+            JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
+            WHERE a.step_id = ANY($1) AND ($2::text IS NULL OR c.project_id = $2) ORDER BY e.attempt_id, e.seq
             """))
         {
             cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            cmd.Parameters.Add(Text(project));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
@@ -61,13 +63,15 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         var attempts = new Dictionary<long, List<AttemptView>>();
         await using (var cmd = db.CreateCommand(
             """
-            SELECT step_id, attempt_id, n, status, owner_note, base_sha, commit_sha, verdict, detail, callouts::text,
-                   check_status, check_exit_code, check_output, files_changed, lines_added, lines_removed,
-                   decided_by, decided_at_utc, reject_note, auto_accepted, started_at_utc, finished_at_utc
-            FROM step_attempt WHERE step_id = ANY($1) ORDER BY step_id, n
+            SELECT a.step_id, a.attempt_id, a.n, a.status, a.owner_note, a.base_sha, a.commit_sha, a.verdict, a.detail, a.callouts::text,
+                   a.check_status, a.check_exit_code, a.check_output, a.files_changed, a.lines_added, a.lines_removed,
+                   a.decided_by, a.decided_at_utc, a.reject_note, a.auto_accepted, a.started_at_utc, a.finished_at_utc
+            FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id JOIN board_card c ON c.card_id = s.card_id
+            WHERE a.step_id = ANY($1) AND ($2::text IS NULL OR c.project_id = $2) ORDER BY a.step_id, a.n
             """))
         {
             cmd.Parameters.Add(new NpgsqlParameter { Value = ids, NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint });
+            cmd.Parameters.Add(Text(project));
             await using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct))
             {
@@ -181,7 +185,7 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await using var tx = await conn.BeginTransactionAsync(ct);
         // Lock the card before touching its steps: approval locks the card first too, so a proposal cannot hold
         // step rows (and a share lock on the card) while an approval waits on it.
-        await Exec(conn, tx, ct, "SELECT 1 FROM board_card WHERE card_id = $1 FOR UPDATE", cardId);
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         await Exec(conn, tx, ct, "DELETE FROM task_step WHERE card_id = $1 AND kind = 'planned' AND NOT EXISTS (SELECT 1 FROM step_attempt a WHERE a.step_id = task_step.step_id)", cardId);
         var start = await NextSeqAsync(conn, tx, cardId, ct);
         var planned = await CountAsync(conn, tx, cardId, "planned", ct);
@@ -216,6 +220,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
+        // Card first (a re-proposal and approvals do the same); otherwise reserving the next (card_id, seq) takes a
+        // share lock on the card that an overlapping re-proposal can be waiting behind. A worker without a live claim writes nothing.
+        await Claims.CardLock.LockAsync(conn, tx, cardId, ct);
         int round;
         await using (var cmd = new NpgsqlCommand("SELECT COALESCE(MAX(rework_round), 0) + 1 FROM task_step WHERE card_id = $1", conn, tx))
         {

@@ -53,7 +53,7 @@ public static partial class BoardApi
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             if (wf.StepLoopColumn is null) return Results.Problem("Workflow has no step_loop state.");
             ApproveContractBody? req = null;
-            if (HasRequestBody(http))
+            if (await HasRequestBodyAsync(http, ct))
             {
                 if (!http.HasJsonContentType())
                     return Results.Json(new { error = "The body must be JSON like {\"stepIds\": [1, 2]}." }, statusCode: StatusCodes.Status415UnsupportedMediaType);
@@ -129,10 +129,20 @@ public static partial class BoardApi
     /// Whether the request carries a body. Asks the server (HTTP/2 and chunked bodies have no Content-Length);
     /// falls back to the headers where the server does not say.
     /// </summary>
-    private static bool HasRequestBody(HttpRequest http) =>
-        http.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>() is { } f
+    internal static async Task<bool> HasRequestBodyAsync(HttpRequest http, CancellationToken ct)
+    {
+        var possible = http.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>() is { } f
             ? f.CanHaveBody
             : http.ContentLength > 0 || http.Headers.TransferEncoding.Count > 0;
+        if (!possible) return false;
+        // HTTP/2 can say "a body may follow" and then end the stream with an empty DATA frame: that is no body.
+        // Peek one byte (buffered, then rewound) so the JSON reader still sees everything.
+        http.EnableBuffering();
+        var one = new byte[1];
+        var read = await http.Body.ReadAsync(one, ct);
+        http.Body.Position = 0;
+        return read > 0;
+    }
 
     private static async Task<long?> RequireCardAsync(NpgsqlDataSource db, string project, string id, CancellationToken ct)
     {
