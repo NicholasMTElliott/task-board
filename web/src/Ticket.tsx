@@ -181,7 +181,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, vi
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
-          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={submitted} onDone={decided} onFailed={refused} />
+          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
     } else if (lane === "you" && planOrStepColumn) {
