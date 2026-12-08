@@ -36,7 +36,7 @@ On error:
 ## User Experience Goals
 - The web board (Postgres + API + React UI) is the **only** interface the operator needs.
 - All planning content lives on the card/issue — no context scattered across tools.
-- Each step produces its own comment on the card (with unique markers to avoid collision).
+- Each step produces its own history entry on the card (a run-log event, shown in one timeline with people's comments).
 - Approval is as simple as dragging a card to the next column.
 - Blocked tickets remain visible in their Ready/Approved column with a dependency comment; the runner selects other available work.
 - System cost is effectively $0 when no tickets are moving.

@@ -98,12 +98,7 @@ public sealed record DependencyPolicy(
 public sealed record RerunConfig(
     /// <summary>null → auto-detect via <c>git symbolic-ref --short refs/remotes/origin/HEAD</c> at startup.</summary>
     string? DefaultBranch = null,
-    RerunCommentsConfig? Comments = null,
     RerunDiffConfig? Diff = null);
-
-public sealed record RerunCommentsConfig(
-    /// <summary>Map of comment kind (e.g. "step", "dependency_blocked") → "append" / "delete_and_repost" / "upsert". Unrecognised kinds default to append.</summary>
-    Dictionary<string, string>? RetentionPolicy = null);
 
 public sealed record RerunDiffConfig(
     /// <summary>Byte threshold above which the gate's diff switches to summary-mode packet. Default 51200 (50 KB).</summary>

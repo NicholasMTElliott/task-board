@@ -1,4 +1,5 @@
 using System.Text;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -20,11 +21,12 @@ public sealed class CompletionRunner(
     WorkflowConfig workflowConfig,
     AgentIdentity agentIdentity,
     ILogger<CompletionRunner> logger,
-    // Rerun redesign Problem 2: optional router. When wired, posts the
-    // children-completion progress comment as kind:completion_progress →
-    // delete_and_repost. Null fallback still uses the aiboard-log marker.
-    ICommentRouter? commentRouter = null)
+    // Run-log events: the children-completion progress entry (kind completion_progress,
+    // replace key completion_progress). Null drops it.
+    ICardEvents? cardEvents = null)
 {
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
+
     public async Task<AgentRunResult> ExecuteAsync(
         string cardId, string boardId, string workspacePath, CancellationToken ct)
     {
@@ -85,7 +87,7 @@ public sealed class CompletionRunner(
             if (state.Transitions.TryGetValue(TransitionKeys.Error, out var errorTarget))
             {
                 var templateContext = await BuildTemplateContextAsync(ct);
-                await TransitionExecutor.ExecuteAsync(cardId, errorTarget, boardClient, logger, ct, templateContext, crossReferenceResolver, workflowConfig);
+                await TransitionExecutor.ExecuteAsync(cardId, errorTarget, boardClient, logger, ct, templateContext, crossReferenceResolver, workflowConfig, _events);
             }
 
             return new AgentRunResult(AgentOutcome.ERROR,
@@ -119,7 +121,7 @@ public sealed class CompletionRunner(
 
         // 5. Post status comment
         var statusComment = BuildComment(completed, pending, state);
-        await PostProgressCommentAsync(cardId, statusComment, ct);
+        await PostProgressCommentAsync(cardId, statusComment, ct, isFinal: pending.Count == 0);
 
         // 6. Evaluate and transition
         if (pending.Count == 0)
@@ -130,7 +132,7 @@ public sealed class CompletionRunner(
             if (state.Transitions.TryGetValue(TransitionKeys.Complete, out var completeTarget))
             {
                 var templateContext = await BuildTemplateContextAsync(ct);
-                await TransitionExecutor.ExecuteAsync(cardId, completeTarget, boardClient, logger, ct, templateContext, crossReferenceResolver, workflowConfig);
+                await TransitionExecutor.ExecuteAsync(cardId, completeTarget, boardClient, logger, ct, templateContext, crossReferenceResolver, workflowConfig, _events);
             }
 
             return new AgentRunResult(AgentOutcome.COMPLETE,
@@ -150,27 +152,14 @@ public sealed class CompletionRunner(
     }
 
     /// <summary>
-    /// Routes the children-progress comment through the comment router (kind:
-    /// completion_progress → delete_and_repost) when wired. The direct fallback
-    /// uses the same aiboard-log marker with upsert semantics.
+    /// Writes the children-progress run-log entry (kind completion_progress,
+    /// replace key completion_progress: one entry per card, moved to the bottom).
     /// </summary>
-    private async Task PostProgressCommentAsync(
-        string cardId, string body, CancellationToken ct)
-    {
-        var marker = AiboardLogMarker.Build(
-            AiboardLogMarker.KindCompletionProgress,
-            new[] { KeyValuePair.Create("card", cardId) });
-        if (commentRouter is not null)
-        {
-            await commentRouter.PostAsync(
-                cardId, AiboardLogMarker.KindCompletionProgress,
-                body, marker, ct);
-        }
-        else
-        {
-            await boardClient.UpsertAgentCommentAsync(cardId, body, marker, ct);
-        }
-    }
+    private Task PostProgressCommentAsync(
+        string cardId, string body, CancellationToken ct, bool isFinal = false) =>
+        _events.AddAsync(new CardEvent(cardId, CardEventKind.CompletionProgress, body,
+            ReplaceKey: CardEventKind.CompletionProgress,
+            Data: isFinal ? CardEventData.Final : null), ct);
 
     private async Task<Dictionary<string, string>> BuildTemplateContextAsync(CancellationToken ct)
     {

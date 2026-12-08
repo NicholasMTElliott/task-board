@@ -1,4 +1,5 @@
 using System.Text;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -13,8 +14,9 @@ public sealed class MergeRunner(
     IAgentExecutorResolver executorResolver,
     ILogger<MergeRunner> logger,
     DependencyGuard? dependencyGuard = null,
-    ICommentRouter? commentRouter = null)
+    ICardEvents? cardEvents = null)
 {
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
     private const int DefaultMaxRetries = 3;
 
     public async Task<AgentRunResult> ExecuteAsync(
@@ -74,7 +76,7 @@ public sealed class MergeRunner(
         {
             await TransitionExecutor.ExecuteAsync(
                 cardId, inProgressTarget, boardClient, logger, cancellationToken,
-                crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
             logger.LogInformation("Moved card {CardId} to in-progress via {Count} action(s)",
                 cardId, inProgressTarget.Actions.Count);
         }
@@ -416,23 +418,8 @@ public sealed class MergeRunner(
         string body,
         CancellationToken cancellationToken)
     {
-        var marker = AiboardLogMarker.Build(
-            AiboardLogMarker.KindRun,
-            new[]
-            {
-                KeyValuePair.Create("state", state.Name),
-                KeyValuePair.Create("run", runId),
-                KeyValuePair.Create("outcome", outcome),
-            });
-
-        if (commentRouter is not null)
-        {
-            await commentRouter.PostAsync(cardId, AiboardLogMarker.KindRun, body, marker, cancellationToken);
-        }
-        else
-        {
-            await boardClient.AppendAgentCommentAsync(cardId, $"{marker}\n{body}", cancellationToken);
-        }
+        await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run, body,
+            State: state.Name, RunId: runId, Outcome: outcome), cancellationToken);
     }
 
     private async Task TransitionBestEffort(
@@ -448,7 +435,7 @@ public sealed class MergeRunner(
         try
         {
             await TransitionExecutor.ExecuteAsync(cardId, target, boardClient, logger, cancellationToken,
-                crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
             logger.LogInformation("Executed {Outcome} transition actions for card {CardId}", outcome, cardId);
         }
         catch (Exception ex)

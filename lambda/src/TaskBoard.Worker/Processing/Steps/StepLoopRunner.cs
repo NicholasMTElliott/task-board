@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TaskBoard.Board.Artifacts;
 using TaskBoard.Board.Claims;
+using TaskBoard.Board.Events;
 using TaskBoard.Board.Steps;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
@@ -35,9 +36,11 @@ public sealed partial class StepLoopRunner(
     PgCardClaims claims,
     ICrossReferenceResolver? crossRefs = null,
     QuestionRecorder? questionRecorder = null,
-    TimeSpan? leaseOverride = null)
+    TimeSpan? leaseOverride = null,
+    ICardEvents? cardEvents = null)
 {
     private readonly TimeSpan claimLease = leaseOverride ?? PgCardClaims.DefaultLease;
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
 
     public const string AutoAcceptedBy = "aiboard (auto)";
     private const long MaxPatchBytes = 5L * 1024 * 1024;
@@ -326,8 +329,9 @@ public sealed partial class StepLoopRunner(
 
         await taskFileManager.WriteAllTaskFilesAsync(worktree, [card], workflowConfig, cancellationToken: ct);
         var comments = await boardClient.GetCardCommentsAsync(card.Id, ct);
-        if (comments.Count > 0)
-            await taskFileManager.WriteCommentsFileAsync(worktree, card.Id, card.Title, comments, ct);
+        var events = await _events.ListAsync(card.Id, ct);
+        if (comments.Count + events.Count > 0)
+            await taskFileManager.WriteCommentsFileAsync(worktree, card.Id, card.Title, comments, events, ct);
     }
 
     private static Dictionary<string, string> PromptContext(StepView step, int n, string? ownerNote) => new()
@@ -414,12 +418,12 @@ public sealed partial class StepLoopRunner(
             logger.LogWarning("State {State} has no {Key} transition", state.Name, key);
             return;
         }
-        await TransitionExecutor.ExecuteAsync(cardId, target, boardClient, logger, ct, crossRefResolver: crossRefs, workflowConfig: workflowConfig);
+        await TransitionExecutor.ExecuteAsync(cardId, target, boardClient, logger, ct, crossRefResolver: crossRefs, workflowConfig: workflowConfig, cardEvents: _events);
     }
 
     private async Task CommentAsync(string cardId, string step, string text, CancellationToken ct)
     {
-        try { await boardClient.AppendAgentCommentAsync(cardId, $"<!-- aiboard-log kind:step_loop step:{step} -->\n{text}", ct); }
+        try { await _events.AddAsync(new CardEvent(cardId, CardEventKind.StepLoop, text, Step: step), ct); }
         catch (Exception ex) { logger.LogWarning(ex, "Could not post step comment on card {CardId}", cardId); }
     }
 

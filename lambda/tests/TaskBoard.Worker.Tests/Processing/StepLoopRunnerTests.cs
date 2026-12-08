@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using TaskBoard.Board.Artifacts;
+using TaskBoard.Board.Events;
 using TaskBoard.Board.Steps;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
@@ -45,7 +46,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
-        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project);
+        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project, PgCardEvents Events);
 
     private async Task<Ctx?> TryCreateAsync()
     {
@@ -100,9 +101,10 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var artifactStore = new FileArtifactStore(Path.Combine(root, "artifacts"));
         var questions = new TaskBoard.Board.Questions.PgQuestionStore(_ds);
         var recorder = new QuestionRecorder(questions, artifactStore, NullLogger<QuestionRecorder>.Instance);
+        var events = new PgCardEvents(_ds, Options.Create(new DbBoardOptions { Project = project }));
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance, new TaskBoard.Board.Claims.PgCardClaims(_ds),
-            questionRecorder: recorder);
+            questionRecorder: recorder, cardEvents: events);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
@@ -110,8 +112,8 @@ public class StepLoopRunnerTests : IAsyncLifetime
             NullRunStore.Instance,
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
-            stepStore: steps, questionRecorder: recorder);
-        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project);
+            stepStore: steps, questionRecorder: recorder, cardEvents: events);
+        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events);
     }
 
     [Fact]
@@ -187,6 +189,13 @@ public class StepLoopRunnerTests : IAsyncLifetime
         // Agent scratch files never land in step commits.
         Assert.DoesNotContain(".aiboard", await Git(ctx.Repo, "log", "--name-only", "--format=", "main.." + branch));
         Assert.Equal(4, ctx.CheckCommands.Count);
+
+        // The step loop's progress notes are card events (kind step_loop, step = label | done), not board comments.
+        var history = await ctx.Events.ListAsync(cardId, ct);
+        Assert.Contains(history, e => e.Kind == CardEventKind.StepLoop && e.Step == "1" && e.Body.Contains("accepted automatically"));
+        Assert.Contains(history, e => e.Kind == CardEventKind.StepLoop && e.Step == "2" && e.Body.Contains("ready for your review"));
+        Assert.Contains(history, e => e.Kind == CardEventKind.StepLoop && e.Step == "done" && e.Body.Contains("All 3 steps accepted"));
+        Assert.Empty(await ctx.Board.GetCardCommentsAsync(cardId, ct));
     }
 
     private async Task<(string CardId, long Id)> ReadyCardAsync(Ctx ctx, string check = "test -f stub-steps/1.txt")
@@ -442,8 +451,11 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
         var fix = (await ctx.Steps.GetStepsAsync(id, false, ct)).Last();
         Assert.Equal(("F-1", "fix", 1, StepStatus.Queued), (fix.Label, fix.Kind, fix.ReworkRound, fix.Status));
-        var comments = await ctx.Board.GetCardCommentsAsync(cardId, ct);
-        Assert.Contains(comments, c => c.Body.Contains("Code review round 1 found 1 problem(s)") && c.Body.Contains("F-1: Add the review fix file"));
+        var history = await ctx.Events.ListAsync(cardId, ct);
+        Assert.Contains(history, e => e.Kind == CardEventKind.StepLoop && e.Step == "rework"
+            && e.Body.Contains("Code review round 1 found 1 problem(s)") && e.Body.Contains("F-1: Add the review fix file"));
+        // Run output is not a board comment.
+        Assert.DoesNotContain(await ctx.Board.GetCardCommentsAsync(cardId, ct), c => c.Body.Contains("Code review round"));
 
         // The review stage (discard) must not delete the branch holding the accepted step.
         var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();

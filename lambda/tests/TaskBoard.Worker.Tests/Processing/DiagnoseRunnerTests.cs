@@ -102,9 +102,6 @@ public class DiagnoseRunnerTests
             => Task.FromResult<IReadOnlyList<BoardCard>>([card]);
         public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken ct) => Task.CompletedTask;
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken ct) => Task.CompletedTask;
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);
         public Task<string> CreateCardAsync(CreateCardRequest request, CancellationToken ct) => Task.FromResult("0");
@@ -444,8 +441,8 @@ public class DiagnoseRunnerTests
     [Fact]
     public async Task DependencyBlockedCard_NoSideEffectsToBoard()
     {
-        // Diagnose is read-only. DependencyGuard.CheckAsync's blocked-comment
-        // upsert and waitStore write must NOT fire from the diagnose path.
+        // Diagnose is read-only. DependencyGuard.CheckAsync's blocked event
+        // and waitStore write must NOT fire from the diagnose path.
         var workflow = BuildSharedColumnWorkflow() with
         {
             DependencyPolicy = new DependencyPolicy(
@@ -459,39 +456,28 @@ public class DiagnoseRunnerTests
             Metadata: new Dictionary<string, string> { ["Activity"] = "Design" },
             Assignees: []);
 
-        var commentCalls = 0;
-        var board = new CommentRecordingBoard(card, () => commentCalls++);
+        var board = new FixedCardBoard(card);
+        var events = new Helpers.FakeCardEvents();
         var deps = new CannedDependencyClient(
             [new CardDependency("5", Title: "Blocker", ColumnId: "Ready", IsClosed: false)]);
         var waitStore = new RecordingWaitStore();
         var guard = new DependencyGuard(
-            board, deps, workflow, waitStore, NullLogger<DependencyGuard>.Instance);
+            board, deps, workflow, waitStore, NullLogger<DependencyGuard>.Instance, events);
 
         var runner = new DiagnoseRunner(board, workflow, NullLogger.Instance, new StringWriter(), guard);
         await runner.RunAsync(card.Id, CancellationToken.None);
 
-        Assert.Equal(0, commentCalls);
+        Assert.Empty(events.Added);
         Assert.Equal(0, waitStore.Calls);
     }
 
-    private sealed class CommentRecordingBoard(BoardCard card, Action onComment) : ITaskBoardClient
+    private sealed class FixedCardBoard(BoardCard card) : ITaskBoardClient
     {
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken ct) => Task.FromResult(card);
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null)
             => Task.FromResult<IReadOnlyList<BoardCard>>([card]);
         public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken ct)
-        {
-            onComment();
-            return Task.CompletedTask;
-        }
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken ct)
-        {
-            onComment();
-            return Task.CompletedTask;
-        }
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);
         public Task<string> CreateCardAsync(CreateCardRequest request, CancellationToken ct) => Task.FromResult("0");
@@ -538,9 +524,6 @@ public class DiagnoseRunnerTests
             => Task.FromResult<IReadOnlyList<BoardCard>>([]);
         public Task UpdateCardBodyAsync(string cardId, string body, CancellationToken ct) => Task.CompletedTask;
         public Task MoveCardToColumnAsync(string cardId, string columnId, CancellationToken ct) => Task.CompletedTask;
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken ct) => Task.CompletedTask;
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken ct) => Task.CompletedTask;
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken ct) => Task.CompletedTask;
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<CardComment>>([]);
         public Task<string> CreateCardAsync(CreateCardRequest request, CancellationToken ct) => Task.FromResult("0");

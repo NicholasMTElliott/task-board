@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -18,6 +20,7 @@ public class AgentRunnerTests : IDisposable
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
     private readonly AgentRunner _runner;
+    private readonly FakeCardEvents _events = new();
     private readonly string _defaultBranch;
 
     private const string DesignListId = "list-design";
@@ -48,11 +51,12 @@ public class AgentRunnerTests : IDisposable
             _workflowConfig,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     public void Dispose()
@@ -128,11 +132,7 @@ public class AgentRunnerTests : IDisposable
 
         // Assert: branch was pushed to bare remote
         var pushedBranches = RunGitSyncWithOutput(bareRemotePath, "branch");
-        var postedComments = string.Join(
-            "\n---\n",
-            _board.ReceivedCalls()
-                .Where(c => c.GetMethodInfo().Name is "AppendAgentCommentAsync" or "UpsertAgentCommentAsync")
-                .Select(c => string.Join("\n", c.GetArguments().OfType<string>())));
+        var postedComments = string.Join("\n---\n", _events.Added.Select(e => $"{e.Kind}: {e.Body}"));
         Assert.True(
             pushedBranches.Contains(TargetCardId, StringComparison.Ordinal),
             $"Expected pushed branch containing '{TargetCardId}'. Branches:\n{pushedBranches}\nComments:\n{postedComments}");
@@ -270,11 +270,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             BuildWorkflowConfig().Normalised(), new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, BuildWorkflowConfig().Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, BuildWorkflowConfig().Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
 
         SetupBoardCards();
 
@@ -351,9 +352,8 @@ public class AgentRunnerTests : IDisposable
 
         await _runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
-        // Verify the step comment was posted via the rerun-redesign Append path
-        await _board.Received().AppendAgentCommentAsync(
-            TargetCardId, Arg.Is<string>(s => s.Contains("Agent Complete")), Arg.Any<CancellationToken>());
+        // Verify the step event was written
+        Assert.Contains(_events.Added, e => e.CardId == TargetCardId && e.Kind == CardEventKind.Step && e.Body.Contains("Agent Complete"));
 
         // Verify card was moved to COMPLETE column
         await _board.Received().MoveCardToColumnAsync(
@@ -627,11 +627,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, resolver, _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
         SetupBoardCards("list-multi");
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
@@ -657,11 +658,12 @@ public class AgentRunnerTests : IDisposable
         return new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private AgentRunner CreateRunnerWithConfig(WorkflowConfig config, IRunStore runStore)
@@ -669,11 +671,12 @@ public class AgentRunnerTests : IDisposable
         return new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(_agentExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private AgentRunner CreateRunnerWithRunStore(IRunStore runStore)
@@ -688,11 +691,12 @@ public class AgentRunnerTests : IDisposable
             new AgentIdentity("Agent", "TestMachine"),
             new UpdateFileProcessor(_board, _workflowConfig,
                 new AgentIdentity("Agent", "TestMachine"),
-                NullLogger<UpdateFileProcessor>.Instance),
+                NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private static WorkflowConfig BuildWorkflowConfig()
@@ -783,19 +787,11 @@ public class AgentRunnerTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
-        // Should have exactly 2 step comments via the rerun-redesign Append
-        // path; no run-level comment for discard states (gitNote is null).
-        // The aiboard-log marker is the first line of the body in the new
-        // shape (kind:step), not a separate marker arg as in the legacy upsert.
-        var commentCalls = _board.ReceivedCalls()
-            .Where(c => c.GetMethodInfo().Name == "AppendAgentCommentAsync")
-            .ToList();
-        Assert.Equal(2, commentCalls.Count);
-
-        // Verify each comment carries the new aiboard-log step marker
-        var bodies = commentCalls.Select(c => (string)c.GetArguments()[1]!).ToList();
-        Assert.Contains(bodies, b => b.Contains("aiboard-log") && b.Contains("step:step_one"));
-        Assert.Contains(bodies, b => b.Contains("aiboard-log") && b.Contains("step:step_two"));
+        // Should have exactly 2 step events; no run event for discard states (gitNote is null).
+        Assert.Equal(2, _events.Added.Count);
+        Assert.All(_events.Added, e => Assert.Equal(CardEventKind.Step, e.Kind));
+        Assert.Contains(_events.Added, e => e.Step == "step_one");
+        Assert.Contains(_events.Added, e => e.Step == "step_two");
 
         // Card should be moved to COMPLETE column
         await _board.Received().MoveCardToColumnAsync(
@@ -822,11 +818,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(sequencedExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
         SetupBoardCards("list-multi");
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
@@ -855,11 +852,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(errorExecutor), _taskFileManager, _gitWorkspaceManager,
             config, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
         SetupBoardCards("list-multi");
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
@@ -963,18 +961,8 @@ public class AgentRunnerTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
-        // Rerun redesign: comments now flow through Append with the
-        // aiboard-log marker on the body's first line (no separate marker arg).
-        var commentCalls = _board.ReceivedCalls()
-            .Where(c => c.GetMethodInfo().Name == "AppendAgentCommentAsync")
-            .Select(c => new
-            {
-                Body = (string)c.GetArguments()[1]!,
-            })
-            .ToList();
-
-        var stepOneComment = commentCalls.Single(c => c.Body.Contains("step:review_related"));
-        var stepTwoComment = commentCalls.Single(c => c.Body.Contains("step:create_design"));
+        var stepOneComment = _events.Added.Single(e => e.Step == "review_related");
+        var stepTwoComment = _events.Added.Single(e => e.Step == "create_design");
 
         Assert.Contains("**board_analyst in", stepOneComment.Body);
         Assert.DoesNotContain("**senior_engineer in", stepOneComment.Body);
@@ -1011,11 +999,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
@@ -1026,13 +1015,12 @@ public class AgentRunnerTests : IDisposable
             Arg.Is<CreateCardRequest>(r => r.Title == "Auth Race Condition Bug"),
             Arg.Any<CancellationToken>());
 
-        // Notification comment posted on source card — marker only in commentMarker param, not body
-        await _board.Received(1).UpsertAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("#99") && !s.Contains("kind:created_ticket_dedupe")),
-            Arg.Is<string>(s => s.Contains("kind:created_ticket_dedupe")
-                && s.Contains("slug:auth-bug")),
-            Arg.Any<CancellationToken>());
+        // Dedupe entry written on the source card: slug in Data, ticket number in the body
+        var dedupe = Assert.Single(_events.Added, e => e.Kind == CardEventKind.CreatedTicketDedupe);
+        Assert.Equal(TargetCardId, dedupe.CardId);
+        Assert.Contains("#99", dedupe.Body);
+        Assert.Equal("auth-bug", dedupe.Data!["slug"]);
+        Assert.Equal("created_ticket_dedupe:auth-bug", dedupe.ReplaceKey);
     }
 
     [Fact]
@@ -1061,11 +1049,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
@@ -1171,11 +1160,9 @@ public class AgentRunnerTests : IDisposable
         var runner = CreateRunnerWithRunStore(mockRunStore);
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
-        // Step comments should not contain "conversation log"
-        await _board.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(c => !c.Contains("Agent conversation log")),
-            Arg.Any<CancellationToken>());
+        // Step events should not contain "conversation log"
+        Assert.Contains(_events.OfKind(CardEventKind.Step), e => !e.Body.Contains("Agent conversation log"));
+        Assert.DoesNotContain(_events.Added, e => e.Body.Contains("Agent conversation log"));
     }
 
     [Fact]
@@ -1204,11 +1191,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
 
         await Assert.ThrowsAsync<RateLimitException>(() =>
             runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None));
@@ -1229,11 +1217,12 @@ public class AgentRunnerTests : IDisposable
         var runner = new AgentRunner(
             _board, AgentExecutorResolver.ForSingleExecutor(throwingExecutor), _taskFileManager, _gitWorkspaceManager,
             _workflowConfig, new StubCrossReferenceResolver(), new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_board, _workflowConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             mockRunStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 

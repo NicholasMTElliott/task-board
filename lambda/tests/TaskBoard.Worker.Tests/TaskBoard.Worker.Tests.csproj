@@ -28,6 +28,8 @@
        See docs/CliVersionTesting.md for the capture workflow. -->
   <ItemGroup>
     <Content Include="Fixtures\Cli\**\*.*" CopyToOutputDirectory="PreserveNewest" LinkBase="Fixtures\Cli" />
+    <!-- Comments-file golden fixture: the exact text agents read, pinned by TaskFileManagerTests. -->
+    <Content Include="Fixtures\comments-file.*" CopyToOutputDirectory="PreserveNewest" LinkBase="Fixtures" />
   </ItemGroup>
 
 </Project>

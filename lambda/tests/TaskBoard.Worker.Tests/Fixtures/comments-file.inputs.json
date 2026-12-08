@@ -1,0 +1,33 @@
+{
+  "note": "Input list for comments-file.golden.md. kind 'comment' = a person's board comment; any other kind = an agent run-log entry (pre-B3: body prefixed with an aiboard-log marker line carrying kind + fields; post-B3: a card_event with that kind and Body = body). Candidate entries must not appear in the output. Capture inputs: card id 42, title 'Golden card', ordering by createdAt.",
+  "cardId": "42",
+  "title": "Golden card",
+  "entries": [
+    { "kind": "comment", "author": "owner@example.com", "createdAt": "2026-12-01T10:00:00Z",
+      "body": "Use REST, not gRPC. <!-- reviewer note: hidden -->\n\nThanks." },
+    { "kind": "step", "author": "aiboard-agent", "createdAt": "2026-12-01T10:05:00Z",
+      "fields": { "state": "Ready for Design", "step": "create_design", "run": "run-1", "outcome": "COMPLETE", "attempt": "1" },
+      "body": "**senior_engineer in Designing (Erin Fuller on BAELFIRE):**\n\n**Step: create_design**\n\n## Agent Complete\n\nDesign written. <!-- inline hidden -->" },
+    { "kind": "candidate", "author": "aiboard-agent", "createdAt": "2026-12-01T10:06:00Z",
+      "fields": { "step": "create_design", "slot": "1", "candidate": "2", "provider": "docker-codex" },
+      "body": "Loser candidate output that agents must never see." },
+    { "kind": "gate", "author": "aiboard-agent", "createdAt": "2026-12-01T10:07:00Z",
+      "fields": { "state": "Ready for Design", "step": "gate_check", "run": "run-1", "outcome": "COMPLETE", "attempt": "1" },
+      "body": "## Gate Check: Passed\n\nAll criteria met." },
+    { "kind": "cache_hit", "author": "aiboard-agent", "createdAt": "2026-12-01T10:08:00Z",
+      "fields": { "state": "Ready for Design", "step": "review_related_tickets", "source_run": "run-0" },
+      "body": "Reused earlier result for review_related_tickets (run-0)." },
+    { "kind": "rate_limit_notice", "author": "aiboard-agent", "createdAt": "2026-12-01T10:09:00Z",
+      "body": "Rate limited by the agent CLI. Retrying later." },
+    { "kind": "step", "author": "aiboard-agent", "createdAt": "2026-12-01T10:10:00Z",
+      "fields": { "state": "Ready for Design", "step": "estimate_ticket", "run": "run-1", "outcome": "COMPLETE", "attempt": "1" },
+      "body": "**estimator:**\n\nEstimate: 2\n\n<details>\n<summary>Agent conversation log</summary>\n\nlong transcript here\n\n</details>" },
+    { "kind": "step", "author": "aiboard-agent", "createdAt": "2026-12-01T10:11:00Z",
+      "fields": { "state": "Ready for Design", "step": "noop", "run": "run-1" },
+      "body": "<!-- nothing but a hidden note -->" },
+    { "kind": "comment", "author": "owner@example.com", "createdAt": "2026-12-01T10:12:00Z",
+      "body": "Second directive:\n- keep it small" },
+    { "kind": "comment", "author": "owner@example.com", "createdAt": "2026-12-01T10:13:00Z",
+      "body": "<!-- only a hidden note -->" }
+  ]
+}

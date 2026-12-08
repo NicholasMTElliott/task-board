@@ -37,7 +37,7 @@ For a step that declares `candidates`, the runtime:
 5. Parses the evaluator's verdict — `winner_index` (0-indexed) plus optional 0–10 score + reasoning per candidate. Updates the candidate rows: `selected = (index == winner_index)`, `quality_score`, `evaluator_reasoning`.
 6. **Promotes the winner**: `git reset --hard {winner-branch}` on the canonical worktree so subsequent steps see the winner's commits.
 7. Cleans up: deletes loser worktrees + branches, removes the winner's worktree (the canonical one now points at its commits).
-8. Posts per-candidate audit comments to the card (`<!-- aiboard-log kind:candidate ... -->`) so the human reviewer can see what each candidate produced. These are human audit records only; later agents do not receive candidate or evaluator audit comments in their `.aiboard` comments file.
+8. Records each candidate as a `candidate` event on the card so the human reviewer can see what each candidate produced. These are human audit records only; later agents do not receive candidate events in their `.aiboard` comments file.
 
 The evaluator's `AgentResult` becomes the step's outcome — AgentRunner uses it to drive the state's transitions exactly as it would for a non-candidate step.
 
@@ -249,12 +249,12 @@ After promotion, AgentRunner's existing post-step processors run unchanged: `Tas
 
 ## Re-run cache (deterministic skip)
 
-When a card returns from a Questions column for a re-run, candidate-group steps participate in the same deterministic-skip cache as single-agent steps (rerun redesign Problem 1). The runtime hashes the input bundle and compares against the prior `COMPLETE` `step_result` row's `input_hash`. On match, the entire step is skipped — no LLM invocation, no candidate fan-out, no evaluator. The prior winner's output is reused via the existing canonical row, and a `kind:cache_hit` aiboard-log comment marks the timeline.
+When a card returns from a Questions column for a re-run, candidate-group steps participate in the same deterministic-skip cache as single-agent steps (rerun redesign Problem 1). The runtime hashes the input bundle and compares against the prior `COMPLETE` `step_result` row's `input_hash`. On match, the entire step is skipped — no LLM invocation, no candidate fan-out, no evaluator. The prior winner's output is reused via the existing canonical row, and a `cache_hit` event marks the timeline.
 
 The input bundle hashes:
 
 - **Operator-authored portion of the card body** — the prefix before any managed section markers. Edits here invalidate.
-- **Operator comments** — every comment whose body does NOT carry an `aiboard-log` marker (i.e. human-authored, not orchestrator-emitted). Adding, editing, or deleting these invalidates the cache. Agent-generated comments (`kind:step`, `kind:candidate`, `kind:evaluator`, `kind:gate`, `kind:optional`, `kind:cache_hit`) are filtered out at hash time and do **not** participate.
+- **Operator comments** — every comment on the card (comments are only what people write). Adding, editing, or deleting these invalidates the cache. The worker's run-log events (`step`, `candidate`, `gate`, `optional`, `cache_hit`, …) live in a separate table and do **not** participate.
 - **Prior section output hashes** — managed-section content from earlier steps in the same state. If an operator edited an earlier step's managed section, downstream steps cache-miss on this signal.
 - **Step config** — provider, model, candidate / slot configuration, retry policy, prompt file references, generation config. Changes to `workflow.json` invalidate.
 - **System prompt contents** — file contents of the role's system prompt.
@@ -265,7 +265,7 @@ Plus a separate "section drift" check: if the step's *own* managed-section conte
 **Force a fresh re-run** by editing any input that participates above. Practical levers:
 
 - **Edit the card body**: change anything in the operator-authored prefix (the portion before `<!-- step-section:... -->` markers), or edit a managed section in place to trigger section drift.
-- **Edit or delete an operator comment**: any non-`aiboard-log` comment. *Deleting an agent comment (one that carries an `aiboard-log` marker) does not invalidate the cache* — those are filtered out of the hash.
+- **Edit or delete an operator comment**: any comment. *Run-log events are not part of the hash, so nothing the worker wrote can invalidate the cache.*
 - **Edit `workflow.json`**: bump a model, adjust a candidate's retries, swap a prompt file path. Even cosmetic config changes count.
 - **Edit the prompt file contents**: changing `prompts/<role>.md` or `prompts/states/.../*.md` invalidates every step that references it.
 

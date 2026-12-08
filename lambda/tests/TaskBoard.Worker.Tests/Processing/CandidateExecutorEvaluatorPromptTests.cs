@@ -723,12 +723,6 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
     private sealed class NullBoardClient : ITaskBoardClient
     {
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken cancellationToken)
-            => Task.CompletedTask;
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken cancellationToken)
-            => Task.CompletedTask;
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken cancellationToken)
-            => Task.CompletedTask;
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
             => throw new NotImplementedException();
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null)

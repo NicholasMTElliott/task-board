@@ -8,9 +8,9 @@ namespace TaskBoard.Worker.Tests.Processing;
 /// <summary>
 /// Pin tests for <see cref="RerunCacheGate"/>. Exercises the four cache
 /// outcomes in isolation: no prior, hash mismatch (input drift), section
-/// drift, and full hit. Operator-comment classification is exercised via
-/// the agent-vs-operator marker check — only operator comments contribute
-/// to the input hash.
+/// drift, and full hit. The gate hashes every comment it is given; the board
+/// returns only people's comments (run output lives in card events), so there
+/// is no agent-vs-operator filter.
 /// </summary>
 public class RerunCacheGateTests
 {
@@ -187,8 +187,8 @@ public class RerunCacheGateTests
     public async Task OperatorComments_IncludedInHash()
     {
         // The hash differs based on operator-comment set: one comment vs. two
-        // → different hashes. Agent comments (with aiboard-log marker) are
-        // filtered out — only operator comments contribute.
+        // → different hashes. The gate hashes every comment it is given: the board
+        // returns people's comments only (run output lives in card events).
         var body = "operator content";
         var store = new RecordingRunStore { Prior = null };
         var gate = new RerunCacheGate(store, _log);
@@ -217,42 +217,6 @@ public class RerunCacheGateTests
             ct: CancellationToken.None);
 
         Assert.NotEqual(oneComment.CurrentInputHash, twoComments.CurrentInputHash);
-    }
-
-    [Fact]
-    public async Task AgentMarkedComments_ExcludedFromHash()
-    {
-        // Operator comment + agent comment with aiboard-log marker → only
-        // the operator comment contributes to the hash.
-        var body = "operator content";
-        var store = new RecordingRunStore { Prior = null };
-        var gate = new RerunCacheGate(store, _log);
-
-        var withAgent = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "operator note", DateTimeOffset.UtcNow.AddMinutes(-2)),
-                new CardComment("bot", "<!-- aiboard-log kind:step -->\nagent step output", DateTimeOffset.UtcNow.AddMinutes(-1)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
-
-        var withoutAgent = await gate.EvaluateAsync(
-            cardId: "42", cardBody: body,
-            state: State(), step: Step(), role: Role(),
-            stepConfigJson: "{}",
-            systemPromptContents: "sys", taskPromptContents: "task",
-            existingComments: [
-                new CardComment("op", "operator note", DateTimeOffset.UtcNow.AddMinutes(-2)),
-            ],
-            priorSectionOutputHashes: [],
-            ct: CancellationToken.None);
-
-        // Same input hash because the agent comment was filtered out.
-        Assert.Equal(withAgent.CurrentInputHash, withoutAgent.CurrentInputHash);
     }
 
     [Fact]
@@ -309,39 +273,30 @@ public class RerunCacheGateTests
     }
 
     [Fact]
-    public async Task MalformedAiboardLogMarker_StillClassifiedAsAgent_FilteredFromHash()
+    public async Task EveryBoardComment_IsHashed_EvenWhenItLooksLikeAnOldMarker()
     {
-        // The aiboard-log classifier (AiboardLogMarker.IsAgentGenerated) is a
-        // permissive prefix match: any body containing "<!-- aiboard-log "
-        // (with trailing space) is classified as agent. Specifically, a
-        // marker missing its closing "-->" still classifies as agent — the
-        // hash filter doesn't require well-formedness, just the prefix.
-        // This test pins that boundary so a future "stricter parsing"
-        // refactor doesn't accidentally start including malformed agent
-        // comments in the operator-comment hash.
+        // Run output lives in card events, so the comments the gate sees are only
+        // people's. Classification no longer depends on text: a person's comment that
+        // begins with an HTML comment (even one that looks like an old run-log marker)
+        // is still operator input and changes the hash.
         var body = "operator content";
         var store = new RecordingRunStore { Prior = null };
         var gate = new RerunCacheGate(store, _log);
-        const string malformedBody =
-            "<!-- aiboard-log kind:step run:r1 attempt:1\nstep output marker missing closing marker";
+        const string lookalike = "<!-- aiboard-log kind:step run:r1 attempt:1\nA person wrote this.";
 
-        Assert.True(TaskFileManager.ContainsAgentMarker(malformedBody));
-
-        // Comment with a malformed marker — opening prefix present, closing
-        // "-->" missing.
-        var withMalformed = await gate.EvaluateAsync(
+        var withLookalike = await gate.EvaluateAsync(
             cardId: "42", cardBody: body,
             state: State(), step: Step(), role: Role(),
             stepConfigJson: "{}",
             systemPromptContents: "sys", taskPromptContents: "task",
             existingComments: [
                 new CardComment("op", "operator note", DateTimeOffset.UtcNow.AddMinutes(-2)),
-                new CardComment("bot", malformedBody, DateTimeOffset.UtcNow.AddMinutes(-1)),
+                new CardComment("op", lookalike, DateTimeOffset.UtcNow.AddMinutes(-1)),
             ],
             priorSectionOutputHashes: [],
             ct: CancellationToken.None);
 
-        var withoutMalformed = await gate.EvaluateAsync(
+        var withoutLookalike = await gate.EvaluateAsync(
             cardId: "42", cardBody: body,
             state: State(), step: Step(), role: Role(),
             stepConfigJson: "{}",
@@ -352,9 +307,7 @@ public class RerunCacheGateTests
             priorSectionOutputHashes: [],
             ct: CancellationToken.None);
 
-        // Same input hash — the malformed marker comment was filtered out
-        // because the permissive prefix match still recognises it as agent.
-        Assert.Equal(withMalformed.CurrentInputHash, withoutMalformed.CurrentInputHash);
+        Assert.NotEqual(withLookalike.CurrentInputHash, withoutLookalike.CurrentInputHash);
     }
 
     [Fact]

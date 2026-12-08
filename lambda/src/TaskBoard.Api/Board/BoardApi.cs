@@ -13,9 +13,10 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
     IReadOnlyList<string> Assignees, IReadOnlyDictionary<string, string> Fields, string? ParentId,
     TaskBoard.Board.Steps.StepProgress? Steps = null,
     TaskBoard.Board.Questions.OpenQuestionSummary? Question = null);
-public sealed record CommentDto(string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
+/// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
+public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
-public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<CommentDto> Comments,
+public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
     CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<CardRefDto> BlockedBy);
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields);
@@ -25,9 +26,6 @@ public sealed record CommentBody(string Body);
 /// <summary>Minimal-API endpoints for the web board. All routes require an authenticated Access user.</summary>
 public static partial class BoardApi
 {
-    /// <summary>Agent log comments carry this marker; humans may not post it (would be treated as agent output).</summary>
-    private const string AgentMarker = "aiboard-log";
-
     [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,62}$")]
     private static partial Regex ProjectSlug();
 
@@ -87,13 +85,13 @@ public static partial class BoardApi
             try
             {
                 var card = await board.GetCardAsync(id, ct); // project-scoped; throws if not ours
-                var comments = await CommentsAsync(db, card.Id, ct);
+                var history = await HistoryAsync(db, project, card.Id, ct);
                 var structured = await refs.GetStructuredReferencesAsync(id, ct);
                 var blockers = await deps.GetBlockersAsync(id, ct);
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
                 return Results.Ok(new CardDetailDto(
                     Summary(card), card.Body,
-                    comments,
+                    history,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockers.Select(b => new CardRefDto(b.CardId, b.Title, b.ColumnId)).ToList()));
@@ -111,7 +109,6 @@ public static partial class BoardApi
             if (string.IsNullOrWhiteSpace(req?.Title)) return Results.BadRequest(new { error = "Title is required." });
             if (req.Column is not null && !wf.Contains(req.Column))
                 return Results.BadRequest(new { error = $"Unknown column '{req.Column}'." });
-            if ((req.Body ?? "").Contains(AgentMarker)) return Results.BadRequest(new { error = "Body may not contain agent log markers." });
             try
             {
                 var id = await Client(db, project, user).CreateCardAsync(new CreateCardRequest(
@@ -148,10 +145,9 @@ public static partial class BoardApi
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             if (string.IsNullOrWhiteSpace(req?.Body)) return Results.BadRequest(new { error = "Comment is empty." });
-            if (req.Body.Contains(AgentMarker)) return Results.BadRequest(new { error = "Comment may not contain agent log markers." });
             try
             {
-                await Client(db, project, user).AppendAgentCommentAsync(id, req.Body, ct);
+                await Client(db, project, user).AddCommentAsync(id, req.Body, ct);
                 return Results.NoContent();
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
@@ -166,20 +162,31 @@ public static partial class BoardApi
         {
             Project = project,
             AgentUser = user?.Identity?.Name ?? "aiboard-agent",
-            CommentAuthorKind = user is null ? "agent" : "human",
         });
 
-    /// <summary>Comments with the stored author kind; <paramref name="cardId"/> must already be project-checked.</summary>
-    private static async Task<List<CommentDto>> CommentsAsync(NpgsqlDataSource db, string cardId, CancellationToken ct)
+    /// <summary>
+    /// One timeline: people's comments (<c>board_comment</c>) and the worker's run log (<c>card_event</c>).
+    /// Which table a row came from decides <c>IsAgent</c>, never its text. Ties: events before comments, then id.
+    /// <paramref name="cardId"/> must already be project-checked.
+    /// </summary>
+    private static async Task<List<HistoryEntryDto>> HistoryAsync(NpgsqlDataSource db, string project, string cardId, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
-            "SELECT author, body, created_at_utc, author_kind FROM board_comment WHERE card_id = $1 ORDER BY comment_id");
-        cmd.Parameters.AddWithValue(long.Parse(cardId));
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        var list = new List<CommentDto>();
-        while (await r.ReadAsync(ct))
-            list.Add(new CommentDto(r.GetString(0), r.GetString(1), new DateTimeOffset(r.GetDateTime(2), TimeSpan.Zero), r.GetString(3) == "agent"));
-        return list;
+        var rows = new List<(DateTimeOffset At, int Source, long Id, HistoryEntryDto Entry)>();
+        await using (var cmd = db.CreateCommand(
+            "SELECT comment_id, author, body, created_at_utc FROM board_comment WHERE card_id = $1"))
+        {
+            cmd.Parameters.AddWithValue(long.Parse(cardId));
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                var at = new DateTimeOffset(r.GetDateTime(3), TimeSpan.Zero);
+                rows.Add((at, 1, r.GetInt64(0), new HistoryEntryDto("comment", null, r.GetString(1), r.GetString(2), at, false)));
+            }
+        }
+        var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
+        foreach (var e in await events.ListAsync(cardId, ct))
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true)));
+        return rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList();
     }
 
     /// <summary>Per-request client: scoped to the route's project; writes are attributed to the signed-in user.</summary>

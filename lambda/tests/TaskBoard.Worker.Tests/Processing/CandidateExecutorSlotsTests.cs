@@ -741,9 +741,6 @@ public class CandidateExecutorSlotsTests : IDisposable
 
     private sealed class RecordingBoardClient : ITaskBoardClient
     {
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken ct) => Task.CompletedTask;
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken ct) => Task.CompletedTask;
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken ct) => Task.CompletedTask;
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken ct) => throw new NotImplementedException();
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken ct, IReadOnlyList<string>? excludeStatuses = null) => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken ct) => throw new NotImplementedException();

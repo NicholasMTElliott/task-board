@@ -1,3 +1,4 @@
+using TaskBoard.Board.Events;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -29,13 +30,15 @@ public sealed partial class AgentRunner(
     // don't inject these continue to work — non-cached single-agent steps
     // run identically to the pre-rerun-redesign flow.
     RerunCacheGate? cacheGate = null,
-    // Rerun redesign Problem 2: per-kind comment routing. Optional so older
-    // tests can construct AgentRunner directly; fallback still emits the same
-    // aiboard-log marker shape with append semantics.
-    ICommentRouter? commentRouter = null,
+    // Run-log events (card_event): step output, gate verdicts, notices. Optional so older
+    // tests can construct AgentRunner directly; null drops the entries.
+    ICardEvents? cardEvents = null,
     TaskBoard.Board.Steps.PgStepStore? stepStore = null,
     Steps.QuestionRecorder? questionRecorder = null)
 {
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
+    private const string GateCheckStepName = "gate_check";
+
     private static readonly Regex PlaceholderRegex = PlaceholderPattern();
 
     [GeneratedRegex(@"\{(\w+)\}")]
@@ -122,7 +125,7 @@ public sealed partial class AgentRunner(
         if (state.Transitions.TryGetValue(TransitionKeys.InProgress, out var inProgressTarget))
         {
             await TransitionExecutor.ExecuteAsync(
-                cardId, inProgressTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig);
+                cardId, inProgressTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig, _events);
             logger.LogInformation("Moved card {CardId} to in-progress via {Count} action(s)",
                 cardId, inProgressTarget.Actions.Count);
         }
@@ -160,7 +163,7 @@ public sealed partial class AgentRunner(
                         {
                             await TransitionExecutor.ExecuteAsync(
                                 cardId, mergeOutcome.KickBackTarget, boardClient, logger,
-                                cancellationToken, templateContext, crossReferenceResolver, workflowConfig);
+                                cancellationToken, templateContext, crossReferenceResolver, workflowConfig, _events);
                         }
                         logger.LogInformation("Card {CardId} kicked back due to merge conflict", cardId);
                         return new AgentRunResult(AgentOutcome.ERROR,
@@ -242,10 +245,11 @@ public sealed partial class AgentRunner(
 
             // 5. Fetch comments (used for both cross-references and comments file)
             var comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
+            var runStartEvents = await _events.ListAsync(cardId, cancellationToken);
 
             // 5.1 Resolve cross-references for target card
             var referenceContext = await ResolveCrossReferencesAsync(
-                targetCard, cards, comments, cancellationToken);
+                targetCard, cards, comments, runStartEvents, cancellationToken);
 
             // 5.2 Write filtered task files into the worktree (with reference annotations)
             var referencedCardIds = referenceContext?.References
@@ -333,10 +337,10 @@ public sealed partial class AgentRunner(
 
             // 5.3 Write comments file for the active card
             string? commentsFilePath = null;
-            if (comments.Count > 0)
+            if (comments.Count + runStartEvents.Count > 0)
             {
                 await taskFileManager.WriteCommentsFileAsync(
-                    worktreePath, targetCard.Id, targetCard.Title, comments, cancellationToken);
+                    worktreePath, targetCard.Id, targetCard.Title, comments, runStartEvents, cancellationToken);
                 commentsFilePath = TaskFileManager.GetCommentsFilePath(
                     worktreePath, targetCard.Id, targetCard.Title);
             }
@@ -547,13 +551,9 @@ public sealed partial class AgentRunner(
                               $"Card returned to **{targetCard.ColumnId}** for re-processing."
                             : $"{commentPrefix}\n\n**Shutdown requested** — {stepIndex}/{state.Steps.Count} steps completed. " +
                               $"Card returned to **{targetCard.ColumnId}** for re-processing.";
-                        // kind:shutdown_notice → delete_and_repost (router policy)
-                        // or append fallback when router not wired (test-only).
-                        var shutdownMarker = AiboardLogMarker.Build(
-                            AiboardLogMarker.KindShutdownNotice,
-                            new[] { KeyValuePair.Create("card", cardId) });
-                        await PostKindCommentAsync(cardId, AiboardLogMarker.KindShutdownNotice,
-                            shutdownComment, shutdownMarker, cancellationToken);
+                        // kind:shutdown_notice: one per card, moved to the bottom each time.
+                        await PostEventAsync(new CardEvent(cardId, CardEventKind.ShutdownNotice, shutdownComment,
+                            ReplaceKey: CardEventKind.ShutdownNotice), cancellationToken);
                     }
                     catch (Exception restoreEx)
                     {
@@ -973,7 +973,7 @@ public sealed partial class AgentRunner(
                     try
                     {
                         updateResult = await updateFileProcessor.ProcessUpdatesAsync(
-                            worktreePath, cardId, step.Name, comments, cancellationToken,
+                            worktreePath, cardId, step.Name, cancellationToken,
                             step.GenerationConfig);
                     }
                     catch (Exception ex)
@@ -1148,59 +1148,44 @@ public sealed partial class AgentRunner(
                 }
                 await SafeDbCallAsync(() => runStore.UpdateRunProgressAsync(runId, stepIndex + 1, cancellationToken));
 
-                // 6e. Step comment.
-                // Cache hits post a kind:cache_hit aiboard-log comment via
-                // append (chronological log entry), so the operator can see
-                // every cache decision in the timeline. Full-run steps post
-                // kind:step comments with the same marker grammar.
+                // 6e. Step history entry.
+                // Cache hits post a cache_hit event so the operator can see
+                // every cache decision in the history. Full-run steps post
+                // step events.
                 var stepPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity, step.Role, stepActualProvider, stepActualModel);
 
                 if (cacheHit)
                 {
                     var src = cacheResult!.Source!;
-                    var cacheFields = new[]
-                    {
-                        KeyValuePair.Create("state", state.Name),
-                        KeyValuePair.Create("step", step.Name),
-                        KeyValuePair.Create("run", runId),
-                        KeyValuePair.Create("outcome", AgentOutcome.COMPLETE.ToString()),
-                        KeyValuePair.Create("attempt", stepAttempt.ToString(CultureInfo.InvariantCulture)),
-                        KeyValuePair.Create("source_run", src.RunId),
-                    };
-                    var cacheMarker = AiboardLogMarker.Build(AiboardLogMarker.KindCacheHit, cacheFields);
                     var cacheBody =
                         $"{stepPrefix}\n\n" +
                         $"**Step: {step.Name}** — cache hit\n\n" +
                         $"Skipped: inputs unchanged since run `{src.RunId}` (completed " +
                         $"{src.CompletedAtUtc.UtcDateTime:yyyy-MM-dd HH:mm} UTC). Prior result reused.";
-                    await PostKindCommentAsync(cardId, AiboardLogMarker.KindCacheHit,
-                        cacheBody, cacheMarker, cancellationToken);
+                    await PostEventAsync(new CardEvent(cardId, CardEventKind.CacheHit, cacheBody,
+                        State: state.Name, Step: step.Name, RunId: runId,
+                        Outcome: AgentOutcome.COMPLETE.ToString(), Attempt: stepAttempt,
+                        Data: new Dictionary<string, string> { ["source_run"] = src.RunId }),
+                        cancellationToken);
                 }
                 else
                 {
                     var stepBody = $"{stepPrefix}\n\n**Step: {step.Name}**\n\n{FormatComment(lastResult, includeConversationLog: runStore is NullRunStore)}";
                     if (updateResult.HasUpdates)
                         stepBody += FormatUpdateSummary(updateResult);
-                    var marker = AiboardLogMarker.Build(
-                        AiboardLogMarker.KindStep,
-                        new[]
-                        {
-                            KeyValuePair.Create("state", state.Name),
-                            KeyValuePair.Create("step", step.Name),
-                            KeyValuePair.Create("run", runId),
-                            KeyValuePair.Create("outcome", lastResult.Outcome.ToString()),
-                            KeyValuePair.Create("attempt", stepAttempt.ToString(CultureInfo.InvariantCulture)),
-                        });
-                    await PostKindCommentAsync(cardId, AiboardLogMarker.KindStep,
-                        stepBody, marker, cancellationToken);
+                    await PostEventAsync(new CardEvent(cardId, CardEventKind.Step, stepBody,
+                        State: state.Name, Step: step.Name, RunId: runId,
+                        Outcome: lastResult.Outcome.ToString(), Attempt: stepAttempt),
+                        cancellationToken);
                 }
 
                 // 6e-ii. Refresh comments file so the next step sees this step's output
                 comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
-                if (comments.Count > 0)
+                var historyEvents = await _events.ListAsync(cardId, cancellationToken);
+                if (comments.Count + historyEvents.Count > 0)
                 {
                     await taskFileManager.WriteCommentsFileAsync(
-                        worktreePath, targetCard.Id, targetCard.Title, comments, cancellationToken);
+                        worktreePath, targetCard.Id, targetCard.Title, comments, historyEvents, cancellationToken);
                     commentsFilePath ??= TaskFileManager.GetCommentsFilePath(
                         worktreePath, targetCard.Id, targetCard.Title);
                 }
@@ -1218,7 +1203,7 @@ public sealed partial class AgentRunner(
                     if (state.Transitions.TryGetValue(outcomeKey, out var stepOutcomeTarget))
                     {
                         await TransitionExecutor.ExecuteAsync(
-                            cardId, stepOutcomeTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig);
+                            cardId, stepOutcomeTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig, _events);
                         logger.LogInformation("Step '{StepName}' returned {Outcome}, executed transition for card {CardId}",
                             step.Name, outcomeKey, cardId);
                     }
@@ -1332,7 +1317,7 @@ public sealed partial class AgentRunner(
             if (state.Transitions.TryGetValue(completeKey, out var completeTarget))
             {
                 await TransitionExecutor.ExecuteAsync(
-                    cardId, completeTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig);
+                    cardId, completeTarget, boardClient, logger, cancellationToken, templateContext, crossReferenceResolver, workflowConfig, _events);
                 logger.LogInformation("Executed {Outcome} transition for card {CardId}", completeKey, cardId);
             }
 
@@ -1381,22 +1366,9 @@ public sealed partial class AgentRunner(
                     $"**Rate limited** — card returned to **{targetCard.ColumnId}** for re-processing.\n\n" +
                     $"This is not a problem with the ticket — the agent's usage limit was reached. " +
                     $"The card can be picked up again when the limit resets, or by another agent.";
-                if (commentRouter is not null)
-                {
-                    // kind:rate_limit_notice → delete_and_repost (status notice;
-                    // the latest one chronologically is the "live" state of the
-                    // card's rate-limit context).
-                    var marker = AiboardLogMarker.Build(
-                        AiboardLogMarker.KindRateLimitNotice,
-                        new[] { KeyValuePair.Create("card", cardId) });
-                    await commentRouter.PostAsync(cardId, AiboardLogMarker.KindRateLimitNotice,
-                        rateLimitComment, marker, cancellationToken);
-                }
-                else
-                {
-                    await boardClient.UpsertAgentCommentAsync(
-                        cardId, rateLimitComment, $"<!-- agent-rate-limit:{cardId} -->", cancellationToken);
-                }
+                // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time.
+                await PostEventAsync(new CardEvent(cardId, CardEventKind.RateLimitNotice, rateLimitComment,
+                    ReplaceKey: CardEventKind.RateLimitNotice), cancellationToken);
             }
             catch (Exception restoreEx)
             {
@@ -1466,7 +1438,7 @@ public sealed partial class AgentRunner(
                 if (state.Transitions.TryGetValue(TransitionKeys.Error, out var errorTarget))
                 {
                     await TransitionExecutor.ExecuteAsync(
-                        cardId, errorTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                        cardId, errorTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
                 }
             }
             catch (Exception postEx)
@@ -1562,9 +1534,9 @@ public sealed partial class AgentRunner(
         try
         {
             var lines = string.Join("\n", labels.Zip(fixes, (l, f) => $"- {l}: {f.Title}"));
-            await boardClient.AppendAgentCommentAsync(cardId,
-                $"<!-- aiboard-log kind:step_loop step:rework -->\nCode review round {round} found {fixes.Count} problem(s). Added fix steps:\n{lines}",
-                cancellationToken);
+            await PostEventAsync(new CardEvent(cardId, CardEventKind.StepLoop,
+                $"Code review round {round} found {fixes.Count} problem(s). Added fix steps:\n{lines}",
+                Step: "rework"), cancellationToken);
         }
         catch (Exception ex)
         {
@@ -2033,8 +2005,8 @@ public sealed partial class AgentRunner(
         // executor — the verdict would be identical. Avoids paying gate-check
         // tokens on every re-run that didn't change inputs.
         //
-        // The hashed bundle is the operator-authored prefix + non-aiboard-log
-        // comments + every prior step's section_output_hash + gate config JSON
+        // The hashed bundle is the operator-authored prefix + people's
+        // comments (events are excluded) + every prior step's section_output_hash + gate config JSON
         // + gate system prompt + the fully resolved gate prompt with
         // {StepHistory} normalized to omit execution_kind (full_run vs
         // cache_hit is audit metadata, not semantic input). The prompt still
@@ -2163,27 +2135,20 @@ public sealed partial class AgentRunner(
                     SectionUpdateJson: null);
                 await SafeDbCallAsync(() => runStore.SaveStepResultAsync(cacheGateRecord, cancellationToken));
 
-                // Post a kind:cache_hit comment so the operator can see the
-                // gate decision in the timeline. Same shape as main-step
+                // Post a kind:cache_hit event so the operator can see the
+                // gate decision in the history. Same shape as main-step
                 // cache hits.
-                var cacheFields = new[]
-                {
-                    KeyValuePair.Create("state", state.Name),
-                    KeyValuePair.Create("step", "gate_check"),
-                    KeyValuePair.Create("run", runId),
-                    KeyValuePair.Create("outcome", AgentOutcome.COMPLETE.ToString()),
-                    KeyValuePair.Create("attempt", gateAttempt.ToString(CultureInfo.InvariantCulture)),
-                    KeyValuePair.Create("source_run", src.RunId),
-                };
-                var cacheMarker = AiboardLogMarker.Build(AiboardLogMarker.KindCacheHit, cacheFields);
                 var cachePrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity, gateCheck.Role, gateRole.Provider, gateRole.Model);
                 var cacheBody =
                     $"{cachePrefix}\n\n" +
                     $"**Gate check** — cache hit\n\n" +
                     $"Skipped: gate inputs unchanged since run `{src.RunId}` (completed " +
                     $"{src.CompletedAtUtc.UtcDateTime:yyyy-MM-dd HH:mm} UTC). Prior verdict reused.";
-                await PostKindCommentAsync(cardId, AiboardLogMarker.KindCacheHit,
-                    cacheBody, cacheMarker, cancellationToken);
+                await PostEventAsync(new CardEvent(cardId, CardEventKind.CacheHit, cacheBody,
+                    State: state.Name, Step: GateCheckStepName, RunId: runId,
+                    Outcome: AgentOutcome.COMPLETE.ToString(), Attempt: gateAttempt,
+                    Data: new Dictionary<string, string> { ["source_run"] = src.RunId }),
+                    cancellationToken);
 
                 // PASS with no requested optional steps — the cached gate's
                 // optional steps already ran on the source run; this re-run
@@ -2306,7 +2271,7 @@ public sealed partial class AgentRunner(
 
                 if (state.Transitions.TryGetValue(TransitionKeys.NeedsInfo, out var questionsTarget))
                     await TransitionExecutor.ExecuteAsync(
-                        cardId, questionsTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                        cardId, questionsTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
 
                 return new GateCheckResult(
                     new AgentRunResult(AgentOutcome.NEEDS_INFO, gateResult.Detail, gateResult.Questions),
@@ -2350,7 +2315,7 @@ public sealed partial class AgentRunner(
 
                     if (state.Transitions.TryGetValue(TransitionKeys.NeedsInfo, out var questionsCol))
                         await TransitionExecutor.ExecuteAsync(
-                            cardId, questionsCol, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                            cardId, questionsCol, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
 
                     return new GateCheckResult(
                         new AgentRunResult(AgentOutcome.NEEDS_INFO, gateResult.Detail, gateResult.Questions),
@@ -2367,7 +2332,7 @@ public sealed partial class AgentRunner(
                 var transitionKey = state.Transitions.ContainsKey(TransitionKeys.GateFail) ? TransitionKeys.GateFail : TransitionKeys.Error;
                 if (state.Transitions.TryGetValue(transitionKey, out var gateFailTarget))
                     await TransitionExecutor.ExecuteAsync(
-                        cardId, gateFailTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                        cardId, gateFailTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
 
                 return new GateCheckResult(new AgentRunResult(AgentOutcome.ERROR, gateResult.Detail), null);
             }
@@ -2375,9 +2340,8 @@ public sealed partial class AgentRunner(
     }
 
     /// <summary>
-    /// Posts a gate-check comment via the comment router (kind:gate). Centralises
-    /// the gate's four emit sites (warning / NEEDS_INFO / escalate / ERROR) so
-    /// they all use the same marker shape.
+    /// Posts a gate-check event (kind gate). Centralises
+    /// the gate's four emit sites (warning / NEEDS_INFO / escalate / ERROR).
     /// </summary>
     private async Task PostGateCommentAsync(
         string cardId,
@@ -2388,17 +2352,9 @@ public sealed partial class AgentRunner(
         CancellationToken cancellationToken,
         int attempt)
     {
-        var fields = new List<KeyValuePair<string, string>>
-        {
-            KeyValuePair.Create("state", state.Name),
-            KeyValuePair.Create("step", "gate_check"),
-            KeyValuePair.Create("run", runId),
-            KeyValuePair.Create("outcome", outcomeLabel),
-            KeyValuePair.Create("attempt", attempt.ToString(CultureInfo.InvariantCulture)),
-        };
-
-        var marker = AiboardLogMarker.Build(AiboardLogMarker.KindGate, fields);
-        await PostKindCommentAsync(cardId, AiboardLogMarker.KindGate, body, marker, cancellationToken);
+        await PostEventAsync(new CardEvent(cardId, CardEventKind.Gate, body,
+            State: state.Name, Step: GateCheckStepName, RunId: runId, Outcome: outcomeLabel, Attempt: attempt),
+            cancellationToken);
     }
 
     /// <summary>
@@ -2586,28 +2542,19 @@ public sealed partial class AgentRunner(
             // Build a per-step prefix so the header reflects the actual specialist-reviewer role.
             var optionalStepPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity, step.Role, optionalActualProvider, optionalActualModel);
             var stepBody = $"{optionalStepPrefix}\n\n**Optional Step: {step.Name}**\n\n{FormatComment(result, includeConversationLog: runStore is NullRunStore)}";
-            // kind:optional → append (chronological log entry). Marker carries
-            // attempt for cross-run correlation; no legacy fallback (rerun
-            // redesign Problem 2: only aiboard-log markers are emitted).
-            var optMarker = AiboardLogMarker.Build(
-                AiboardLogMarker.KindOptional,
-                new[]
-                {
-                    KeyValuePair.Create("state", state.Name),
-                    KeyValuePair.Create("step", step.Name),
-                    KeyValuePair.Create("run", runId),
-                    KeyValuePair.Create("outcome", result.Outcome.ToString()),
-                    KeyValuePair.Create("attempt", optionalAttempt.ToString(CultureInfo.InvariantCulture)),
-                });
-            await PostKindCommentAsync(cardId, AiboardLogMarker.KindOptional,
-                stepBody, optMarker, cancellationToken);
+            // kind:optional → appended history entry; attempt carried for cross-run correlation.
+            await PostEventAsync(new CardEvent(cardId, CardEventKind.Optional, stepBody,
+                State: state.Name, Step: step.Name, RunId: runId,
+                Outcome: result.Outcome.ToString(), Attempt: optionalAttempt),
+                cancellationToken);
 
             // Refresh comments file for the next step
             var comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
-            if (comments.Count > 0)
+            var events = await _events.ListAsync(cardId, cancellationToken);
+            if (comments.Count + events.Count > 0)
             {
                 await taskFileManager.WriteCommentsFileAsync(
-                    worktreePath, targetCard.Id, targetCard.Title, comments, cancellationToken);
+                    worktreePath, targetCard.Id, targetCard.Title, comments, events, cancellationToken);
                 commentsFilePath ??= TaskFileManager.GetCommentsFilePath(
                     worktreePath, targetCard.Id, targetCard.Title);
             }
@@ -2621,7 +2568,7 @@ public sealed partial class AgentRunner(
                 var outcomeKey = result.Outcome.ToString();
                 if (state.Transitions.TryGetValue(outcomeKey, out var optOutcomeTarget))
                     await TransitionExecutor.ExecuteAsync(
-                        cardId, optOutcomeTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                        cardId, optOutcomeTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
 
                 return new AgentRunResult(result.Outcome, result.Detail, result.Questions);
             }
@@ -2892,21 +2839,35 @@ public sealed partial class AgentRunner(
     }
 
     /// <summary>
-    /// Counts previous consecutive gate check failures for a card by inspecting comments.
+    /// Counts the card's consecutive gate-check failures for this state: gate ERROR events since the
+    /// last gate event for the state that was not an ERROR (a pass, concerns, a warning, an
+    /// escalation, a section_diagnostic event or a cached gate_check ends the streak). Events are matched on the state name as stored, spaces included.
     /// </summary>
     private async Task<int> CountGateCheckFailuresAsync(
         string cardId, string stateName, CancellationToken cancellationToken)
     {
         try
         {
-            var comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
-            // Match the new aiboard-log shape (kind:gate ... outcome:ERROR ...)
-            // for the given state.
-            return comments.Count(c =>
-                c.Body.Contains("<!-- aiboard-log ", StringComparison.Ordinal)
-                && c.Body.Contains("kind:gate", StringComparison.Ordinal)
-                && c.Body.Contains($"state:{stateName}", StringComparison.Ordinal)
-                && c.Body.Contains("outcome:ERROR", StringComparison.Ordinal));
+            var events = await _events.ListAsync(cardId, cancellationToken);
+            var failures = 0;
+            for (var i = events.Count - 1; i >= 0; i--)
+            {
+                var e = events[i];
+                if (e.State != stateName)
+                    continue;
+                // Gate-check decisions: the gate event itself, or a cache-hit event for the gate step.
+                // Any gate event for the state (including section_diagnostic, whose Step is the diagnosed
+                // step) that is not a gate_check ERROR ends the streak.
+                var isGateCheckError = e.Kind == CardEventKind.Gate && e.Step == GateCheckStepName && e.Outcome == "ERROR";
+                var isGateEvent = e.Kind == CardEventKind.Gate
+                    || (e.Kind == CardEventKind.CacheHit && e.Step == GateCheckStepName);
+                if (!isGateEvent)
+                    continue;
+                if (!isGateCheckError)
+                    break;
+                failures++;
+            }
+            return failures;
         }
         catch (Exception ex)
         {
@@ -3205,7 +3166,7 @@ public sealed partial class AgentRunner(
         if (state.Transitions.TryGetValue(outcomeKey, out var outcomeTarget))
         {
             await TransitionExecutor.ExecuteAsync(
-                originalCard.Id, outcomeTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig);
+                originalCard.Id, outcomeTarget, boardClient, logger, cancellationToken, crossRefResolver: crossReferenceResolver, workflowConfig: workflowConfig, cardEvents: _events);
             logger.LogInformation("Executed {Outcome} transition for card {CardId}", outcomeKey, originalCard.Id);
         }
         else
@@ -3231,6 +3192,7 @@ public sealed partial class AgentRunner(
         BoardCard targetCard,
         IReadOnlyList<BoardCard> allCards,
         IReadOnlyList<CardComment> comments,
+        IReadOnlyList<CardEventRecord> events,
         CancellationToken cancellationToken)
     {
         // Parse body for text references
@@ -3238,7 +3200,11 @@ public sealed partial class AgentRunner(
             targetCard.Body, cancellationToken);
 
         // Parse comments for text references, then tag them for the cross-references section
-        var commentText = string.Join("\n", comments.Select(c => c.Body));
+        // Agent output (events) is scanned too, so #N mentions in earlier steps still resolve.
+        // Candidate events (losers and the evaluator's audit trail) are excluded, same as the comments file
+        // TaskFileManager writes: a card mentioned only by a losing candidate must not be pulled in.
+        var commentText = string.Join("\n", comments.Select(c => c.Body)
+            .Concat(events.Where(e => e.Kind != CardEventKind.Candidate).Select(e => e.Body)));
         var rawCommentRefs = await crossReferenceResolver.ParseTextReferencesAsync(
             commentText, cancellationToken);
         var commentRefs = rawCommentRefs
@@ -3429,26 +3395,8 @@ public sealed partial class AgentRunner(
         }
     }
 
-    /// <summary>
-    /// Posts an agent comment via <see cref="ICommentRouter"/> when wired,
-    /// falling back to a direct append with the same aiboard-log marker when
-    /// the router was not registered (test-only path). The marker shape is
-    /// identical across both branches — legacy per-shape markers (agent-step,
-    /// agent-run, gate-check, etc.) are not emitted any longer (rerun
-    /// redesign Problem 2: only aiboard-log).
-    /// </summary>
-    private async Task PostKindCommentAsync(
-        string cardId, string kind, string body, string marker, CancellationToken ct)
-    {
-        if (commentRouter is not null)
-        {
-            await commentRouter.PostAsync(cardId, kind, body, marker, ct);
-            return;
-        }
-        // Test-only fallback: route shape always matches "Append" semantics.
-        // Production wires the router via DI, so this branch is unreachable.
-        await boardClient.AppendAgentCommentAsync(cardId, $"{marker}\n{body}", ct);
-    }
+    /// <summary>Writes one run-log entry (card_event). Callers decide whether a failure is fatal.</summary>
+    private Task PostEventAsync(CardEvent e, CancellationToken ct) => _events.AddAsync(e, ct);
 
     private async Task PostRunCommentAsync(
         string cardId,
@@ -3458,22 +3406,15 @@ public sealed partial class AgentRunner(
         string body,
         CancellationToken ct)
     {
-        var marker = AiboardLogMarker.Build(
-            AiboardLogMarker.KindRun,
-            new[]
-            {
-                KeyValuePair.Create("state", state.Name),
-                KeyValuePair.Create("run", runId),
-                KeyValuePair.Create("outcome", outcome),
-            });
-        await PostKindCommentAsync(cardId, AiboardLogMarker.KindRun, body, marker, ct);
+        await PostEventAsync(new CardEvent(cardId, CardEventKind.Run, body,
+            State: state.Name, RunId: runId, Outcome: outcome), ct);
     }
 
     /// <summary>
-    /// Surfaces a malformed-section diagnostic to the operator via a comment
-    /// (kind:gate, append) so the issue is visible on the card timeline as well
-    /// as in logs. Best-effort: a comment-post failure is logged but does not
-    /// break the run. Logs are always emitted regardless of comment success.
+    /// Surfaces a malformed-section diagnostic to the operator as a gate event
+    /// so the issue is visible on the card history as well
+    /// as in logs. Best-effort: a post failure is logged but does not
+    /// break the run. Logs are always emitted regardless of success.
     /// </summary>
     private async Task SurfaceSectionDiagnosticAsync(
         string cardId,
@@ -3499,40 +3440,15 @@ public sealed partial class AgentRunner(
 
         try
         {
-            if (commentRouter is not null)
-            {
-                var marker = AiboardLogMarker.Build(
-                    AiboardLogMarker.KindGate,
-                    new[]
-                    {
-                        KeyValuePair.Create("state", stateName),
-                        KeyValuePair.Create("step", diagnostic.StepName),
-                        KeyValuePair.Create("run", runId),
-                        KeyValuePair.Create("outcome", "section_diagnostic"),
-                        KeyValuePair.Create("kind_detail", diagnostic.Kind.ToString()),
-                    });
-                await commentRouter.PostAsync(cardId, AiboardLogMarker.KindGate,
-                    body, marker, cancellationToken);
-            }
-            else
-            {
-                var marker = AiboardLogMarker.Build(
-                    AiboardLogMarker.KindGate,
-                    new[]
-                    {
-                        KeyValuePair.Create("state", stateName),
-                        KeyValuePair.Create("step", diagnostic.StepName),
-                        KeyValuePair.Create("run", runId),
-                        KeyValuePair.Create("outcome", "section_diagnostic"),
-                    });
-                await boardClient.AppendAgentCommentAsync(
-                    cardId, $"{marker}\n{body}", cancellationToken);
-            }
+            await PostEventAsync(new CardEvent(cardId, CardEventKind.Gate, body,
+                State: stateName, Step: diagnostic.StepName, RunId: runId, Outcome: "section_diagnostic",
+                Data: new Dictionary<string, string> { ["kind_detail"] = diagnostic.Kind.ToString() }),
+                cancellationToken);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex,
-                "Failed to post section diagnostic comment for card {CardId} step {Step}",
+                "Failed to post section diagnostic event for card {CardId} step {Step}",
                 cardId, diagnostic.StepName);
         }
     }

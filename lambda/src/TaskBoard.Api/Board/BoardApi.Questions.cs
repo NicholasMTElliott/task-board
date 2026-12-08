@@ -57,8 +57,6 @@ public static partial class BoardApi
                     return Results.BadRequest(new { error = $"Answer {name}: pick an option or type your own answer." });
                 if (text is { Length: > MaxAnswerText })
                     return Results.BadRequest(new { error = $"Your answer to {name} is over {MaxAnswerText} characters." });
-                if (text?.Contains(AgentMarker) == true)
-                    return Results.BadRequest(new { error = "Answers may not contain agent log markers." });
                 answers[q.Id] = new QuestionAnswer(selected, string.IsNullOrEmpty(text) ? null : text);
             }
 
@@ -86,8 +84,7 @@ public static partial class BoardApi
 
     /// <summary>
     /// The owner's answers as plain text for the card history and the agent's next prompt. Question and
-    /// option text was written by the agent, so it is quoted ("> " lines, quoted labels) and its log
-    /// markers are neutralised; only the "Owner's …" lines are the owner's own words.
+    /// option text was written by the agent, so it is quoted ("> " lines, quoted labels); only the "Owner's …" lines are the owner's own words.
     /// </summary>
     internal static string FormatAnswers(IReadOnlyList<QuestionView> open, IReadOnlyDictionary<long, QuestionAnswer> answers)
     {
@@ -103,11 +100,9 @@ public static partial class BoardApi
         return sb.ToString().TrimEnd();
     }
 
-    private static string Neutralise(string agentText) => agentText.Replace(AgentMarker, "aiboard_log", StringComparison.OrdinalIgnoreCase);
-
     private static string QuoteBlock(string agentText) =>
-        string.Join("\n", Neutralise(agentText).Replace("\r", "").Split('\n').Select(l => "> " + l));
+        string.Join("\n", agentText.Replace("\r", "").Split('\n').Select(l => "> " + l));
 
     private static string OneLine(string agentText) =>
-        Neutralise(agentText).Replace("\r", " ").Replace("\n", " ").Replace("\"", "'").Trim();
+        agentText.Replace("\r", " ").Replace("\n", " ").Replace("\"", "'").Trim();
 }

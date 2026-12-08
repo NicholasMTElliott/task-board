@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 
@@ -29,6 +31,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = Config().ResolveState(card)!;
 
@@ -37,17 +40,17 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Create database", "", "Ready for Implementation"));
 
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
         Assert.True(result.IsBlocked);
         Assert.Equal("5", result.UnresolvedBlockers[0].CardId);
-        await board.Received(1).UpsertAgentCommentAsync(
-            "10",
-            Arg.Is<string>(s => s.Contains("#5")),
-            "<!-- agent-dependency-blocked -->",
-            Arg.Any<CancellationToken>());
+        var blocked = Assert.Single(events.Added);
+        Assert.Equal("10", blocked.CardId);
+        Assert.Equal(CardEventKind.DependencyBlocked, blocked.Kind);
+        Assert.Equal(CardEventKind.DependencyBlocked, blocked.ReplaceKey);
+        Assert.Contains("#5", blocked.Body);
         await store.Received(1).RecordBlockedAsync(
             "10",
             Arg.Is<IReadOnlyList<CardDependency>>(b => b.Count == 1 && b[0].CardId == "5"),
@@ -61,6 +64,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var config = Config();
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = config.ResolveState(card)!;
@@ -70,13 +74,12 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Create database", "", "Done"));
 
-        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
         Assert.False(result.IsBlocked);
-        await board.DidNotReceive().UpsertAgentCommentAsync(
-            "10", Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Empty(events.Added);
         await store.Received(1).RecordBlockedAsync(
             "10",
             Arg.Is<IReadOnlyList<CardDependency>>(b => b.Count == 0),
@@ -93,11 +96,12 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var config = Config(new DependencyPolicy(Enabled: true, EnforcedStates: null));
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = config.ResolveState(card)!;
 
-        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
@@ -113,13 +117,14 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = Config().ResolveState(card)!;
 
         deps.GetBlockersAsync("10", Arg.Any<CancellationToken>())
             .Returns([new CardDependency("5", "Done blocker", IsClosed: true, StateReason: "completed")]);
 
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
@@ -136,6 +141,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = Config().ResolveState(card)!;
 
@@ -144,7 +150,7 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Abandoned", "", "Backlog"));
 
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
@@ -159,13 +165,14 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = Config().ResolveState(card)!;
 
         deps.GetBlockersAsync("10", Arg.Any<CancellationToken>())
             .ThrowsAsync(new InvalidOperationException("gh exited with code 1"));
 
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
@@ -180,6 +187,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var card1 = new BoardCard("10", "Card A", "", "Ready for Implementation");
         var card2 = new BoardCard("11", "Card B", "", "Ready for Implementation");
         var state = Config().ResolveState(card1)!;
@@ -189,7 +197,7 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Shared", "", "Ready for Implementation"));
 
-        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, Config(), store, NullLogger<DependencyGuard>.Instance, events);
         var cache = new Dictionary<string, BoardCard>(StringComparer.Ordinal);
 
         await guard.CheckAsync(card1, state, "polling", CancellationToken.None, cache);
@@ -204,11 +212,12 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var config = Config(new DependencyPolicy(Enabled: false));
         var card = new BoardCard("10", "Implement API", "", "Ready for Implementation");
         var state = config.ResolveState(card)!;
 
-        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance, events);
 
         var result = await guard.CheckAsync(card, state, "test", CancellationToken.None);
 
@@ -222,6 +231,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
@@ -247,7 +257,7 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Create database", "", "Ready for Implementation"));
 
-        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance, events);
         var runner = new AgentRunner(
             board,
             AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
@@ -275,6 +285,7 @@ public class DependencyGuardTests
         var board = Substitute.For<ITaskBoardClient>();
         var deps = Substitute.For<ICardDependencyClient>();
         var store = Substitute.For<IDependencyWaitStore>();
+        var events = new FakeCardEvents();
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
@@ -297,7 +308,7 @@ public class DependencyGuardTests
         board.GetCardAsync("5", Arg.Any<CancellationToken>())
             .Returns(new BoardCard("5", "Create database", "", "Approved"));
 
-        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance);
+        var guard = new DependencyGuard(board, deps, config, store, NullLogger<DependencyGuard>.Instance, events);
         var runner = new MergeRunner(
             board,
             new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance),

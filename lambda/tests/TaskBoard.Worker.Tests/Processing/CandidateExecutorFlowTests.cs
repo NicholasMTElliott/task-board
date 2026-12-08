@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -29,6 +31,7 @@ public class CandidateExecutorFlowTests : IDisposable
     private readonly GitWorkspaceManager _git;
     private readonly RecordingRunStore _runStore;
     private readonly RecordingBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
 
     public CandidateExecutorFlowTests()
     {
@@ -105,10 +108,10 @@ public class CandidateExecutorFlowTests : IDisposable
         Assert.Equal(7m, verdicts.Single(v => v.CandidateIndex == 0).QualityScore);
         Assert.Equal(8.5m, verdicts.Single(v => v.CandidateIndex == 1).QualityScore);
 
-        // Per-candidate audit comments + evaluator-driven step comment posted.
-        // (CandidateExecutor posts the per-candidate ones; AgentRunner posts the
-        // step-level comment, which this test does NOT exercise.)
-        Assert.Equal(2, _boardClient.Comments.Count(c => c.Marker.Contains("kind:candidate")));
+        // Per-candidate audit events written.
+        // (CandidateExecutor writes the per-candidate ones; AgentRunner writes the
+        // step-level event, which this test does NOT exercise.)
+        Assert.Equal(2, _events.OfKind(CardEventKind.Candidate).Count());
     }
 
     // ── V22: evaluator_prompt_chars persisted on evaluator step row ──────────
@@ -195,7 +198,8 @@ public class CandidateExecutorFlowTests : IDisposable
         var resolver = new MapResolver(byProvider);
         var candidateExecutor = new CandidateExecutor(
             _git, resolver, _runStore, _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         var request = NewRequest(
             stepName: "create_design",
@@ -232,7 +236,8 @@ public class CandidateExecutorFlowTests : IDisposable
         var resolver = new MapResolver(byProvider);
         var candidateExecutor = new CandidateExecutor(
             _git, resolver, _runStore, _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         // Build a single-candidate slot WITH no evaluator.
         var systemPromptFile = Path.Combine(_repoRoot, "system.md");
@@ -468,7 +473,8 @@ public class CandidateExecutorFlowTests : IDisposable
             new MapResolver(byProvider),
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
             providers: ["docker-claude-cli", "docker-opencode"],
@@ -521,7 +527,8 @@ public class CandidateExecutorFlowTests : IDisposable
             new MapResolver(byProvider),
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
             providers: ["docker-claude-cli", "docker-opencode"],
@@ -568,7 +575,8 @@ public class CandidateExecutorFlowTests : IDisposable
             new MapResolver(byProvider),
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
             providers: ["docker-claude-cli", "docker-opencode"],
@@ -661,7 +669,8 @@ public class CandidateExecutorFlowTests : IDisposable
         var resolver = new MapResolver(byProvider);
 
         var executor = new CandidateExecutor(_git, resolver, _runStore, _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         var request = NewRequest(
             stepName: "create_design",
@@ -733,7 +742,8 @@ public class CandidateExecutorFlowTests : IDisposable
             new MapResolver(byProvider),
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         var request = NewRequest(
             stepName: "implement",
@@ -904,7 +914,8 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
-            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance);
+            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         // Re-use NewRequest's shape but inject CommentsFilePath. NewRequest's
         // default leaves it null; we want it set to the canonical path so the
@@ -989,7 +1000,8 @@ public class CandidateExecutorFlowTests : IDisposable
         };
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
-            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance);
+            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         // NewRequest defaults CommentsFilePath: null.
         var request = NewRequest("implement", ["docker-claude-cli"]);
@@ -1026,7 +1038,8 @@ public class CandidateExecutorFlowTests : IDisposable
         };
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
-            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance);
+            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         var request = NewRequest("implement", ["docker-opencode"]);
         await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
@@ -1066,7 +1079,8 @@ public class CandidateExecutorFlowTests : IDisposable
         };
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
-            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance);
+            _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         // Two-candidate group with an evaluator wired to docker-opencode.
         var systemPromptFile = Path.Combine(_repoRoot, "system.md");
@@ -1236,7 +1250,8 @@ public class CandidateExecutorFlowTests : IDisposable
             resolver,
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
     }
 
     private CandidateGroupRequest NewRequest(
@@ -1454,46 +1469,9 @@ public class CandidateExecutorFlowTests : IDisposable
         public string GroupShortHash => GroupId.ToString("N")[..8];
     }
 
-    /// <summary>Board client that records every comment upsert. Other methods throw.</summary>
+    /// <summary>Board client for CandidateExecutor tests. The executor needs no board access; every method throws.</summary>
     private sealed class RecordingBoardClient : ITaskBoardClient
     {
-        public List<RecordedComment> Comments { get; } = new();
-
-        public Task UpsertAgentCommentAsync(
-            string cardId, string body, string marker, CancellationToken cancellationToken)
-        {
-            Comments.Add(new RecordedComment(cardId, body, marker));
-            return Task.CompletedTask;
-        }
-
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken cancellationToken)
-        {
-            // Extract the leading aiboard-log / legacy marker from the body so
-            // existing tests that introspect by marker still work. The
-            // CandidateExecutor / AgentRunner call sites prepend the marker
-            // followed by a newline.
-            var extracted = ExtractLeadingMarker(commentBody);
-            Comments.Add(new RecordedComment(cardId, commentBody, extracted));
-            return Task.CompletedTask;
-        }
-
-        private static string ExtractLeadingMarker(string body)
-        {
-            const string Open = "<!--";
-            const string Close = "-->";
-            var trimmed = body.TrimStart();
-            if (!trimmed.StartsWith(Open, StringComparison.Ordinal)) return "";
-            var endIdx = trimmed.IndexOf(Close, StringComparison.Ordinal);
-            if (endIdx < 0) return "";
-            return trimmed[..(endIdx + Close.Length)];
-        }
-
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken cancellationToken)
-        {
-            Comments.RemoveAll(c => c.CardId == cardId && c.Body.Contains(markerSubstring, StringComparison.Ordinal));
-            return Task.CompletedTask;
-        }
-
         // Methods CandidateExecutor doesn't call — surface as test failures if hit.
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
             => throw new NotImplementedException();
@@ -1523,5 +1501,4 @@ public class CandidateExecutorFlowTests : IDisposable
             => throw new NotImplementedException();
     }
 
-    private sealed record RecordedComment(string CardId, string Body, string Marker);
 }

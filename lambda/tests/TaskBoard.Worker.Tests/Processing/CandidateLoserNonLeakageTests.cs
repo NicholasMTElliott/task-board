@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -253,6 +255,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
         var cardBody = "Operator requirements for X.";
         var currentColumn = "list-design";
         var commentsList = new List<CardComment>();
+        var events = new FakeCardEvents();
 
         var boardClient = Substitute.For<ITaskBoardClient>();
         boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
@@ -265,10 +268,6 @@ public class CandidateLoserNonLeakageTests : IDisposable
         boardClient.UpdateCardBodyAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask)
             .AndDoes(ci => cardBody = ci.ArgAt<string>(1));
-        boardClient.AppendAgentCommentAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => commentsList.Add(new CardComment(
-                "bot", ci.ArgAt<string>(1), DateTimeOffset.UtcNow.AddSeconds(commentsList.Count))));
         // Simulate the operator manually moving the card to "list-impl" between
         // states by switching `currentColumn` after Design completes.
         boardClient.MoveCardToColumnAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -362,7 +361,8 @@ public class CandidateLoserNonLeakageTests : IDisposable
         var candidateExecutor = new CandidateExecutor(
             _git, resolver, runStore,
             boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: events);
 
         var runner = new AgentRunner(
             boardClient,
@@ -372,12 +372,13 @@ public class CandidateLoserNonLeakageTests : IDisposable
             workflow.Normalised(),
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(boardClient, workflow.Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(boardClient, workflow.Normalised(), new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: events),
             runStore,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
             NullLogger<AgentRunner>.Instance,
-            candidateExecutor: candidateExecutor);
+            candidateExecutor: candidateExecutor,
+            cardEvents: events);
 
         // Phase 1: run Design (with candidates).
         await runner.ExecuteAsync(TestCardId, BoardId, _repoRoot, CancellationToken.None);
@@ -410,8 +411,14 @@ public class CandidateLoserNonLeakageTests : IDisposable
         Assert.DoesNotContain(LoserSection, capturedImplTaskFile);
         Assert.DoesNotContain(LoserDetail, capturedImplTaskFile);
         Assert.DoesNotContain(EvaluatorLoserReasoning, capturedImplTaskFile);
-        Assert.DoesNotContain("kind:candidate", capturedImplTaskFile);
-        Assert.DoesNotContain("kind:evaluator", capturedImplTaskFile);
+        // Precondition: the candidate audit entries were written as events...
+        Assert.NotEmpty(events.OfKind(CardEventKind.Candidate));
+        // ...and none of their text reached the agent's comments file.
+        foreach (var candidateEvent in events.OfKind(CardEventKind.Candidate))
+        {
+            var firstLine = candidateEvent.Body.Split('\n', StringSplitOptions.RemoveEmptyEntries)[0];
+            Assert.DoesNotContain(firstLine, capturedImplTaskFile);
+        }
 
         // Implementation step's step-history.md (cross-run context) carries
         // ONLY the canonical create_design row — not the per-candidate
@@ -441,8 +448,6 @@ public class CandidateLoserNonLeakageTests : IDisposable
         board.GetCardCommentsAsync(TestCardId, Arg.Any<CancellationToken>())
             .Returns(commentsList);
         board.UpdateCardBodyAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask);
-        board.AppendAgentCommentAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
         board.MoveCardToColumnAsync(TestCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
@@ -768,16 +773,10 @@ public class CandidateLoserNonLeakageTests : IDisposable
     }
 
     /// <summary>
-    /// Trivial board client for the B1 direct test — just records comments
-    /// and lets other writes pass through. CandidateExecutor uses
-    /// AppendAgentCommentAsync for per-candidate comments.
+    /// Trivial board client for the B1 direct test — lets writes pass through.
     /// </summary>
     private sealed class ScriptedBoardClient : ITaskBoardClient
     {
-        public List<string> Comments { get; } = [];
-        public Task UpsertAgentCommentAsync(string cardId, string body, string marker, CancellationToken cancellationToken) { Comments.Add(body); return Task.CompletedTask; }
-        public Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken cancellationToken) { Comments.Add(commentBody); return Task.CompletedTask; }
-        public Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken) => throw new NotImplementedException();
         public Task<IReadOnlyList<BoardCard>> GetBoardCardsAsync(string boardId, CancellationToken cancellationToken, IReadOnlyList<string>? excludeStatuses = null) => throw new NotImplementedException();
         public Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken cancellationToken) => throw new NotImplementedException();

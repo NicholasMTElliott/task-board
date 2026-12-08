@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -18,6 +20,7 @@ public class AgentRunnerDesignTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _board;
+    private readonly FakeCardEvents _events = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
     private readonly WorkflowConfig _workflowConfig;
@@ -106,11 +109,8 @@ public class AgentRunnerDesignTests : IDisposable
 
         Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
 
-        // Comment should contain questions
-        await _board.Received(1).AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Questions")),
-            Arg.Any<CancellationToken>());
+        // The step event should contain the questions
+        Assert.Single(_events.Added, e => e.CardId == TargetCardId && e.Body.Contains("Questions"));
     }
 
     [Fact]
@@ -127,11 +127,8 @@ public class AgentRunnerDesignTests : IDisposable
 
         Assert.Equal(AgentOutcome.ERROR, result.Outcome);
 
-        // Comment should contain error info
-        await _board.Received(1).AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Agent Error")),
-            Arg.Any<CancellationToken>());
+        // The step event should contain the error info
+        Assert.Single(_events.Added, e => e.CardId == TargetCardId && e.Body.Contains("Agent Error"));
     }
 
     [Fact]
@@ -163,7 +160,8 @@ public class AgentRunnerDesignTests : IDisposable
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private void SetupBoardCards(string targetDescription)

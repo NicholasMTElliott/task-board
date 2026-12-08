@@ -1,4 +1,5 @@
 using System.Text;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -43,13 +44,11 @@ public sealed class DependencyGuard(
     WorkflowConfig workflowConfig,
     IDependencyWaitStore waitStore,
     ILogger<DependencyGuard> logger,
-    // Rerun redesign Problem 2: optional router. When wired, the blocked-comment
-    // is posted as kind:dependency_blocked → delete_and_repost so the latest
-    // status is always at the bottom of the chronological log instead of edited
-    // in place. Null falls back to legacy upsert with the BlockedCommentMarker.
-    ICommentRouter? commentRouter = null)
+    // Run-log events: the blocked notice is a dependency_blocked event with a replace key, so
+    // the latest status is always at the bottom of the history. Null drops it.
+    ICardEvents? cardEvents = null)
 {
-    private const string BlockedCommentMarker = "<!-- agent-dependency-blocked -->";
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
 
     public Task<DependencyGuardResult> CheckAsync(
         BoardCard card,
@@ -128,20 +127,8 @@ public sealed class DependencyGuard(
         if (recordSideEffects && policy.CommentOnBlocked)
         {
             var blockedBody = BuildBlockedComment(unresolved);
-            if (commentRouter is not null)
-            {
-                var marker = AiboardLogMarker.Build(
-                    AiboardLogMarker.KindDependencyBlocked,
-                    new[] { KeyValuePair.Create("card", card.Id) });
-                await commentRouter.PostAsync(
-                    card.Id, AiboardLogMarker.KindDependencyBlocked,
-                    blockedBody, marker, ct);
-            }
-            else
-            {
-                await boardClient.UpsertAgentCommentAsync(
-                    card.Id, blockedBody, BlockedCommentMarker, ct);
-            }
+            await _events.AddAsync(new CardEvent(card.Id, CardEventKind.DependencyBlocked, blockedBody,
+                ReplaceKey: CardEventKind.DependencyBlocked), ct);
         }
 
         if (recordSideEffects)

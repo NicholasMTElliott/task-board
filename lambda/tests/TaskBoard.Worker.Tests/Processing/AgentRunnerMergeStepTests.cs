@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -32,6 +34,7 @@ public class AgentRunnerMergeStepTests : IDisposable
     private readonly string _workspaceDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly GitWorkspaceManager _gitManager;
     private readonly TaskFileManager _taskFileManager;
     private readonly string _workBranch;
@@ -199,16 +202,12 @@ public class AgentRunnerMergeStepTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             CardId, ReadyForImplCol, Arg.Any<CancellationToken>());
 
-        // A kick-back comment should be posted
-        await _boardClient.Received().AppendAgentCommentAsync(
-            CardId,
-            Arg.Is<string>(s =>
-                s.Contains("kind:run", StringComparison.Ordinal)
-                && s.Contains("outcome:merge_kickback", StringComparison.Ordinal)
-                && s.Contains("Merge Conflict", StringComparison.Ordinal)
-                && s.Contains("could not be resolved", StringComparison.Ordinal)
-                && !s.Contains("agent-run", StringComparison.Ordinal)),
-            Arg.Any<CancellationToken>());
+        // A kick-back run event should be written
+        var kickback = Assert.Single(_events.OfKind(CardEventKind.Run));
+        Assert.Equal(CardId, kickback.CardId);
+        Assert.Equal("merge_kickback", kickback.Outcome);
+        Assert.Contains("Merge Conflict", kickback.Body);
+        Assert.Contains("could not be resolved", kickback.Body);
     }
 
     // ── Test 6: Fetch failure → graceful skip (Proceed) ─────────────────
@@ -310,11 +309,12 @@ public class AgentRunnerMergeStepTests : IDisposable
             config,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     /// <summary>

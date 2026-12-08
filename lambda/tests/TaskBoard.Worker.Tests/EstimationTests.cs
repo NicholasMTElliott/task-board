@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -211,6 +213,7 @@ public class EstimationIntegrationTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
 
@@ -379,16 +382,9 @@ public class EstimationIntegrationTests : IDisposable
         // Act
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
-        // Assert: only step-level comments — no run-level comment (gitNote is null for discard)
-        var commentCalls = _boardClient.ReceivedCalls()
-            .Where(c => c.GetMethodInfo().Name == "UpsertAgentCommentAsync")
-            .ToList();
-        // Each step gets one comment; no extra run-level comment
-        Assert.DoesNotContain(commentCalls, c =>
-        {
-            var marker = (string)c.GetArguments()[2]!;
-            return marker.Contains("agent-run:");
-        });
+        // Assert: only step-level events — no run-level event (gitNote is null for discard)
+        Assert.NotEmpty(_events.OfKind(CardEventKind.Step));
+        Assert.Empty(_events.OfKind(CardEventKind.Run));
     }
 
     [Fact]
@@ -455,11 +451,12 @@ public class EstimationIntegrationTests : IDisposable
             config,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private WorkflowConfig BuildConfig(bool withEstimation)

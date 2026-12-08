@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -10,7 +11,7 @@ namespace TaskBoard.Worker.Processing;
 /// Processes update files written by agents to .aiboard/updates/.
 /// Handles these file types:
 ///   new-{slug}.md      — creates a new ticket via ITaskBoardClient.CreateCardAsync
-///   {cardId}-comment.md — posts a cross-card comment via ITaskBoardClient.UpsertAgentCommentAsync
+///   {cardId}-comment.md — writes a cross-card note to the target card as a cross_card_notification event
 ///   relationships.yaml — adds/removes native dependency links between existing cards
 ///
 /// For structured generation steps (generationConfig on a WorkflowStep),
@@ -24,13 +25,12 @@ public sealed class UpdateFileProcessor(
     AgentIdentity agentIdentity,
     ILogger<UpdateFileProcessor> logger,
     ICardDependencyClient? dependencyClient = null,
-    // Rerun redesign Problem 2: optional router. When wired, the
-    // created-ticket-dedupe and cross-card notification comments use the
-    // new aiboard-log marker shape (kind:created_ticket_dedupe → upsert,
-    // kind:cross_card_notification → delete_and_repost). When null, direct
-    // fallback calls still use the aiboard-log marker grammar.
-    ICommentRouter? commentRouter = null)
+    // Run-log events: created_ticket_dedupe (replace key per slug) and
+    // cross_card_notification (replace key per source card + step). Null drops them.
+    ICardEvents? cardEvents = null)
 {
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
+
     private readonly ICardDependencyClient _dependencyClient =
         dependencyClient ?? NullCardDependencyClient.Instance;
 
@@ -56,7 +56,6 @@ public sealed class UpdateFileProcessor(
         string workspacePath,
         string sourceCardId,
         string stepName,
-        IReadOnlyList<CardComment> currentSourceComments,
         CancellationToken cancellationToken,
         GenerationConfig? generationConfig = null)
     {
@@ -155,7 +154,7 @@ public sealed class UpdateFileProcessor(
         if (newTicketFiles.Count > 0)
         {
             var results = await ProcessNewTicketFilesAsync(
-                newTicketFiles, sourceCardId, currentSourceComments, generationConfig, cancellationToken);
+                newTicketFiles, sourceCardId, generationConfig, cancellationToken);
             createdTickets.AddRange(results.CreatedTickets);
             appliedDependencyLinks.AddRange(results.AppliedDependencyLinks);
             failedDependencyLinks.AddRange(results.FailedDependencyLinks);
@@ -238,15 +237,16 @@ public sealed class UpdateFileProcessor(
     private async Task<NewTicketProcessingResult> ProcessNewTicketFilesAsync(
         IReadOnlyList<(string FilePath, string Slug)> files,
         string sourceCardId,
-        IReadOnlyList<CardComment> currentComments,
         GenerationConfig? generationConfig,
         CancellationToken ct)
     {
+        // Events are listed once per call; the slug dedupe reads created_ticket_dedupe entries.
+        var sourceEvents = await _events.ListAsync(sourceCardId, ct);
         var pending = new List<PendingTicketCreation>();
         foreach (var (filePath, slug) in files)
         {
             var parsed = await PrepareNewTicketFileAsync(
-                filePath, slug, sourceCardId, currentComments, generationConfig, ct);
+                filePath, slug, sourceCardId, sourceEvents, generationConfig, ct);
             if (parsed is not null)
                 pending.Add(parsed);
         }
@@ -266,23 +266,20 @@ public sealed class UpdateFileProcessor(
                 if (generationConfig is null)
                 {
                     var commentBody = $"**{agentIdentity.DisplayName}** created #{newCardId}: {p.Parsed.Title}";
-                    if (commentRouter is not null)
+                    // created_ticket_dedupe: the slug is the dedupe identity (one entry per slug).
+                    // The card already exists: a failed (or cancelled) event write must not lose that fact.
+                    // Catch everything, including cancellation, and carry on treating the card as created.
+                    try
                     {
-                        // kind:created_ticket_dedupe → upsert (true dedupe key,
-                        // not a status notice). The slug is the dedupe identity.
-                        var marker = AiboardLogMarker.Build(
-                            AiboardLogMarker.KindCreatedTicketDedupe,
-                            new[] { KeyValuePair.Create("slug", p.Slug) });
-                        await commentRouter.PostAsync(
-                            sourceCardId, AiboardLogMarker.KindCreatedTicketDedupe,
-                            commentBody, marker, ct);
+                        await _events.AddAsync(new CardEvent(sourceCardId, CardEventKind.CreatedTicketDedupe, commentBody,
+                            ReplaceKey: $"{CardEventKind.CreatedTicketDedupe}:{p.Slug}",
+                            Data: new Dictionary<string, string> { ["slug"] = p.Slug }), ct);
                     }
-                    else
+                    catch (Exception evEx)
                     {
-                        var marker = AiboardLogMarker.Build(
-                            AiboardLogMarker.KindCreatedTicketDedupe,
-                            new[] { KeyValuePair.Create("slug", p.Slug) });
-                        await boardClient.UpsertAgentCommentAsync(sourceCardId, commentBody, marker, ct);
+                        logger.LogWarning(evEx,
+                            "Card #{NewCardId} was created for slug '{Slug}' but the created_ticket_dedupe event could not be written; treating it as created",
+                            newCardId, p.Slug);
                     }
                 }
 
@@ -314,14 +311,14 @@ public sealed class UpdateFileProcessor(
         string filePath,
         string slug,
         string sourceCardId,
-        IReadOnlyList<CardComment> currentComments,
+        IReadOnlyList<CardEventRecord> sourceEvents,
         GenerationConfig? generationConfig,
         CancellationToken ct)
     {
         // Dedup check: if a ticket with this slug was already created in a prior step, skip
-        if (HasCreatedTicketMarker(currentComments, slug))
+        if (HasCreatedTicket(sourceEvents, slug))
         {
-            logger.LogInformation("Skipping already-created ticket with slug '{Slug}' (marker found in comments)", slug);
+            logger.LogInformation("Skipping already-created ticket with slug '{Slug}' (created_ticket_dedupe event found)", slug);
             File.Delete(filePath);
             return null;
         }
@@ -433,33 +430,11 @@ public sealed class UpdateFileProcessor(
         }
 
         var commentBody = $"**Note from card #{sourceCardId} (step: {stepName}):**\n\n{content}";
-        if (commentRouter is not null)
-        {
-            // kind:cross_card_notification → delete_and_repost. Each retry of
-            // the source step replaces the earlier cross-card note with a
-            // fresh one at the bottom of the target card's timeline.
-            var newMarker = AiboardLogMarker.Build(
-                AiboardLogMarker.KindCrossCardNotification,
-                new[]
-                {
-                    KeyValuePair.Create("source_card", sourceCardId),
-                    KeyValuePair.Create("source_step", stepName),
-                });
-            await commentRouter.PostAsync(
-                targetCardId, AiboardLogMarker.KindCrossCardNotification,
-                commentBody, newMarker, ct);
-        }
-        else
-        {
-            var marker = AiboardLogMarker.Build(
-                AiboardLogMarker.KindCrossCardNotification,
-                new[]
-                {
-                    KeyValuePair.Create("source_card", sourceCardId),
-                    KeyValuePair.Create("source_step", stepName),
-                });
-            await boardClient.UpsertAgentCommentAsync(targetCardId, commentBody, marker, ct);
-        }
+        // Each retry of the source step replaces the earlier note and moves it to the bottom
+        // of the target card's history.
+        await _events.AddAsync(new CardEvent(targetCardId, CardEventKind.CrossCardNotification, commentBody,
+            ReplaceKey: $"{CardEventKind.CrossCardNotification}:{sourceCardId}:{stepName}",
+            Data: new Dictionary<string, string> { ["source_card"] = sourceCardId, ["source_step"] = stepName }), ct);
 
         logger.LogInformation("Posted cross-card comment on #{TargetCardId} from #{SourceCardId} step {Step}",
             targetCardId, sourceCardId, stepName);
@@ -1024,27 +999,16 @@ public sealed class UpdateFileProcessor(
     }
 
     /// <summary>
-    /// Returns true if any comment in the list contains the created-ticket marker for the given slug.
-    /// Used to prevent duplicate ticket creation across steps. Accepts both the
-    /// legacy <c>&lt;!-- agent-created-ticket:{slug} --&gt;</c> shape AND the new
-    /// <c>aiboard-log kind:created_ticket_dedupe slug:{slug}</c> shape so the
-    /// dedupe lookup keeps working across the rerun-redesign migration: a
-    /// step that previously created the ticket with a legacy marker won't
-    /// silently re-create it after the migration switches the emitter.
+    /// Returns true if a <c>created_ticket_dedupe</c> event for the given slug exists on the card.
+    /// Used to prevent duplicate ticket creation across steps.
     /// </summary>
-    internal static bool HasCreatedTicketMarker(IReadOnlyList<CardComment> comments, string slug)
-    {
-        var legacyMarker = $"<!-- agent-created-ticket:{slug} -->";
-        // The new marker has form `<!-- aiboard-log kind:created_ticket_dedupe slug:VALUE -->`.
-        // Slug values may be quoted or bare depending on AiboardLogMarker.AppendValue's
-        // logic — check both forms.
-        var newMarkerBare = $"kind:created_ticket_dedupe slug:{slug} ";
-        var newMarkerQuoted = $"kind:created_ticket_dedupe slug:\"{slug}\" ";
-        return comments.Any(c =>
-            c.Body.Contains(legacyMarker, StringComparison.Ordinal)
-            || c.Body.Contains(newMarkerBare, StringComparison.Ordinal)
-            || c.Body.Contains(newMarkerQuoted, StringComparison.Ordinal));
-    }
+    internal static bool HasCreatedTicket(IReadOnlyList<CardEventRecord> events, string slug) =>
+        events.Any(e => e.Kind == CardEventKind.CreatedTicketDedupe
+            && e.Data.TryGetValue("slug", out var s) && s == slug);
+
+    /// <summary>Lists the card's events and checks <see cref="HasCreatedTicket"/>.</summary>
+    internal async Task<bool> HasCreatedTicketAsync(string sourceCardId, string slug, CancellationToken ct) =>
+        HasCreatedTicket(await _events.ListAsync(sourceCardId, ct), slug);
 }
 
 public sealed record UpdateProcessingResult(

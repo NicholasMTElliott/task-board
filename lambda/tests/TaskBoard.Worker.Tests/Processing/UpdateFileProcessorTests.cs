@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 
@@ -11,6 +13,7 @@ public class UpdateFileProcessorTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly WorkflowConfig _config;
     private readonly AgentIdentity _identity;
     private readonly UpdateFileProcessor _processor;
@@ -41,7 +44,7 @@ public class UpdateFileProcessorTests : IDisposable
 
         _identity = new AgentIdentity("TestBot", "machine");
         _processor = new UpdateFileProcessor(_boardClient, _config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance);
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
     }
 
     public void Dispose()
@@ -57,7 +60,7 @@ public class UpdateFileProcessorTests : IDisposable
         var workspacePath = Path.Combine(_tempDir, "no-dir");
 
         var result = await _processor.ProcessUpdatesAsync(
-            workspacePath, SourceCardId, StepName, [], CancellationToken.None);
+            workspacePath, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         Assert.Empty(result.CreatedTickets);
@@ -71,7 +74,7 @@ public class UpdateFileProcessorTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_tempDir, ".aiboard", "updates"));
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         await _boardClient.DidNotReceive().CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
@@ -90,7 +93,7 @@ public class UpdateFileProcessorTests : IDisposable
             .Returns("99");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.True(result.HasUpdates);
         Assert.Single(result.CreatedTickets);
@@ -103,13 +106,13 @@ public class UpdateFileProcessorTests : IDisposable
             Arg.Is<CreateCardRequest>(r => r.Title == "Fix the auth race condition"),
             Arg.Any<CancellationToken>());
 
-        // Notification comment on source card — marker only in commentMarker param, not body
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            SourceCardId,
-            Arg.Is<string>(s => s.Contains("#99") && !s.Contains("kind:created_ticket_dedupe")),
-            Arg.Is<string>(s => s.Contains("kind:created_ticket_dedupe")
-                && s.Contains("slug:fix-auth-race")),
-            Arg.Any<CancellationToken>());
+        // Dedupe event on source card: slug in Data and replace key, ticket number in the body
+        var dedupe = Assert.Single(_events.Added);
+        Assert.Equal(SourceCardId, dedupe.CardId);
+        Assert.Equal(CardEventKind.CreatedTicketDedupe, dedupe.Kind);
+        Assert.Contains("#99", dedupe.Body);
+        Assert.Equal("fix-auth-race", dedupe.Data!["slug"]);
+        Assert.Equal("created_ticket_dedupe:fix-auth-race", dedupe.ReplaceKey);
 
         // File should be deleted
         Assert.False(File.Exists(Path.Combine(updatesDir, "new-fix-auth-race.md")));
@@ -125,7 +128,7 @@ public class UpdateFileProcessorTests : IDisposable
             .Returns("55");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Single(result.CreatedTickets);
         await _boardClient.Received(1).CreateCardAsync(
@@ -175,10 +178,10 @@ public class UpdateFileProcessorTests : IDisposable
 
         var dependencyClient = Substitute.For<ICardDependencyClient>();
         var processor = new UpdateFileProcessor(
-            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient);
+            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient, _events);
 
         var result = await processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Equal(2, result.CreatedTickets.Count);
         await dependencyClient.Received(1).AddBlockedByAsync("102", "101", Arg.Any<CancellationToken>());
@@ -206,10 +209,10 @@ public class UpdateFileProcessorTests : IDisposable
 
         var dependencyClient = Substitute.For<ICardDependencyClient>();
         var processor = new UpdateFileProcessor(
-            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient);
+            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient, _events);
 
         var result = await processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         await dependencyClient.Received(1).AddBlockedByAsync("21", "18", Arg.Any<CancellationToken>());
         await dependencyClient.Received(1).AddBlockedByAsync(SourceCardId, "11", Arg.Any<CancellationToken>());
@@ -236,10 +239,10 @@ public class UpdateFileProcessorTests : IDisposable
         dependencyClient.AddBlockedByAsync("102", SourceCardId, Arg.Any<CancellationToken>())
             .Returns(Task.FromException(new InvalidOperationException("dependency API unavailable")));
         var processor = new UpdateFileProcessor(
-            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient);
+            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient, _events);
 
         var result = await processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Single(result.CreatedTickets);
         var failure = Assert.Single(result.FailedDependencyLinksList);
@@ -270,10 +273,10 @@ public class UpdateFileProcessorTests : IDisposable
 
         var dependencyClient = Substitute.For<ICardDependencyClient>();
         var processor = new UpdateFileProcessor(
-            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient);
+            _boardClient, _config, _identity, NullLogger<UpdateFileProcessor>.Instance, dependencyClient, _events);
 
         await processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         await dependencyClient.DidNotReceive().AddBlockedByAsync("201", "201", Arg.Any<CancellationToken>());
         await dependencyClient.Received(1).AddBlockedByAsync("201", "202", Arg.Any<CancellationToken>());
@@ -289,14 +292,11 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(Path.Combine(updatesDir, "new-fix-auth-race.md"),
             "---\ntitle: Fix the auth race condition\n---\n\nBody.");
 
-        // Existing comments contain the marker for this slug
-        var existingComments = new List<CardComment>
-        {
-            new("bot", "<!-- agent-created-ticket:fix-auth-race -->\n**New ticket created:** #77", DateTimeOffset.UtcNow)
-        };
+        // The source card already has a dedupe event for this slug
+        SeedDedupeEvent(SourceCardId, "fix-auth-race", "created #77: Fix the auth race condition");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, existingComments, CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         Assert.Empty(result.CreatedTickets);
@@ -316,7 +316,7 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(filePath, "---\nauthor: nobody\n---\n\nNo title here.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         await _boardClient.DidNotReceive().CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
@@ -335,20 +335,20 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(Path.Combine(updatesDir, "5-comment.md"), commentBody);
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.True(result.HasUpdates);
         Assert.Single(result.PostedComments);
         Assert.Equal("5", result.PostedComments[0].TargetCardId);
 
-        // Comment posted on target card — marker only in commentMarker param, not body
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            "5",
-            Arg.Is<string>(s => s.Contains(commentBody) && !s.Contains("kind:cross_card_notification")),
-            Arg.Is<string>(s => s.Contains("kind:cross_card_notification")
-                && s.Contains($"source_card:{SourceCardId}")
-                && s.Contains($"source_step:{StepName}")),
-            Arg.Any<CancellationToken>());
+        // Note written to the target card as a cross_card_notification event
+        var note = Assert.Single(_events.Added);
+        Assert.Equal("5", note.CardId);
+        Assert.Equal(CardEventKind.CrossCardNotification, note.Kind);
+        Assert.Contains(commentBody, note.Body);
+        Assert.Equal(SourceCardId, note.Data!["source_card"]);
+        Assert.Equal(StepName, note.Data["source_step"]);
+        Assert.Equal($"cross_card_notification:{SourceCardId}:{StepName}", note.ReplaceKey);
 
         // File deleted
         Assert.False(File.Exists(Path.Combine(updatesDir, "5-comment.md")));
@@ -362,12 +362,11 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(filePath, "Self-referencing comment.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         // No comment posted on any card
-        await _boardClient.DidNotReceive().UpsertAgentCommentAsync(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Empty(_events.Added);
         // File deleted
         Assert.False(File.Exists(filePath));
     }
@@ -380,11 +379,10 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(filePath, "   ");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
-        await _boardClient.DidNotReceive().UpsertAgentCommentAsync(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Empty(_events.Added);
         Assert.False(File.Exists(filePath));
     }
 
@@ -398,12 +396,11 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(filePath, "Some content.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         await _boardClient.DidNotReceive().CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
-        await _boardClient.DidNotReceive().UpsertAgentCommentAsync(
-            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Empty(_events.Added);
         // Unrecognized files are NOT deleted
         Assert.True(File.Exists(filePath));
     }
@@ -429,14 +426,14 @@ public class UpdateFileProcessorTests : IDisposable
             .Returns("202");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.True(result.HasUpdates);
         Assert.Equal(2, result.CreatedTickets.Count);
         Assert.Single(result.PostedComments);
 
         await _boardClient.Received(2).CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
-        await _boardClient.Received(1).UpsertAgentCommentAsync("10", Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Contains(_events.OfKind(CardEventKind.CrossCardNotification), e => e.CardId == "10");
     }
 
     // ── Error handling ───────────────────────────────────────────────────────
@@ -454,29 +451,33 @@ public class UpdateFileProcessorTests : IDisposable
             .ThrowsAsync(new InvalidOperationException("database lookup failed"));
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         // Comment still processed despite ticket creation failure
         Assert.Single(result.PostedComments);
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            "5", Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Contains(_events.OfKind(CardEventKind.CrossCardNotification), e => e.CardId == "5");
     }
 
     [Fact]
-    public async Task ProcessUpdates_UpsertCommentFails_LogsWarningAndContinues()
+    public async Task ProcessUpdates_EventWriteFails_LogsWarningAndContinues()
     {
         var updatesDir = CreateUpdatesDir();
         File.WriteAllText(Path.Combine(updatesDir, "5-comment.md"), "Will fail.");
         File.WriteAllText(Path.Combine(updatesDir, "new-other.md"),
             "---\ntitle: Other Ticket\n---\n\nBody.");
 
-        _boardClient.UpsertAgentCommentAsync("5", Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+        var failingEvents = Substitute.For<ICardEvents>();
+        failingEvents.AddAsync(Arg.Is<CardEvent>(e => e.CardId == "5"), Arg.Any<CancellationToken>())
             .ThrowsAsync(new InvalidOperationException("board client error"));
+        failingEvents.ListAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<CardEventRecord>>([]));
+        var processor = new UpdateFileProcessor(_boardClient, _config, _identity,
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: failingEvents);
         _boardClient.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>())
             .Returns("300");
 
-        var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+        var result = await processor.ProcessUpdatesAsync(
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         // Ticket still created despite comment failure
         Assert.Single(result.CreatedTickets);
@@ -611,7 +612,7 @@ public class UpdateFileProcessorTests : IDisposable
     public async Task ProcessUpdatesAsync_NoUpdatesDir_ReturnsEmpty()
     {
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "1", "step1", [], CancellationToken.None);
+            _tempDir, "1", "step1", CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         Assert.Empty(result.CreatedTickets);
@@ -623,7 +624,7 @@ public class UpdateFileProcessorTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_tempDir, ".aiboard", "updates"));
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "1", "step1", [], CancellationToken.None);
+            _tempDir, "1", "step1", CancellationToken.None);
 
         Assert.False(result.HasUpdates);
         Assert.Empty(result.CreatedTickets);
@@ -640,7 +641,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Add Login\n---\n\nImplement login feature.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step1", [], CancellationToken.None);
+            _tempDir, "10", "step1", CancellationToken.None);
 
         Assert.True(result.HasUpdates);
         Assert.Single(result.CreatedTickets);
@@ -663,7 +664,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -686,7 +687,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "30", "step", [], CancellationToken.None, genConfig);
+            _tempDir, "30", "step", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -705,7 +706,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Task Y\ntype: task\nparent: 5\ntargetColumn: Backlog\n---\n\nBody.");
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "99", "step", [], CancellationToken.None, generationConfig: null);
+            _tempDir, "99", "step", CancellationToken.None, generationConfig: null);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -722,14 +723,11 @@ public class UpdateFileProcessorTests : IDisposable
         var filePath = Path.Combine(updatesDir, "new-dupe.md");
         await File.WriteAllTextAsync(filePath, "---\ntitle: Dupe Task\n---\n\nBody.");
 
-        // Simulate already-created comment with dedup marker
-        var existingComments = new List<CardComment>
-        {
-            new("bot", "<!-- agent-created-ticket:dupe -->\nCreated #77: Dupe Task", DateTimeOffset.UtcNow)
-        };
+        // Simulate an already-created ticket: a dedupe event for this slug on the source card
+        SeedDedupeEvent("1", "dupe", "created #77: Dupe Task");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "1", "step", existingComments, CancellationToken.None);
+            _tempDir, "1", "step", CancellationToken.None);
 
         // File deleted but no card created
         Assert.False(File.Exists(filePath));
@@ -748,7 +746,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", LinkToParent: false);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "step", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "step", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r => r.ParentCardId == null),
@@ -773,7 +771,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         Assert.True(result.HasUpdates);
         Assert.Single(result.CreatedTickets);
@@ -797,7 +795,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "10", "generate_tasks", CancellationToken.None, genConfig);
 
         Assert.False(result.HasUpdates);
         Assert.Empty(result.CreatedTickets);
@@ -821,7 +819,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "5", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "5", "generate_tasks", CancellationToken.None, genConfig);
 
         Assert.True(result.HasUpdates);
         await _boardClient.Received(1).CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
@@ -842,7 +840,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "99", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "99", "generate_tasks", CancellationToken.None, genConfig);
 
         Assert.True(result.HasUpdates);
         await _boardClient.Received(1).CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
@@ -858,52 +856,57 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Ad-Hoc Ticket\ntype: task\n---\n\nBody.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None, generationConfig: null);
+            _tempDir, "10", "step", CancellationToken.None, generationConfig: null);
 
         Assert.True(result.HasUpdates);
         await _boardClient.DidNotReceive().GetCardAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
         await _boardClient.Received(1).CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
     }
 
-    // ── HasCreatedTicketMarker ───────────────────────────────────────────────
+    // ── HasCreatedTicket (slug dedupe over events) ───────────────────────────
+
+    private void SeedDedupeEvent(string cardId, string slug, string body) =>
+        _events.With(new CardEvent(cardId, CardEventKind.CreatedTicketDedupe, body,
+            ReplaceKey: $"created_ticket_dedupe:{slug}",
+            Data: new Dictionary<string, string> { ["slug"] = slug }));
 
     [Fact]
-    public void HasCreatedTicketMarker_MarkerPresent_ReturnsTrue()
+    public async Task HasCreatedTicketAsync_EventForSlug_ReturnsTrue()
     {
-        var comments = new List<CardComment>
-        {
-            new("bot", "<!-- agent-created-ticket:fix-auth-race -->\n**New ticket created:** #42", DateTimeOffset.UtcNow)
-        };
+        SeedDedupeEvent("42", "fix-auth-race", "created #42: Fix");
 
-        Assert.True(UpdateFileProcessor.HasCreatedTicketMarker(comments, "fix-auth-race"));
+        Assert.True(await _processor.HasCreatedTicketAsync("42", "fix-auth-race", CancellationToken.None));
     }
 
     [Fact]
-    public void HasCreatedTicketMarker_NoMarker_ReturnsFalse()
+    public async Task HasCreatedTicketAsync_NoEvents_ReturnsFalse()
     {
-        var comments = new List<CardComment>
-        {
-            new("bot", "Some comment without the marker.", DateTimeOffset.UtcNow)
-        };
-
-        Assert.False(UpdateFileProcessor.HasCreatedTicketMarker(comments, "fix-auth-race"));
+        Assert.False(await _processor.HasCreatedTicketAsync("42", "any-slug", CancellationToken.None));
     }
 
     [Fact]
-    public void HasCreatedTicketMarker_DifferentSlug_ReturnsFalse()
+    public async Task HasCreatedTicketAsync_DifferentSlug_ReturnsFalse()
     {
-        var comments = new List<CardComment>
-        {
-            new("bot", "<!-- agent-created-ticket:other-slug -->\nSome other ticket.", DateTimeOffset.UtcNow)
-        };
+        SeedDedupeEvent("42", "other-slug", "created #43: Other");
 
-        Assert.False(UpdateFileProcessor.HasCreatedTicketMarker(comments, "fix-auth-race"));
+        Assert.False(await _processor.HasCreatedTicketAsync("42", "fix-auth-race", CancellationToken.None));
     }
 
     [Fact]
-    public void HasCreatedTicketMarker_EmptyComments_ReturnsFalse()
+    public async Task HasCreatedTicketAsync_SlugOnAnotherCard_ReturnsFalse()
     {
-        Assert.False(UpdateFileProcessor.HasCreatedTicketMarker([], "any-slug"));
+        SeedDedupeEvent("7", "fix-auth-race", "created #43: Fix");
+
+        Assert.False(await _processor.HasCreatedTicketAsync("42", "fix-auth-race", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task HasCreatedTicketAsync_OtherEventKindWithSameSlugData_ReturnsFalse()
+    {
+        _events.With(new CardEvent("42", CardEventKind.Step, "step output",
+            Data: new Dictionary<string, string> { ["slug"] = "fix-auth-race" }));
+
+        Assert.False(await _processor.HasCreatedTicketAsync("42", "fix-auth-race", CancellationToken.None));
     }
 
     // ── Reference file ───────────────────────────────────────────────────────
@@ -917,7 +920,7 @@ public class UpdateFileProcessorTests : IDisposable
             "# Detailed Analysis\n\nReference content here.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "42", "create_design", [], CancellationToken.None);
+            _tempDir, "42", "create_design", CancellationToken.None);
 
         Assert.Equal("# Detailed Analysis\n\nReference content here.", result.ReferenceContent);
         Assert.False(File.Exists(Path.Combine(updatesDir, "42-reference.md"))); // consumed
@@ -927,7 +930,7 @@ public class UpdateFileProcessorTests : IDisposable
     public async Task ProcessUpdatesAsync_NoReferenceFile_ReturnsNull()
     {
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "42", "create_design", [], CancellationToken.None);
+            _tempDir, "42", "create_design", CancellationToken.None);
 
         Assert.Null(result.ReferenceContent);
     }
@@ -940,7 +943,7 @@ public class UpdateFileProcessorTests : IDisposable
             Path.Combine(updatesDir, "42-reference.md"), "ref content");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "42", "step", [], CancellationToken.None);
+            _tempDir, "42", "step", CancellationToken.None);
 
         Assert.False(result.HasUpdates); // reference content is not a "board update"
         Assert.NotNull(result.ReferenceContent);
@@ -994,7 +997,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Estimated Task\nestimate: 4\n---\n\nBody.");
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None);
+            _tempDir, "10", "step", CancellationToken.None);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1014,7 +1017,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: No Estimate\n---\n\nBody.");
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None);
+            _tempDir, "10", "step", CancellationToken.None);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1037,7 +1040,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Task B\nestimate: 4\n---\n\nBody.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None);
+            _tempDir, "10", "step", CancellationToken.None);
 
         Assert.Equal(2, result.CreatedTickets.Count);
         Assert.Equal(6.0, result.TotalEstimate);
@@ -1052,7 +1055,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Task C\n---\n\nBody.");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None);
+            _tempDir, "10", "step", CancellationToken.None);
 
         Assert.Null(result.TotalEstimate);
     }
@@ -1069,7 +1072,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Task E\n---\n\nBody."); // no estimate
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None);
+            _tempDir, "10", "step", CancellationToken.None);
 
         Assert.Equal(8.0, result.TotalEstimate);
     }
@@ -1093,7 +1096,7 @@ public class UpdateFileProcessorTests : IDisposable
             CopyFields: ["priority"]);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1120,7 +1123,7 @@ public class UpdateFileProcessorTests : IDisposable
             CopyFields: ["Priority"]);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1147,7 +1150,7 @@ public class UpdateFileProcessorTests : IDisposable
             CopyFields: ["priority"]);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         // Card should be created but without priority in FieldValues
         await _boardClient.Received(1).CreateCardAsync(
@@ -1173,7 +1176,7 @@ public class UpdateFileProcessorTests : IDisposable
             CopyFields: ["priority"]);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1200,13 +1203,12 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         // Card created but NO notification comment posted
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
-        await _boardClient.DidNotReceive().UpsertAgentCommentAsync(
-            "20", Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Empty(_events.Added);
     }
 
     [Fact]
@@ -1221,14 +1223,12 @@ public class UpdateFileProcessorTests : IDisposable
             .Returns("77");
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "10", "step", [], CancellationToken.None, generationConfig: null);
+            _tempDir, "10", "step", CancellationToken.None, generationConfig: null);
 
-        // Notification comment IS posted for ad-hoc creation
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            "10", Arg.Any<string>(),
-            Arg.Is<string>(s => s.Contains("kind:created_ticket_dedupe")
-                && s.Contains("slug:adhoc-task")),
-            Arg.Any<CancellationToken>());
+        // Dedupe event IS written for ad-hoc creation
+        var dedupe = Assert.Single(_events.OfKind(CardEventKind.CreatedTicketDedupe));
+        Assert.Equal("10", dedupe.CardId);
+        Assert.Equal("adhoc-task", dedupe.Data!["slug"]);
     }
 
     // ── SetFields on generationConfig ────────────────────────────────────────
@@ -1250,7 +1250,7 @@ public class UpdateFileProcessorTests : IDisposable
             });
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         await _boardClient.Received(1).CreateCardAsync(
             Arg.Is<CreateCardRequest>(r =>
@@ -1277,7 +1277,7 @@ public class UpdateFileProcessorTests : IDisposable
             SetFields: new Dictionary<string, string> { ["Activity"] = "Design" });
 
         await _processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         // setFields wins
         await _boardClient.Received(1).CreateCardAsync(
@@ -1305,7 +1305,7 @@ public class UpdateFileProcessorTests : IDisposable
             CardTypeField: "Type");
 
         var processor = new UpdateFileProcessor(_boardClient, config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance);
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
 
         var updatesDir = CreateUpdatesDir();
         await File.WriteAllTextAsync(
@@ -1315,7 +1315,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         await processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         // Type field set to CardTypeDefinition.Name ("Task"), no type label
         await _boardClient.Received(1).CreateCardAsync(
@@ -1344,7 +1344,7 @@ public class UpdateFileProcessorTests : IDisposable
             CardTypeField: "Type");
 
         var processor = new UpdateFileProcessor(_boardClient, config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance);
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
 
         _boardClient.GetCardAsync("20", Arg.Any<CancellationToken>())
             .Returns(Task.FromResult(new BoardCard("20", "Parent Story", "", "Backlog",
@@ -1359,7 +1359,7 @@ public class UpdateFileProcessorTests : IDisposable
         var genConfig = new GenerationConfig("task", "Backlog", true);
 
         await processor.ProcessUpdatesAsync(
-            _tempDir, "20", "generate_tasks", [], CancellationToken.None, genConfig);
+            _tempDir, "20", "generate_tasks", CancellationToken.None, genConfig);
 
         // Parent was identified as "story" via Type field; child type "task" not allowed → no creation
         await _boardClient.DidNotReceive().CreateCardAsync(
@@ -1383,7 +1383,7 @@ public class UpdateFileProcessorTests : IDisposable
             });
 
         var processor = new UpdateFileProcessor(_boardClient, config, _identity,
-            NullLogger<UpdateFileProcessor>.Instance);
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events);
 
         Assert.Null(processor.BuildTypeLabel("task"));
     }
@@ -1399,7 +1399,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Apply themeClass\n---\n\nbody");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Empty(result.CreatedTickets);
         Assert.False(result.HasUpdates);
@@ -1421,7 +1421,7 @@ public class UpdateFileProcessorTests : IDisposable
         File.WriteAllText(Path.Combine(updatesDir, "new-good.md"), "---\ntitle: Good\n---");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Empty(result.UnrecognizedFilesList);
     }
@@ -1438,7 +1438,7 @@ public class UpdateFileProcessorTests : IDisposable
             "---\ntitle: Another\n---");
 
         var result = await _processor.ProcessUpdatesAsync(
-            _tempDir, SourceCardId, StepName, [], CancellationToken.None);
+            _tempDir, SourceCardId, StepName, CancellationToken.None);
 
         Assert.Single(result.CreatedTickets);
         Assert.Equal(2, result.UnrecognizedFilesList.Count);
@@ -1463,6 +1463,33 @@ public class UpdateFileProcessorTests : IDisposable
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessUpdates_DedupeEventWriteFails_CardStillCountedAsCreatedAndFileConsumed(bool cancelled)
+    {
+        var events = Substitute.For<ICardEvents>();
+        events.ListAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<CardEventRecord>>([]));
+        events.AddAsync(Arg.Any<CardEvent>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => cancelled
+                ? throw new OperationCanceledException()
+                : throw new InvalidOperationException("db down"));
+        var processor = new UpdateFileProcessor(_boardClient, _config, _identity,
+            NullLogger<UpdateFileProcessor>.Instance, cardEvents: events);
+        var updatesDir = CreateUpdatesDir();
+        var file = Path.Combine(updatesDir, "new-dup-guard.md");
+        File.WriteAllText(file, "---\ntitle: Dup guard\n---\n\nBody.");
+        _boardClient.CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>()).Returns("123");
+
+        var result = await processor.ProcessUpdatesAsync(_tempDir, SourceCardId, StepName, CancellationToken.None);
+
+        Assert.Single(result.CreatedTickets);
+        Assert.Equal("123", result.CreatedTickets[0].NewCardId);
+        Assert.False(File.Exists(file));
+        await _boardClient.Received(1).CreateCardAsync(Arg.Any<CreateCardRequest>(), Arg.Any<CancellationToken>());
+    }
 
     private string CreateUpdatesDir()
     {

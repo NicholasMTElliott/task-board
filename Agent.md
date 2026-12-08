@@ -83,7 +83,7 @@ Field semantics:
   - `COMPLETE` → state's `transitions.COMPLETE` action(s) fire (typically: move to next column).
   - `NEEDS_INFO` → state's `transitions.NEEDS_INFO` (typically: move to a "Questions" holding column; `questions[]` is posted as a comment for a human to answer).
   - `ERROR` → state's `transitions.ERROR` (typically: move to "Error" column with `detail` posted).
-- `detail` — markdown. Posted as a step-scoped comment on the card via an HTML marker (`<!-- agent-step:{step.Name} -->`) so it can be upserted on retry without spamming.
+- `detail` — markdown. Recorded as a step event on the card (`card_event`, kind `step`), shown in the card history next to people's comments. Each run adds a new event.
 - `questions[]` — only used when `outcome=NEEDS_INFO`. Each `recommendations[]` becomes a numbered option the human can pick from in their reply.
 - `requestedSteps[]` — only meaningful from a `gate_checker` agent. Names of optional specialist-reviewer steps the gate wants to run (must match `optionalSteps[].name` for that state).
 - `estimate` — only meaningful from the `estimator` role. An integer matching one of the values in `workflow.json → estimation.scale`. Persisted to `agent_run.estimate` and (via a `setField` transition action) written to the board's `Estimate` field.
@@ -786,7 +786,7 @@ When a card returns from a Questions column for a re-run, every step in the stat
 
 The runtime detects unchanged completed steps mechanically before invoking the agent. `RerunCacheGate` hashes the operator-authored input bundle and the step's managed section, compares those hashes to the most recent canonical `COMPLETE` `step_result`, then either:
 
-- Skips the LLM call, reuses the prior output summary, records `execution_kind = "cache_hit"`, and posts a `kind:cache_hit` aiboard-log comment, or
+- Skips the LLM call, reuses the prior output summary, records `execution_kind = "cache_hit"`, and writes a `cache_hit` event, or
 - Runs the step normally and records fresh hashes for future re-runs.
 
 **No config knobs.** This is automatic for single-agent steps and candidate-group steps. The orchestrator decides from hashes; the deleted `RerunPreambleBuilder` LLM-judgment path is no longer used.
@@ -796,11 +796,11 @@ The runtime detects unchanged completed steps mechanically before invoking the a
 1. The most recent canonical `step_result` row for this `(card, state, step)` has `outcome = COMPLETE`.
 2. The current input-bundle hash and managed-section hash match the stored `input_hash` and `section_output_hash`.
 
-**Force a fresh re-run.** Edit an operator-authored input that participates in the hash: the description prefix before managed sections, a non-`aiboard-log` comment, workflow JSON, system prompt file, task prompt file, or the step's managed section. Deleting an agent-generated `aiboard-log` comment does not invalidate the cache.
+**Force a fresh re-run.** Edit an operator-authored input that participates in the hash: the description prefix before managed sections, a comment, workflow JSON, system prompt file, task prompt file, or the step's managed section. Run-log events are never hashed.
 
 **The previously-NEEDS_INFO step always runs fully.** Prior `NEEDS_INFO` rows do not qualify for cache reuse, so the step re-runs after the operator answers.
 
-**Logged signals.** Cache hits post a `kind:cache_hit` aiboard-log comment and surface in `v_cache_hit_rate` / `--mode metrics`.
+**Logged signals.** Cache hits write a `cache_hit` event and surface in `v_cache_hit_rate` / `--mode metrics`.
 
 **No cache hit for first runs.** When no prior canonical `COMPLETE` row exists, the step runs normally.
 
@@ -894,7 +894,7 @@ Facts that hold regardless:
 
 - **Cross-references.** `#5`, `#12` etc. in card bodies are resolved by `CrossReferenceResolver` and the referenced cards are pulled into the agent's workspace.
 
-- **Comment markers.** Each step writes to a comment with marker `<!-- agent-step:{step.Name} -->`. Rerunning a step upserts the same comment (no spam).
+- **Run-log events.** Each step writes a `step` event (`card_event`). Rerunning a step adds a new event; status notices (rate limit, dependency blocked) replace their earlier event instead.
 
 - **Failure classification.** `agent_run.failure_reason` enum: `RATE_LIMIT` (CLI rate-limit detected → card restored to trigger column for retry), `INFRASTRUCTURE` (CLI shell-level launch failure or Docker daemon error), `TIMEOUT`, `AGENT_ERROR` (everything else).
 

@@ -61,39 +61,14 @@ public sealed class DbTaskBoardClient(
         logger.LogInformation("Moved card #{CardId} → {Column}", cardId, columnId);
     }
 
-    public async Task UpsertAgentCommentAsync(string cardId, string commentBody, string commentMarker, CancellationToken cancellationToken)
+    /// <summary>
+    /// Adds a person's comment (author = <c>DbBoard:AgentUser</c>, which for the web API is the signed-in user).
+    /// Not on <see cref="ITaskBoardClient"/>: the worker writes run output as card events, never comments.
+    /// </summary>
+    public async Task AddCommentAsync(string cardId, string body, CancellationToken cancellationToken)
     {
         var id = await RequireCardAsync(cardId, cancellationToken);
-        await using var cmd = dataSource.CreateCommand(
-            """
-            WITH hit AS (
-                SELECT comment_id FROM board_comment
-                WHERE card_id = $1 AND author_kind = 'agent' AND strpos(body, $3) > 0
-                ORDER BY comment_id DESC LIMIT 1)
-            UPDATE board_comment SET body = $2, updated_at_utc = NOW()
-            WHERE comment_id IN (SELECT comment_id FROM hit)
-            """);
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.AddWithValue(commentBody);
-        cmd.Parameters.AddWithValue(commentMarker);
-        if (await cmd.ExecuteNonQueryAsync(cancellationToken) == 0)
-            await InsertCommentAsync(id, commentBody, cancellationToken);
-    }
-
-    public async Task AppendAgentCommentAsync(string cardId, string commentBody, CancellationToken cancellationToken)
-    {
-        var id = await RequireCardAsync(cardId, cancellationToken);
-        await InsertCommentAsync(id, commentBody, cancellationToken);
-    }
-
-    public async Task DeleteAgentCommentsByMarkerAsync(string cardId, string markerSubstring, CancellationToken cancellationToken)
-    {
-        var id = await RequireCardAsync(cardId, cancellationToken);
-        await using var cmd = dataSource.CreateCommand(
-            "DELETE FROM board_comment WHERE card_id = $1 AND author_kind = 'agent' AND strpos(body, $2) > 0");
-        cmd.Parameters.AddWithValue(id);
-        cmd.Parameters.AddWithValue(markerSubstring);
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        await InsertCommentAsync(id, body, cancellationToken);
     }
 
     public async Task<IReadOnlyList<CardComment>> GetCardCommentsAsync(string cardId, CancellationToken cancellationToken)
@@ -214,11 +189,10 @@ public sealed class DbTaskBoardClient(
     private async Task InsertCommentAsync(long cardId, string body, CancellationToken ct)
     {
         await using var cmd = dataSource.CreateCommand(
-            "INSERT INTO board_comment (card_id, author, body, author_kind) VALUES ($1, $2, $3, $4)");
+            "INSERT INTO board_comment (card_id, author, body) VALUES ($1, $2, $3)");
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(_options.AgentUser);
         cmd.Parameters.AddWithValue(body);
-        cmd.Parameters.AddWithValue(_options.CommentAuthorKind);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 

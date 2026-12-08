@@ -60,7 +60,6 @@ public static partial class BoardApi
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
-            if (req!.Note.Contains(AgentMarker)) return Results.BadRequest(new { error = "Note may not contain agent log markers." });
             if (wf.ContractColumn is null) return Results.Problem("Workflow has no contract step.");
             var then = new CardEffect(MoveTo: wf.ContractColumn, Comment: "Contract change request: " + req.Note.Trim(),
                 CommentAuthor: user.Identity!.Name);
@@ -83,7 +82,6 @@ public static partial class BoardApi
         {
             if (await OwnedAttemptAsync(steps, project, attemptId, ct) is not { } owner) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
-            if (req!.Note.Contains(AgentMarker)) return Results.BadRequest(new { error = "Note may not contain agent log markers." });
             // The note is also a card comment: later agents (code review, fix steps) read comments, not
             // attempt rows, and must know the owner asked for this change.
             var then = new CardEffect(MoveTo: wf.StepLoopColumn, CommentAuthor: user.Identity!.Name,

@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -40,6 +42,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
 
@@ -517,17 +520,12 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, run2GateRow.Outcome);
         Assert.Equal(run1GateRow.RunId, run2GateRow.SourceRunId);
 
-        // A kind:cache_hit comment must have been posted with step:gate_check.
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(body =>
-                body.Contains("kind:cache_hit", StringComparison.Ordinal)
-                && body.Contains("step:gate_check", StringComparison.Ordinal)),
-            Arg.Any<CancellationToken>());
+        // A cache_hit event must have been written for the gate_check step.
+        Assert.Contains(_events.Added, e => e.Kind == CardEventKind.CacheHit && e.Step == "gate_check");
     }
 
     [Fact]
-    public async Task RunLifecycleErrorComment_UsesAiboardLogRunKind_AndIsAgentGeneratedForHashing()
+    public async Task RunLifecycleError_WritesRunEvent()
     {
         var executor = Substitute.For<IAgentExecutor>();
         executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
@@ -539,16 +537,9 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
         Assert.Equal(AgentOutcome.ERROR, result.Outcome);
-        Assert.True(TaskFileManager.ContainsAgentMarker(
-            "<!-- aiboard-log kind:run state:Design run:run-1 outcome:error -->\nbody"));
-
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(body =>
-                body.Contains("kind:run", StringComparison.Ordinal)
-                && body.Contains("outcome:error", StringComparison.Ordinal)
-                && !body.Contains("agent-run", StringComparison.Ordinal)),
-            Arg.Any<CancellationToken>());
+        var runEvent = Assert.Single(_events.OfKind(CardEventKind.Run), e => e.Outcome == "error");
+        Assert.Equal("Design", runEvent.State);
+        Assert.StartsWith("run-", runEvent.RunId);
     }
 
     [Fact]
@@ -592,12 +583,9 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Contains(store.SavedStepResults, r =>
             r.StepName == "create_design" && r.ExecutionKind == "cache_hit");
         Assert.Equal(2, store.SavedStepResults.Count(r => r.StepName == "gate_check"));
-        Assert.Contains(comments, c => c.Body.Contains("kind:gate", StringComparison.Ordinal)
-            && c.Body.Contains("outcome:ERROR", StringComparison.Ordinal));
-        Assert.Contains(comments, c => c.Body.Contains("kind:gate", StringComparison.Ordinal)
-            && c.Body.Contains("outcome:COMPLETE", StringComparison.Ordinal));
-        Assert.DoesNotContain(comments, c => c.Body.Contains("agent-run", StringComparison.Ordinal)
-            || c.Body.Contains("agent-step", StringComparison.Ordinal));
+        Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "ERROR");
+        Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "COMPLETE");
+        Assert.Empty(comments); // run output never goes to board comments
         Assert.Contains("## Review Related Tickets", body);
         Assert.Contains("## Create Design", body);
     }
@@ -635,7 +623,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         var first = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
         Assert.Equal(AgentOutcome.NEEDS_INFO, first.Outcome);
         Assert.Equal(2, callIndex);
-        Assert.DoesNotContain(comments, c => c.Body.Contains("kind:gate", StringComparison.Ordinal));
+        Assert.Empty(_events.OfKind(CardEventKind.Gate));
 
         comments.Add(new CardComment("human", "Use API v2.", DateTimeOffset.UtcNow));
 
@@ -643,8 +631,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
 
         Assert.Equal(AgentOutcome.COMPLETE, second.Outcome);
         Assert.Equal(5, callIndex);
-        Assert.Contains(comments, c => c.Body.Contains("kind:gate", StringComparison.Ordinal)
-            && c.Body.Contains("outcome:COMPLETE", StringComparison.Ordinal));
+        Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "COMPLETE");
         Assert.Contains("## Review Related Tickets", body);
         Assert.Contains("## Create Design", body);
     }
@@ -701,9 +688,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             r.RunId == store.RunIds[2] && r.ExecutionKind == "full_run"));
 
         Assert.Equal(3, store.RunRecords.Count(r => r.CardId == TargetCardId && r.StateName == "Design"));
-        Assert.Contains(comments, c => c.Body.Contains("kind:cache_hit", StringComparison.Ordinal));
-        Assert.DoesNotContain(comments, c => c.Body.Contains("agent-run", StringComparison.Ordinal)
-            || c.Body.Contains("agent-step", StringComparison.Ordinal));
+        Assert.Contains(_events.Added, e => e.Kind == CardEventKind.CacheHit);
+        Assert.DoesNotContain(comments, c => c.Author == "bot");
         Assert.Contains("Operator added acceptance criteria.", body);
         Assert.Contains("Include the acceptance criteria.", body);
     }
@@ -744,7 +730,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, first.Outcome);
         Assert.Equal(1, callIndex);
         Assert.DoesNotContain(store.SavedStepResults, r => r.StepName == "gate_check");
-        Assert.Contains(comments, c => c.Body.Contains("kind:shutdown_notice", StringComparison.Ordinal));
+        Assert.Contains(_events.Added, e => e.Kind == CardEventKind.ShutdownNotice);
 
         var secondRunner = CreateRunner(executor, BuildTwoStepGateConfig(),
             runStore: store,
@@ -917,7 +903,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             resolver,
             store,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
         var runner = CreateRunner(
             resolver,
             BuildNeedsInfoWinnerWithFallbackConfig(),
@@ -1033,20 +1020,19 @@ public class AgentRunnerRerunRedesignTests : IDisposable
     }
 
     [Fact]
-    public async Task InterruptedCandidateGroup_AiboardLogCommentAdded_HashUnaffected()
+    public async Task InterruptedCandidateGroup_CandidateEventAdded_HashUnaffected()
     {
-        // Most adversarial of the four: an aiboard-log marker comment is
-        // present on the board on run 2 (left over from one of the partial
-        // run-1 candidates that posted its kind:candidate comment before
-        // being killed). The hash must IGNORE this comment — it's
-        // agent-generated, classified as such by the permissive
-        // AiboardLogMarker.IsAgentGenerated prefix match.
+        // Most adversarial of the four: a candidate event is present on the
+        // card on run 2 (left over from one of the partial run-1 candidates
+        // that wrote its candidate entry before being killed). The hash must
+        // IGNORE it: run output lives in card events, and only people's
+        // comments are hashed.
         //
-        // Pre-fix would-be regression: if the filter ever incorrectly
-        // includes aiboard-log comments, every cache check after a
-        // partial-run interruption would see different hashes purely
-        // because of orphan candidate comments — defeats the whole
-        // "irrelevant change doesn't bust the cache" guarantee.
+        // Pre-fix would-be regression: if events ever leaked into the hashed
+        // comments, every cache check after a partial-run interruption would
+        // see different hashes purely because of orphan candidate entries —
+        // defeats the whole "irrelevant change doesn't bust the cache"
+        // guarantee.
 
         var body = "Operator content";
         var comments = SetupMutableBoard(DesignListId, () => body, nextBody => body = nextBody);
@@ -1067,11 +1053,10 @@ public class AgentRunnerRerunRedesignTests : IDisposable
                 && r.RunId == store.RunIds[0])
             .InputHash;
 
-        comments.Add(new CardComment(
-            "bot",
-            "<!-- aiboard-log kind:candidate state:Design step:create_design candidate:0 -->\n" +
-            "Orphan candidate comment from a killed run.",
-            DateTimeOffset.UtcNow.AddMinutes(-1)));
+        _events.With(new CardEvent(TargetCardId, CardEventKind.Candidate,
+            "Orphan candidate entry from a killed run.",
+            State: "Design", Step: "create_design",
+            Data: new Dictionary<string, string> { ["candidate"] = "0" }));
 
         await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
         harness.AssertCandidateFanoutCount(1);
@@ -1081,7 +1066,7 @@ public class AgentRunnerRerunRedesignTests : IDisposable
                 && r.RunId == store.RunIds[1])
             .InputHash;
 
-        // Identical hashes — the aiboard-log comment didn't influence the
+        // Identical hashes — the candidate event did not influence the
         // input bundle.
         Assert.Equal(baselineHash, modifiedHash);
     }
@@ -1323,14 +1308,15 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             normalisedConfig,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore ?? NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
             NullLogger<AgentRunner>.Instance,
             shutdownCoordinator: shutdownCoordinator,
             cacheGate: cacheGate,
-            candidateExecutor: candidateExecutor);
+            candidateExecutor: candidateExecutor,
+            cardEvents: _events);
     }
 
     private void SetupBoardCards(string listId, string? initialBody = null)
@@ -1365,11 +1351,6 @@ public class AgentRunnerRerunRedesignTests : IDisposable
         _boardClient.UpdateCardBodyAsync(TargetCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask)
             .AndDoes(ci => setBody(ci.ArgAt<string>(1)));
-
-        _boardClient.AppendAgentCommentAsync(TargetCardId, Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => comments.Add(new CardComment(
-                "bot", ci.ArgAt<string>(1), DateTimeOffset.UtcNow.AddSeconds(comments.Count))));
 
         return comments;
     }
@@ -1547,7 +1528,8 @@ public class AgentRunnerRerunRedesignTests : IDisposable
             resolver,
             runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance);
+            NullLogger<CandidateExecutor>.Instance,
+            cardEvents: _events);
 
         return new FiveCandidateHarness(resolver, candidateExecutor, executors, evaluator);
     }

@@ -102,7 +102,7 @@ This is a rough estimate. Each task will get a refined estimate after its full t
 
 ## Deduplication
 
-Before creating a `new-{slug}.md` file, check the conversation history for `<!-- aiboard-log kind:created_ticket_dedupe slug:{slug} -->` markers. If a ticket with that slug has already been created, do not create the file again.
+Before creating a `new-{slug}.md` file, check the Agent History in the comments file for tickets already created (lines like `Created #N — Title`). If a ticket with that slug has already been created, do not create it again.
 
 ## Output
 

@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -13,6 +15,7 @@ public class AgentRunnerGateCheckTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
 
@@ -67,14 +70,12 @@ public class AgentRunnerGateCheckTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             TargetCardId, "list-designed", Arg.Any<CancellationToken>());
 
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s =>
-                s.Contains("kind:gate", StringComparison.Ordinal)
-                && s.Contains("outcome:COMPLETE", StringComparison.Ordinal)
-                && s.Contains("attempt:1", StringComparison.Ordinal)
-                && s.Contains("Gate Check: Passed", StringComparison.Ordinal)),
-            Arg.Any<CancellationToken>());
+        var gate = Assert.Single(_events.OfKind(CardEventKind.Gate));
+        Assert.Equal(TargetCardId, gate.CardId);
+        Assert.Equal("COMPLETE", gate.Outcome);
+        Assert.Equal(1, gate.Attempt);
+        Assert.Equal("gate_check", gate.Step);
+        Assert.Contains("Gate Check: Passed", gate.Body);
     }
 
     // ── Gate CONCERNS: card moves to NEEDS_INFO column ──────────────
@@ -106,12 +107,8 @@ public class AgentRunnerGateCheckTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             TargetCardId, "list-questions", Arg.Any<CancellationToken>());
 
-        // Gate comment posted via the new aiboard-log Append path
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Gate Check: Concerns")
-                && s.Contains("aiboard-log") && s.Contains("kind:gate")),
-            Arg.Any<CancellationToken>());
+        // Gate event written
+        Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Body.Contains("Gate Check: Concerns") && e.Outcome == "NEEDS_INFO");
     }
 
     // ── Gate FAIL: card moves to GATE_FAIL column ───────────────────
@@ -274,12 +271,9 @@ public class AgentRunnerGateCheckTests : IDisposable
         // Pipeline proceeds despite gate failure
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
 
-        // Warning comment posted via the new aiboard-log marker shape
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Gate Check Warning") && s.Contains("timed out")
-                && s.Contains("aiboard-log") && s.Contains("kind:gate")),
-            Arg.Any<CancellationToken>());
+        // Warning event written
+        Assert.Contains(_events.OfKind(CardEventKind.Gate),
+            e => e.Body.Contains("Gate Check Warning") && e.Body.Contains("timed out") && e.Outcome == "warning");
     }
 
     // ── Empty diff: gate check skipped ──────────────────────────────
@@ -336,14 +330,9 @@ public class AgentRunnerGateCheckTests : IDisposable
         var runner = CreateRunner(executor, BuildGateCheckConfig("discard"));
         SetupBoardCards(DesignListId);
 
-        // Simulate 2 prior gate failures via existing comments using the
-        // new aiboard-log marker shape (rerun redesign Problem 2 / Finding 6).
-        _boardClient.GetCardCommentsAsync(TargetCardId, Arg.Any<CancellationToken>())
-            .Returns(new List<CardComment>
-            {
-                new("bot", "<!-- aiboard-log kind:gate state:Design step:gate_check outcome:ERROR attempt:1 -->\n\nFailed first time", DateTimeOffset.UtcNow.AddHours(-2)),
-                new("bot", "<!-- aiboard-log kind:gate state:Design step:gate_check outcome:ERROR attempt:2 -->\n\nFailed second time", DateTimeOffset.UtcNow.AddHours(-1)),
-            });
+        // Simulate 2 prior gate failures as gate events for this state.
+        SeedGateEvent("Design", "ERROR", "Failed first time");
+        SeedGateEvent("Design", "ERROR", "Failed second time");
 
         var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
 
@@ -354,12 +343,126 @@ public class AgentRunnerGateCheckTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             TargetCardId, "list-questions", Arg.Any<CancellationToken>());
 
-        // Escalation comment posted via the new aiboard-log Append path
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Escalated to Human Review")),
-            Arg.Any<CancellationToken>());
+        // Escalation event written
+        Assert.Contains(_events.OfKind(CardEventKind.Gate),
+            e => e.Body.Contains("Escalated to Human Review") && e.Outcome == "escalated");
     }
+
+    // Regression: the old counter matched `state:{name}` against a marker that quoted names with
+    // spaces, so the cap never fired for states like "Ready for Design". Events carry the state
+    // name as a column, so spaces are no problem.
+    [Fact]
+    public async Task GateCheck_RetryLimitExceeded_StateNameWithSpaces_Escalates()
+    {
+        var callIndex = 0;
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ => ++callIndex == 1
+                ? new AgentResult(AgentOutcome.COMPLETE, "Done")
+                : new AgentResult(AgentOutcome.ERROR, "Still failing"));
+
+        var runner = CreateRunner(executor, BuildGateCheckConfig("discard", "Ready for Design"));
+        SetupBoardCards(DesignListId);
+        SeedGateEvent("Ready for Design", "ERROR", "Failed first time");
+        SeedGateEvent("Ready for Design", "ERROR", "Failed second time");
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.NEEDS_INFO, result.Outcome);
+        Assert.Contains(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "escalated");
+    }
+
+    // The cap counts consecutive failures: a gate event that is not an ERROR ends the streak.
+    [Fact]
+    public async Task GateCheck_RetryCount_ResetsAfterNonErrorGateEvent()
+    {
+        var callIndex = 0;
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ => ++callIndex == 1
+                ? new AgentResult(AgentOutcome.COMPLETE, "Done")
+                : new AgentResult(AgentOutcome.ERROR, "Failing again"));
+
+        var runner = CreateRunner(executor, BuildGateCheckConfig("discard"));
+        SetupBoardCards(DesignListId);
+        SeedGateEvent("Design", "ERROR", "old failure 1");
+        SeedGateEvent("Design", "ERROR", "old failure 2");
+        SeedGateEvent("Design", "COMPLETE", "later pass");
+        SeedGateEvent("Other state", "ERROR", "unrelated failure");
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        // Only this failure counts, so it is routed to GATE_FAIL, not escalated.
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.DoesNotContain(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "escalated");
+        await _boardClient.Received().MoveCardToColumnAsync(
+            TargetCardId, DesignListId, Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("cache_hit")]
+    [InlineData("section_diagnostic")]
+    public async Task GateCheck_RetryCount_ResetsAfterCachedPassOrSectionDiagnostic(string breaker)
+    {
+        var callIndex = 0;
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ => ++callIndex == 1
+                ? new AgentResult(AgentOutcome.COMPLETE, "Done")
+                : new AgentResult(AgentOutcome.ERROR, "Failing again"));
+
+        var runner = CreateRunner(executor, BuildGateCheckConfig("discard"));
+        SetupBoardCards(DesignListId);
+        SeedGateEvent("Design", "ERROR", "failure 1");
+        SeedGateEvent("Design", "ERROR", "failure 2");
+        if (breaker == "cache_hit")
+            _events.With(new CardEvent(TargetCardId, CardEventKind.CacheHit, "gate cache hit",
+                State: "Design", Step: "gate_check", Outcome: "COMPLETE"));
+        else
+            _events.With(new CardEvent(TargetCardId, CardEventKind.Gate, "malformed section",
+                State: "Design", Step: "create_design", Outcome: "section_diagnostic"));
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        // Streak broken: this is failure 1 again, so GATE_FAIL routing, no escalation.
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.DoesNotContain(_events.OfKind(CardEventKind.Gate), e => e.Outcome == "escalated");
+    }
+
+    // A losing candidate's #N mention must not pull that card in as a cross-reference.
+    [Fact]
+    public async Task CrossReferences_IgnoreCandidateEvents()
+    {
+        var scanned = new List<string>();
+        var resolver = Substitute.For<ICrossReferenceResolver>();
+        resolver.ParseTextReferencesAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                scanned.Add(ci.Arg<string>());
+                return Task.FromResult<IReadOnlyList<CardReference>>([]);
+            });
+        resolver.GetStructuredReferencesAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<IReadOnlyList<CardReference>>([]));
+
+        var callIndex = 0;
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ => new AgentResult(AgentOutcome.COMPLETE, ++callIndex == 1 ? "Done" : "PASS"));
+
+        var runner = CreateRunner(executor, BuildGateCheckConfig("discard"), resolver: resolver);
+        SetupBoardCards(DesignListId);
+        _events.With(new CardEvent(TargetCardId, CardEventKind.Step, "winner mentions #55", State: "Design", Step: "s"));
+        _events.With(new CardEvent(TargetCardId, CardEventKind.Candidate, "loser mentions #77", State: "Design", Step: "s"));
+
+        await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Contains(scanned, t => t.Contains("#55"));
+        Assert.DoesNotContain(scanned, t => t.Contains("#77"));
+    }
+
+    private void SeedGateEvent(string state, string outcome, string body) =>
+        _events.With(new CardEvent(TargetCardId, CardEventKind.Gate, body,
+            State: state, Step: "gate_check", Outcome: outcome));
 
     // ── Gate check on commit_and_push stage uses git diff ────────────
 
@@ -506,18 +609,19 @@ public class AgentRunnerGateCheckTests : IDisposable
 
     // ── Helpers ──────────────────────────────────────────────────────
 
-    private AgentRunner CreateRunner(IAgentExecutor executor, WorkflowConfig config, IRunStore? runStore = null)
+    private AgentRunner CreateRunner(IAgentExecutor executor, WorkflowConfig config, IRunStore? runStore = null, ICrossReferenceResolver? resolver = null)
     {
         var normalisedConfig = config.Normalised();
         return new AgentRunner(
             _boardClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
-            normalisedConfig, new StubCrossReferenceResolver(),
+            normalisedConfig, resolver ?? new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore ?? NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private void SetupBoardCards(string listId)
@@ -533,14 +637,14 @@ public class AgentRunnerGateCheckTests : IDisposable
             .Returns(new List<CardComment>());
     }
 
-    private static WorkflowConfig BuildGateCheckConfig(string gitBehavior)
+    private static WorkflowConfig BuildGateCheckConfig(string gitBehavior, string? stateName = null)
     {
         var listId = gitBehavior == "discard" ? DesignListId : ImplListId;
         return new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
                 [listId] = new(
-                    gitBehavior == "discard" ? "Design" : "Implementation",
+                    stateName ?? (gitBehavior == "discard" ? "Design" : "Implementation"),
                     null, "agent_run",
                     null,
                     new Dictionary<string, TransitionTarget>

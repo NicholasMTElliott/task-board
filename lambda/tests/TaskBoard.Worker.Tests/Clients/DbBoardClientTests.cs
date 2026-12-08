@@ -120,25 +120,19 @@ public class DbBoardClientTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Comments_UpsertByMarker_Append_DeleteByMarker()
+    public async Task Comments_AddAndRead_AreInOrderAndAttributedToTheClientUser()
     {
         var ctx = await TryCreateAsync();
         if (ctx is null) return;
         var ct = CancellationToken.None;
         var id = await ctx.Board.CreateCardAsync(new CreateCardRequest("c", ""), ct);
 
-        await ctx.Board.UpsertAgentCommentAsync(id, "<!-- m1 --> v1", "<!-- m1 -->", ct);
-        await ctx.Board.UpsertAgentCommentAsync(id, "<!-- m1 --> v2", "<!-- m1 -->", ct);
-        await ctx.Board.AppendAgentCommentAsync(id, "<!-- log --> a", ct);
-        await ctx.Board.AppendAgentCommentAsync(id, "<!-- log --> b", ct);
+        await ctx.Board.AddCommentAsync(id, "first", ct);
+        await ctx.Board.AddCommentAsync(id, "<!-- aiboard-log kind:step --> second", ct); // any text is a person's comment
 
         var comments = await ctx.Board.GetCardCommentsAsync(id, ct);
-        Assert.Equal(["<!-- m1 --> v2", "<!-- log --> a", "<!-- log --> b"], comments.Select(c => c.Body));
+        Assert.Equal(["first", "<!-- aiboard-log kind:step --> second"], comments.Select(c => c.Body));
         Assert.All(comments, c => Assert.Equal("aiboard-agent", c.Author));
-
-        await ctx.Board.DeleteAgentCommentsByMarkerAsync(id, "<!-- log -->", ct);
-        comments = await ctx.Board.GetCardCommentsAsync(id, ct);
-        Assert.Equal(["<!-- m1 --> v2"], comments.Select(c => c.Body));
     }
 
     [Fact]

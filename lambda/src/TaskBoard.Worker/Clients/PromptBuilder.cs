@@ -111,6 +111,6 @@ internal static class PromptBuilder
         sb.AppendLine();
         sb.AppendLine("### Deduplication");
         sb.AppendLine();
-        sb.AppendLine("Before creating a `new-{slug}.md` file, check the conversation history for `<!-- aiboard-log kind:created_ticket_dedupe slug:{slug} -->` markers. If a ticket with that slug has already been created, do not create the file again.");
+        sb.AppendLine("Before creating a `new-{slug}.md` file, check the earlier run output in the comments file (when one exists) for tickets already created (lines like `Created #N — Title`). If a ticket with that slug has already been created, do not create it again.");
     }
 }

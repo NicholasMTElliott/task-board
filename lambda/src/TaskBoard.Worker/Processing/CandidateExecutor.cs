@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -45,12 +46,12 @@ public sealed class CandidateExecutor(
     ILogger<CandidateExecutor> logger,
     IResourcePool? resourcePool = null,
     AgentIdentity? agentIdentity = null,
-    // Rerun redesign Problem 2: route per-candidate audit comments through the
-    // comment router (kind:candidate → append) when wired. When null, direct
-    // fallback calls still append the same aiboard-log marker shape.
-    ICommentRouter? commentRouter = null,
+    // Run-log events: per-candidate audit entries (kind candidate). Null drops them.
+    ICardEvents? cardEvents = null,
     Func<int, CancellationToken, Task>? retryDelay = null)
 {
+    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
+
     /// <summary>
     /// Backward-compatible single-slot entry. Treats the request's step as a
     /// single-slot config (legacy <c>Candidates</c>+<c>Evaluator</c>) and
@@ -1877,7 +1878,7 @@ public sealed class CandidateExecutor(
     {
         // Per-candidate audit comments — make individual outputs visible without
         // bloating the consolidated step comment. Multi-slot steps surface the
-        // slot via the `slot:` field in the aiboard-log marker.
+        // slot via the `slot` entry in the event data.
 
         // Resolve the (card, state, step) attempt count once per slot so all
         // candidate comments in this slot agree on the attempt field. This is
@@ -1935,41 +1936,19 @@ public sealed class CandidateExecutor(
 
             try
             {
-                // kind:candidate → append (per-candidate chronological log).
-                // Attempt field included per "every aiboard-log emit site"
-                // contract. No legacy upsert fallback — when no router is
-                // wired, we still append the aiboard-log marker directly via
-                // boardClient (test-only path; production registers the
-                // router).
-                var fields = new List<KeyValuePair<string, string>>
-                {
-                    KeyValuePair.Create("state", request.StateName),
-                    KeyValuePair.Create("step", stepName),
-                };
+                // kind:candidate: one entry per candidate, appended in order. Kept out of the
+                // agents' comments file (loser output must not leak into later steps).
+                var data = new Dictionary<string, string>();
                 if (totalSlots > 1)
-                    fields.Add(KeyValuePair.Create("slot",
-                        slotIndex.ToString(CultureInfo.InvariantCulture)));
-                fields.Add(KeyValuePair.Create("candidate",
-                    i.ToString(CultureInfo.InvariantCulture)));
-                fields.Add(KeyValuePair.Create("provider", e.Provider));
-                fields.Add(KeyValuePair.Create("run", request.RunId));
-                fields.Add(KeyValuePair.Create("outcome", e.AgentResult.Outcome.ToString()));
-                fields.Add(KeyValuePair.Create("attempt",
-                    slotAttempt.ToString(CultureInfo.InvariantCulture)));
+                    data["slot"] = slotIndex.ToString(CultureInfo.InvariantCulture);
+                data["candidate"] = i.ToString(CultureInfo.InvariantCulture);
+                data["provider"] = e.Provider;
 
-                var newMarker = AiboardLogMarker.Build(
-                    AiboardLogMarker.KindCandidate, fields);
-                if (commentRouter is not null)
-                {
-                    await commentRouter.PostAsync(
-                        request.CardId, AiboardLogMarker.KindCandidate,
-                        sb.ToString(), newMarker, cancellationToken);
-                }
-                else
-                {
-                    await boardClient.AppendAgentCommentAsync(
-                        request.CardId, $"{newMarker}\n{sb}", cancellationToken);
-                }
+                await _events.AddAsync(new CardEvent(
+                    request.CardId, CardEventKind.Candidate, sb.ToString(),
+                    State: request.StateName, Step: stepName, RunId: request.RunId,
+                    Outcome: e.AgentResult.Outcome.ToString(), Attempt: slotAttempt,
+                    Data: data), cancellationToken);
             }
             catch (Exception ex)
             {

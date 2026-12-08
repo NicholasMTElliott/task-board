@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 
@@ -50,7 +52,9 @@ public class CompletionRunnerTests
 
     private CompletionRunner CreateRunner() =>
         new(_boardClient, _crossRefResolver, _config, _identity,
-            NullLogger<CompletionRunner>.Instance);
+            NullLogger<CompletionRunner>.Instance, _events);
+
+    private readonly FakeCardEvents _events = new();
 
     private void SetupParentCard(string column = AwaitingChildrenCol) =>
         _boardClient.GetCardAsync(ParentCardId, Arg.Any<CancellationToken>())
@@ -206,12 +210,10 @@ public class CompletionRunnerTests
         var runner = CreateRunner();
         await runner.ExecuteAsync(ParentCardId, BoardId, Workspace, CancellationToken.None);
 
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            ParentCardId,
-            Arg.Is<string>(s => s.Contains("Children status")),
-            Arg.Is<string>(s => s.StartsWith("<!-- aiboard-log kind:completion_progress")
-                && s.Contains($"card:{ParentCardId}")),
-            Arg.Any<CancellationToken>());
+        var progress = Assert.Single(_events.OfKind(CardEventKind.CompletionProgress));
+        Assert.Equal(ParentCardId, progress.CardId);
+        Assert.Contains("Children status", progress.Body);
+        Assert.Equal(CardEventKind.CompletionProgress, progress.ReplaceKey);
     }
 
     // ── Non-sub_item references ignored ─────────────────────────────────────

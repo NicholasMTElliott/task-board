@@ -25,12 +25,13 @@ export type Question = {
 };
 export type Answer = { questionId: number; selected: number[]; text: string | null };
 export type StepProgress = { done: number; total: number; currentLabel: string | null; currentTitle: string | null; currentStatus: string | null };
-export type Comment = { author: string; body: string; createdAt: string; isAgent: boolean };
+/** One history line: kind "comment" is a person; any other kind is the worker's run log (card_event). */
+export type HistoryEntry = { kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean };
 export type CardRef = { id: string; title: string | null; column?: string | null };
 export type CardDetail = {
   card: CardSummary;
   body: string;
-  comments: Comment[];
+  history: HistoryEntry[];
   parent: CardRef | null;
   children: CardRef[];
   blockedBy: CardRef[];

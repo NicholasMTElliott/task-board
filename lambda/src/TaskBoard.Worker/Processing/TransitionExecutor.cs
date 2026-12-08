@@ -1,4 +1,5 @@
 using System.Globalization;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -21,7 +22,8 @@ public static class TransitionExecutor
         CancellationToken cancellationToken,
         IReadOnlyDictionary<string, string>? templateContext = null,
         ICrossReferenceResolver? crossRefResolver = null,
-        WorkflowConfig? workflowConfig = null)
+        WorkflowConfig? workflowConfig = null,
+        ICardEvents? cardEvents = null)
     {
         foreach (var action in target.Actions)
         {
@@ -73,7 +75,7 @@ public static class TransitionExecutor
                             await UpdateParentSumAsync(cardId, resolvedField!, boardClient, crossRefResolver, logger, cancellationToken);
                             break;
                         case ActionTypes.CompleteParentIfReady:
-                            await CompleteParentIfReadyAsync(cardId, boardClient, crossRefResolver, workflowConfig, logger, cancellationToken);
+                            await CompleteParentIfReadyAsync(cardId, boardClient, crossRefResolver, workflowConfig, cardEvents ?? NullCardEvents.Instance, logger, cancellationToken);
                             break;
                         default:
                             logger.LogWarning(
@@ -182,6 +184,7 @@ public static class TransitionExecutor
         ITaskBoardClient boardClient,
         ICrossReferenceResolver? crossRefResolver,
         WorkflowConfig? workflowConfig,
+        ICardEvents cardEvents,
         ILogger logger,
         CancellationToken ct)
     {
@@ -253,8 +256,6 @@ public static class TransitionExecutor
             }
         }
 
-        var marker = "<!-- aiboard:children-progress -->";
-
         if (pending.Count == 0)
         {
             // All children complete — transition parent
@@ -267,12 +268,14 @@ public static class TransitionExecutor
                 && parentState.Transitions.TryGetValue(TransitionKeys.Complete, out var completeTarget))
             {
                 var comment = $"All {completed.Count} child tasks complete. Transitioning to Done.";
-                await boardClient.UpsertAgentCommentAsync(parentId, comment, marker, ct);
+                // Final: a slower worker's stale "k/N" progress must not replace this (store-level rule).
+                await cardEvents.AddAsync(new CardEvent(parentId, CardEventKind.CompletionProgress, comment,
+                    ReplaceKey: CardEventKind.CompletionProgress, Data: CardEventData.Final), ct);
 
                 // Execute the parent's COMPLETE transition (recursive call — but no infinite loop
                 // because the parent transitions to a terminal state which has no completeParentIfReady)
                 await ExecuteAsync(parentId, completeTarget, boardClient, logger, ct,
-                    crossRefResolver: crossRefResolver, workflowConfig: workflowConfig);
+                    crossRefResolver: crossRefResolver, workflowConfig: workflowConfig, cardEvents: cardEvents);
             }
             else
             {
@@ -286,7 +289,8 @@ public static class TransitionExecutor
             // Post/update progress comment
             var comment = $"Child task #{cardId} complete. Progress: {completed.Count}/{childIds.Count} tasks done. " +
                           $"Waiting for: {string.Join(", ", pending.Select(id => $"#{id}"))}";
-            await boardClient.UpsertAgentCommentAsync(parentId, comment, marker, ct);
+            await cardEvents.AddAsync(new CardEvent(parentId, CardEventKind.CompletionProgress, comment,
+                    ReplaceKey: CardEventKind.CompletionProgress), ct);
 
             logger.LogInformation(
                 "completeParentIfReady: {Completed}/{Total} children complete for parent {ParentId}",

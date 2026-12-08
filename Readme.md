@@ -83,7 +83,7 @@ AgentRunner flow (agent_run states):
   → optional gate check (lightweight Haiku validation) — also routed through session
   → optional specialist reviews — also routed through session
   → dispose session (docker stop + docker rm)
-  → post-process: upsert step comments, handle git, move to outcome column
+  → post-process: write step events, handle git, move to outcome column
 
 StepLoopRunner flow (step_loop states): one attempt per pickup; see docs/WebBoard.md
 
@@ -189,7 +189,7 @@ Each agent returns structured JSON output:
 ```
 
 The orchestrator:
-1. Posts the `detail` as a markdown comment on the issue (one comment per step).
+1. Records the `detail` as a run-log event on the card (one per step).
 2. Transitions the card to the next column based on `outcome`.
 3. Agents do NOT move cards directly -- the orchestrator controls all transitions.
 
@@ -422,7 +422,7 @@ Press **Ctrl+C twice** to force quit immediately (may leave a card stuck in an i
 - Automated gate checks (Haiku) validate agent output before state transitions.
 - Agent execution happens in isolated git worktrees; the main repo is never modified.
 - System merge includes conflict detection with retry logic (max 3 attempts).
-- All agent output is posted as upserted comments per step (no spam).
+- All agent output is written as run-log events per step (`card_event`; a re-run adds new events, nothing is upserted over earlier output).
 
 ---
 

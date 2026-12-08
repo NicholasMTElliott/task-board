@@ -36,7 +36,7 @@ public sealed class RerunCacheGate(
     /// <param name="stepConfigJson">Serialized step + role config — included in the input bundle so changes invalidate the cache.</param>
     /// <param name="systemPromptContents">Contents of the role's system prompt file at this run.</param>
     /// <param name="taskPromptContents">Contents of the step's task prompt at this run.</param>
-    /// <param name="existingComments">All comments currently on the card (operator + agent — the gate filters internally).</param>
+    /// <param name="existingComments">All comments on the card. The board returns people's comments only (run output lives in card events), so every body is hashed.</param>
     /// <param name="priorSectionOutputHashes">Section hashes of upstream steps' sections, in visitation order.</param>
     /// <param name="ct">Cancellation token.</param>
     public async Task<CacheGateResult> EvaluateAsync(
@@ -55,7 +55,6 @@ public sealed class RerunCacheGate(
         // Build the input bundle and compute the current hash.
         var operatorPrefix = ExtractOperatorAuthoredPortion(cardBody);
         var operatorComments = existingComments
-            .Where(c => !TaskFileManager.ContainsAgentMarker(c.Body))
             .Select(c => c.Body)
             .ToList();
 
@@ -191,7 +190,7 @@ public sealed class RerunCacheGate(
     /// </para>
     /// <list type="bullet">
     ///   <item>operator-authored description prefix</item>
-    ///   <item>operator (non-aiboard-log) comments</item>
+    ///   <item>operator comments (the board returns conversation only)</item>
     ///   <item>upstream <c>section_output_hash</c> values from main steps that already ran</item>
     ///   <item>gate config JSON (provider/model/prompt files/diff threshold)</item>
     ///   <item>gate system prompt contents</item>
@@ -211,7 +210,6 @@ public sealed class RerunCacheGate(
     {
         var operatorPrefix = ExtractOperatorAuthoredPortion(cardBody);
         var operatorComments = existingComments
-            .Where(c => !TaskFileManager.ContainsAgentMarker(c.Body))
             .Select(c => c.Body)
             .ToList();
 

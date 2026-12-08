@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -16,6 +18,7 @@ public class AgentRunnerRateLimitTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly IAgentExecutor _throwingExecutor;
 
     private const string TriggerColumn = "Ready for Design";
@@ -85,11 +88,12 @@ public class AgentRunnerRateLimitTests : IDisposable
             config,
             new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, config, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             runStore ?? NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private static WorkflowConfig BuildWorkflowConfig(string gitBehavior = "discard")
@@ -148,26 +152,25 @@ public class AgentRunnerRateLimitTests : IDisposable
         await Assert.ThrowsAsync<RateLimitException>(
             () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
 
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            CardId,
-            Arg.Is<string>(s => s.Contains("Rate limited")),
-            Arg.Is<string>(m => m.Contains("agent-rate-limit:")),
-            Arg.Any<CancellationToken>());
+        var notice = Assert.Single(_events.OfKind(CardEventKind.RateLimitNotice));
+        Assert.Equal(CardId, notice.CardId);
+        Assert.Contains("Rate limited", notice.Body);
     }
 
     [Fact]
-    public async Task ExecuteAsync_RateLimit_CommentMarkerContainsCardId()
+    public async Task ExecuteAsync_RateLimit_NoticeReplacesItself()
     {
         var runner = CreateRunner();
 
         await Assert.ThrowsAsync<RateLimitException>(
             () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
+        await Assert.ThrowsAsync<RateLimitException>(
+            () => runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
 
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            CardId,
-            Arg.Any<string>(),
-            Arg.Is<string>(m => m == $"<!-- agent-rate-limit:{CardId} -->"),
-            Arg.Any<CancellationToken>());
+        // Two notices written, one kept: the replace key moves it to the bottom.
+        Assert.Equal(2, _events.OfKind(CardEventKind.RateLimitNotice).Count());
+        Assert.Equal(CardEventKind.RateLimitNotice, _events.OfKind(CardEventKind.RateLimitNotice).First().ReplaceKey);
+        Assert.Single(_events.All, e => e.Kind == CardEventKind.RateLimitNotice);
     }
 
     [Fact]

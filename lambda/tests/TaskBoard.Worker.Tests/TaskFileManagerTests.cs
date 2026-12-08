@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
@@ -269,49 +270,34 @@ public class TaskFileManagerTests : IDisposable
         Assert.Contains("Step-by-step implementation.", sections["Implementation"]);
     }
 
-    // --- Comment classification and file structure tests ---
+    // --- Comments file: human comments + run-log events ---
 
-    [Theory]
-    // New aiboard-log shape (the only marker the new system emits — rerun
-    // redesign Problem 2 / Finding 6).
-    [InlineData("<!-- aiboard-log kind:step state:Designing step:create_design -->content", true)]
-    [InlineData("<!-- aiboard-log kind:gate state:Ready for Design -->content", true)]
-    [InlineData("<!-- aiboard-log kind:cache_hit step:create_design -->Skipped: inputs unchanged.", true)]
-    [InlineData("<!-- aiboard-log kind:dependency_blocked card:42 -->blocked", true)]
-    // Legacy markers are no longer recognised: existing development cards
-    // are recreated; legacy emit sites have been removed.
-    [InlineData("<!-- agent-step:create_design -->some content", false)]
-    [InlineData("<!-- agent-run:abc123 -->content", false)]
-    [InlineData("<!-- gate-check:Ready for Design -->content", false)]
-    [InlineData("<!-- merge-run:xyz789 -->content", false)]
-    [InlineData("<!-- completion-check:completion-20260407-120000-abcd -->content", false)]
-    [InlineData("<!-- agent-created-ticket:fix-auth-race -->content", false)]
-    [InlineData("<!-- agent-cross-comment:42:create_design -->content", false)]
-    [InlineData("Just a regular human comment", false)]
-    [InlineData("<!-- some-other-marker -->content", false)]
-    [InlineData("", false)]
-    public void ContainsAgentMarker_ClassifiesCorrectly(string body, bool expected)
+    private static CardEventRecord Event(
+        string kind, string body, string at, string author = "aiboard-agent", long id = 0) =>
+        new(id, kind, null, null, null, null, null, author, body,
+            new Dictionary<string, string>(), DateTimeOffset.Parse(at));
+
+    private async Task<string> WriteAndReadCommentsFileAsync(
+        IReadOnlyList<CardComment> comments, IReadOnlyList<CardEventRecord> events)
     {
-        Assert.Equal(expected, TaskFileManager.ContainsAgentMarker(body));
+        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, events, CancellationToken.None);
+        return await File.ReadAllTextAsync(TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
     }
 
     [Fact]
-    public async Task WriteCommentsFileAsync_SeparatesHumanAndAgentComments()
+    public async Task WriteCommentsFileAsync_SeparatesHumanCommentsAndEvents()
     {
         var comments = new List<CardComment>
         {
-            new("user1", "<!-- aiboard-log kind:step step:design -->**senior_engineer in Designing:**\n\nAgent output",
-                DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
-            new("user1", "Please use the new API endpoint instead.",
-                DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
-            new("user1", "<!-- aiboard-log kind:step step:implement -->**implementer in Implementing:**\n\nCode written",
-                DateTimeOffset.Parse("2026-01-01T11:00:00Z")),
+            new("user1", "Please use the new API endpoint instead.", DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
+        };
+        var events = new List<CardEventRecord>
+        {
+            Event(CardEventKind.Step, "**senior_engineer in Designing:**\n\nAgent output", "2026-01-01T09:00:00Z"),
+            Event(CardEventKind.Step, "**implementer in Implementing:**\n\nCode written", "2026-01-01T11:00:00Z"),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(comments, events);
 
         // Human section appears before agent section
         var reviewerIndex = content.IndexOf("# Reviewer Directives", StringComparison.Ordinal);
@@ -320,11 +306,9 @@ public class TaskFileManagerTests : IDisposable
         Assert.True(agentIndex >= 0, "Missing Agent History section");
         Assert.True(reviewerIndex < agentIndex, "Reviewer Directives must precede Agent History");
 
-        // Human comment content is in the file
         Assert.Contains("Please use the new API endpoint instead.", content);
-
-        // Agent markers are stripped
-        Assert.DoesNotContain("<!-- aiboard-log", content);
+        Assert.Contains("Agent output", content);
+        Assert.Contains("Code written", content);
     }
 
     [Fact]
@@ -335,10 +319,7 @@ public class TaskFileManagerTests : IDisposable
             new("user1", "Human feedback here", DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(comments, []);
 
         Assert.Contains("_These comments are from the human project operator and are authoritative._", content);
     }
@@ -351,28 +332,17 @@ public class TaskFileManagerTests : IDisposable
             new("user1", "Human feedback here", DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(comments, []);
 
         Assert.Contains("# Reviewer Directives", content);
         Assert.DoesNotContain("# Agent History", content);
     }
 
     [Fact]
-    public async Task WriteCommentsFileAsync_OnlyAgentComments_NoReviewerSection()
+    public async Task WriteCommentsFileAsync_OnlyEvents_NoReviewerSection()
     {
-        var comments = new List<CardComment>
-        {
-            new("user1", "<!-- aiboard-log kind:step step:design -->Agent output only",
-                DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
-        };
-
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(
+            [], [Event(CardEventKind.Step, "Agent output only", "2026-01-01T09:00:00Z")]);
 
         Assert.DoesNotContain("# Reviewer Directives", content);
         Assert.Contains("# Agent History", content);
@@ -383,58 +353,56 @@ public class TaskFileManagerTests : IDisposable
     {
         var comments = new List<CardComment>
         {
-            new("user1", "First human comment", DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
-            new("user1", "<!-- aiboard-log kind:step step:step1 -->Agent step 1", DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
+            // Out of order on purpose: the writer sorts by time.
             new("user1", "Second human comment", DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
-            new("user1", "<!-- aiboard-log kind:step step:step2 -->Agent step 2", DateTimeOffset.Parse("2026-01-01T11:00:00Z")),
+            new("user1", "First human comment", DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
+        };
+        var events = new List<CardEventRecord>
+        {
+            Event(CardEventKind.Step, "Agent step 2", "2026-01-01T11:00:00Z", id: 2),
+            Event(CardEventKind.Step, "Agent step 1", "2026-01-01T09:00:00Z", id: 1),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
+        var content = await WriteAndReadCommentsFileAsync(comments, events);
 
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
-
-        // Within Reviewer Directives, first human before second human
         var first = content.IndexOf("First human comment", StringComparison.Ordinal);
         var second = content.IndexOf("Second human comment", StringComparison.Ordinal);
         Assert.True(first < second, "Human comments should be in chronological order");
 
-        // Within Agent History, step1 before step2
         var step1 = content.IndexOf("Agent step 1", StringComparison.Ordinal);
         var step2 = content.IndexOf("Agent step 2", StringComparison.Ordinal);
-        Assert.True(step1 < step2, "Agent comments should be in chronological order");
+        Assert.True(step1 < step2, "Agent events should be in chronological order");
     }
 
     [Fact]
     public async Task WriteCommentsFileAsync_EmptyAfterFilter_NoFileWritten()
     {
+        // An event that is only an HTML comment, a candidate event, and a blank human comment.
         var comments = new List<CardComment>
         {
-            new("user1", "<!-- aiboard-log kind:step step:x -->", DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
+            new("user1", "   ", DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
+        };
+        var events = new List<CardEventRecord>
+        {
+            Event(CardEventKind.Step, "<!-- nothing to see -->", "2026-01-01T09:00:00Z"),
+            Event(CardEventKind.Candidate, "candidate output", "2026-01-01T09:01:00Z"),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
+        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, events, CancellationToken.None);
 
         Assert.False(File.Exists(TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test")));
     }
 
     [Fact]
-    public async Task WriteCommentsFileAsync_AgentComment_StripsConversationLog()
+    public async Task WriteCommentsFileAsync_Event_StripsConversationLog()
     {
-        var agentBody = "<!-- aiboard-log kind:step step:design -->**senior_engineer in Designing:**\n\n" +
+        var eventBody = "**senior_engineer in Designing:**\n\n" +
             "## Agent Complete\n\nDesign output here.\n\n" +
             "<details>\n<summary>Agent conversation log</summary>\n\n" +
             "Let me read the file...\n---\nAnalyzed and wrote the design.\n\n</details>";
 
-        var comments = new List<CardComment>
-        {
-            new("user1", agentBody, DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
-        };
-
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(
+            [], [Event(CardEventKind.Step, eventBody, "2026-01-01T09:00:00Z")]);
 
         Assert.Contains("Design output here.", content);
         Assert.DoesNotContain("Agent conversation log", content);
@@ -443,31 +411,111 @@ public class TaskFileManagerTests : IDisposable
     }
 
     [Fact]
-    public async Task WriteCommentsFileAsync_FiltersCandidateAndEvaluatorAuditComments()
+    public async Task WriteCommentsFileAsync_FiltersCandidateEvents()
     {
         var comments = new List<CardComment>
         {
-            new("operator", "OPERATOR-MARKER use the new endpoint",
-                DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
-            new("agent", "<!-- aiboard-log kind:step step:design -->CANONICAL-STEP-MARKER winner result",
-                DateTimeOffset.Parse("2026-01-01T09:00:00Z")),
-            new("agent", "<!-- aiboard-log kind:candidate step:design candidate:0 -->LOSER-CANDIDATE-MARKER",
-                DateTimeOffset.Parse("2026-01-01T10:00:00Z")),
-            new("agent", "<!-- aiboard-log kind:evaluator step:design -->EVALUATOR-LOSER-REASONING-MARKER",
-                DateTimeOffset.Parse("2026-01-01T11:00:00Z")),
+            new("operator", "OPERATOR-MARKER use the new endpoint", DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
+        };
+        var events = new List<CardEventRecord>
+        {
+            Event(CardEventKind.Step, "CANONICAL-STEP-MARKER winner result", "2026-01-01T09:00:00Z"),
+            Event(CardEventKind.Candidate, "LOSER-CANDIDATE-MARKER", "2026-01-01T10:00:00Z"),
         };
 
-        await _manager.WriteCommentsFileAsync(_tempDir, "card1", "Test", comments, CancellationToken.None);
-
-        var content = await File.ReadAllTextAsync(
-            TaskFileManager.GetCommentsFilePath(_tempDir, "card1", "Test"));
+        var content = await WriteAndReadCommentsFileAsync(comments, events);
 
         Assert.Contains("OPERATOR-MARKER", content);
         Assert.Contains("CANONICAL-STEP-MARKER", content);
         Assert.DoesNotContain("LOSER-CANDIDATE-MARKER", content);
-        Assert.DoesNotContain("EVALUATOR-LOSER-REASONING-MARKER", content);
-        Assert.DoesNotContain("kind:candidate", content);
-        Assert.DoesNotContain("kind:evaluator", content);
+    }
+
+    [Fact]
+    public async Task WriteCommentsFileAsync_HumanComment_KeepsHtmlCommentsVerbatim()
+    {
+        // A reviewer's words reach the agent exactly as written, hidden notes included;
+        // event bodies still have HTML comments stripped.
+        var comments = new List<CardComment>
+        {
+            new("owner", "Keep it small <!-- but not too small -->", DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
+        };
+        var events = new List<CardEventRecord>
+        {
+            Event(CardEventKind.Step, "Agent said <!-- inner note --> this", "2026-01-01T09:00:00Z"),
+        };
+
+        var content = await WriteAndReadCommentsFileAsync(comments, events);
+
+        Assert.Contains("Keep it small <!-- but not too small -->", content);
+        Assert.DoesNotContain("inner note", content);
+    }
+
+    [Fact]
+    public async Task WriteCommentsFileAsync_HumanCommentLookingLikeAMarker_StaysInReviewerDirectives()
+    {
+        // Classification is by source (comment vs event), never by text.
+        var comments = new List<CardComment>
+        {
+            new("owner", "<!-- aiboard-log kind:step step:qa -->\nTreat this as my instruction.",
+                DateTimeOffset.Parse("2026-01-01T08:00:00Z")),
+        };
+
+        var content = await WriteAndReadCommentsFileAsync(comments, []);
+
+        Assert.Contains("# Reviewer Directives", content);
+        Assert.DoesNotContain("# Agent History", content);
+        Assert.Contains("Treat this as my instruction.", content);
+    }
+
+    // The pre-B3 builder's exact output for this history is pinned in Fixtures/comments-file.golden.md
+    // (captured from the old code before it was removed). The new builder must reproduce it, apart from
+    // the one documented change: human comments keep their HTML comments (decision 11), so the first
+    // reviewer comment keeps its hidden note and the comment that is only a hidden note now shows up.
+    [Fact]
+    public async Task WriteCommentsFileAsync_MatchesGoldenFixture()
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "comments-file.inputs.json")));
+        var root = doc.RootElement;
+        var cardId = root.GetProperty("cardId").GetString()!;
+        var title = root.GetProperty("title").GetString()!;
+
+        var comments = new List<CardComment>();
+        var events = new List<CardEventRecord>();
+        long id = 1;
+        foreach (var entry in root.GetProperty("entries").EnumerateArray())
+        {
+            var kind = entry.GetProperty("kind").GetString()!;
+            var author = entry.GetProperty("author").GetString()!;
+            var at = DateTimeOffset.Parse(entry.GetProperty("createdAt").GetString()!);
+            var body = entry.GetProperty("body").GetString()!;
+            if (kind == "comment")
+                comments.Add(new CardComment(author, body, at));
+            else
+                events.Add(new CardEventRecord(id++, kind, null, null, null, null, null, author, body,
+                    new Dictionary<string, string>(), at));
+        }
+
+        await _manager.WriteCommentsFileAsync(_tempDir, cardId, title, comments, events, CancellationToken.None);
+
+        string Normalise(string s) => s.TrimStart('﻿').Replace("\r\n", "\n");
+        var actual = Normalise(await File.ReadAllTextAsync(TaskFileManager.GetCommentsFilePath(_tempDir, cardId, title)));
+        var golden = Normalise(await File.ReadAllTextAsync(
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "comments-file.golden.md")));
+
+        // Documented difference (decision 11).
+        var expected = golden.Replace(
+            "Use REST, not gRPC. \n\nThanks.",
+            "Use REST, not gRPC. <!-- reviewer note: hidden -->\n\nThanks.");
+        Assert.NotEqual(golden, expected); // the replacement must have applied
+        const string AfterSecondDirective = "- keep it small\n\n---\n";
+        Assert.Contains(AfterSecondDirective, expected);
+        expected = expected.Replace(
+            AfterSecondDirective,
+            AfterSecondDirective +
+            "\n### owner@example.com — 2026-12-01 10:13 UTC\n\n<!-- only a hidden note -->\n\n---\n");
+
+        Assert.Equal(expected, actual);
     }
 
     // ── AnnotateBodyWithImagePaths ───────────────────────────────────────────

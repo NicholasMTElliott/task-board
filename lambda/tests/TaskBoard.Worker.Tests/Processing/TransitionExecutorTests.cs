@@ -2,7 +2,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 
@@ -14,6 +16,7 @@ public class TransitionExecutorTests
 
     private readonly ITaskBoardClient _boardClient = Substitute.For<ITaskBoardClient>();
     private readonly ILogger _logger = NullLogger.Instance;
+    private readonly FakeCardEvents _events = new();
 
     // --- Action dispatch ---
 
@@ -476,10 +479,18 @@ public class TransitionExecutorTests
 
         await TransitionExecutor.ExecuteAsync(
             CardId, target, _boardClient, _logger, CancellationToken.None,
-            crossRefResolver: crossRefResolver, workflowConfig: config);
+            crossRefResolver: crossRefResolver, workflowConfig: config, cardEvents: _events);
 
         // Parent should be moved to Done
         await _boardClient.Received(1).MoveCardToColumnAsync("parent-1", "Done", Arg.Any<CancellationToken>());
+
+        // The completion event is final, so a stale "k/N" write from a slower worker cannot replace it.
+        var final = Assert.Single(_events.Added, e => e.Kind == CardEventKind.CompletionProgress);
+        Assert.Equal(CardEventData.True, final.Data![CardEventData.FinalKey]);
+        await _events.AddAsync(new CardEvent("parent-1", CardEventKind.CompletionProgress, "1/2 stale",
+            ReplaceKey: CardEventKind.CompletionProgress), CancellationToken.None);
+        var current = Assert.Single(await _events.ListAsync("parent-1", CancellationToken.None));
+        Assert.Contains("complete", current.Body);
     }
 
     [Fact]
@@ -522,17 +533,76 @@ public class TransitionExecutorTests
 
         await TransitionExecutor.ExecuteAsync(
             CardId, target, _boardClient, _logger, CancellationToken.None,
-            crossRefResolver: crossRefResolver, workflowConfig: config);
+            crossRefResolver: crossRefResolver, workflowConfig: config, cardEvents: _events);
 
         // Parent should NOT be moved
         await _boardClient.DidNotReceive().MoveCardToColumnAsync("parent-1", Arg.Any<string>(), Arg.Any<CancellationToken>());
 
-        // Progress comment should be posted
-        await _boardClient.Received(1).UpsertAgentCommentAsync(
-            "parent-1",
-            Arg.Is<string>(s => s.Contains("1/2") && s.Contains("#child-b")),
-            Arg.Is<string>(s => s.Contains("children-progress")),
-            Arg.Any<CancellationToken>());
+        // Progress event should be written on the parent
+        var progress = Assert.Single(_events.Added);
+        Assert.Equal("parent-1", progress.CardId);
+        Assert.Equal(CardEventKind.CompletionProgress, progress.Kind);
+        Assert.Equal(CardEventKind.CompletionProgress, progress.ReplaceKey);
+        Assert.Contains("1/2", progress.Body);
+        Assert.Contains("#child-b", progress.Body);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CompleteParentIfReady_RecursiveParentTransition_KeepsWritingEvents()
+    {
+        // Task -> Story -> Epic. When the last task finishes, the story's COMPLETE transition runs
+        // (recursively) and itself checks the epic, which still has a pending sibling. The progress
+        // event for the epic proves the recursive call received the event sink.
+        var crossRefResolver = Substitute.For<ICrossReferenceResolver>();
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Waiting for Tasks"] = new("Waiting for Tasks", null, "holding", null,
+                    new Dictionary<string, TransitionTarget>
+                    {
+                        ["COMPLETE"] = new TransitionTarget([
+                            new TransitionAction(ActionTypes.MoveToColumn, "Done"),
+                            new TransitionAction(ActionTypes.CompleteParentIfReady),
+                        ]),
+                    }),
+                ["Done"] = new("Done", null, "terminal", null, new()),
+            },
+            Roles: new());
+
+        crossRefResolver.GetStructuredReferencesAsync(CardId, Arg.Any<CancellationToken>())
+            .Returns([new CardReference("story", "parent_item", null, "Story")]);
+        crossRefResolver.GetStructuredReferencesAsync("story", Arg.Any<CancellationToken>())
+            .Returns([
+                new CardReference(CardId, "sub_item", null, "Task A"),
+                new CardReference("epic", "parent_item", null, "Epic"),
+            ]);
+        crossRefResolver.GetStructuredReferencesAsync("epic", Arg.Any<CancellationToken>())
+            .Returns([
+                new CardReference("story", "sub_item", null, "Story"),
+                new CardReference("other-story", "sub_item", null, "Other story"),
+            ]);
+
+        _boardClient.GetCardAsync(CardId, Arg.Any<CancellationToken>())
+            .Returns(new BoardCard(CardId, "Task A", "", "Done"));
+        // The story is waiting when the outer call looks at it, and Done by the time the epic checks it.
+        _boardClient.GetCardAsync("story", Arg.Any<CancellationToken>())
+            .Returns(new BoardCard("story", "Story", "", "Waiting for Tasks"),
+                new BoardCard("story", "Story", "", "Done"));
+        _boardClient.GetCardAsync("epic", Arg.Any<CancellationToken>())
+            .Returns(new BoardCard("epic", "Epic", "", "Waiting for Tasks"));
+        _boardClient.GetCardAsync("other-story", Arg.Any<CancellationToken>())
+            .Returns(new BoardCard("other-story", "Other story", "", "Implementing"));
+
+        var target = new TransitionTarget([new TransitionAction(ActionTypes.CompleteParentIfReady)]);
+
+        await TransitionExecutor.ExecuteAsync(
+            CardId, target, _boardClient, _logger, CancellationToken.None,
+            crossRefResolver: crossRefResolver, workflowConfig: config, cardEvents: _events);
+
+        await _boardClient.Received(1).MoveCardToColumnAsync("story", "Done", Arg.Any<CancellationToken>());
+        Assert.Contains(_events.Added, e => e.CardId == "story" && e.Kind == CardEventKind.CompletionProgress);
+        Assert.Contains(_events.Added, e => e.CardId == "epic" && e.Kind == CardEventKind.CompletionProgress
+            && e.Body.Contains("#other-story"));
     }
 
     [Fact]
@@ -555,7 +625,7 @@ public class TransitionExecutorTests
 
         await TransitionExecutor.ExecuteAsync(
             CardId, target, _boardClient, _logger, CancellationToken.None,
-            crossRefResolver: crossRefResolver, workflowConfig: config);
+            crossRefResolver: crossRefResolver, workflowConfig: config, cardEvents: _events);
 
         await _boardClient.DidNotReceive().MoveCardToColumnAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());

@@ -64,7 +64,7 @@ public class PromptBuilderTests
         Assert.Contains("/tmp/comments.md", result);
         Assert.Contains("Reviewer Directives", result);
         Assert.Contains("AUTHORITATIVE", result);
-        Assert.Contains("Agent History", result);
+        Assert.Contains("earlier run output in the comments file", result);
         Assert.Contains("advisory, not authoritative", result);
         Assert.Contains("READ-ONLY", result);
     }
@@ -140,7 +140,9 @@ public class PromptBuilderTests
         PromptBuilder.AppendSharedSections(sb, CreateContext(), "/tmp/task.md");
 
         var result = sb.ToString();
-        Assert.Contains("kind:created_ticket_dedupe", result);
+        Assert.Contains("earlier run output in the comments file", result);
+        Assert.DoesNotContain("aiboard-log", result);
+        Assert.DoesNotContain("kind:created_ticket_dedupe", result);
         Assert.DoesNotContain("agent-created-ticket:", result);
         Assert.Contains("Deduplication", result);
     }

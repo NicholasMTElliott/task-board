@@ -68,8 +68,17 @@ export class Seed {
     return String(r.rows[0].card_id);
   }
 
-  async comment(cardId: string, body: string, kind: "agent" | "human" = "agent", author = "Cairns on HOST") {
-    await this.db.query("INSERT INTO board_comment (card_id, author, body, author_kind) VALUES ($1, $2, $3, $4)", [cardId, author, body, kind]);
+  /** A person's comment (board_comment holds only what people write). */
+  async comment(cardId: string, body: string, author = "owner@example.com") {
+    await this.db.query("INSERT INTO board_comment (card_id, author, body) VALUES ($1, $2, $3)", [cardId, author, body]);
+  }
+
+  /** A run-log entry the way the worker writes it (card_event); the UI titles it from kind + step. */
+  async event(cardId: string, kind: string, body: string, o: { step?: string; state?: string; outcome?: string } = {}) {
+    await this.db.query(
+      "INSERT INTO card_event (card_id, kind, state_name, step_name, outcome, author, body, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())",
+      [cardId, kind, o.state ?? null, o.step ?? null, o.outcome ?? null, "aiboard-agent", body],
+    );
   }
 
   async column(cardId: string): Promise<string> {
@@ -128,8 +137,8 @@ export class Seed {
     return (await this.db.query("SELECT status, answer FROM card_question WHERE question_id = $1", [id])).rows[0];
   }
 
-  async comments(cardId: string): Promise<{ body: string; author_kind: string }[]> {
-    return (await this.db.query("SELECT body, author_kind FROM board_comment WHERE card_id = $1 ORDER BY comment_id", [cardId])).rows;
+  async comments(cardId: string): Promise<{ body: string; author: string }[]> {
+    return (await this.db.query("SELECT body, author FROM board_comment WHERE card_id = $1 ORDER BY comment_id", [cardId])).rows;
   }
 
   async reworkRound(cardId: string, label: string, round: number) {

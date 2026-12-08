@@ -120,7 +120,7 @@ test.describe("Step review", () => {
     await expect.poll(() => seed.column(id)).toBe("Steps");
     // Later agents (code review, fix steps) read comments, so the change request is one too.
     const last = (await seed.comments(id)).at(-1)!;
-    expect(last.author_kind).toBe("human");
+    expect(last.author).not.toBe("aiboard-agent");
     expect(last.body).toMatch(/^Change request for step 2 \(.+\): Make the greeting bold$/);
   });
 
@@ -192,7 +192,7 @@ test.describe("Code review fixes (REWORK)", () => {
     ]);
     await seed.attempt(s1, { status: "accepted", autoAccepted: true, verdict: "Added greet()." });
     await seed.reworkRound(id, "F-1", 1);
-    await seed.comment(id, "<!-- aiboard-log kind:step_loop step:rework -->\nCode review round 1 found 1 problem(s). Added fix steps:\n- F-1: Handle an empty name");
+    await seed.event(id, "step_loop", "Code review round 1 found 1 problem(s). Added fix steps:\n- F-1: Handle an empty name", { step: "rework" });
 
     await owner.goto(projectUrl(seed, id));
     await expect(owner.getByRole("heading", { name: "Plan: Step 2 of 2" })).toBeVisible();
@@ -204,7 +204,7 @@ test.describe("Code review fixes (REWORK)", () => {
 
   test("when review keeps finding problems, the owner can send it back with guidance or accept as is", async ({ owner, seed }) => {
     const id = await seed.card("Endless review", "Review Questions");
-    await seed.comment(id, "<!-- aiboard-log kind:step step:code_review -->\nFound 2 problems.\nCode review still found 2 problem(s) after 3 rounds of fixes.");
+    await seed.event(id, "step", "Found 2 problems.\nCode review still found 2 problem(s) after 3 rounds of fixes.", { step: "code_review" });
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Code review keeps finding problems. Send it back with guidance, or accept it as is.");

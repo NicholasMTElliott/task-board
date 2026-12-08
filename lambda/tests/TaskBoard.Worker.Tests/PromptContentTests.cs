@@ -244,8 +244,35 @@ public class PromptContentTests
             .ToList();
 
         Assert.True(offending.Count == 0,
-            "Step prompts must use aiboard-log markers, not legacy marker instructions:\n"
+            "Step prompts must not carry legacy marker instructions:\n"
             + string.Join("\n", offending));
+    }
+
+    [Fact]
+    public void Prompts_DoNotMentionAiboardLogMarkers()
+    {
+        // Run output is stored as card events and shown to agents in the comments file's
+        // Agent History. No prompt should tell an agent about comment markers.
+        var offending = Directory.EnumerateFiles(Path.Combine(RepoRoot, "prompts"), "*.md", SearchOption.AllDirectories)
+            .Select(path => new { path, content = File.ReadAllText(path) })
+            .Where(x => x.content.Contains("aiboard-log", StringComparison.Ordinal)
+                || x.content.Contains("aiboard_log", StringComparison.Ordinal))
+            .Select(x => Path.GetRelativePath(RepoRoot, x.path))
+            .ToList();
+
+        Assert.True(offending.Count == 0,
+            "Prompts must not mention aiboard-log markers:\n" + string.Join("\n", offending));
+    }
+
+    [Fact]
+    public void ChildGenerationPrompts_PointAtAgentHistoryForDedupe()
+    {
+        foreach (var name in new[] { "generate_children.md", "generate_required_children.md", "generate_optional_children.md" })
+        {
+            var content = File.ReadAllText(Path.Combine(RepoRoot, "prompts", "states", "steps", name));
+            Assert.Contains("Agent History", content);
+            Assert.DoesNotContain("orchestrator also skips", content, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     private static string FindRepoRoot()

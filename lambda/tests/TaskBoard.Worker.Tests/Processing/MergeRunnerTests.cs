@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -69,13 +71,9 @@ public class MergeRunnerTests : IDisposable
         Assert.Contains(MergingCol, moveCalls);
         Assert.Contains(DoneCol, moveCalls);
 
-        // Comment should be posted
-        await _boardClient.Received().AppendAgentCommentAsync(
-            CardId,
-            Arg.Is<string>(s => s.Contains("Merge Complete")
-                && s.Contains("kind:run")
-                && !s.Contains("merge-run")),
-            Arg.Any<CancellationToken>());
+        // Run event should be written
+        Assert.Contains(_events.OfKind(CardEventKind.Run),
+            e => e.CardId == CardId && e.Body.Contains("Merge Complete"));
 
         // Merge commit should exist on origin/main
         var logOutput = RunGitSyncWithOutput(_bareRepoDir, "log", "--oneline", "main");
@@ -220,7 +218,7 @@ public class MergeRunnerTests : IDisposable
                 ["se"] = new("model", "prompt", new List<string>()),
             });
 
-        var runner = new MergeRunner(_boardClient, _gitManager, config, new AgentIdentity("Agent", "TestMachine"), Substitute.For<ICrossReferenceResolver>(), Substitute.For<IAgentExecutorResolver>(), NullLogger<MergeRunner>.Instance);
+        var runner = new MergeRunner(_boardClient, _gitManager, config, new AgentIdentity("Agent", "TestMachine"), Substitute.For<ICrossReferenceResolver>(), Substitute.For<IAgentExecutorResolver>(), NullLogger<MergeRunner>.Instance, cardEvents: _events);
         var result = await runner.ExecuteAsync(CardId, BoardId, "C:/fake/path", CancellationToken.None);
 
         Assert.Equal(AgentOutcome.ERROR, result.Outcome);
@@ -261,7 +259,10 @@ public class MergeRunnerTests : IDisposable
         new(_boardClient, _gitManager, _config, new AgentIdentity("Agent", "TestMachine"),
             Substitute.For<ICrossReferenceResolver>(),
             executorResolver ?? Substitute.For<IAgentExecutorResolver>(),
-            NullLogger<MergeRunner>.Instance);
+            NullLogger<MergeRunner>.Instance,
+            cardEvents: _events);
+
+    private readonly FakeCardEvents _events = new();
 
     private void SetupBoardCards(string column)
     {

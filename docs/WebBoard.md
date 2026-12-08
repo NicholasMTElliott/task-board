@@ -4,7 +4,7 @@ The web board is where you see and approve work. It has three parts:
 
 | Part | Where | What it does |
 |---|---|---|
-| Board tables | Postgres, migration `V26__db_board.sql` | Projects, cards, comments, dependencies, parent/child links |
+| Board tables | Postgres, migration `V26__db_board.sql` | Projects, cards, people's comments, dependencies, parent/child links (run log: `card_event`, V34) |
 | API | `lambda/src/TaskBoard.Api` (`aiboard-api`) | Reads and changes cards for the UI. Every request must be signed in through Cloudflare Access |
 | UI | `web/` (React + TypeScript, Vite) | Home and ticket screens. Builds into the API's `wwwroot` |
 
@@ -40,7 +40,7 @@ Cloudflare Tunnel publishes the API without opening a port, and Cloudflare Acces
 
 If the tunnel or Access policy is ever misconfigured, the API still refuses anonymous requests.
 
-**Who wrote what is stored, not guessed.** Each comment records whether an agent or a person wrote it. Agent text is shown exactly as written, hidden HTML comments included, because downstream agents read it too.
+**Who wrote what is stored, not guessed.** The card's history is one timeline built from two tables: `board_comment` holds only what people write, and `card_event` holds everything the worker writes about a run (step output, gate verdicts, cache hits, notices). The ticket page merges them by time, and the table a row came from decides whether it is shown as agent output. Titles ("Step: create design", "Gate check", "Comment", "Progress", "Run note") come from the entry's kind and step. Text decides nothing, so a person can paste anything, including text that looks like a log marker, and it still shows as their comment and never becomes the agent's verdict. Text is shown exactly as written, hidden HTML comments included, because downstream agents read it too.
 
 ## Run it locally
 

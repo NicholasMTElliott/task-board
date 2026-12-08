@@ -172,7 +172,7 @@ label > input, label > textarea { margin-top: 0.3rem; font-weight: 400; }
 .ticket section.decide { margin-top: 1.5rem; }
 .evidence { border-left: 3px solid var(--agent); padding: 0.1rem 0 0.1rem 0.9rem; margin-bottom: 1.1rem; }
 .evidence-title { font-weight: 700; margin: 0 0 0.3rem; color: var(--agent); }
-.verdict { font-size: var(--step-1); margin: 0 0 0.35rem; }
+.verdict { font-size: var(--step-1); margin: 0 0 0.35rem; overflow-wrap: anywhere; }
 .receipt { background: var(--agent-wash); color: var(--agent); font-weight: 700; padding: 0.75rem 1rem; border-radius: 6px; margin-top: 1rem; }
 .outcome { font-size: var(--step-1); font-weight: 700; color: var(--done); margin: 1rem 0 0; }
 button.link { border: 0; background: none; padding: 0 0.25rem; color: inherit; text-decoration: underline; font-weight: 400; }

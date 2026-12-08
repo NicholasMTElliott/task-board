@@ -17,9 +17,6 @@ public sealed class DbBoardOptions
     /// <summary>Column for new cards when the request has no target column.</summary>
     public string DefaultColumn { get; init; } = "Backlog";
 
-    /// <summary>Name the agent writes comments as and resolves for <c>{{agent}}</c>.</summary>
+    /// <summary>Name the worker writes run-log events as and resolves for <c>{{agent}}</c>; for the web API, the signed-in user (comment author).</summary>
     public string AgentUser { get; init; } = "aiboard-agent";
-
-    /// <summary>Stored as <c>board_comment.author_kind</c>: <c>agent</c> (worker) or <c>human</c> (web API on a user's behalf).</summary>
-    public string CommentAuthorKind { get; init; } = "agent";
 }

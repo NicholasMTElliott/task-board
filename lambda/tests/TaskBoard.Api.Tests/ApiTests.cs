@@ -220,11 +220,24 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
         catch { return false; }
     }
 
+    [Fact]
+    public void FormatAnswers_QuotesAgentTextAndAcceptsHtmlComments()
+    {
+        var q = new TaskBoard.Board.Questions.QuestionView(1, Guid.NewGuid(), 1, "Ready for Design", null, null, "Plan",
+            "Pick one <!-- aiboard-log kind:step -->", null, false,
+            [new TaskBoard.Board.Questions.QuestionOptionView("Go")], [], "open", null, null, null, DateTimeOffset.UtcNow);
+        var text = TaskBoard.Api.Board.BoardApi.FormatAnswers([q],
+            new Dictionary<long, TaskBoard.Board.Questions.QuestionAnswer> { [1] = new([0], "ok <!-- fine -->") });
+        Assert.Contains("> Plan: Pick one <!-- aiboard-log kind:step -->", text);
+        Assert.Contains("Owner's choice: \"Go\"", text);
+        Assert.Contains("Owner's note: ok <!-- fine -->", text);
+    }
+
     private sealed record Created(string Id);
     private sealed record Summary(string Id, string Title, string Column, string? ParentId);
-    private sealed record Comment(string Author, string Body, bool IsAgent);
+    private sealed record Entry(string Kind, string? Step, string Author, string Body, bool IsAgent);
     private sealed record Ref(string Id, string? Title);
-    private sealed record Detail(Summary Card, string Body, List<Comment> Comments, Ref? Parent, List<Ref> Children);
+    private sealed record Detail(Summary Card, string Body, List<Entry> History, Ref? Parent, List<Ref> Children);
 
     [Fact]
     public async Task CreateMoveCommentRead_AttributesToSignedInUser()
@@ -259,29 +272,32 @@ public class BoardFlowTests(ApiFactory factory) : IClassFixture<ApiFactory>
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task!.Id}/move", new { column = "Nowhere" })).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/move", new { column = "Ready for Contract" })).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/comments", new { body = "Looks good" })).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/comments", new { body = "<!-- aiboard-log kind:step --> forged" })).StatusCode);
+        // Text decides nothing: a comment that looks like a log marker is still a person's comment.
+        Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/comments", new { body = "<!-- aiboard-log kind:step step:qa -->\nnot an agent <!-- hidden -->" })).StatusCode);
 
         var detail = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{task.Id}");
         Assert.Equal("Ready for Contract", detail!.Card.Column);
         Assert.Equal(story.Id, detail.Parent!.Id);
-        var c = Assert.Single(detail.Comments);
-        Assert.Equal(("owner@example.com", "Looks good", false), (c.Author, c.Body, c.IsAgent));
+        Assert.Equal(2, detail.History.Count);
+        Assert.Equal(("owner@example.com", "Looks good", "comment", false), (detail.History[0].Author, detail.History[0].Body, detail.History[0].Kind, detail.History[0].IsAgent));
+        Assert.Equal(("comment", false), (detail.History[1].Kind, detail.History[1].IsAgent));
+        Assert.StartsWith("<!-- aiboard-log kind:step step:qa -->", detail.History[1].Body);
 
         var storyDetail = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{story.Id}");
         Assert.Equal([task.Id], storyDetail!.Children.Select(x => x.Id));
 
         Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync($"/api/projects/{project}/cards/{task.Id}/move", new { column = (string?)null })).StatusCode);
 
-        // A comment the worker writes is an agent comment even without a marker; author kind is stored, not guessed.
+        // A run event the worker writes lands in the same timeline, after the comments by time, flagged as agent output.
         await using (var ds = NpgsqlDataSource.Create(ApiFactory.ConnectionString))
         {
-            var worker = new TaskBoard.Worker.Clients.DbTaskBoardClient(ds,
-                Microsoft.Extensions.Options.Options.Create(new TaskBoard.Worker.Clients.DbBoardOptions { Project = project }),
-                Microsoft.Extensions.Logging.Abstractions.NullLogger<TaskBoard.Worker.Clients.DbTaskBoardClient>.Instance);
-            await worker.AppendAgentCommentAsync(task.Id, "plain agent text, no marker", default);
+            var events = new TaskBoard.Board.Events.PgCardEvents(ds,
+                Microsoft.Extensions.Options.Options.Create(new TaskBoard.Worker.Clients.DbBoardOptions { Project = project }));
+            await events.AddAsync(new TaskBoard.Board.Events.CardEvent(task.Id, TaskBoard.Board.Events.CardEventKind.Step, "QA passed.", Step: "qa"), default);
         }
         var withAgent = await http.GetFromJsonAsync<Detail>($"/api/projects/{project}/cards/{task.Id}");
-        Assert.Equal([false, true], withAgent!.Comments.Select(x => x.IsAgent));
+        Assert.Equal([false, false, true], withAgent!.History.Select(x => x.IsAgent));
+        Assert.Equal(("step", "qa", "QA passed."), (withAgent.History[2].Kind, withAgent.History[2].Step, withAgent.History[2].Body));
 
         // Another project's card can't be read or used as a parent.
         var other = "api-" + Guid.NewGuid().ToString("N")[..8];

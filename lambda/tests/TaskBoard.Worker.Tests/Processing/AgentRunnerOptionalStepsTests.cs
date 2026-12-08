@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
 using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
@@ -13,6 +15,7 @@ public class AgentRunnerOptionalStepsTests : IDisposable
     private readonly string _tempDir;
     private readonly string _worktreeBase;
     private readonly ITaskBoardClient _boardClient;
+    private readonly FakeCardEvents _events = new();
     private readonly TaskFileManager _taskFileManager;
     private readonly GitWorkspaceManager _gitWorkspaceManager;
 
@@ -84,13 +87,9 @@ public class AgentRunnerOptionalStepsTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             TargetCardId, "list-done", Arg.Any<CancellationToken>());
 
-        // Optional step comment posted via the new aiboard-log Append path
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Optional Step: security_audit")
-                && s.Contains("aiboard-log") && s.Contains("kind:optional")
-                && s.Contains("step:security_audit")),
-            Arg.Any<CancellationToken>());
+        // Optional step event written
+        Assert.Contains(_events.OfKind(CardEventKind.Optional),
+            e => e.Body.Contains("Optional Step: security_audit") && e.Step == "security_audit");
     }
 
     // ── Gate pass + empty requested steps → skips optional steps ─────
@@ -468,13 +467,9 @@ public class AgentRunnerOptionalStepsTests : IDisposable
         await _boardClient.Received().MoveCardToColumnAsync(
             TargetCardId, "list-done", Arg.Any<CancellationToken>());
 
-        // Optional step comment with the new aiboard-log Append marker
-        await _boardClient.Received().AppendAgentCommentAsync(
-            TargetCardId,
-            Arg.Is<string>(s => s.Contains("Optional Step: security_audit")
-                && s.Contains("aiboard-log") && s.Contains("kind:optional")
-                && s.Contains("step:security_audit")),
-            Arg.Any<CancellationToken>());
+        // Optional step event written
+        Assert.Contains(_events.OfKind(CardEventKind.Optional),
+            e => e.Body.Contains("Optional Step: security_audit") && e.Step == "security_audit");
     }
 
     // ── Helpers ──────────────────────────────────────────────────────
@@ -486,11 +481,12 @@ public class AgentRunnerOptionalStepsTests : IDisposable
             _boardClient, AgentExecutorResolver.ForSingleExecutor(executor), _taskFileManager, _gitWorkspaceManager,
             normalisedConfig, new StubCrossReferenceResolver(),
             new AgentIdentity("Agent", "TestMachine"),
-            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance),
+            new UpdateFileProcessor(_boardClient, normalisedConfig, new AgentIdentity("Agent", "TestMachine"), NullLogger<UpdateFileProcessor>.Instance, cardEvents: _events),
             NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: _events);
     }
 
     private void SetupBoardCards()

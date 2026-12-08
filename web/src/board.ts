@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
-// moves to offer, and how to turn agent log comments into short, labelled history chunks.
+// moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, Comment } from "./api";
+import type { CardSummary, Column, HistoryEntry } from "./api";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
 
@@ -112,24 +112,15 @@ export function kindOf(card: CardSummary): string {
 
 export type Chunk = { title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean };
 
-// Only a marker at the very start of the body is trusted: the orchestrator writes it there.
-// Agent text after it is untrusted and may contain look-alike markers or hidden HTML comments,
-// so nothing else is stripped — the owner sees exactly what downstream agents will read.
-const leadingMarkerRe = /^\s*<!--\s*aiboard-log\s+([^>]*?)-->/;
-const attrRe = /(\w+):("([^"]*)"|\S+)/g;
+/** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
+export function toChunk(e: HistoryEntry): Chunk {
+  const when = new Date(e.createdAt);
+  // Plain text only (agent output is untrusted, HTML comments and all); drop markdown bold markers that read as noise.
+  const raw = e.body.replaceAll("**", "").trim();
+  if (e.kind === "comment") return { title: "Comment", kind: "human", text: raw, author: e.author, when, isAgent: false };
 
-/** One history chunk per comment. Agent vs human comes from the server (stored author kind). */
-export function toChunk(c: Comment): Chunk {
-  const when = new Date(c.createdAt);
-  const m = c.isAgent ? c.body.match(leadingMarkerRe) : null;
-  // Plain text only (agent output is untrusted); drop markdown bold markers that read as noise.
-  const raw = (m ? c.body.slice(m[0].length) : c.body).replaceAll("**", "").trim();
-  if (!c.isAgent) return { title: "Comment", kind: "human", text: raw, author: c.author, when, isAgent: false };
-
-  const attrs: Record<string, string> = {};
-  if (m) for (const a of m[1].matchAll(attrRe)) attrs[a[1]] = a[3] ?? a[2];
-  const kind = attrs.kind ?? "log";
-  const step = (attrs.step ?? "").replaceAll("_", " ");
+  const kind = e.kind;
+  const step = (e.step ?? "").replaceAll("_", " ");
   const titles: Record<string, string> = {
     step: step ? `Step: ${step}` : "Step",
     gate: "Gate check",
@@ -138,9 +129,14 @@ export function toChunk(c: Comment): Chunk {
     cache_hit: step ? `Reused earlier result: ${step}` : "Reused earlier result",
     dependency_blocked: "Blocked by another card",
     step_loop: step === "done" ? "All steps accepted" : step === "halt" ? "Step stopped" : step === "rework" ? "Code review fixes" : step ? `Step ${step}` : "Step",
-    log: "Agent note",
+    completion_progress: "Progress",
+    created_ticket_dedupe: "Created tickets",
+    candidate: "Candidate run",
+    shutdown_notice: "Run paused",
+    rate_limit_notice: "Rate limited",
+    cross_card_notification: "Note from another card",
   };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: c.author, when, isAgent: true };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true };
 }
 
 // Agent comments open with routing lines the owner never needs ("implementer in Implementing
@@ -166,7 +162,8 @@ export function splitVerdict(text: string): { verdict: string; rest: string } {
 /** Bottom line for finished cards, e.g. "Merged to mainline." */
 export function outcomeLine(card: CardSummary, chunks: Chunk[], lane: Lane): string {
   if (lane !== "done") return "";
-  const merge = [...chunks].reverse().find((c) => /merge complete|merged into/i.test(c.text));
+  // Only the worker's own events count; a person writing "merged into mainline" in a comment must not set the banner.
+  const merge = [...chunks].reverse().find((c) => c.isAgent && /merge complete|merged into/i.test(c.text));
   return merge ? "Done. Merged to mainline." : `Done (${card.column}).`;
 }
 
