@@ -45,3 +45,5 @@ lambda/src/TaskBoard.Api/artifacts/
 web/.e2e/
 web/test-results/
 web/playwright-report/
+# Visual Studio per-user project settings
+*.user
