@@ -6,33 +6,56 @@ import path from "node:path";
 // Phone tour: one full-page screenshot of every screen and decision state of the web board at phone
 // size, light and dark, for an outside UX reviewer. Capture only: nothing here asserts app behaviour
 // except "no sideways scroll", which is collected and checked at the end so every screenshot is made.
-// Run: npm run test:e2e -- phone-tour.spec.ts --project=phone
+// Run: npm run test:e2e -- phone-tour.spec.ts --project=phone --project=phone-390
+// Output: test-results/screens/{PHONE_TOUR_DIR ?? "phone-tour"}/{project}/ (full page + first-viewport "-fold" shots + INDEX.md).
+// Set PHONE_TOUR_DIR=phone-tour-before to keep a baseline next to the current run.
 
-const OUT = path.join("test-results", "screens", "phone-tour");
+const OUT_ROOT = path.join("test-results", "screens", process.env.PHONE_TOUR_DIR ?? "phone-tour");
+let OUT = OUT_ROOT;
 
-type Entry = { n: string; slug: string; desc: string; overflow: { light: number; dark: number } };
+/** y (px from the top of the page) of the first element matching each selector, or null when absent. */
+type Ys = { ask: number | null; check: number | null; blocker: number | null; primary: number | null };
+type Entry = { n: string; slug: string; desc: string; overflow: { light: number; dark: number }; ys: Ys };
 const entries: Entry[] = [];
 const notes: string[] = [];
 let counter = 0;
 
 async function settle(page: Page) {
   await page.waitForFunction(() => [...document.images].every((i) => i.complete));
+  await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(250);
 }
 
-/** Screenshots the current page in light and dark and records horizontal overflow (px beyond the viewport). */
+/** Where the things a decision screen is judged on start: the question, the check result, a blocker, the main action. */
+async function measure(page: Page): Promise<Ys> {
+  return page.evaluate(() => {
+    const y = (sel: string) => {
+      const el = [...document.querySelectorAll(sel)].find((e) => (e as HTMLElement).getBoundingClientRect().height > 0);
+      return el ? Math.round(el.getBoundingClientRect().top + scrollY) : null;
+    };
+    return {
+      ask: y(".ask"), check: y(".check-line"), blocker: y(".callout-blocker, .callout.blocker"),
+      primary: y(".decide .actions .primary, .decide button.primary, .receipt .next-link"),
+    };
+  });
+}
+
+/** Screenshots the current page in light and dark (full page and first viewport) and records overflow and key y positions. */
 async function shot(page: Page, slug: string, desc: string) {
   await settle(page);
   const n = String(++counter).padStart(2, "0");
   const overflow = { light: 0, dark: 0 };
+  await page.evaluate(() => scrollTo(0, 0));
+  const ys = await measure(page);
   for (const scheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.waitForTimeout(150);
     overflow[scheme] = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     await page.screenshot({ path: path.join(OUT, `${n}-${slug}-${scheme}.png`), fullPage: true });
+    await page.screenshot({ path: path.join(OUT, `${n}-${slug}-${scheme}-fold.png`), fullPage: false });
   }
   await page.emulateMedia({ colorScheme: "light" });
-  entries.push({ n, slug, desc, overflow });
+  entries.push({ n, slug, desc, overflow, ys });
 }
 
 const LONG_TITLE = "Import customer records from the legacy billing exports, including archived accounts, partial refunds and multi-currency invoices";
@@ -89,8 +112,12 @@ test.describe("Phone tour", () => {
   test.skip(({ isMobile }) => !isMobile, "phone project only");
   test.use({ actionTimeout: 15_000 });
 
-  test("every screen at phone size, light and dark @phone", async ({ owner, seed }, info) => {
+  test("every screen at phone size, light and dark @phone-only", async ({ owner, seed }, info) => {
     test.setTimeout(300_000);
+    OUT = path.join(OUT_ROOT, info.project.name);
+    entries.length = 0;
+    notes.length = 0;
+    counter = 0;
     fs.rmSync(OUT, { recursive: true, force: true });
     fs.mkdirSync(OUT, { recursive: true });
 
@@ -271,10 +298,17 @@ test.describe("Phone tour", () => {
     await owner.locator("details.history-wrap > summary").click();
     await shot(owner, "ticket-done-history-expanded", "Done ticket with the collapsed 'What happened (n entries)' history opened.");
 
-    // Done without receipt
+    // Done, plain: no merge ever ran for it, so the line is just "Done."
     const done2 = await seed.card("Old card finished before receipts", "Done");
     await openTicket(owner, seed, done2);
-    await shot(owner, "ticket-done-no-receipt", "Ticket in Done with 'merge receipt unavailable'.");
+    await shot(owner, "ticket-done-plain", "Ticket in Done with no merge recorded: 'Done.'.");
+
+    // Done whose merge ran (an Approved run event) but wrote no receipt: 'merge receipt unavailable'.
+    const done3 = await seed.card("Merged, but the receipt was never written", "Done");
+    await seed.event(done3, "run", "## Merge Result\n\nMerge finished.", { state: "Approved", outcome: "result", runId: "r-merge" });
+    await openTicket(owner, seed, done3);
+    await expect(owner.locator(".outcome")).toContainText("merge receipt unavailable");
+    await shot(owner, "ticket-done-no-receipt", "Ticket in Done where a merge ran but no receipt was recorded: 'merge receipt unavailable (no receipt recorded)'.");
 
     // Dependency note
     const blocker = await seed.card("Import DB schema", "Tested");
@@ -315,12 +349,13 @@ test.describe("Phone tour", () => {
     const lines = [
       "# Phone tour",
       "",
-      `Pixel 7 viewport (${info.project.use.viewport?.width ?? "?"}x${info.project.use.viewport?.height ?? "?"}), full-page screenshots, light and dark. Generated by web/e2e/phone-tour.spec.ts.`,
+      `Project ${info.project.name}: viewport ${await owner.evaluate(() => `${innerWidth}x${innerHeight}`)}, full-page screenshots plus first-viewport (-fold) screenshots, light and dark. Generated by web/e2e/phone-tour.spec.ts.`,
       "Overflow = document.documentElement.scrollWidth - innerWidth in px (0 = no sideways scroll; positive = overflow).",
+      "y = distance in px from the top of the page to the top of the first .ask / .check-line / BLOCKER callout / primary action (- = not on the screen). A decision fits the first screen when each present y is under the viewport height.",
       "",
-      "| # | Screen | Files | What it shows | Overflow light / dark |",
-      "|---|---|---|---|---|",
-      ...entries.map((e) => `| ${e.n} | ${e.slug} | ${e.n}-${e.slug}-light.png, ${e.n}-${e.slug}-dark.png | ${e.desc} | ${e.overflow.light} / ${e.overflow.dark} |`),
+      "| # | Screen | Files | What it shows | Overflow light / dark | y ask | y check | y blocker | y primary |",
+      "|---|---|---|---|---|---|---|---|---|",
+      ...entries.map((e) => `| ${e.n} | ${e.slug} | ${e.n}-${e.slug}-light.png, ${e.n}-${e.slug}-dark.png (+ -fold) | ${e.desc} | ${e.overflow.light} / ${e.overflow.dark} | ${e.ys.ask ?? "-"} | ${e.ys.check ?? "-"} | ${e.ys.blocker ?? "-"} | ${e.ys.primary ?? "-"} |`),
       "",
       "## Overflow results",
       "",

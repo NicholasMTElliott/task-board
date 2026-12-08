@@ -24,8 +24,10 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } } },
+    // Phone-only specs (the tour, Focus) are tagged @phone-only: desktop skips them, both phone projects run them.
+    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } }, grepInvert: /@phone-only/ },
     { name: "phone", use: { ...devices["Pixel 7"] }, grep: /@phone/ },
+    { name: "phone-390", use: { ...devices["Pixel 7"], viewport: { width: 390, height: 844 } }, grep: /@phone/ },
   ],
   webServer: {
     command: "dotnet run --project ../lambda/src/TaskBoard.Api --no-launch-profile",
