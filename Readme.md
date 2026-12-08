@@ -32,7 +32,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B and the web UX stages (UX1 decision trust, UX2 phone Focus) |
 
 ---
 
