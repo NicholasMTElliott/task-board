@@ -1,5 +1,6 @@
 import type { Action, Chunk } from "./board";
 import { clock } from "./board";
+import { BarButton, DecisionBar } from "./DecisionBar";
 
 /**
  * The decision for a card that is only moved (Backlog, Designed, Tested, Error, plain answers): the agent's result,
@@ -53,13 +54,13 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, a
         <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={answering ? 3 : 2} />
       </label>
       {actionErr && <p className="error" role="alert">{actionErr}</p>}
-      <div className="actions">
-        {actions.map((a) => (
-          <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy || blockReason !== undefined} onClick={() => onMove(a.to, answering && a.primary === true)}>
+      <DecisionBar blockReason={blockReason}>
+        {[...actions.filter((a) => !a.primary), ...actions.filter((a) => a.primary)].map((a) => (
+          <BarButton key={a.to} primary={a.primary} busy={busy} onClick={() => onMove(a.to, answering && a.primary === true)}>
             {answering && a.primary ? "Send answer" : a.label}
-          </button>
+          </BarButton>
         ))}
-      </div>
+      </DecisionBar>
     </section>
   );
 }

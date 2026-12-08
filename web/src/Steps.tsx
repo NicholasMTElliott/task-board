@@ -1,6 +1,7 @@
-import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useState, type ReactNode } from "react";
 import "./steps.css";
 import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
+import { BarButton, Composer, DecisionBar, RequestChangesButtons, useComposer } from "./DecisionBar";
 import { useNoteDraft } from "./drafts";
 import { EvidenceList, EvidenceOpener } from "./Evidence";
 
@@ -122,13 +123,12 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
   onFailed: (message: string) => void;
   onModeChanged: () => void;
 }) {
-  const blocked = blockReason !== undefined;
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
   const stops = planStops(info.steps, mode);
-  const reveal = useReveal(note.trim() !== "");
+  const composer = useComposer(note.trim() !== "");
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
@@ -177,48 +177,14 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
           </li>
         ))}
       </ol>
-      {reveal.open && (
-        <label className="note">
-          What to change (needed to send it back)
-          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-        </label>
-      )}
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Approve plan</button>
-        <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />
-      </div>
+      <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err} />
+      {err && !composer.open && <p className="error" role="alert">{err}</p>}
+      <DecisionBar blockReason={blockReason}>
+        <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+        <BarButton primary busy={busy} onClick={() => act(true)}>Approve plan</BarButton>
+      </DecisionBar>
     </section>
   );
-}
-
-/** "Request changes" reveals the note box (focused); the text is kept if the owner cancels and comes back. */
-function useReveal(startOpen: boolean) {
-  const [open, setOpen] = useState(startOpen);
-  const textRef = useRef<HTMLTextAreaElement>(null);
-  const requestRef = useRef<HTMLButtonElement>(null);
-  const focusNext = useRef<"text" | "request" | null>(null);
-  useEffect(() => {
-    if (focusNext.current === "text") textRef.current?.focus();
-    else if (focusNext.current === "request") requestRef.current?.focus();
-    focusNext.current = null;
-  }, [open]);
-  return {
-    open, textRef, requestRef,
-    show: () => { focusNext.current = "text"; setOpen(true); },
-    hide: () => { focusNext.current = "request"; setOpen(false); },
-  };
-}
-
-function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<typeof useReveal>; busy: boolean; onSend: () => void }) {
-  return reveal.open
-    ? (
-      <>
-        <button disabled={busy} onClick={onSend}>Send back with changes</button>
-        <button type="button" disabled={busy} onClick={reveal.hide}>Cancel</button>
-      </>
-    )
-    : <button ref={reveal.requestRef} type="button" disabled={busy} onClick={reveal.show}>Request changes</button>;
 }
 
 // ── step decision ────────────────────────────────────────────────────
@@ -229,13 +195,12 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
   blockReason?: string;
   onFailed: (message: string) => void;
 }) {
-  const blocked = blockReason !== undefined;
   const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
-  const reveal = useReveal(note.trim() !== "");
+  const composer = useComposer(note.trim() !== "");
 
   const act = async (accept: boolean) => {
     if (!accept && !note.trim()) {
@@ -281,19 +246,19 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
         </LazyDisclosure>
       )}
       {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
-      {(failed || reveal.open) && (
-        <label className="note">
-          {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
-          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-        </label>
-      )}
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        {!failed && <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Accept step {step.label}</button>}
+      <Composer c={failed ? { ...composer, open: true } : composer}
+        label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err} />
+      {err && !composer.open && !failed && <p className="error" role="alert">{err}</p>}
+      <DecisionBar blockReason={blockReason}>
         {failed
-          ? <button className="primary" disabled={busy || blocked} onClick={() => act(false)}>Retry with this answer</button>
-          : <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />}
-      </div>
+          ? <BarButton primary busy={busy} onClick={() => act(false)}>Retry with this answer</BarButton>
+          : (
+            <>
+              <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+              <BarButton primary busy={busy} onClick={() => act(true)}>Accept step {step.label}</BarButton>
+            </>
+          )}
+      </DecisionBar>
     </section>
   );
 }

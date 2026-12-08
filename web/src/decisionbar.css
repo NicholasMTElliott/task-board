@@ -1,0 +1,6 @@
+/* ── decision bar and composer ───────────────────────────── */
+.decision-bar { margin-top: 1rem; }
+.bar-status { margin: 0 0 0.6rem; color: var(--muted); font-size: var(--step--1); }
+.bar-blocked { color: var(--stop); font-weight: 700; }
+button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.composer { margin-top: 0.5rem; }

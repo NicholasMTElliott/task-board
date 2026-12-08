@@ -85,7 +85,7 @@ test.describe("Agent questions", () => {
     await expect(decide.locator(".ask")).toHaveText("The agent needs 2 answers to continue.");
 
     await decide.getByRole("radio", { name: /SQLite file/ }).check();
-    await expect(decide.locator(".actions")).toContainText("1 of 2 answered");
+    await expect(decide.locator(".decision-bar")).toContainText("1 of 2 answered");
     await decide.getByRole("button", { name: "Send answers" }).click();
     await expect(decide.getByRole("alert")).toHaveText("Answer Formats first.");
 

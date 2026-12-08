@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, type Answer, type Question } from "./api";
 import "./questions.css";
+import { BarButton, DecisionBar } from "./DecisionBar";
 import { EvidenceList } from "./Evidence";
 import type { Draft, QuestionDrafts } from "./drafts";
 
@@ -72,12 +73,11 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
         <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} frozen={busy} onChange={(d) => update(q, d)} />
       ))}
       {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        <button className="primary" disabled={busy} onClick={send}>
+      <DecisionBar status={questions.length > 1 ? `${questions.length - missing.length} of ${questions.length} answered` : undefined}>
+        <BarButton primary busy={busy} onClick={send}>
           {questions.length === 1 ? "Send answer" : "Send answers"}
-        </button>
-        {questions.length > 1 && <span className="quiet">{questions.length - missing.length} of {questions.length} answered</span>}
-      </div>
+        </BarButton>
+      </DecisionBar>
     </section>
   );
 }
