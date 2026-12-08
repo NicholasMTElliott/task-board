@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using NSubstitute;
 using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Tests.Helpers;
@@ -1230,6 +1231,42 @@ public class CandidateExecutorFlowTests : IDisposable
     }
 
     // ── Builders ─────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ParallelCandidates_OneLeaksTheToken_OneTokenFileUnusable_TheLeakWins()
+    {
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+
+        // Candidate 0 fails at once with an unusable token file. Candidate 1 finishes later, having left
+        // the token in its worktree. Task.WhenAll alone would surface only the first failure.
+        var unusable = NSubstitute.Substitute.For<IAgentExecutor>();
+        unusable.ExecuteAsync(NSubstitute.Arg.Any<AgentExecutionContext>(), NSubstitute.Arg.Any<CancellationToken>())
+            .Returns<Task<AgentResult>>(_ => throw new ClaudeTokenUnavailableException("token file unusable"));
+        var leaking = NSubstitute.Substitute.For<IAgentExecutor>();
+        leaking.ExecuteAsync(NSubstitute.Arg.Any<AgentExecutionContext>(), NSubstitute.Arg.Any<CancellationToken>())
+            .Returns(async call =>
+            {
+                await Task.Delay(400);
+                File.WriteAllText(Path.Combine(call.Arg<AgentExecutionContext>().WorkspacePath, "notes.txt"), token);
+                return new AgentResult(AgentOutcome.COMPLETE, "done");
+            });
+        var resolver = new MapResolver(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["docker-claude-cli"] = unusable,
+            ["docker-opencode"] = leaking,
+            ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "evaluator"),
+        });
+        var executor = new CandidateExecutor(_git, resolver, _runStore, _boardClient,
+            NullLogger<CandidateExecutor>.Instance, cardEvents: _events);
+        var request = NewRequest("implement", ["docker-claude-cli", "docker-opencode"]);
+
+        var ex = await Assert.ThrowsAsync<SecretLeakException>(
+            () => executor.ExecuteCandidateGroupAsync(request, CancellationToken.None));
+
+        Assert.Contains("notes.txt", ex.Message);
+        Assert.DoesNotContain(token, ex.Message);
+    }
 
     private CandidateExecutor BuildExecutor(
         (string Provider, AgentOutcome Outcome, string Detail) cand0,

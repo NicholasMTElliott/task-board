@@ -44,6 +44,19 @@ public sealed class DockerClaudeAgentExecutor(
             context.TargetCardId, context.WorkspacePath,
             context.Model, _options.ImageName, containerName);
 
+        // Token mode: when the setup-token file exists it is read and validated on EVERY run, so a
+        // rotated or broken file takes effect without a restart. This runs outside the mount-build
+        // try below on purpose: an unusable token file never degrades to "no credentials".
+        // Throws ClaudeTokenUnavailableException (the card stays in its column).
+        // The file is resolved and read ONCE here; the mount builder gets this result and never looks again.
+        var auth = ClaudeTokenFile.Resolve(_options);
+        var tokenMode = auth.IsToken;
+        if (tokenMode)
+        {
+            SweepOnce();
+            logger.LogDebug("Claude auth for card {CardId}: token file {Path}", context.TargetCardId, auth.Path);
+        }
+
         // Build workspace/credential mount context if a mount builder is available
         DockerMountContext? mountContext = null;
         if (mountBuilder is not null)
@@ -51,14 +64,24 @@ public sealed class DockerClaudeAgentExecutor(
             try
             {
                 mountContext = await mountBuilder.BuildAsync(
-                    context.WorkspacePath, _options, cancellationToken);
+                    context.WorkspacePath, _options, cancellationToken, auth);
             }
             catch (Exception ex)
             {
+                // Fail closed in token mode: never run an agent without its mounts and token.
+                if (tokenMode) throw;
                 logger.LogWarning(ex,
                     "Failed to build mount context for card {CardId} — proceeding without workspace mounts",
                     context.TargetCardId);
             }
+        }
+
+        if (tokenMode && (mountContext is null || mountContext.EnvFiles.Count == 0))
+        {
+            if (mountContext is not null) await mountContext.DisposeAsync();
+            throw new InvalidOperationException(
+                "Token mode needs a token-mode mount context (an env file for the Claude token); " +
+                "refusing to launch the agent without one.");
         }
 
         try
@@ -108,12 +131,13 @@ public sealed class DockerClaudeAgentExecutor(
                     agentName: $"Docker agent ({containerName})",
                     inactivityTimeoutSeconds: _options.InactivityTimeoutSeconds);
             }
-            catch (TimeoutException)
+            catch (TimeoutException ex)
             {
                 await StopAndRemoveContainerAsync(containerName);
                 AgentOutputParser.LogReproductionInfo(
                     logger, "Docker/Claude", DockerExecutable, dockerArgs,
                     userPrompt, context.WorkspacePath);
+                if (RedactedCopy(ex) is { } redacted) throw redacted;
                 throw;
             }
             catch (OperationCanceledException)
@@ -121,13 +145,19 @@ public sealed class DockerClaudeAgentExecutor(
                 await StopAndRemoveContainerAsync(containerName);
                 throw;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 AgentOutputParser.LogReproductionInfo(
                     logger, "Docker/Claude", DockerExecutable, dockerArgs,
                     userPrompt, context.WorkspacePath);
+                if (RedactedCopy(ex) is { } redacted) throw redacted;
                 throw;
             }
+
+            // Nothing past this point may see the token: parsing, logging, results and exception
+            // messages all work on the redacted text.
+            stdout = SecretRedactor.Redact(stdout);
+            stderr = SecretRedactor.Redact(stderr);
 
             if (exitCode != 0)
             {
@@ -209,6 +239,8 @@ public sealed class DockerClaudeAgentExecutor(
                 stdout.Length, stdout[..Math.Min(10000, stdout.Length)]);
 
             var (resultJson, conversationLog) = AgentOutputParser.ParseStreamOutput(stdout, logger);
+            // Parsing decodes JSON escapes, which can restore a token the literal pass could not see.
+            conversationLog = conversationLog is null ? null : SecretRedactor.Redact(conversationLog);
 
             if (!string.IsNullOrEmpty(conversationLog))
             {
@@ -220,7 +252,7 @@ public sealed class DockerClaudeAgentExecutor(
                 ? AgentOutputParser.ParseResult(resultJson)
                 : AgentOutputParser.ParseResult(stdout);
 
-            var resultWithLog = result with { ConversationLog = conversationLog };
+            var resultWithLog = SecretRedactor.Redact(result with { ConversationLog = conversationLog });
             logger.LogInformation(
                 "Docker agent complete, outcome={Outcome}, detail={Detail}, questions={QuestionCount}",
                 resultWithLog.Outcome, resultWithLog.Detail ?? "(none)", resultWithLog.Questions?.Count ?? 0);
@@ -231,6 +263,37 @@ public sealed class DockerClaudeAgentExecutor(
             if (mountContext is not null)
                 await mountContext.DisposeAsync();
         }
+    }
+
+    // Crash leftovers in the run-secrets directory are swept once per process, before the first token-mode run.
+    // Only directories older than a run can last (the hard timeout) plus an hour are removed, so a live run's
+    // env file, possibly another worker's, is never deleted.
+    private static int _swept;
+
+    private void SweepOnce()
+    {
+        if (Interlocked.Exchange(ref _swept, 1) != 0) return;
+        ClaudeTokenFile.SweepRunSecrets(
+            TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)) + TimeSpan.FromHours(1),
+            _options.RunSecretsRoot);
+    }
+
+    /// <summary>
+    /// Returns a copy of <paramref name="ex"/> with registered secrets removed from its message, or null
+    /// when the message holds none (the caller then rethrows the original). The copy drops the inner
+    /// exception, which could carry the same text.
+    /// </summary>
+    internal static Exception? RedactedCopy(Exception ex)
+    {
+        if (!SecretRedactor.HasSecrets) return null;
+        var message = SecretRedactor.Redact(ex.Message);
+        if (string.Equals(message, ex.Message, StringComparison.Ordinal)) return null;
+        return ex switch
+        {
+            InactivityTimeoutException i => new InactivityTimeoutException(message, i.InactivitySeconds),
+            TimeoutException => new TimeoutException(message),
+            _ => new InvalidOperationException(message),
+        };
     }
 
     /// <summary>
@@ -249,7 +312,7 @@ public sealed class DockerClaudeAgentExecutor(
             int stopExitCode;
             try
             {
-                (stopExitCode, _, _) = await ProcessRunner.RunProcessAsync(
+                (stopExitCode, _, _) = await _runProcess(
                     DockerExecutable,
                     ["stop", "-t", StopGracePeriodSeconds.ToString(), containerName],
                     Path.GetTempPath(),
@@ -280,7 +343,7 @@ public sealed class DockerClaudeAgentExecutor(
             int rmExitCode;
             try
             {
-                (rmExitCode, _, _) = await ProcessRunner.RunProcessAsync(
+                (rmExitCode, _, _) = await _runProcess(
                     DockerExecutable,
                     ["rm", "-f", containerName],
                     Path.GetTempPath(),
@@ -445,6 +508,14 @@ public sealed class DockerClaudeAgentExecutor(
             {
                 args.Add("-e");
                 args.Add($"{key}={value}");
+            }
+
+            // Secret env files (the Claude setup token). Docker reads the file itself, so the
+            // value is never on the command line.
+            foreach (var envFile in mountContext.EnvFiles)
+            {
+                args.Add("--env-file");
+                args.Add(envFile);
             }
 
             // Set container working directory to the mounted worktree

@@ -499,8 +499,9 @@ public sealed class GitWorkspaceManager(
         string repoPath, string defaultBranch, string branchName, CancellationToken cancellationToken)
     {
         await RunGitAsync(repoPath, ["add", "."], cancellationToken);
-        await RunGitAsync(repoPath,
-            ["commit", "-m", $"Merge origin/{defaultBranch} into {branchName}"], cancellationToken);
+        var message = $"Merge origin/{defaultBranch} into {branchName}";
+        await SecretTripwire.GuardCommitAsync(repoPath, message, cancellationToken);
+        await RunGitAsync(repoPath, ["commit", "-m", message], cancellationToken);
     }
 
     public async Task<string> GetDefaultBranchAsync(
@@ -599,20 +600,49 @@ public sealed class GitWorkspaceManager(
         string repoPath, string sourceBranch, string message,
         CancellationToken cancellationToken)
     {
+        // The message is checked before Git sees it, and the merge is prepared with --no-commit so the
+        // commit itself goes through the one guarded path (CommitPreparedMergeAsync).
+        await SecretTripwire.GuardCommitAsync(repoPath, message, cancellationToken);
         try
         {
-            var (_, stdout, _) = await RunGitAsync(repoPath,
-                ["merge", "--no-ff", sourceBranch, "-m", message], cancellationToken);
-
-            if (stdout.Contains("Already up to date"))
-                return MergeStatus.AlreadyUpToDate;
-
-            return MergeStatus.Merged;
+            await RunGitAsync(repoPath,
+                ["merge", "--no-ff", "--no-commit", sourceBranch], cancellationToken);
         }
         catch (GitOperationException ex) when (ex.ExitCode == 1)
         {
             return MergeStatus.Conflict;
         }
+
+        // A merge was prepared only if MERGE_HEAD exists. Do not parse Git's (localizable) English output.
+        if (!await HasMergeHeadAsync(repoPath, cancellationToken))
+            return MergeStatus.AlreadyUpToDate;
+
+        await CommitPreparedMergeAsync(repoPath, message, cancellationToken);
+        return MergeStatus.Merged;
+    }
+
+    private static async Task<bool> HasMergeHeadAsync(string repoPath, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RunGitAsync(repoPath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"], cancellationToken);
+            return true;
+        }
+        catch (GitOperationException ex) when (ex.ExitCode == 1)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Commits a prepared merge (staged by <c>merge --no-commit</c>, or after conflicts were resolved) with the
+    /// given message. The message and the staged objects are checked for the Claude token first.
+    /// </summary>
+    public async Task CommitPreparedMergeAsync(
+        string repoPath, string message, CancellationToken cancellationToken)
+    {
+        await SecretTripwire.GuardCommitAsync(repoPath, message, cancellationToken);
+        await RunGitAsync(repoPath, ["commit", "-m", message], cancellationToken);
     }
 
     public async Task AbortMergeAsync(string repoPath, CancellationToken cancellationToken)
@@ -1124,6 +1154,9 @@ public sealed class GitWorkspaceManager(
             return;
         }
 
+        // Backstop: no commit when the Claude token is in the staged content or the message.
+        await SecretTripwire.GuardCommitAsync(repoPath, message, cancellationToken);
+
         await RunGitAsync(repoPath, ["commit", "-m", message], cancellationToken);
     }
 
@@ -1157,6 +1190,9 @@ public sealed class GitWorkspaceManager(
             logger.LogWarning(ex, "Could not read mode-changes manifest at {Path}", manifestPath);
             return;
         }
+
+        // Decoded lines are checked before anything is logged or put on a git command line.
+        SecretTripwire.ThrowIfDecodedLeak(string.Join('\n', lines), ModeChangesManifestRelativePath.Replace('\\', '/'));
 
         var applied = 0;
         for (var i = 0; i < lines.Length; i++)

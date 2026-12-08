@@ -56,7 +56,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
     private sealed class CheckHook { public Func<Task>? OnCheck; }
 
-    private async Task<Ctx?> TryCreateAsync()
+    private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null)
     {
         try
         {
@@ -88,7 +88,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
         var config = LoadWorkflow();
         var agent = new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance);
-        var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor> { ["docker-claude-cli"] = agent });
+        var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor> { ["docker-claude-cli"] = wrapAgent?.Invoke(agent) ?? agent });
         var git = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance, Path.Combine(root, "worktrees"));
 
         var commands = new List<string>();
@@ -443,6 +443,75 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Contains("aiboard: changes found before step 2 attempt 1", await Git(ctx.Repo, "stash", "list"));
         var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
         Assert.DoesNotContain("owner-edit.txt", await Git(ctx.Repo, "log", "--name-only", "--format=", "main.." + branch));
+    }
+
+    [Fact]
+    public async Task StepLoop_TokenStagedButWorkingCopyClean_NothingIsStashed_CardToError()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Staged leak", ""), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [
+            new StepSpec("One", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "", false),
+            new StepSpec("Two", ["shall create stub-steps/2.txt"], "test -f stub-steps/2.txt", "", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var worktree = (await Git(ctx.Repo, "worktree", "list", "--porcelain")).Split('\n')
+            .Where(l => l.StartsWith("worktree ")).Select(l => l["worktree ".Length..].Trim()).Last();
+        // The token is in the INDEX; the working file has been cleaned. A scan of working files alone sees nothing.
+        var leak = Path.Combine(worktree, "staged-leak.txt");
+        await File.WriteAllTextAsync(leak, token);
+        await Git(worktree, "add", "staged-leak.txt");
+        await File.WriteAllTextAsync(leak, "clean now\n");
+
+        var result = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Equal("", (await Git(ctx.Repo, "stash", "list")).Trim()); // nothing was stashed: the token never reached an object
+        Assert.Equal("Error", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.DoesNotContain(token, result.ErrorDetail ?? "");
+    }
+
+    [Fact]
+    public async Task StepLoop_JsonEscapedTokenInStepResultVerdict_StopsTheAttempt_NothingStored()
+    {
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+        var ctx = await TryCreateAsync(inner => new RewriteStepResultExecutor(inner, "\\u0073" + token[1..]));
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+
+        var result = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Equal("Error", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var step = (await ctx.Steps.GetStepsAsync(id, false, ct))[0];
+        Assert.All(step.Attempts, a =>
+        {
+            Assert.DoesNotContain(token, a.Verdict ?? "");
+            Assert.All(a.Callouts, c => Assert.DoesNotContain(token, c.Text));
+        });
+        Assert.All(await ctx.Events.ListAsync(cardId, ct), e => Assert.DoesNotContain(token, e.Body ?? ""));
+    }
+
+    /// <summary>Runs the stub agent, then rewrites its step-result.json with a verdict that hides the token behind a JSON escape.</summary>
+    private sealed class RewriteStepResultExecutor(IAgentExecutor inner, string escapedToken) : IAgentExecutor
+    {
+        public async Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            var result = await inner.ExecuteAsync(context, cancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(context.WorkspacePath, ".aiboard", "step-result.json"),
+                "{\"verdict\":\"done " + escapedToken + "\",\"callouts\":[]}", cancellationToken);
+            return result;
+        }
     }
 
     [Fact]

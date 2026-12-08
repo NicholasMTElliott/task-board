@@ -416,9 +416,11 @@ public sealed partial class AgentRunner(
 
             await WritePriorStepContextAsync(worktreePath, cardId, state.Name, cancellationToken);
 
-            // 5.5 Build mount context for Docker workspace/credential mounts (if builder is available)
+            // 5.5 Build mount context for Docker workspace/credential mounts (if builder is available).
+            // Only a session uses it, so build it only when the primary executor can create one (none do today):
+            // in token mode this would otherwise stage a second copy of the secret that nothing uses.
             DockerMountContext? mountContext = null;
-            if (mountBuilder is not null && dockerOptions is not null)
+            if (mountBuilder is not null && dockerOptions is not null && PrimaryExecutorIsSessionable(state))
             {
                 try
                 {
@@ -937,6 +939,7 @@ public sealed partial class AgentRunner(
                             worktreePath, cardId, step.Name, cancellationToken,
                             step.GenerationConfig);
                     }
+                    catch (SecretLeakException) { throw; }
                     catch (Exception ex)
                     {
                         logger.LogWarning(ex, "Update file processing failed for step '{StepName}' on card {CardId}", step.Name, cardId);
@@ -1337,12 +1340,45 @@ public sealed partial class AgentRunner(
             // Rethrow so PollingRunner can back off, or Program.cs can handle cleanly
             throw;
         }
+        catch (ClaudeTokenUnavailableException tokenEx)
+        {
+            // Handled like a rate limit: the card never leaves its column, the claim is released
+            // by the caller, and the poller backs off. It never sends the card to Error.
+            logger.LogError(tokenEx,
+                "Claude token file is unusable for card {CardId} — releasing the claim; the card stays in {TriggerColumn}. {Message}",
+                cardId, targetCard.ColumnId, tokenEx.Message);
+
+            if (gitBehavior == "discard")
+            {
+                try
+                {
+                    await CleanupWorktreeAsync(workspacePath, branchName, deleteBranch: !isExistingBranch, cancellationToken);
+                }
+                catch (Exception cleanupEx)
+                {
+                    logger.LogWarning(cleanupEx,
+                        "Failed to cleanup worktree after a token file failure for card {CardId}", cardId);
+                }
+            }
+
+            await SafeDbCallAsync(() => runStore.CompleteRunAsync(
+                runId, AgentOutcome.ERROR, tokenEx.Message, FailureReason.INFRASTRUCTURE, cancellationToken));
+            throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogError(ex, "Agent run failed for card {CardId}", cardId);
 
+            if (ex is SecretLeakException)
+            {
+                // The Claude token was found in the worktree: no partial commit, no cleanup. The worktree
+                // stays so the owner can inspect it (the file is on the owner's own disk).
+                logger.LogWarning(
+                    "Keeping the worktree of card {CardId} for inspection at {WorktreePath}; nothing was committed",
+                    cardId, Path.GetFullPath(gitWorkspaceManager.ResolveWorktreePath(workspacePath, branchName)));
+            }
             // For commit-capable stages, try to record error in worktree
-            if (gitBehavior is "commit_and_push" or "commit_only")
+            else if (gitBehavior is "commit_and_push" or "commit_only")
             {
                 try
                 {
@@ -1608,6 +1644,7 @@ public sealed partial class AgentRunner(
         if (File.Exists(commitFilePath))
         {
             var msg = (await File.ReadAllTextAsync(commitFilePath, cancellationToken)).Trim();
+            SecretTripwire.ThrowIfDecodedLeak(msg, CommitFilePath);
             if (!string.IsNullOrWhiteSpace(msg))
                 return msg;
         }
@@ -2195,9 +2232,12 @@ public sealed partial class AgentRunner(
                 OutputSummary: BuildOutputSummary(gateResult));
             await SafeDbCallAsync(() => runStore.SaveStepResultAsync(gateRecord, cancellationToken));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not (SecretLeakException or ClaudeTokenUnavailableException or OperationCanceledException))
         {
-            // Gate check infrastructure failure is non-blocking
+            // Gate check infrastructure failure is non-blocking.
+            // A leaked token and an unusable token file are not: they propagate (SecretLeakException sends
+            // the card to Error; ClaudeTokenUnavailableException leaves it in its column). Neither is
+            // cancellation or a lost claim (ClaimLostException is an OperationCanceledException): the run stops.
             logger.LogError(ex, "Gate check failed to execute for card {CardId} — proceeding without verification", cardId);
             var gateIdentity = $"(via {agentIdentity.FormatAgentName(gateActualProvider, gateActualModel)})";
             var warningBody =
@@ -2513,6 +2553,20 @@ public sealed partial class AgentRunner(
 
     // ── Session-aware execution ───────────────────────────────────────
 
+    private bool PrimaryExecutorIsSessionable(WorkflowState state)
+    {
+        try
+        {
+            if (state.Steps is not { Count: > 0 }) return false;
+            if (!workflowConfig.Roles.TryGetValue(state.Steps[0].Role, out var role)) return false;
+            return executorResolver.Resolve(role.Provider) is ISessionableAgentExecutor;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Attempts to create a reusable container session for the primary executor of this run.
     /// Returns null if: no sessionable executor is registered, ReuseContainer is false,
@@ -2641,7 +2695,29 @@ public sealed partial class AgentRunner(
                 $"RoleInvoker exhausted attempts for '{stepLabel}' with no captured exception (provider chain length {attempts.Count}).");
     }
 
+    /// <summary>
+    /// Runs one agent invocation, then scans what it left in the worktree for the Claude token
+    /// (<see cref="SecretTripwire.AfterAgentAsync"/>). A hit throws <see cref="SecretLeakException"/> before
+    /// anything is committed, stored or pushed. When the invocation itself failed, the worktree is scanned too and a
+    /// hit replaces the failure (original kept as the inner exception).
+    /// </summary>
     private async Task<(AgentResult Result, int? SessionExecMs)> ExecuteWithSessionAsync(
+        IAgentExecutorSession? session,
+        string providerKey,
+        AgentExecutionContext context,
+        string stepName,
+        string runId,
+        CancellationToken cancellationToken)
+    {
+        // On a failing call a confirmed hit replaces the failure (SecretLeakException, original as inner):
+        // no retry, partial commit or gate follows it.
+        return await SecretTripwire.GuardAgentCallAsync(
+            context.WorkspacePath, logger,
+            () => ExecuteWithSessionCoreAsync(session, providerKey, context, stepName, runId, cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task<(AgentResult Result, int? SessionExecMs)> ExecuteWithSessionCoreAsync(
         IAgentExecutorSession? session,
         string providerKey,
         AgentExecutionContext context,
@@ -2687,7 +2763,8 @@ public sealed partial class AgentRunner(
                         stepName, session.SessionId, runId, sw.ElapsedMilliseconds);
                     return (sessionResult, (int)sw.ElapsedMilliseconds);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (ex is not OperationCanceledException
+                    and not SecretLeakException and not ClaudeTokenUnavailableException)
                 {
                     sw.Stop();
                     logger.LogWarning(ex,
@@ -2983,7 +3060,8 @@ public sealed partial class AgentRunner(
 
         logger.LogInformation("Running merge resolution agent for card {CardId}", cardId);
         var mergeExecutor = executorResolver.Resolve(mergeRole.Provider);
-        return await mergeExecutor.ExecuteAsync(context, cancellationToken);
+        return await SecretTripwire.GuardAgentCallAsync(
+            worktreePath, logger, () => mergeExecutor.ExecuteAsync(context, cancellationToken), cancellationToken);
     }
 
     private static string BuildMergeAgentTaskPrompt(MergeMainResult mergeResult)

@@ -209,6 +209,43 @@ public class AgentRunnerMergeStepTests : IDisposable
         Assert.Contains("could not be resolved", kickback.Body);
     }
 
+    // ── Merge resolver writes the Claude token: no merge commit, card to Error ─
+
+    [Fact]
+    public async Task MergeStep_ResolverLeaksToken_NoMergeCommit_CardToError()
+    {
+        SetupBareRepoWithWorkBranch();
+        AddNonConflictingChangeToMain();
+        SetupBoardCards(TestColumnId);
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        TaskBoard.Worker.Clients.SecretRedactor.Register(token);
+
+        var calls = 0;
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                calls++;
+                // The first call is the merge resolver. It pastes the token into a file.
+                File.WriteAllText(Path.Combine(call.Arg<AgentExecutionContext>().WorkspacePath, "resolver-notes.txt"), token);
+                return new AgentResult(AgentOutcome.COMPLETE, "Resolved");
+            });
+        var runner = CreateRunner(BuildTestConfigWithMergeResolution(), executor);
+
+        var result = await runner.ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Contains("resolver-notes.txt", result.ErrorDetail);
+        Assert.DoesNotContain(token, result.ErrorDetail);
+        Assert.Equal(1, calls); // the main agent never ran
+        await _boardClient.Received().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
+
+        // The merge of origin/main was staged but never committed: the work branch still has no merge commit.
+        var worktree = _gitManager.ResolveWorktreePath(_workspaceDir, _workBranch);
+        var merges = RunGitSyncWithOutput(worktree, "rev-list", "--merges", "--count", "HEAD");
+        Assert.Equal("0", merges);
+    }
+
     // ── Test 6: Fetch failure → graceful skip (Proceed) ─────────────────
 
     [Fact]

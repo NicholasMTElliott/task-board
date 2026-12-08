@@ -126,6 +126,11 @@ public sealed class MergeRunner(
 
                 try
                 {
+                    // A leftover merge worktree (a stopped run, or a failed attempt) still has the merge branch checked
+                    // out, and git will not delete a checked-out branch: remove the registration first.
+                    if (Directory.Exists(mergePath))
+                        await CleanupMergeWorktreeAsync(workspacePath, mergePath, mergeBranch, cancellationToken);
+
                     // Clean up stale merge branch if it exists
                     await DeleteLocalBranchBestEffort(workspacePath, mergeBranch, cancellationToken);
 
@@ -144,7 +149,7 @@ public sealed class MergeRunner(
 
                         // Attempt merge resolution via agent before giving up
                         var resolved = await TryResolveMergeConflictsAsync(
-                            mergePath, cardId, card, workBranch, defaultBranch, cancellationToken);
+                            mergePath, cardId, card, workBranch, defaultBranch, mergeMessage, cancellationToken);
 
                         if (!resolved)
                         {
@@ -223,7 +228,15 @@ public sealed class MergeRunner(
                     }
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception ex) when (attempt < maxRetries)
+                catch (ClaudeTokenUnavailableException)
+                {
+                    // The card stays and the poller retries later: do not leave this attempt's temporary
+                    // worktree and merge branch behind to collide with the next one.
+                    await CleanupMergeWorktreeAsync(workspacePath, mergePath, mergeBranch, CancellationToken.None);
+                    throw;
+                }
+                catch (Exception ex) when (attempt < maxRetries
+                    && ex is not SecretLeakException and not ClaudeTokenUnavailableException)
                 {
                     // Unexpected error during this attempt — clean up and retry
                     logger.LogWarning(ex, "Merge attempt {Attempt} failed unexpectedly for card {CardId}, will retry",
@@ -240,6 +253,7 @@ public sealed class MergeRunner(
             return new AgentRunResult(AgentOutcome.ERROR, exhaustedDetail);
         }
         catch (OperationCanceledException) { throw; }
+        catch (ClaudeTokenUnavailableException) { throw; } // the card stays in its column; the poller backs off
         catch (Exception ex)
         {
             logger.LogError(ex, "Merge failed for card {CardId}: {Message}", cardId, ex.Message);
@@ -274,7 +288,7 @@ public sealed class MergeRunner(
 
     private async Task<bool> TryResolveMergeConflictsAsync(
         string mergePath, string cardId, BoardCard card,
-        string workBranch, string defaultBranch, CancellationToken cancellationToken)
+        string workBranch, string defaultBranch, string mergeMessage, CancellationToken cancellationToken)
     {
         var mergeResolution = workflowConfig.MergeResolution;
         if (mergeResolution is null)
@@ -325,14 +339,15 @@ public sealed class MergeRunner(
                 cardId, conflictFiles.Count);
 
             var mergeExecutor = executorResolver.Resolve(mergeRole.Provider);
-            var result = await mergeExecutor.ExecuteAsync(context, cancellationToken);
+            var result = await SecretTripwire.GuardAgentCallAsync(
+                mergePath, logger, () => mergeExecutor.ExecuteAsync(context, cancellationToken), cancellationToken);
 
             if (result.Outcome == AgentOutcome.COMPLETE)
             {
-                // Agent resolved conflicts — stage and commit the resolution
+                // Agent resolved conflicts — stage and commit the resolution with the message we chose
+                // (checked for the token, together with the staged objects, before Git runs).
                 await GitWorkspaceManager.RunGitAsync(mergePath, ["add", "."], cancellationToken);
-                await GitWorkspaceManager.RunGitAsync(mergePath,
-                    ["commit", "--no-edit"], cancellationToken);
+                await gitWorkspaceManager.CommitPreparedMergeAsync(mergePath, mergeMessage, cancellationToken);
                 return true;
             }
 
@@ -341,6 +356,8 @@ public sealed class MergeRunner(
             return false;
         }
         catch (OperationCanceledException) { throw; }
+        // A leaked token or an unusable token file is not a merge conflict: let the caller decide.
+        catch (Exception ex) when (ex is SecretLeakException or ClaudeTokenUnavailableException) { throw; }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Merge resolution failed for card {CardId} — falling back to conflict transition", cardId);

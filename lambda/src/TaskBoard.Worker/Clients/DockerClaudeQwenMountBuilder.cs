@@ -64,9 +64,9 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
         //                       require docker -e — set both so we don't care).
         //   credentials.json  — dummy entry so the CLI's credential probe
         //                       doesn't complain about a missing file.
+        // (StageClaudeConfigDirAsync registers the directory in tempDirs as soon as it exists.)
         var configDir = await StageClaudeConfigDirAsync(
-            options, effectiveModel, cancellationToken);
-        tempDirs.Add(configDir);
+            options, effectiveModel, tempDirs, cancellationToken);
 
         mounts.Add(new DockerMount
         {
@@ -119,13 +119,9 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
     private static async Task<string> StageClaudeConfigDirAsync(
         DockerClaudeQwenAgentOptions options,
         string effectiveModel,
+        List<string> tempDirs,
         CancellationToken ct)
     {
-        var dir = Path.Combine(
-            Path.GetTempPath(),
-            $"aiboard-cq-claude-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
-
         // settings.json — the env-vars block here is a CLI convenience; the
         // docker -e injection above is what makes it work in practice. We
         // include it so the configured state is visible to anyone who docker
@@ -146,19 +142,11 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
             env = envSection,
             hasCompletedOnboarding = true,
         };
-        await File.WriteAllTextAsync(
-            Path.Combine(dir, "settings.json"),
-            JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }),
-            ct);
-
         // Dummy credentials so the CLI's startup probe finds a file. The env-var
         // route takes precedence; this is just to silence the probe.
         var credentials = new { anthropicApiKey = options.AuthToken };
-        await File.WriteAllTextAsync(
-            Path.Combine(dir, "credentials.json"),
-            JsonSerializer.Serialize(credentials),
-            ct);
 
-        return dir;
+        return await SyntheticClaudeConfig.StageAsync(
+            "aiboard-cq-claude", settings, JsonSerializer.Serialize(credentials), tempDirs, ct);
     }
 }

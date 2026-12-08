@@ -220,6 +220,20 @@ public sealed class PollingRunner(
                 try { await Task.Delay(rateLimitDelay, idleToken); }
                 catch (OperationCanceledException) { break; }
             }
+            catch (ClaudeTokenUnavailableException ex)
+            {
+                // Like a rate limit: the card stays in its column and the poller backs off. The owner fixes
+                // the file (the next run reads it again), so there is nothing to restart.
+                consecutiveErrors++;
+                var tokenDelay = ComputeErrorDelay(pollInterval, consecutiveErrors);
+                logger.LogError(ex,
+                    "Claude token file is unusable (cycle {Cycle}, consecutive errors: {ConsecutiveErrors}). " +
+                    "The card stays in its column. Waiting {DelaySec}s before retry",
+                    totalCycles, consecutiveErrors, tokenDelay.TotalSeconds);
+
+                try { await Task.Delay(tokenDelay, idleToken); }
+                catch (OperationCanceledException) { break; }
+            }
             catch (Exception ex)
             {
                 consecutiveErrors++;

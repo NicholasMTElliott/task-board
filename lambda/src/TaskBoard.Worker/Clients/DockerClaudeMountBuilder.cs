@@ -42,18 +42,45 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
     public async Task<DockerMountContext> BuildAsync(
         string worktreePath,
         DockerClaudeAgentOptions options,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ClaudeAuth? auth = null)
     {
+        // Token mode: decided ONCE per run by the caller (the executor) and passed in, so the file is never
+        // looked up a second time. Callers without a decision (the session mount in AgentRunner) resolve here.
+        // Resolving throws ClaudeTokenUnavailableException before anything is staged.
+        auth ??= ClaudeTokenFile.Resolve(options);
+        var token = auth.Token;
+
         var mounts = new List<DockerMount>();
         var tempFiles = new List<string>();
         var tempDirs = new List<string>();
+        var envFiles = new List<string>();
         var pathMap = new List<(string HostPrefix, string ContainerPrefix)>();
 
-        await AddWorkspaceAndGitMountsAsync(
-            worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
+        try
+        {
+            await AddWorkspaceAndGitMountsAsync(
+                worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
 
-        AddCredentialMount(options, mounts, tempDirs);
-        AddClaudeJsonMount(options, mounts, tempFiles);
+            if (token is not null)
+            {
+                // No host credentials in the container: a synthetic config dir (onboarding done,
+                // no credentials file) and an env file that docker reads itself.
+                await AddTokenModeAsync(options, token, mounts, tempDirs, envFiles, cancellationToken);
+            }
+            else
+            {
+                AddCredentialMount(options, mounts, tempDirs);
+                AddClaudeJsonMount(options, mounts, tempFiles);
+            }
+        }
+        catch
+        {
+            // Never leave a staged secret behind when the build fails half way.
+            await new DockerMountContext(mounts, new Dictionary<string, string>(), pathMap, tempFiles, tempDirs, envFiles)
+                .DisposeAsync();
+            throw;
+        }
 
         var envVars = new Dictionary<string, string>
         {
@@ -67,7 +94,53 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
                 options.CredentialMountPoint ?? DefaultCredentialMountPoint),
         };
 
-        return new DockerMountContext(mounts, envVars, pathMap, tempFiles, tempDirs);
+        return new DockerMountContext(mounts, envVars, pathMap, tempFiles, tempDirs, envFiles);
+    }
+
+    /// <summary>
+    /// Token mode. Writes the per-run env file (one LF line, <c>CLAUDE_CODE_OAUTH_TOKEN=...</c>) into its own
+    /// directory under <see cref="ClaudeTokenFile.RunSecretsRoot"/> and mounts a synthetic Claude config
+    /// directory with no credentials file. The env file path goes to <c>docker run --env-file</c>; the token
+    /// is never an argument or an entry in <see cref="DockerMountContext.EnvironmentVariables"/>.
+    /// </summary>
+    private async Task AddTokenModeAsync(
+        DockerClaudeAgentOptions options,
+        string token,
+        List<DockerMount> mounts,
+        List<string> tempDirs,
+        List<string> envFiles,
+        CancellationToken cancellationToken)
+    {
+        var secretsDir = Path.Combine(options.RunSecretsRoot ?? ClaudeTokenFile.RunSecretsRoot(), Guid.NewGuid().ToString("N"));
+        // Registered for cleanup the moment it is created, before anything is written into it.
+        tempDirs.Add(secretsDir);
+        Directory.CreateDirectory(secretsDir);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(secretsDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var envFile = Path.Combine(secretsDir, "claude.env");
+        var streamOptions = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+            streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        await using (var stream = new FileStream(envFile, streamOptions))
+        {
+            var bytes = ProcessRunner.Utf8NoBom.GetBytes($"{ClaudeTokenFile.KeyName}={token}\n");
+            await stream.WriteAsync(bytes, cancellationToken);
+        }
+        envFiles.Add(envFile);
+
+        var configDir = await SyntheticClaudeConfig.StageAsync(
+            "aiboard-claude-token", new { hasCompletedOnboarding = true }, credentialsJson: null, tempDirs, cancellationToken);
+
+        mounts.Add(new DockerMount
+        {
+            HostPath = NormalizeHostPath(configDir),
+            ContainerPath = options.CredentialMountPoint ?? DefaultCredentialMountPoint,
+            // RW: the CLI writes session-env/ at runtime. The directory is throwaway.
+            ReadOnly = false,
+        });
+
+        logger.LogDebug("Claude auth: setup token via env file (no host credentials mounted)");
     }
 
     private void AddCredentialMount(

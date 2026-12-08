@@ -88,6 +88,24 @@ public sealed partial class StepLoopRunner(
         var lastAttempt = current.Attempts.LastOrDefault();
         if (lastAttempt is { Status: StepStatus.Running or StepStatus.Verifying })
         {
+            // The requeue leads to a stash and a reset on the reused worktree. If the stopped attempt left the
+            // Claude token there (working files or the index), stop here: no requeue, no Git write.
+            try
+            {
+                var reused = await git.FindBranchByPrefixAsync(workspacePath, cardId, ct)
+                    ?? (SlugHelper.Sanitize(card.Title) is { Length: > 0 } s ? $"aiboard/{cardId}-{s}" : $"aiboard/{cardId}");
+                var reusedPath = git.ResolveWorktreePath(workspacePath, reused);
+                if (Directory.Exists(reusedPath))
+                    await SecretTripwire.PreGitWriteScanAsync(reusedPath, logger, ct);
+            }
+            catch (SecretLeakException ex)
+            {
+                logger.LogError(ex, "Step {Label} on card {CardId}: the Claude token was found in the worktree of a stopped attempt", current.Label, cardId);
+                await steps.FailAttemptAsync(lastAttempt.Id, "The worker hit an error: " + ex.Message, CancellationToken.None);
+                return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
+                    $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
+            }
+
             logger.LogWarning("Step {Label} on card {CardId} had an unfinished attempt from a stopped worker; re-queuing", current.Label, cardId);
             await steps.RequeueAsync(lastAttempt.Id, "The worker stopped during this attempt. Retried automatically.", ct);
             current = await steps.GetCurrentStepAsync(id, ct) ?? current;
@@ -101,9 +119,25 @@ public sealed partial class StepLoopRunner(
             return await RunAttemptAsync(card, cardId, id, state, role, stepDef, current, loopColumn, workspacePath,
                 a => attemptId = a, ct);
         }
+        catch (SecretLeakException ex)
+        {
+            // A confirmed leak outranks everything below, cancellation included: it is never a requeue.
+            logger.LogError(ex, "Step {Label} on card {CardId} stopped: the Claude token was found", current.Label, cardId);
+            if (attemptId is { } a) await steps.FailAttemptAsync(a, "The worker hit an error: " + ex.Message, CancellationToken.None);
+            return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
+                $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
+        }
         catch (RateLimitException)
         {
             if (attemptId is { } a) await steps.RequeueAsync(a, "Rate limited. Will retry when quota returns.", CancellationToken.None);
+            throw;
+        }
+        catch (ClaudeTokenUnavailableException ex)
+        {
+            // Like a rate limit: the card stays, the attempt is requeued, the poller backs off.
+            logger.LogError(ex, "Claude token file is unusable for card {CardId}; step {Label} will retry. {Message}",
+                cardId, current.Label, ex.Message);
+            if (attemptId is { } a) await steps.RequeueAsync(a, "The Claude token file is unusable. Will retry.", CancellationToken.None);
             throw;
         }
         catch (ClaimLostException)
@@ -142,6 +176,11 @@ public sealed partial class StepLoopRunner(
 
         // Never destroy changes the worker didn't expect (someone edited the worktree, or a stopped
         // attempt left work behind): stash them, then start clean. .aiboard/ scratch is ignored, not stashed.
+        // A reused worktree may hold the Claude token from an earlier attempt: scan before ANY git write
+        // (a stash would copy it into repository objects and refs/stash).
+        // Working files AND staged blobs, failing closed if Git cannot be read.
+        await SecretTripwire.PreGitWriteScanAsync(worktree, logger, ct);
+
         var (_, dirty, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["status", "--porcelain"], ct);
         if (dirty.Trim().Length > 0)
         {
@@ -172,9 +211,14 @@ public sealed partial class StepLoopRunner(
             role, stepDef.Role, worktree, workflowConfig.ConfigDirectory, ct);
         var commentsFile = TaskFileManager.GetCommentsFilePath(worktree, card.Id, card.Title);
 
-        var result = await executorResolver.Resolve(role.Provider).ExecuteAsync(new AgentExecutionContext(
+        // On success or failure, a Claude token the agent left in the worktree stops the attempt
+        // (SecretLeakException: the attempt fails, nothing is requeued, committed or stored).
+        var executor = executorResolver.Resolve(role.Provider);
+        var agentContext = new AgentExecutionContext(
             cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
-            File.Exists(commentsFile) ? commentsFile : null), ct);
+            File.Exists(commentsFile) ? commentsFile : null);
+        var result = await SecretTripwire.GuardAgentCallAsync(
+            worktree, logger, () => executor.ExecuteAsync(agentContext, ct), ct);
 
         // The agent is done; drop any links it left before reading its files or writing new ones.
         WorktreeLinks.ScrubAiboard(worktree, logger);

@@ -100,6 +100,9 @@ internal static class RoleInvoker
     internal static bool ShouldFallback(Exception ex, IReadOnlySet<FailureReason> fallbackOn)
     {
         if (ex is OperationCanceledException) return false;
+        // A leaked token and an unusable token file are not provider failures: a fallback provider
+        // cannot fix them, and the first must stop the run.
+        if (ex is SecretLeakException or ClaudeTokenUnavailableException) return false;
         return fallbackOn.Contains(Classify(ex));
     }
 

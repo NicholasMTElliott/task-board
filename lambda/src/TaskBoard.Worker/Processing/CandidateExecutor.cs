@@ -221,6 +221,16 @@ public sealed class CandidateExecutor(
                     "Failed to clean up {Count} predicted candidate worktree(s) after slot {SlotIndex} threw",
                     predictedBranches.Count, slotIndex);
             }
+
+            // Task.WhenAll rethrows only the FIRST failure. By now every candidate task has finished, so look at
+            // all of them: a confirmed leak outranks an unusable token file, a rate limit or anything else.
+            var leak = candidateTasks
+                .Where(t => t.IsFaulted)
+                .SelectMany(t => t.Exception!.InnerExceptions)
+                .OfType<SecretLeakException>()
+                .FirstOrDefault();
+            if (leak is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(leak).Throw();
             throw;
         }
 
@@ -573,20 +583,29 @@ public sealed class CandidateExecutor(
                 // for docker-opencode + docker-claude-qwen sharing a single
                 // llama.cpp server) so concurrent same-resource candidates from
                 // different providers don't pile up on the same backend.
+                // Success or failure, a Claude token the candidate left in its worktree stops the card
+                // (SecretLeakException) before any retry, fallback slot, commit or evaluator prompt sees it.
                 AgentResult result;
                 if (resourcePool is not null)
                 {
                     await using var lease = await resourcePool.AcquireAsync(
                         candidate.Provider, cancellationToken);
-                    result = await executor.ExecuteAsync(context, cancellationToken);
+                    result = await SecretTripwire.GuardAgentCallAsync(context.WorkspacePath, logger,
+                        () => executor.ExecuteAsync(context, cancellationToken), cancellationToken);
                 }
                 else
                 {
-                    result = await executor.ExecuteAsync(context, cancellationToken);
+                    result = await SecretTripwire.GuardAgentCallAsync(context.WorkspacePath, logger,
+                        () => executor.ExecuteAsync(context, cancellationToken), cancellationToken);
                 }
                 // Winner artifacts are copied and read from this worktree; drop any links first.
                 WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);
                 return (result, RateLimited: false);
+            }
+            catch (Exception ex) when (ex is SecretLeakException or ClaudeTokenUnavailableException)
+            {
+                // Stops the whole run: not a candidate failure that a sibling or the next slot could absorb.
+                throw;
             }
             catch (RateLimitException ex) when (
                 attempt < maxRetries && retryOn.Contains(FailureReason.RATE_LIMIT))
@@ -804,6 +823,7 @@ public sealed class CandidateExecutor(
                         cancellationToken);
                 }
             }
+            catch (SecretLeakException) { throw; } // the commit guard fired: stop the run, do not "promote around" it
             catch (Exception ex)
             {
                 logger.LogWarning(ex,
@@ -1037,9 +1057,12 @@ public sealed class CandidateExecutor(
                     try
                     {
                         var content = File.ReadAllText(f);
+                        // Decoded text (a UTF-16 file, say) can hold the token a byte scan missed.
+                        SecretTripwire.ThrowIfDecodedLeak(content, $".aiboard/updates/{Path.GetFileName(f)}");
                         foreach (var line in Truncate(content, UpdateFileCap).Split('\n'))
                             sb.AppendLine("  " + line.TrimEnd('\r'));
                     }
+                    catch (SecretLeakException) { throw; }
                     catch (Exception ex) { sb.AppendLine($"  (unreadable: {ex.Message})"); }
                     sb.AppendLine("  ```");
                 }
@@ -1145,11 +1168,13 @@ public sealed class CandidateExecutor(
                 {
                     await using var lease = await resourcePool.AcquireAsync(
                         attempt.Provider, cancellationToken);
-                    evaluatorResult = await executor.ExecuteAsync(attemptContext, cancellationToken);
+                    evaluatorResult = await SecretTripwire.GuardAgentCallAsync(request.WorktreePath, logger,
+                        () => executor.ExecuteAsync(attemptContext, cancellationToken), cancellationToken);
                 }
                 else
                 {
-                    evaluatorResult = await executor.ExecuteAsync(attemptContext, cancellationToken);
+                    evaluatorResult = await SecretTripwire.GuardAgentCallAsync(request.WorktreePath, logger,
+                        () => executor.ExecuteAsync(attemptContext, cancellationToken), cancellationToken);
                 }
                 actualProvider = attempt.Provider;
                 actualModel = attempt.Model;
@@ -1199,7 +1224,9 @@ public sealed class CandidateExecutor(
             }
             catch (Exception ex) when (
                 ex is not OperationCanceledException
-                && ex is not RateLimitException)
+                && ex is not RateLimitException
+                && ex is not SecretLeakException
+                && ex is not ClaudeTokenUnavailableException)
             {
                 // Last attempt threw before returning a valid verdict. Preserve
                 // original "convert to ERROR result" semantics for everything
@@ -1285,7 +1312,7 @@ public sealed class CandidateExecutor(
     }
 
     private static bool ShouldFallbackEvaluatorAttempt(Exception ex)
-        => ex is not OperationCanceledException;
+        => ex is not (OperationCanceledException or SecretLeakException or ClaudeTokenUnavailableException);
 
     private static bool IsInvalidCompleteEvaluatorVerdict(
         AgentResult evaluatorResult, EvaluatorVerdict verdict)

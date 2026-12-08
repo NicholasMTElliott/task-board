@@ -61,14 +61,16 @@ Agent work happens in a separate git worktree, in a folder next to the repo name
 
 The practice agent writes placeholder output. To use Claude:
 
-1. Sign in to the Claude CLI on this machine once: run `claude` and log in.
-2. Restart with `-Executor docker-claude-cli`:
+1. Give the agents a Claude sign-in. Pick one:
+   - **Setup token (recommended).** Run `claude setup-token`, then put the token in `%USERPROFILE%\.aiboard\claude.env` as one line, `CLAUDE_CODE_OAUTH_TOKEN=<token>`. It lasts about a year. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Sign in with a setup token".
+   - **Host login (fallback).** Run `claude` once on this machine and log in. The login expires after a few days, so you will need to sign in again.
+2. Restart with `-Executor docker-claude-cli`. The script prints a hint about what it found. The worker decides at startup and logs `Claude auth: token file ...` or `Claude auth: host login copy`; it refuses to start if the token file is broken:
 
 ```powershell
 pwsh scripts/start.ps1 -Workspace C:\code\practice -Executor docker-claude-cli
 ```
 
-The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with a copy of your Claude login; it can only change files in the worktree.
+The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree.
 
 The launcher offers only `stub` and `docker-claude-cli`: the board's workflow (`workflow.steps.json`) routes every role to Claude. Other executors need a workflow that routes to them; see [docs/DockerSandbox.md](docs/DockerSandbox.md) and the sibling docs.
 

@@ -20,8 +20,10 @@ public sealed class DockerMountContext : IAsyncDisposable
         IReadOnlyDictionary<string, string> environmentVariables,
         IReadOnlyList<(string HostPrefix, string ContainerPrefix)> pathMap,
         List<string> tempFiles,
-        List<string>? tempDirs = null)
+        List<string>? tempDirs = null,
+        IReadOnlyList<string>? envFiles = null)
     {
+        EnvFiles = envFiles ?? [];
         Mounts = mounts;
         EnvironmentVariables = environmentVariables;
         _pathMap = pathMap;
@@ -37,6 +39,13 @@ public sealed class DockerMountContext : IAsyncDisposable
     /// (e.g., <c>GIT_OPTIONAL_LOCKS=0</c>).
     /// </summary>
     public IReadOnlyDictionary<string, string> EnvironmentVariables { get; }
+
+    /// <summary>
+    /// Env files passed as <c>docker run --env-file</c>. They hold secrets (the Claude setup token),
+    /// so they never go on the command line or into <see cref="EnvironmentVariables"/>, which are logged.
+    /// Each file lives in a temp directory this context owns and deletes on dispose.
+    /// </summary>
+    public IReadOnlyList<string> EnvFiles { get; }
 
     /// <summary>
     /// Temporary directories owned by this context (e.g., per-run staged

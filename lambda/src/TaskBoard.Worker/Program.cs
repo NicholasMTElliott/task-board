@@ -731,6 +731,30 @@ void LogMissingConfig(string requiredKeys)
             return;
         }
     }
+
+    // Claude auth: say which sign-in the Docker Claude executor will use, and refuse a broken token file.
+    // Agent and polling modes only (metrics, diagnose, validation and init never start an agent).
+    if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling"
+        && agentExecutorMode != "stub"
+        // Same condition that registers the Docker Claude executor, whichever executor was selected.
+        && (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-claude-cli")))
+    {
+        var claudeDockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
+        try
+        {
+            var claudeAuth = ClaudeTokenFile.Resolve(claudeDockerOpts);
+            if (claudeAuth.IsToken)
+                logger.LogInformation("Claude auth: token file {Path}", claudeAuth.Path);
+            else
+                logger.LogInformation("Claude auth: host login copy (~/.claude)");
+        }
+        catch (ClaudeTokenUnavailableException ex)
+        {
+            logger.LogError("{Message}", ex.Message);
+            Environment.ExitCode = 1;
+            return;
+        }
+    }
 }
 
 logger.LogInformation("Agent identity: {AgentName}", agentIdentity.DisplayName);
@@ -852,6 +876,14 @@ if (mode == "agent")
         logger.LogWarning(rateLimitEx,
             "Agent rate limited for card {CardId}. The card stays in its column. " +
             "Retry when the rate-limit window resets.",
+            cardId);
+        return;
+    }
+    catch (ClaudeTokenUnavailableException tokenEx)
+    {
+        logger.LogError(tokenEx,
+            "The Claude token file is unusable for card {CardId}. The card stays in its column. " +
+            "Fix the file and run again.",
             cardId);
         return;
     }

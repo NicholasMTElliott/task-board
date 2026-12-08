@@ -26,6 +26,9 @@ public static class WorktreeLinks
         {
             Scrub(root, worktree, removed);
         }
+        // A link's name is agent-chosen text: keep a registered secret out of the log and the returned list.
+        for (var i = 0; i < removed.Count; i++)
+            removed[i] = Clients.SecretRedactor.Redact(removed[i]);
         foreach (var path in removed)
             logger?.LogWarning("Removed a link the agent left at {Path}; links under .aiboard/ are not allowed", path);
         return removed;

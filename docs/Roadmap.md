@@ -232,7 +232,7 @@ The worker still treats our board like GitHub: it polls with long backoff, keeps
 | B5 | **Typed card data.** Design, plan, estimate, type and priority get their own columns or tables instead of description sections and labels; the rerun cache hashes those. **Done.** | A design edit re-runs exactly the steps that depend on it. |
 | B6 | **One project key.** Run metrics use the project id; the old queue-mode claim table goes. **Done.** | Metrics for two projects stay separate. |
 | B7 | **Rebuild setup for our board.** A one-command local start (database, API, worker), `init` for a new project on our board, and a short QUICKSTART. **Done.** | A fresh clone reaches a working board by following QUICKSTART. |
-| B7b | **Claude token file (D10).** Run agents with a long-lived setup token from `%USERPROFILE%\.aiboard\claude.env` instead of a copied sign-in. Needs: allowlist (only CLAUDE_CODE_OAUTH_TOKEN), per-run validation, strict format, redaction from logs/events/evidence, a decision on env exposure to agent subprocesses, and one real token-mode run. | A real card runs with only the token file; the token appears in no log, event or evidence. |
+| B7b | **Claude token file (D13).** Run agents with a long-lived setup token from `%USERPROFILE%\.aiboard\claude.env` instead of a copied sign-in. Needs: allowlist (only CLAUDE_CODE_OAUTH_TOKEN), per-run validation, strict format, redaction from logs/events/evidence, a decision on env exposure to agent subprocesses, and one real token-mode run. | A real card runs with only the token file; the token appears in no log, event or evidence. **Done.** |
 
 **Exit**: a clip of a card going from design to merge with pickups in seconds, plus `grep` showing no GitHub/Trello board code and no `aiboard-log` markers.
 

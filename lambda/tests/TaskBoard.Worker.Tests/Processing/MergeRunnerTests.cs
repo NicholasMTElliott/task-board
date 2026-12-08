@@ -227,6 +227,115 @@ public class MergeRunnerTests : IDisposable
         await _boardClient.DidNotReceive().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
     }
 
+    // ── Conflict resolved by the agent, committed through the guarded path ────
+
+    private void AddConflictingChangeToMain()
+    {
+        var tempClone = Path.Combine(Path.GetTempPath(), $"mergerunner-conflict-{Guid.NewGuid():N}"[..30]);
+        try
+        {
+            RunGitSync(Path.GetTempPath(), "clone", _bareRepoDir, tempClone);
+            RunGitSync(tempClone, "config", "user.email", "test@test.com");
+            RunGitSync(tempClone, "config", "user.name", "Test");
+            File.WriteAllText(Path.Combine(tempClone, "feature.txt"), "conflicting content from main");
+            RunGitSync(tempClone, "add", ".");
+            RunGitSync(tempClone, "commit", "-m", "conflicting change on main");
+            RunGitSync(tempClone, "push", "origin", "main");
+        }
+        finally
+        {
+            CleanupDirectory(tempClone);
+        }
+    }
+
+    private static IAgentExecutorResolver ResolverFor(IAgentExecutor executor)
+    {
+        var resolver = Substitute.For<IAgentExecutorResolver>();
+        resolver.Resolve(Arg.Any<string>()).Returns(executor);
+        return resolver;
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ConflictResolvedByAgent_CommitsWithOurMessage_AndMerges()
+    {
+        SetupBareRepoWithWorkBranch();
+        AddConflictingChangeToMain();
+        SetupBoardCards(AcceptedCol);
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                File.WriteAllText(Path.Combine(call.Arg<AgentExecutionContext>().WorkspacePath, "feature.txt"), "resolved by the agent\n");
+                return new AgentResult(AgentOutcome.COMPLETE, "resolved");
+            });
+
+        var result = await CreateRunner(ResolverFor(executor))
+            .ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.Contains($"Merge #{CardId}: {CardTitle}", RunGitSyncWithOutput(_bareRepoDir, "log", "--format=%s", "main"));
+        Assert.Equal("resolved by the agent", RunGitSyncWithOutput(_bareRepoDir, "show", "main:feature.txt").Trim());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TokenInTheCardTitle_NothingIsCommittedOrPushed()
+    {
+        SetupBareRepoWithWorkBranch();
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+        _boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+            .Returns(Task.FromResult<IReadOnlyList<BoardCard>>(new List<BoardCard> { new(CardId, $"Fix {token}", "body", AcceptedCol) }));
+        var before = RunGitSyncWithOutput(_bareRepoDir, "rev-parse", "main");
+
+        var result = await CreateRunner().ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.DoesNotContain(token, result.ErrorDetail);
+        Assert.Equal(before, RunGitSyncWithOutput(_bareRepoDir, "rev-parse", "main"));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ConflictResolverLeaksTheToken_NothingIsPushed()
+    {
+        SetupBareRepoWithWorkBranch();
+        AddConflictingChangeToMain();
+        SetupBoardCards(AcceptedCol);
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                File.WriteAllText(Path.Combine(call.Arg<AgentExecutionContext>().WorkspacePath, "feature.txt"), $"resolved {token}\n");
+                return new AgentResult(AgentOutcome.COMPLETE, "resolved");
+            });
+        var before = RunGitSyncWithOutput(_bareRepoDir, "rev-parse", "main");
+
+        var result = await CreateRunner(ResolverFor(executor))
+            .ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Equal(before, RunGitSyncWithOutput(_bareRepoDir, "rev-parse", "main"));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ResolverTokenFileUnusable_CleansUpTheTemporaryMergeWorktree_AndRethrows()
+    {
+        SetupBareRepoWithWorkBranch();
+        AddConflictingChangeToMain();
+        SetupBoardCards(AcceptedCol);
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns<Task<AgentResult>>(_ => throw new ClaudeTokenUnavailableException("token file unusable"));
+
+        await Assert.ThrowsAsync<ClaudeTokenUnavailableException>(() => CreateRunner(ResolverFor(executor))
+            .ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None));
+
+        Assert.DoesNotContain($"merge/{CardId}", RunGitSyncWithOutput(_workspaceDir, "branch", "--list"));
+        Assert.DoesNotContain($"merge/{CardId}", RunGitSyncWithOutput(_workspaceDir, "worktree", "list"));
+        await _boardClient.DidNotReceive().MoveCardToColumnAsync(CardId, ErrorCol, Arg.Any<CancellationToken>());
+    }
+
     // ── Card not found ──────────────────────────────────────────────────
 
     [Fact]

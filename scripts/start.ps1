@@ -413,8 +413,17 @@ try {
             & (Join-Path $PSScriptRoot 'build-sandbox.ps1')
             if ($LASTEXITCODE -ne 0) { Stop-Script 'build-sandbox.ps1 failed.' }
         }
-        if (-not (Test-Path (Join-Path $HOME '.claude.json')) -and -not (Test-Path (Join-Path $HOME '.claude'))) {
-            Stop-Script 'No Claude login found on this machine. Run `claude` once and log in, then run this again. See QUICKSTART.md, "Real agents".'
+        # Hints only. The worker decides at startup (it knows DockerAgents:Claude:TokenFile, which this script cannot
+        # see) and refuses to start if its choice is unusable. Only paths are checked and printed, never content.
+        $tokenFile = Join-Path (Join-Path $HOME '.aiboard') 'claude.env'
+        if (Test-Path $tokenFile) {
+            Write-Host "Claude sign-in hint: the default token file exists ($tokenFile). The worker decides at startup and logs which sign-in it uses."
+        }
+        elseif ((Test-Path (Join-Path $HOME '.claude.json')) -or (Test-Path (Join-Path $HOME '.claude'))) {
+            Write-Host 'Claude sign-in hint: no default token file, host login found (~/.claude). The worker decides at startup. The host login expires after a few days; a setup token lasts about a year. See QUICKSTART.md, "Real agents".'
+        }
+        else {
+            Write-Warning 'Hint: no token file at the default location (~/.aiboard/claude.env) and no host Claude login in the default locations. This script cannot see a custom DockerAgents:Claude:TokenFile or CredentialPath. The worker decides at startup and logs which sign-in it uses. See QUICKSTART.md, "Real agents".'
         }
     }
 

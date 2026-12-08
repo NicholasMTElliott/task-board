@@ -172,6 +172,69 @@ Confirm both code paths work by flipping `DockerAgents:Claude:ReuseContainer` (l
 
 ---
 
+## Sign in with a setup token
+
+By default the container gets a copy of your Claude login from `~/.claude`. That login expires after a few days and needs you to sign in again on the host. A setup token lasts about a year and does not touch your host login. This is the recommended way to run agents.
+
+### Create the token file
+
+1. Run `claude setup-token` on the host and copy the token it prints.
+2. Create the file `%USERPROFILE%\.aiboard\claude.env` (on Linux and macOS, `~/.aiboard/claude.env`) with one line:
+
+```
+CLAUDE_CODE_OAUTH_TOKEN=<your token>
+```
+
+That is all. If the file exists, the worker uses it. If it does not exist at all, the worker falls back to the copy of your host login. A path that is a directory, or a file the worker cannot read, is an error, not a fallback. The startup log says which one it chose and prints the path, never the token (`Claude auth: token file ...` or `Claude auth: host login copy`).
+
+### What the file may hold
+
+The format is strict, on purpose:
+
+- UTF-8, up to 4 KB. A leading byte order mark is fine.
+- Blank lines and lines that start with `#` are ignored.
+- Exactly one other line: `CLAUDE_CODE_OAUTH_TOKEN=<value>`.
+- The value is 20 to 512 characters from `A-Z a-z 0-9 . _ -`. No quotes, no spaces.
+- Any other key is refused, including `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`. They could point the agent at another service or bill another account.
+
+A file that breaks a rule is refused. The error names the file and the rule. It never repeats any content of the file.
+
+### Rotate the token
+
+Replace the line in the file. The worker reads the file at the start of every agent run, so the next run uses the new token. You do not need to restart anything.
+
+If the file is broken when a run starts, the card stays where it is, the worker logs an error with the path and the rule, and it tries again after a short wait. Fix the file and the card runs on its own.
+
+### Switch back to the host login
+
+Set `TokenFile` to an empty string, for example in `appsettings.user.json`:
+
+```json
+{ "DockerAgents": { "Claude": { "TokenFile": "" } } }
+```
+
+Set it to a path to keep the token file somewhere else. Leave it out to use the default path.
+
+### How the token reaches the container
+
+The token goes into a small file in a private per-run folder under `%LOCALAPPDATA%\aiboard\run-secrets`. Docker reads that file with `--env-file` and sets `CLAUDE_CODE_OAUTH_TOKEN` inside the container. The token is never on a command line. The worker deletes the folder when the run ends, and removes leftovers older than the hard timeout plus an hour at the next start.
+
+In this mode the container gets no copy of `~/.claude` and no `.claude.json`. It gets a blank config folder instead. Your host-level Claude settings, `CLAUDE.md` and skills do not reach the container. Project files in the repo still do.
+
+### What the worker does to keep the token out of your data
+
+- It replaces the token with `[REDACTED]` in everything the agent process prints, in logs, in error messages, and in the parsed result (this also catches a token hidden by a JSON escape).
+- After every agent run, successful or not, it scans the worktree and the card's `.aiboard/` folder for the token. A failed run (rate limit, timeout) is scanned too, and a hit wins over the failure. The run stops with an error naming the file (a relative path, never the content). Nothing is committed, saved to the card or pushed. The worktree stays on disk so you can look at it.
+- It checks the decoded text of files the agent wrote and the worker reads (update files, step results, the commit message), so a UTF-16 file cannot hide the token.
+- Before every commit the worker makes, it reads what Git is about to commit (the staged objects, including symlink targets) and the commit message. A hit blocks the commit. If Git cannot supply an object, the commit is refused. Merges are prepared with `--no-commit` and committed through the same check.
+- If the worker cannot set up the mounts in this mode, the run fails. It never runs the agent without them.
+
+### What this does not protect against
+
+The agent runs with the token in its environment, so it can read it. This is the same exposure as the copied sign-in today. The worker protects against accidents: a token pasted into a file or a message. It does not stop an agent that sends the token over the network on purpose, or hides it in an encoding such as base64. The planned egress proxy (Phase 3) is what limits where an agent can send data. See decision D13 in [Decisions.md](Decisions.md).
+
+---
+
 ## 6. Disable
 
 Either unset `AgentExecutor` (defaults back to stub / whatever `appsettings.json` selects) or set it explicitly to `claude-cli`. No image cleanup needed.

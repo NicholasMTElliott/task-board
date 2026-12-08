@@ -452,7 +452,9 @@ internal static class AgentOutputParser
                 if (!root.TryGetProperty("type", out var typeEl))
                     continue;
 
+                // Decoded metadata: a JSON escape can restore a registered secret that stdout redaction missed.
                 var type = typeEl.GetString();
+                if (type is not null) type = SecretRedactor.Redact(type);
 
                 logger.LogDebug("NDJSON line {LineNumber}: type={Type}, raw={Raw}",
                     lineNumber, type, trimmed[..Math.Min(500, trimmed.Length)]);
@@ -651,7 +653,7 @@ internal static class AgentOutputParser
             try
             {
                 promptFile = Path.Combine(Path.GetTempPath(), $"aiboard-repro-{Guid.NewGuid():N}.txt");
-                File.WriteAllText(promptFile, stdinData);
+                File.WriteAllText(promptFile, SecretRedactor.Redact(stdinData));
             }
             catch (Exception ex)
             {

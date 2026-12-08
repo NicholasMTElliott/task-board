@@ -79,7 +79,11 @@ public static class StepFiles
         var info = new FileInfo(path);
         if (!info.Exists) return (null, null);
         if (info.Length > MaxAgentFileBytes) return (null, $"{rel} is over {MaxAgentFileBytes / 1024} KB.");
-        return (File.ReadAllText(path), null);
+        var text = File.ReadAllText(path);
+        var location = rel.Replace('\\', '/');
+        SecretTripwire.ThrowIfDecodedLeak(text, location); // a UTF-16 file can hide the token from a byte scan
+        SecretTripwire.ThrowIfJsonDecodedLeak(text, location); // so can a JSON escape: check the decoded values before any use
+        return (text, null);
     }
 
     private static (IReadOnlyList<StepSpec>? Steps, string? Error) ToSpecs(List<ContractStep> steps, string noun)

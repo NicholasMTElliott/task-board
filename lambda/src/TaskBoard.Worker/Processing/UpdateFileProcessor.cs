@@ -118,6 +118,7 @@ public sealed class UpdateFileProcessor(
                 if (referenceMatch.Success)
                 {
                     var content = await File.ReadAllTextAsync(filePath, cancellationToken);
+                    SecretTripwire.ThrowIfDecodedLeak(content, $".aiboard/updates/{fileName}");
                     File.Delete(filePath);
                     logger.LogInformation("Read reference content from {File} ({Length} chars)",
                         fileName, content.Length);
@@ -145,6 +146,7 @@ public sealed class UpdateFileProcessor(
                 }
                 unrecognizedFiles.Add(new UnrecognizedUpdateFile(fileName, likelyMissingNewPrefix));
             }
+            catch (SecretLeakException) { throw; } // a leaked token in an update file stops the run
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Failed to process update file {File}", Path.GetFileName(filePath));
@@ -328,6 +330,7 @@ public sealed class UpdateFileProcessor(
         }
 
         var content = await File.ReadAllTextAsync(filePath, ct);
+        SecretTripwire.ThrowIfDecodedLeak(content, $".aiboard/updates/{Path.GetFileName(filePath)}");
         var parsed = ParseNewTicketFile(content);
         if (parsed is null)
         {
@@ -421,6 +424,7 @@ public sealed class UpdateFileProcessor(
         }
 
         var content = await File.ReadAllTextAsync(filePath, ct);
+        SecretTripwire.ThrowIfDecodedLeak(content, $".aiboard/updates/{Path.GetFileName(filePath)}");
         if (string.IsNullOrWhiteSpace(content))
         {
             logger.LogWarning("Empty cross-card comment file for card #{CardId}", targetCardId);
@@ -459,8 +463,10 @@ public sealed class UpdateFileProcessor(
             try
             {
                 var content = await File.ReadAllTextAsync(filePath, ct);
+                SecretTripwire.ThrowIfDecodedLeak(content, $".aiboard/updates/{fileName}");
                 directives = ParseRelationshipUpdateFile(content);
             }
+            catch (SecretLeakException) { throw; }
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Could not parse relationship update file '{File}'", fileName);

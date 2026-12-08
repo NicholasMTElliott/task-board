@@ -45,4 +45,18 @@ public sealed class DockerClaudeAgentOptions : DockerAgentOptionsBase
     /// which matches the <c>agent</c> user in the aiboard-agent-sandbox image.
     /// </summary>
     public string? CredentialMountPoint { get; set; }
+
+    /// <summary>
+    /// Path to the Claude setup-token file (one line, <c>CLAUDE_CODE_OAUTH_TOKEN=...</c>).
+    /// Null (default) = <c>%USERPROFILE%/.aiboard/claude.env</c>. Empty = token mode off.
+    /// When the resolved file exists, the container signs in with that token and gets no copy
+    /// of the host <c>~/.claude</c> login. When it is missing, the host-login copy is used.
+    /// </summary>
+    public string? TokenFile { get; set; }
+
+    /// <summary>
+    /// Directory for the per-run secret staging folders (env file with the token). Null (default) =
+    /// <c>%LOCALAPPDATA%/aiboard/run-secrets</c>. Tests set a private temp directory.
+    /// </summary>
+    public string? RunSecretsRoot { get; set; }
 }

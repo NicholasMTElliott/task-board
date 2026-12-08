@@ -97,13 +97,13 @@ internal static class ProcessRunner
         {
             if (e.Data is null) return;
             Interlocked.Exchange(ref lastOutputTicks, DateTime.UtcNow.Ticks);
-            stdoutBuf.AppendLine(e.Data);
+            stdoutBuf.AppendLine(SecretRedactor.Redact(e.Data));
         };
         process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
             Interlocked.Exchange(ref lastOutputTicks, DateTime.UtcNow.Ticks);
-            stderrBuf.AppendLine(e.Data);
+            stderrBuf.AppendLine(SecretRedactor.Redact(e.Data));
         };
 
         process.Start();
