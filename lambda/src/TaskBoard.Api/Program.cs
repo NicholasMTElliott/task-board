@@ -20,7 +20,7 @@ var access = builder.Configuration.GetSection(AccessOptions.SectionName).Get<Acc
 builder.Services.AddAuthorizationBuilder()
     .SetFallbackPolicy(new AuthorizationPolicyBuilder()
         .RequireAuthenticatedUser()
-        .RequireAssertion(ctx => access.IsAllowed(ctx.User.Identity?.Name))
+        .RequireAssertion(ctx => access.IsAllowed(ctx.User))
         .Build());
 
 var connectionString = builder.Configuration["Database:ConnectionString"]
@@ -29,7 +29,7 @@ builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
 builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
 builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(
-    Path.Combine(builder.Environment.ContentRootPath, builder.Configuration[TaskBoard.Board.Artifacts.FileArtifactStore.SectionKey] ?? "artifacts")));
+    TaskBoard.Board.Artifacts.FileArtifactStore.ResolveRoot(builder.Configuration[TaskBoard.Board.Artifacts.FileArtifactStore.SectionKey])));
 builder.Services.AddSingleton(sp => WorkflowColumns.Load(
     builder.Configuration["WorkflowConfigPath"], builder.Environment.ContentRootPath,
     sp.GetRequiredService<ILoggerFactory>().CreateLogger("Workflow")));
@@ -59,10 +59,14 @@ app.Use(async (ctx, next) =>
     {
         var site = ctx.Request.Headers["Sec-Fetch-Site"].ToString();
         var origin = ctx.Request.Headers.Origin.ToString();
+        // Without Sec-Fetch-Site, fall back to Origin: it must equal this request's own origin (scheme,
+        // host and port) or the configured public origin (the tunnel terminates TLS, so the browser's
+        // https origin differs from the http request the API sees).
         var sameOrigin = site is "same-origin" or "none" ||
             (site.Length == 0 && (origin.Length == 0 ||
                 Uri.TryCreate(origin, UriKind.Absolute, out var o) &&
-                string.Equals(o.Authority, ctx.Request.Host.Value, StringComparison.OrdinalIgnoreCase)));
+                (SameOrigin(o, $"{ctx.Request.Scheme}://{ctx.Request.Host.Value}") ||
+                 (access.PublicOrigin is { Length: > 0 } pub && SameOrigin(o, pub)))));
         if (!sameOrigin)
         {
             ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
@@ -97,5 +101,9 @@ app.Map("/api/{**rest}", () => Results.NotFound()); // unknown API paths: authen
 app.MapFallbackToFile("index.html").AllowAnonymous();
 
 app.Run();
+
+static bool SameOrigin(Uri origin, string expected) =>
+    Uri.TryCreate(expected, UriKind.Absolute, out var e) &&
+    string.Equals(origin.GetLeftPart(UriPartial.Authority), e.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
 
 public partial class Program;

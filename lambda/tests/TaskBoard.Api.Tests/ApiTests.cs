@@ -140,12 +140,22 @@ public class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
     [Theory]
     [InlineData("Sec-Fetch-Site", "cross-site")]
     [InlineData("Origin", "https://evil.example")]
+    [InlineData("Origin", "https://localhost")] // same host, different scheme
     public async Task CrossSitePost_Returns403(string header, string value)
     {
         var http = factory.ClientWith(ApiFactory.Token());
         var req = new HttpRequestMessage(HttpMethod.Post, "/api/projects") { Content = JsonContent.Create(new { id = "x" }) };
         req.Headers.Add(header, value);
         Assert.Equal(HttpStatusCode.Forbidden, (await http.SendAsync(req)).StatusCode);
+    }
+
+    [Fact]
+    public async Task SameOriginPost_WithoutSecFetchSite_IsAllowed()
+    {
+        var http = factory.ClientWith(ApiFactory.Token());
+        var req = new HttpRequestMessage(HttpMethod.Post, "/api/projects") { Content = JsonContent.Create(new { id = "" }) };
+        req.Headers.Add("Origin", "http://localhost");
+        Assert.NotEqual(HttpStatusCode.Forbidden, (await http.SendAsync(req)).StatusCode); // reaches validation (400)
     }
 
     [Fact]
@@ -176,6 +186,15 @@ public class AuthTests(ApiFactory factory) : IClassFixture<ApiFactory>
     {
         var r = await factory.ClientWith(null).GetAsync("/healthz");
         Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+    }
+
+    [Fact]
+    public async Task AccessTokenNamingTheDevUser_IsNotAllowlisted()
+    {
+        // DevUser only counts for the guarded dev-cookie login, never for a real Access token.
+        await using var f = new ApiFactory { DevUser = "dev@local" };
+        var r = await f.ClientWith(ApiFactory.Token("dev@local")).GetAsync("/api/me");
+        Assert.Equal(HttpStatusCode.Forbidden, r.StatusCode);
     }
 
     [Fact]

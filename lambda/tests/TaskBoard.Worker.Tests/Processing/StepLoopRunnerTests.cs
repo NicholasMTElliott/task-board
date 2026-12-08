@@ -45,7 +45,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
-        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions);
+        string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project);
 
     private async Task<Ctx?> TryCreateAsync()
     {
@@ -89,6 +89,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             {
                 var command = args[^1];
                 commands.Add(command);
+                if (command.Contains("cancel-me")) throw new OperationCanceledException(); // worker stopped mid-check
                 var file = command.Replace("test -f ", "").Trim();
                 return Task.FromResult(File.Exists(Path.Combine(cwd, file))
                     ? (0, "ok", "")
@@ -100,7 +101,8 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var questions = new TaskBoard.Board.Questions.PgQuestionStore(_ds);
         var recorder = new QuestionRecorder(questions, artifactStore, NullLogger<QuestionRecorder>.Instance);
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
-            steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance, questionRecorder: recorder);
+            steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance, new TaskBoard.Board.Claims.PgCardClaims(_ds),
+            questionRecorder: recorder);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
@@ -109,7 +111,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestTenant.Instance, NullLogger<AgentRunner>.Instance,
             stepStore: steps, questionRecorder: recorder);
-        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions);
+        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project);
     }
 
     [Fact]
@@ -185,6 +187,186 @@ public class StepLoopRunnerTests : IAsyncLifetime
         // Agent scratch files never land in step commits.
         Assert.DoesNotContain(".aiboard", await Git(ctx.Repo, "log", "--name-only", "--format=", "main.." + branch));
         Assert.Equal(4, ctx.CheckCommands.Count);
+    }
+
+    private async Task<(string CardId, long Id)> ReadyCardAsync(Ctx ctx, string check = "test -f stub-steps/1.txt")
+    {
+        var ct = CancellationToken.None;
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Claims", ""), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [new StepSpec("Add a file", ["shall create stub-steps/1.txt"], check, "", false)], ct);
+        await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        return (cardId, id);
+    }
+
+    private async Task<(string? Token, bool Expired)> ClaimAsync(long id)
+    {
+        await using var cmd = _ds!.CreateCommand("SELECT claim_token, claim_expires_utc < NOW() FROM board_card WHERE card_id = $1");
+        cmd.Parameters.AddWithValue(id);
+        await using var r = await cmd.ExecuteReaderAsync();
+        await r.ReadAsync();
+        return (r.IsDBNull(0) ? null : r.GetString(0), !r.IsDBNull(1) && r.GetBoolean(1));
+    }
+
+    [Fact]
+    public async Task StepLoop_CardClaimedByAnotherWorker_IsLeftAlone()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        await using (var cmd = _ds!.CreateCommand(
+            "UPDATE board_card SET claim_token = 'other-worker', claim_expires_utc = NOW() + interval '5 minutes' WHERE card_id = $1"))
+        {
+            cmd.Parameters.AddWithValue(id);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var r = await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, CancellationToken.None);
+
+        Assert.Equal("Claimed by another worker.", r.ErrorDetail);
+        Assert.Empty((await ctx.Steps.GetCurrentStepAsync(id, CancellationToken.None))!.Attempts);
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, CancellationToken.None)).ColumnId);
+        Assert.Equal("other-worker", (await ClaimAsync(id)).Token);
+    }
+
+    [Fact]
+    public async Task StepLoop_ReleasesItsClaimAfterEachPickup()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, CancellationToken.None);
+        Assert.Null((await ClaimAsync(id)).Token);
+    }
+
+    [Fact]
+    public async Task StepLoop_StoppedDuringTheCheck_RequeuesAndLeavesTheRunningColumn()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await ReadyCardAsync(ctx, check: "cancel-me");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct));
+
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId); // not stuck in Running Step
+        var step = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
+        Assert.Equal(StepStatus.Queued, step.Status);
+        Assert.Equal(StepStatus.Failed, step.Attempts.Single().Status);
+        Assert.Null((await ClaimAsync(id)).Token);
+    }
+
+    [Fact]
+    public async Task StepLoop_CardAbandonedInRunningStep_IsRecoveredAndRetried()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        // A worker died mid-attempt: card in Running Step, attempt still running, lease expired.
+        var step = (await ctx.Steps.GetCurrentStepAsync(id, ct))!;
+        var dead = await ctx.Steps.StartAttemptAsync(step.Id, null, ct);
+        await using (var cmd = _ds!.CreateCommand(
+            "UPDATE board_card SET column_name = 'Running Step', claim_token = 'dead', claim_expires_utc = NOW() - interval '1 minute' WHERE card_id = $1"))
+        {
+            cmd.Parameters.AddWithValue(id);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await ctx.Runner.RecoverAbandonedAsync(ctx.Project, ct);
+        Assert.Equal("Steps", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        var attempts = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts;
+        Assert.Equal([StepStatus.Failed, StepStatus.Accepted], attempts.Select(a => a.Status));
+        Assert.Equal(dead, attempts[0].Id);
+    }
+
+    [Fact]
+    public async Task StepLoop_LiveClaimInRunningStep_IsNotRecovered()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        await using (var cmd = _ds!.CreateCommand(
+            "UPDATE board_card SET column_name = 'Running Step', claim_token = 'alive', claim_expires_utc = NOW() + interval '5 minutes' WHERE card_id = $1"))
+        {
+            cmd.Parameters.AddWithValue(id);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await ctx.Runner.RecoverAbandonedAsync(ctx.Project, CancellationToken.None);
+        Assert.Equal("Running Step", (await ctx.Board.GetCardAsync(cardId, CancellationToken.None)).ColumnId);
+    }
+
+    [Fact]
+    public async Task StepLoop_Push_NeverOverwritesRemoteWorkItDidNotMake()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var origin = Path.Combine(Path.GetDirectoryName(ctx.Repo)!, "origin.git");
+        await Git(Path.GetDirectoryName(ctx.Repo)!, "init", "-q", "--bare", "origin.git");
+        await Git(ctx.Repo, "remote", "add", "origin", origin);
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Push", ""), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [
+            new StepSpec("One", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "", false),
+            new StepSpec("Two", ["shall create stub-steps/2.txt"], "test -f stub-steps/2.txt", "", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+
+        // Step 1 pushes normally.
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        var a1 = (await ctx.Steps.GetStepsAsync(id, false, ct))[0].Attempts.Single();
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.Equal(a1.CommitSha, (await Git(origin, "rev-parse", branch)).Trim());
+
+        // Someone else pushes to the card branch.
+        var other = Path.Combine(Path.GetDirectoryName(ctx.Repo)!, "other");
+        await Git(Path.GetDirectoryName(ctx.Repo)!, "clone", "-q", "-b", branch, origin, "other");
+        await Git(other, "config", "user.email", "o@example.com");
+        await Git(other, "config", "user.name", "Other");
+        await File.WriteAllTextAsync(Path.Combine(other, "theirs.txt"), "not the worker's\n");
+        await Git(other, "add", ".");
+        await Git(other, "commit", "-q", "-m", "someone else's work");
+        await Git(other, "push", "-q", "origin", branch);
+        var theirs = (await Git(other, "rev-parse", "HEAD")).Trim();
+
+        // Step 2 is committed locally but not pushed over their work; the owner is told.
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+        Assert.Equal(theirs, (await Git(origin, "rev-parse", branch)).Trim());
+        var a2 = (await ctx.Steps.GetStepsAsync(id, false, ct))[1].Attempts.Single();
+        Assert.Contains(a2.Callouts, c => c.Level == "CAUTION" && c.Text.StartsWith("Not pushed"));
+        Assert.NotNull(a2.CommitSha);
+    }
+
+    [Fact]
+    public async Task StepLoop_UnexpectedWorktreeChanges_AreStashedNotLostOrCommitted()
+    {
+        var ctx = await TryCreateAsync();
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Stash", ""), ct);
+        var id = long.Parse(cardId);
+        await ctx.Steps.ProposeContractAsync(id, [
+            new StepSpec("One", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "", false),
+            new StepSpec("Two", ["shall create stub-steps/2.txt"], "test -f stub-steps/2.txt", "", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(id, "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        var worktree = (await Git(ctx.Repo, "worktree", "list", "--porcelain")).Split('\n')
+            .Where(l => l.StartsWith("worktree ")).Select(l => l["worktree ".Length..].Trim()).Last();
+        await File.WriteAllTextAsync(Path.Combine(worktree, "owner-edit.txt"), "keep me\n");
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Contains("aiboard: changes found before step 2 attempt 1", await Git(ctx.Repo, "stash", "list"));
+        var branch = (await Git(ctx.Repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/aiboard/")).Trim();
+        Assert.DoesNotContain("owner-edit.txt", await Git(ctx.Repo, "log", "--name-only", "--format=", "main.." + branch));
     }
 
     [Fact]

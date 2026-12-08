@@ -305,14 +305,11 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         await SetStepStatusForAttemptAsync(attemptId, StepStatus.Presented, ct);
     }
 
+    /// <summary>Fails an unfinished (running/verifying) attempt; a decided or presented attempt is left alone.</summary>
     public async Task FailAttemptAsync(long attemptId, string reason, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
-            "UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW() WHERE attempt_id = $1");
-        cmd.Parameters.AddWithValue(attemptId);
-        cmd.Parameters.AddWithValue(reason);
-        await cmd.ExecuteNonQueryAsync(ct);
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Failed, ct);
+        if (await CloseUnfinishedAsync(attemptId, reason, ct))
+            await SetStepStatusForAttemptAsync(attemptId, StepStatus.Failed, ct);
     }
 
     /// <summary>
@@ -321,45 +318,101 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// </summary>
     public async Task RequeueAsync(long attemptId, string reason, CancellationToken ct)
     {
+        if (await CloseUnfinishedAsync(attemptId, reason, ct))
+            await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+    }
+
+    private async Task<bool> CloseUnfinishedAsync(long attemptId, string reason, CancellationToken ct)
+    {
         await using var cmd = db.CreateCommand(
-            "UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW() WHERE attempt_id = $1");
+            """
+            UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW()
+            WHERE attempt_id = $1 AND status IN ('running', 'verifying')
+            """);
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.AddWithValue(reason);
-        await cmd.ExecuteNonQueryAsync(ct);
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
     }
 
     // ── owner decisions (API) ────────────────────────────────────────────
 
-    /// <summary>Accepts a presented attempt. Returns false if it was not presented (stale click, double submit).</summary>
-    public async Task<bool> AcceptAsync(long attemptId, string decidedBy, bool auto, CancellationToken ct)
+    /// <summary>
+    /// Accepts a presented attempt and applies <paramref name="then"/> in the same transaction.
+    /// Returns false (and changes nothing) if it was not presented (stale click, double submit).
+    /// </summary>
+    public async Task<bool> AcceptAsync(long attemptId, string decidedBy, bool auto, CancellationToken ct, CardEffect? then = null)
     {
-        await using var cmd = db.CreateCommand(
-            """
-            UPDATE step_attempt SET status = 'accepted', decided_by = $2, decided_at_utc = NOW(), auto_accepted = $3
-            WHERE attempt_id = $1 AND status = 'presented'
-            """);
-        cmd.Parameters.AddWithValue(attemptId);
-        cmd.Parameters.AddWithValue(decidedBy);
-        cmd.Parameters.AddWithValue(auto);
-        if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Accepted, ct);
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        var cardId = await DecideAttemptAsync(conn, tx, attemptId,
+            "status = 'accepted', decided_by = $2, decided_at_utc = NOW(), auto_accepted = $3", "'presented'",
+            StepStatus.Accepted, ct, decidedBy, auto);
+        if (cardId is null) return false;
+        if (then is not null) await then.ApplyAsync(conn, tx, cardId.Value, ct);
+        await tx.CommitAsync(ct);
         return true;
     }
 
-    /// <summary>CYCLE: rejects a presented (or failed) attempt with a note; the step is queued for a new attempt.</summary>
-    public async Task<bool> RejectAsync(long attemptId, string decidedBy, string note, CancellationToken ct)
+    /// <summary>
+    /// CYCLE: rejects a presented (or failed) attempt with a note; the step is queued for a new attempt.
+    /// <paramref name="then"/> is applied in the same transaction. False if the attempt was already decided.
+    /// </summary>
+    public async Task<bool> RejectAsync(long attemptId, string decidedBy, string note, CancellationToken ct, CardEffect? then = null)
     {
-        await using var cmd = db.CreateCommand(
-            """
-            UPDATE step_attempt SET status = 'rejected', decided_by = $2, decided_at_utc = NOW(), reject_note = $3
-            WHERE attempt_id = $1 AND status IN ('presented', 'failed')
-            """);
-        cmd.Parameters.AddWithValue(attemptId);
-        cmd.Parameters.AddWithValue(decidedBy);
-        cmd.Parameters.AddWithValue(note);
-        if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        if (!await RejectInTxAsync(conn, tx, attemptId, decidedBy, note, ct, then)) return false;
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    internal static async Task<bool> RejectInTxAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long attemptId, string decidedBy,
+        string note, CancellationToken ct, CardEffect? then = null)
+    {
+        var cardId = await DecideAttemptAsync(conn, tx, attemptId,
+            "status = 'rejected', decided_by = $2, decided_at_utc = NOW(), reject_note = $3", "'presented', 'failed'",
+            StepStatus.Queued, ct, decidedBy, note);
+        if (cardId is null) return false;
+        if (then is not null) await then.ApplyAsync(conn, tx, cardId.Value, ct);
+        return true;
+    }
+
+    /// <summary>Conditional attempt update + step status. Returns the card id, or null if the attempt was not in an allowed status.</summary>
+    private static async Task<long?> DecideAttemptAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long attemptId, string set,
+        string fromStatuses, string stepStatus, CancellationToken ct, params object[] args)
+    {
+        long stepId;
+        await using (var cmd = new NpgsqlCommand(
+            $"UPDATE step_attempt SET {set} WHERE attempt_id = $1 AND status IN ({fromStatuses}) RETURNING step_id", conn, tx))
+        {
+            cmd.Parameters.AddWithValue(attemptId);
+            foreach (var a in args) cmd.Parameters.AddWithValue(a);
+            if (await cmd.ExecuteScalarAsync(ct) is not long id) return null;
+            stepId = id;
+        }
+        await using var step = new NpgsqlCommand("UPDATE task_step SET status = $2 WHERE step_id = $1 RETURNING card_id", conn, tx);
+        step.Parameters.AddWithValue(stepId);
+        step.Parameters.AddWithValue(stepStatus);
+        return (long)(await step.ExecuteScalarAsync(ct))!;
+    }
+
+    /// <summary>
+    /// Approves or rejects a proposed contract, applying <paramref name="then"/> in the same transaction.
+    /// False (nothing changed) if there is no proposed contract — e.g. another tab decided first.
+    /// </summary>
+    public async Task<bool> DecideContractAsync(long cardId, bool approve, CardEffect then, CancellationToken ct)
+    {
+        await using var conn = await db.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using (var cmd = new NpgsqlCommand(
+            "UPDATE board_card SET contract_status = $2 WHERE card_id = $1 AND contract_status = 'proposed'", conn, tx))
+        {
+            cmd.Parameters.AddWithValue(cardId);
+            cmd.Parameters.AddWithValue(approve ? "approved" : "rejected");
+            if (await cmd.ExecuteNonQueryAsync(ct) == 0) return false;
+        }
+        await then.ApplyAsync(conn, tx, cardId, ct);
+        await tx.CommitAsync(ct);
         return true;
     }
 

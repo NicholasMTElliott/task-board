@@ -664,12 +664,10 @@ if (!string.IsNullOrWhiteSpace(dbConnectionString))
     if (string.Equals(boardProvider, "db", StringComparison.OrdinalIgnoreCase))
     {
         builder.Services.AddSingleton<PgStepStore>();
+        builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
         builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
         builder.Services.AddSingleton<QuestionRecorder>();
-        builder.Services.AddSingleton(new FileArtifactStore(
-            builder.Configuration[FileArtifactStore.SectionKey] is { Length: > 0 } artifactRoot
-                ? artifactRoot
-                : Path.Combine(AppContext.BaseDirectory, "artifacts")));
+        builder.Services.AddSingleton(new FileArtifactStore(FileArtifactStore.ResolveRoot(builder.Configuration[FileArtifactStore.SectionKey])));
         var stepLoopOptions = builder.Configuration.GetSection(StepLoopOptions.SectionName).Get<StepLoopOptions>() ?? new StepLoopOptions();
         builder.Services.AddSingleton(stepLoopOptions);
         builder.Services.AddSingleton<StepCheckRunner>();

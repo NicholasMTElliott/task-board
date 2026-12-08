@@ -21,6 +21,21 @@ test.describe("Ticket: decide in one place", () => {
     await expect(owner.locator(".history")).toContainText("Use Postgres.");
   });
 
+  test("a draft note stays with its card when following the parent link", async ({ owner, seed }) => {
+    const parent = await seed.card("Parent story", "Design Questions", { labels: ["type:story"] });
+    const child = await seed.card("Child task", "Design Questions", { parent });
+    await owner.goto(projectUrl(seed, child));
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByLabel("Your answer").fill("Only for the child.");
+
+    await owner.getByRole("link", { name: `#${parent} Parent story` }).click();
+    await expect(owner.locator("h1")).toContainText("Parent story");
+    await expect(owner.getByRole("region", { name: "Decision" }).getByLabel("Your answer")).toHaveValue("");
+    await owner.getByRole("region", { name: "Decision" }).getByRole("button", { name: "Send answer" }).click();
+    await expect(owner.getByRole("alert")).toHaveText("Write your answer first."); // nothing posted to the parent
+    expect(await seed.comments(parent)).toEqual([]);
+  });
+
   test("agent text is shown as text, never run as HTML", async ({ owner, seed }) => {
     const id = await seed.card("Injection", "Tested");
     await seed.comment(id, '<!-- aiboard-log kind:step step:qa -->\nAll good <img src=x onerror="window.pwned=1"> <!-- aiboard-log kind:gate -->');

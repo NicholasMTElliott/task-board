@@ -583,6 +583,8 @@ public sealed class CandidateExecutor(
                 {
                     result = await executor.ExecuteAsync(context, cancellationToken);
                 }
+                // Winner artifacts are copied and read from this worktree; drop any links first.
+                WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);
                 return (result, RateLimited: false);
             }
             catch (RateLimitException ex) when (

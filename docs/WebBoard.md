@@ -34,7 +34,8 @@ Cloudflare Tunnel publishes the API without opening a port, and Cloudflare Acces
 - It validates the signed token Access adds to every request (`Cf-Access-Jwt-Assertion`): signature (RS256, keys from your team's certs URL), issuer, your application's audience tag, and expiry. No valid token means 401.
 - It keeps its own allowlist (`CloudflareAccess:AllowedEmails`). A valid token for anyone else gets 403, so a too-broad Access policy can't let strangers in.
 - It only answers to known host names (`AllowedHosts`), which stops DNS-rebinding tricks.
-- State-changing requests must come from the board's own pages (`Sec-Fetch-Site` / `Origin` check), which blocks cross-site form posts.
+- State-changing requests must come from the board's own pages (`Sec-Fetch-Site` / `Origin` check), which blocks cross-site form posts. The `Origin` fallback compares scheme, host and port; behind the tunnel, set `CloudflareAccess:PublicOrigin` so the browser's `https://` origin matches.
+- The local dev user (below) counts only with the dev-login cookie. A real Access token that happens to name the dev user is refused unless that email is also in `AllowedEmails`.
 - A Content-Security-Policy header limits the page to its own scripts and styles.
 
 If the tunnel or Access policy is ever misconfigured, the API still refuses anonymous requests.
@@ -74,6 +75,8 @@ aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
 
 `--board-id` is the project's short name.
 
+The worker saves step evidence (screenshots, diffs, logs) and the API serves it, so both must use the same folder. By default both use `%LOCALAPPDATA%/aiboard/artifacts` (`~/.local/share/aiboard/artifacts` on Linux). To put it elsewhere, set `Artifacts:Root` to the same **absolute** path on both; a relative path is refused because each process would resolve it differently.
+
 ## Publish it (Cloudflare)
 
 1. Create an Access application for the hostname, and copy its **Audience (AUD) tag**.
@@ -81,6 +84,7 @@ aiboard --mode polling --board-id my-project --workspace C:/path/to/repo
    - `CloudflareAccess:TeamDomain`, for example `myteam.cloudflareaccess.com`
    - `CloudflareAccess:Audience`, the AUD tag
    - `CloudflareAccess:AllowedEmails`, your sign-in email(s)
+   - `CloudflareAccess:PublicOrigin`, for example `https://board.example.com`
    - `AllowedHosts`, adding the public hostname: `localhost;127.0.0.1;board.example.com`
 3. Point a tunnel route at `http://127.0.0.1:5080`.
 
@@ -100,6 +104,19 @@ When every step is accepted the task moves on to code review.
 5. **Code review adds fix steps.** The reviewer looks at the whole branch. It does not hand back a vague "please fix"; each problem it finds becomes a new step (F-1, F-2, …) with its own done criteria and check, appended to the plan. The card goes back to the step loop and the fixes run like any other step. Then review runs again. A clean review sends the card to **Tested** for your final approval.
 6. **No endless loops.** After three rounds of fixes, review stops adding steps and asks you instead (**Review Questions**): send it back with guidance, or accept the work as it is.
 
+### Safety rails
+
+Agents are untrusted, workers can crash, and you may click twice. The step loop is built so none of that loses work:
+
+- **One worker per card.** A worker claims a card by moving it to **Running Step** and taking a 10-minute lease in a single database update, and renews the lease while it works. A second worker can't take the same card. If a worker dies, the next poll finds the expired lease and moves the card back to **Steps**; the unfinished attempt is closed and retried.
+- **Nothing stays stuck.** Whatever fails during an attempt (git, the agent, the commit, the check) closes the attempt and moves the card out of **Running Step**: back to **Steps** for a stop or a rate limit, to **Error** otherwise.
+- **Decisions are all or nothing.** Approving a plan, accepting or sending back a step, and answering questions each happen in one transaction, together with the comment and the card move. If two tabs decide at once, one wins and the other is told the card changed.
+- **A BLOCKER always stops.** Callouts are sorted by severity before the display limit is applied, so a blocker can't be pushed out by a pile of notes.
+- **Agents can't reach outside the worktree.** Agents write scratch files under `.aiboard/`, which the worker later reads and overwrites. A link planted there could point the worker at a file elsewhere on the machine, so the worker removes every link under `.aiboard/` after each agent run and refuses evidence reached through one.
+- **Your edits are never wiped.** If the card's worktree has changes the worker didn't expect, they are stashed (`git stash list`) before the next attempt, not reset away.
+- **No force-push over other people's work.** Retries rewind the branch, so the worker force-pushes, but only over a remote tip it made itself, pinned with an explicit lease. If someone else pushed to the branch, the attempt is kept locally and the step shows a caution.
+- **Check output is capped** while it streams, so a check that prints forever can't exhaust the worker's memory.
+
 ## Agent questions
 
 When an agent cannot continue without you, it asks the way a good colleague would: one decision at a time, with what you need to decide quickly.
@@ -110,7 +127,7 @@ When an agent cannot continue without you, it asks the way a good colleague woul
 - **Options**, two to four, each with a description, pros, cons, and what happens next if you pick it. The agent's recommendation comes first and is marked.
 - **Your own answer**: you can always ignore the options and type something else, or add a note to the option you picked.
 
-You answer all of a card's questions in one go. Your answers are posted on the card as your comment, so the next agent run reads them first, and the card goes straight back to the agent. If the question came from a step, your answers become the change request for that step's next attempt. Some questions come from the orchestrator itself, such as "accept as is, or review again?" after three rounds of code review. Their options can move the card directly, for example to final approval.
+You answer all of a card's questions in one go. Your answers are posted on the card as your comment, with the agent's question and option names quoted (`>` lines, quoted names) so later agents can tell the agent's words from yours, so the next agent run reads them first, and the card goes straight back to the agent. If the question came from a step, your answers become the change request for that step's next attempt. Some questions come from the orchestrator itself, such as "accept as is, or review again?" after three rounds of code review. Their options can move the card directly, for example to final approval.
 
 The home screen shows the agent's first question instead of a generic prompt, so you can see what you're being asked before you open the card.
 
@@ -129,5 +146,4 @@ Each test seeds its own throwaway project straight into the database and deletes
 
 ## What's not here yet
 
-- The step position ("step 2 of 5") on the home screen.
 - Decompose buttons, the worker pool, and phone push come in later phases. See [Roadmap.md](Roadmap.md).

@@ -60,10 +60,26 @@ public static class StepFiles
 
     private static (StepsDoc? Doc, string? Error) ReadDoc(string worktreePath, string rel)
     {
-        var path = Path.Combine(worktreePath, rel);
-        if (!File.Exists(path)) return (null, $"The agent did not write {rel}.");
-        try { return (JsonSerializer.Deserialize<StepsDoc>(File.ReadAllText(path), Json), null); }
+        var (text, error) = ReadAgentFile(worktreePath, rel);
+        if (text is null) return (null, error ?? $"The agent did not write {rel}.");
+        try { return (JsonSerializer.Deserialize<StepsDoc>(text, Json), null); }
         catch (JsonException ex) { return (null, $"{rel} is not valid JSON: {ex.Message}"); }
+    }
+
+    public const long MaxAgentFileBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Reads a small agent-written file. Returns (null, null) when it is missing, and (null, reason)
+    /// when any part of its path is a link or it is over <see cref="MaxAgentFileBytes"/>.
+    /// </summary>
+    internal static (string? Text, string? Error) ReadAgentFile(string worktreePath, string rel)
+    {
+        var path = Path.Combine(worktreePath, rel);
+        if (WorktreeLinks.HasLinkBelow(worktreePath, path)) return (null, $"{rel} was rejected: links are not allowed under .aiboard/.");
+        var info = new FileInfo(path);
+        if (!info.Exists) return (null, null);
+        if (info.Length > MaxAgentFileBytes) return (null, $"{rel} is over {MaxAgentFileBytes / 1024} KB.");
+        return (File.ReadAllText(path), null);
     }
 
     private static (IReadOnlyList<StepSpec>? Steps, string? Error) ToSpecs(List<ContractStep> steps, string noun)
@@ -91,22 +107,29 @@ public static class StepFiles
     private sealed record CalloutDoc(string? Level, string? Text);
 
     private static readonly HashSet<string> CalloutLevels = ["BLOCKER", "CAUTION", "NOTE"];
+    public const int MaxCallouts = 20;
+
+    private static int SeverityRank(string level) => level switch { "BLOCKER" => 0, "CAUTION" => 1, _ => 2 };
 
     /// <summary>Reads the agent's verdict and callouts. Missing or malformed file → (null, []).</summary>
     public static (string? Verdict, IReadOnlyList<Callout> Callouts) ReadStepResult(string worktreePath)
     {
-        var path = Path.Combine(worktreePath, StepResultPath);
-        if (!File.Exists(path)) return (null, []);
+        var (text, error) = ReadAgentFile(worktreePath, StepResultPath);
+        if (error is not null) return (null, [new Callout("BLOCKER", error)]); // can't trust the result: owner decides
+        if (text is null) return (null, []);
         try
         {
-            var doc = JsonSerializer.Deserialize<ResultDoc>(File.ReadAllText(path), Json);
-            var callouts = (doc?.Callouts ?? [])
+            var doc = JsonSerializer.Deserialize<ResultDoc>(text, Json);
+            var all = (doc?.Callouts ?? [])
                 .Where(c => !string.IsNullOrWhiteSpace(c.Text))
                 .Select(c => new Callout(
                     CalloutLevels.Contains(c.Level?.Trim().ToUpperInvariant() ?? "") ? c.Level!.Trim().ToUpperInvariant() : "NOTE",
                     Clip(c.Text!.Trim(), 1000)))
-                .Take(20)
                 .ToList();
+            // Cap after ordering by severity, so a BLOCKER is never dropped (it decides auto-accept).
+            var callouts = all.OrderBy(c => SeverityRank(c.Level)).Take(MaxCallouts).ToList();
+            if (all.Count > MaxCallouts)
+                callouts[^1] = callouts[^1] with { Text = callouts[^1].Text + $" (+{all.Count - MaxCallouts} more not shown)" };
             var verdict = string.IsNullOrWhiteSpace(doc?.Verdict) ? null : Clip(doc.Verdict.Trim(), 500);
             return (verdict, callouts);
         }
@@ -144,11 +167,12 @@ public static class StepFiles
     public static (IReadOnlyList<EvidenceItem> Items, IReadOnlyList<string> Problems) ReadManifest(string worktreePath, int criteriaCount)
     {
         var dir = Path.GetFullPath(Path.Combine(worktreePath, EvidenceDir));
-        var path = Path.Combine(worktreePath, ManifestPath);
-        if (!File.Exists(path)) return ([], []);
+        var (text, error) = ReadAgentFile(worktreePath, ManifestPath);
+        if (error is not null) return ([], [error]);
+        if (text is null) return ([], []);
 
         ManifestDoc? doc;
-        try { doc = JsonSerializer.Deserialize<ManifestDoc>(File.ReadAllText(path), Json); }
+        try { doc = JsonSerializer.Deserialize<ManifestDoc>(text, Json); }
         catch (JsonException ex) { return ([], [$"Evidence manifest is not valid JSON: {ex.Message}"]); }
 
         var items = new List<EvidenceItem>();
@@ -179,8 +203,10 @@ public static class StepFiles
         var full = Path.GetFullPath(Path.Combine(dir, rel));
         if (!full.StartsWith(dir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             return (null, $"Evidence path '{rel}' points outside {EvidenceDir}.");
+        if (WorktreeLinks.HasLinkBelow(worktreePath, full))
+            return (null, $"Evidence file '{rel}' was rejected: links are not allowed under .aiboard/.");
         var info = new FileInfo(full);
-        if (!info.Exists || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+        if (!info.Exists)
             return (null, $"Evidence file '{rel}' is missing.");
         if (info.Length > MaxEvidenceBytes)
             return (null, $"Evidence file '{rel}' is over {MaxEvidenceBytes / (1024 * 1024)} MB.");

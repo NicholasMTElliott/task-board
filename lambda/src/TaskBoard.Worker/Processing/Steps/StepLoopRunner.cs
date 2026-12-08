@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TaskBoard.Board.Artifacts;
+using TaskBoard.Board.Claims;
 using TaskBoard.Board.Steps;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
@@ -31,9 +32,13 @@ public sealed partial class StepLoopRunner(
     FileArtifactStore artifacts,
     StepCheckRunner checks,
     ILogger<StepLoopRunner> logger,
+    PgCardClaims claims,
     ICrossReferenceResolver? crossRefs = null,
-    QuestionRecorder? questionRecorder = null)
+    QuestionRecorder? questionRecorder = null,
+    TimeSpan? leaseOverride = null)
 {
+    private readonly TimeSpan claimLease = leaseOverride ?? PgCardClaims.DefaultLease;
+
     public const string AutoAcceptedBy = "aiboard (auto)";
     private const long MaxPatchBytes = 5L * 1024 * 1024;
 
@@ -47,10 +52,46 @@ public sealed partial class StepLoopRunner(
             return new AgentRunResult(AgentOutcome.ERROR, $"State {state.Name} needs one step with a known role.");
         if (!long.TryParse(cardId, out var id))
             return new AgentRunResult(AgentOutcome.ERROR, "Step loops need a numeric card id (DB board).");
-
-        var stepDef = state.Steps[0];
         var loopColumn = workflowConfig.GetEffectiveColumn(stateKey!);
+        var runningColumn = RunningColumn(state);
+        if (runningColumn is null)
+            return new AgentRunResult(AgentOutcome.ERROR, $"State {state.Name} needs an IN_PROGRESS transition to a column.");
 
+        // Claim: move the card into the running column and take a lease in one conditional update, so
+        // two workers never run the same card. Everything below runs under the lease.
+        var token = Guid.NewGuid().ToString("N");
+        if (!await claims.TryClaimAsync(id, loopColumn, runningColumn, token, claimLease, ct))
+        {
+            logger.LogInformation("Card {CardId} was claimed by another worker or moved; skipping", cardId);
+            return new AgentRunResult(AgentOutcome.COMPLETE, "Claimed by another worker.");
+        }
+        await using var lease = claims.Hold(id, token, claimLease,
+            e => logger.LogWarning(e, "Could not renew the claim on card {CardId}", cardId));
+        return await RunClaimedAsync(card, cardId, id, state, role, loopColumn, workspacePath, ct);
+    }
+
+    /// <summary>
+    /// Moves step-loop cards that a dead worker left in a running column (lease expired) back to their
+    /// loop column. The next pickup re-queues their unfinished attempt.
+    /// </summary>
+    public async Task RecoverAbandonedAsync(string projectId, CancellationToken ct)
+    {
+        foreach (var (key, state) in workflowConfig.States.Where(kv => kv.Value.GateType == GateTypes.StepLoop))
+        {
+            if (RunningColumn(state) is not { } running) continue;
+            var loop = workflowConfig.GetEffectiveColumn(key);
+            foreach (var card in await claims.RecoverAbandonedAsync(projectId, running, loop, ct))
+                logger.LogWarning("Card {CardId} was left in {Running} by a stopped worker; moved back to {Loop}", card, running, loop);
+        }
+    }
+
+    private static string? RunningColumn(WorkflowState state) =>
+        state.Transitions.TryGetValue(TransitionKeys.InProgress, out var t) ? t.Column : null;
+
+    private async Task<AgentRunResult> RunClaimedAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
+        string loopColumn, string workspacePath, CancellationToken ct)
+    {
+        var stepDef = state.Steps![0];
         var current = await steps.GetCurrentStepAsync(id, ct);
         if (current is null)
         {
@@ -73,16 +114,65 @@ public sealed partial class StepLoopRunner(
         var lastAttempt = current.Attempts.LastOrDefault();
         if (lastAttempt is { Status: StepStatus.Running or StepStatus.Verifying })
         {
-            logger.LogWarning("Step {Label} on card {CardId} had an unfinished attempt; re-queuing", current.Label, cardId);
+            logger.LogWarning("Step {Label} on card {CardId} had an unfinished attempt from a stopped worker; re-queuing", current.Label, cardId);
             await steps.RequeueAsync(lastAttempt.Id, "The worker stopped during this attempt. Retried automatically.", ct);
             current = await steps.GetCurrentStepAsync(id, ct) ?? current;
         }
 
-        await TransitionAsync(cardId, state, TransitionKeys.InProgress, ct);
+        // Everything from here on is one attempt. Whatever fails — git, the agent, the commit, the check —
+        // the attempt is closed and the card leaves the running column, so nothing is left stuck.
+        long? attemptId = null;
+        try
+        {
+            return await RunAttemptAsync(card, cardId, id, state, role, stepDef, current, loopColumn, workspacePath,
+                a => attemptId = a, ct);
+        }
+        catch (RateLimitException)
+        {
+            if (attemptId is { } a) await steps.RequeueAsync(a, "Rate limited. Will retry when quota returns.", CancellationToken.None);
+            await RestoreAsync(cardId, loopColumn);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            if (attemptId is { } a) await steps.RequeueAsync(a, "Stopped before finishing. Will retry.", CancellationToken.None);
+            await RestoreAsync(cardId, loopColumn);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Step {Label} failed on card {CardId}", current.Label, cardId);
+            if (attemptId is { } a) await steps.FailAttemptAsync(a, "The worker hit an error: " + ex.Message, CancellationToken.None);
+            return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
+                $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
+        }
+    }
 
+    private async Task RestoreAsync(string cardId, string loopColumn)
+    {
+        try { await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None); }
+        catch (Exception ex) { logger.LogWarning(ex, "Could not restore card {CardId} to {Column}; recovery will move it", cardId, loopColumn); }
+    }
+
+    private async Task<AgentRunResult> RunAttemptAsync(BoardCard card, string cardId, long id, WorkflowState state, WorkflowRole role,
+        WorkflowStep stepDef, StepView current, string loopColumn, string workspacePath, Action<long> started, CancellationToken ct)
+    {
         var branch = await git.FindBranchByPrefixAsync(workspacePath, cardId, ct)
             ?? (SlugHelper.Sanitize(card.Title) is { Length: > 0 } slug ? $"aiboard/{cardId}-{slug}" : $"aiboard/{cardId}");
         var worktree = await git.CreateWorktreeAsync(workspacePath, branch, ct);
+
+        var n = (current.Attempts.Count == 0 ? 0 : current.Attempts.Max(a => a.N)) + 1;
+
+        // Never destroy changes the worker didn't expect (someone edited the worktree, or a stopped
+        // attempt left work behind): stash them, then start clean. .aiboard/ scratch is ignored, not stashed.
+        var (_, dirty, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["status", "--porcelain"], ct);
+        if (dirty.Trim().Length > 0)
+        {
+            await GitWorkspaceManager.RunGitAsync(worktree,
+                ["stash", "push", "--include-untracked", "-m", $"aiboard: changes found before step {current.Label} attempt {n} on card {cardId}"], ct);
+            logger.LogWarning("Card {CardId}: stashed unexpected changes in {Worktree} before step {Label} attempt {N}",
+                cardId, worktree, current.Label, n);
+        }
 
         // CYCLE: every attempt of a step starts from the same base commit.
         var stepBase = current.Attempts.OrderBy(a => a.N).Select(a => a.BaseSha).FirstOrDefault(s => s is not null);
@@ -93,45 +183,24 @@ public sealed partial class StepLoopRunner(
         }
         var baseSha = stepBase ?? await git.GetCurrentShaAsync(worktree, ct);
 
-        var n = (current.Attempts.Count == 0 ? 0 : current.Attempts.Max(a => a.N)) + 1;
         var ownerNote = current.Attempts.OrderBy(a => a.N).LastOrDefault(a => a.Status == StepStatus.Rejected)?.RejectNote;
         var attemptId = await steps.StartAttemptAsync(current.Id, baseSha, ct);
+        started(attemptId);
         logger.LogInformation("Card {CardId}: step {Label} attempt {N} started (base {Base})", cardId, current.Label, n, baseSha);
 
-        AgentResult result;
-        try
-        {
-            await PrepareWorkspaceAsync(worktree, card, current, n, ownerNote, id, ct);
-            var prompt = await AgentRunner.ResolveStepTaskPromptAsync(
-                stepDef, worktree, card, workflowConfig.ConfigDirectory, ct, PromptContext(current, n, ownerNote));
-            var systemPrompt = await AgentRunner.ResolveSystemPromptFileAsync(
-                role, stepDef.Role, worktree, workflowConfig.ConfigDirectory, ct);
-            var commentsFile = TaskFileManager.GetCommentsFilePath(worktree, card.Id, card.Title);
+        await PrepareWorkspaceAsync(worktree, card, current, n, ownerNote, id, ct);
+        var prompt = await AgentRunner.ResolveStepTaskPromptAsync(
+            stepDef, worktree, card, workflowConfig.ConfigDirectory, ct, PromptContext(current, n, ownerNote));
+        var systemPrompt = await AgentRunner.ResolveSystemPromptFileAsync(
+            role, stepDef.Role, worktree, workflowConfig.ConfigDirectory, ct);
+        var commentsFile = TaskFileManager.GetCommentsFilePath(worktree, card.Id, card.Title);
 
-            result = await executorResolver.Resolve(role.Provider).ExecuteAsync(new AgentExecutionContext(
-                cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
-                File.Exists(commentsFile) ? commentsFile : null), ct);
-        }
-        catch (RateLimitException)
-        {
-            await steps.RequeueAsync(attemptId, "Rate limited. Will retry when quota returns.", CancellationToken.None);
-            await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None);
-            throw;
-        }
-        catch (OperationCanceledException)
-        {
-            await steps.RequeueAsync(attemptId, "Stopped before finishing. Will retry.", CancellationToken.None);
-            try { await boardClient.MoveCardToColumnAsync(cardId, loopColumn, CancellationToken.None); }
-            catch (Exception ex) { logger.LogWarning(ex, "Could not restore card {CardId} to {Column}", cardId, loopColumn); }
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Step {Label} attempt {N} failed on card {CardId}", current.Label, n, cardId);
-            await steps.FailAttemptAsync(attemptId, "The agent run failed: " + ex.Message, ct);
-            return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
-                $"Step {current.Label} attempt {n} failed: {ex.Message}", ct);
-        }
+        var result = await executorResolver.Resolve(role.Provider).ExecuteAsync(new AgentExecutionContext(
+            cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
+            File.Exists(commentsFile) ? commentsFile : null), ct);
+
+        // The agent is done; drop any links it left before reading its files or writing new ones.
+        WorktreeLinks.ScrubAiboard(worktree, logger);
 
         if (result.Outcome != AgentOutcome.COMPLETE)
         {
@@ -175,7 +244,8 @@ public sealed partial class StepLoopRunner(
         {
             attemptRef = $"refs/aiboard/attempts/{cardId}/{current.Label}/{n}";
             await GitWorkspaceManager.RunGitAsync(worktree, ["update-ref", attemptRef, commitSha!], ct);
-            await PushAsync(worktree, branch, attemptRef, ct);
+            if (await PushAsync(worktree, branch, attemptRef, id, ct) is { } pushProblem)
+                allCallouts.Add(new Callout("CAUTION", pushProblem));
             (files, added, removed) = await NumstatAsync(worktree, baseSha!, commitSha!, ct);
         }
         else
@@ -241,6 +311,7 @@ public sealed partial class StepLoopRunner(
 
     private async Task PrepareWorkspaceAsync(string worktree, BoardCard card, StepView step, int n, string? ownerNote, long id, CancellationToken ct)
     {
+        WorktreeLinks.ScrubAiboard(worktree, logger); // never write through a link an earlier agent left
         var aiboard = Path.Combine(worktree, ".aiboard");
         Directory.CreateDirectory(aiboard);
         // Keep agent scratch files out of the step commit even if the repo doesn't ignore .aiboard/.
@@ -285,19 +356,37 @@ public sealed partial class StepLoopRunner(
         ["OwnerNote"] = ownerNote ?? "(none — first attempt or retry)",
     };
 
-    private async Task PushAsync(string worktree, string branch, string attemptRef, CancellationToken ct)
+    /// <summary>
+    /// Pushes the branch and the attempt ref. The branch is rewound on CYCLE, so this is a forced push —
+    /// but only over a remote tip the worker made (an earlier attempt or step base of this card), pinned
+    /// with an explicit lease. Anything else on the remote is someone else's work: the push is refused.
+    /// Returns a problem for the owner, or null.
+    /// </summary>
+    private async Task<string?> PushAsync(string worktree, string branch, string attemptRef, long cardId, CancellationToken ct)
     {
         var (_, remotes, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["remote"], ct);
-        if (!remotes.Split('\n').Any(r => r.Trim() == "origin")) return;
+        if (!remotes.Split('\n').Any(r => r.Trim() == "origin")) return null;
         try
         {
-            // The branch is rewound on CYCLE, so a plain push would be rejected.
-            await GitWorkspaceManager.RunGitAsync(worktree, ["push", "--force-with-lease", "-u", "origin", branch], ct, 120);
+            var (_, listed, _) = await GitWorkspaceManager.RunGitAsync(worktree, ["ls-remote", "origin", $"refs/heads/{branch}"], ct, 120);
+            var remoteTip = listed.Split('\t', '\n')[0].Trim();
+            var ours = (await steps.GetStepsAsync(cardId, includeStale: true, ct))
+                .SelectMany(s => s.Attempts).SelectMany(a => new[] { a.CommitSha, a.BaseSha })
+                .Where(sha => sha is not null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (remoteTip.Length > 0 && !ours.Contains(remoteTip))
+            {
+                logger.LogWarning("Not pushing {Branch}: the remote tip {Tip} was not made by the worker", branch, remoteTip);
+                return $"Not pushed: origin/{branch} has commits the worker didn't make ({remoteTip[..Math.Min(12, remoteTip.Length)]}). The attempt is kept locally.";
+            }
+            await GitWorkspaceManager.RunGitAsync(worktree,
+                ["push", $"--force-with-lease=refs/heads/{branch}:{remoteTip}", "-u", "origin", $"HEAD:refs/heads/{branch}"], ct, 120);
             await GitWorkspaceManager.RunGitAsync(worktree, ["push", "origin", $"{attemptRef}:{attemptRef}"], ct, 120);
+            return null;
         }
         catch (GitOperationException ex)
         {
             logger.LogWarning(ex, "Push failed for {Branch}; the attempt is committed locally", branch);
+            return "Push to origin failed; the attempt is committed locally.";
         }
     }
 

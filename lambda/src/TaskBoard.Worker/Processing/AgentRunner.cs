@@ -136,6 +136,7 @@ public sealed partial class AgentRunner(
             // 4. Create git worktree (isolated working directory for the agent)
             var worktreePath = await gitWorkspaceManager.CreateWorktreeAsync(
                 workspacePath, branchName, cancellationToken);
+            WorktreeLinks.ScrubAiboard(worktreePath, logger); // an earlier run's agent may have left links
 
             // 4a. Merge main branch for existing branches (skip for discard states — changes are thrown away)
             string? mergePromptAugmentation = null;
@@ -2836,6 +2837,8 @@ public sealed partial class AgentRunner(
                 await lease.DisposeAsync();
             }
             AgentInitFileResolver.CleanupInitFile(initMirror, logger);
+            // The agent is done; remove any links it left before the worker reads or writes .aiboard/.
+            WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);
         }
     }
 

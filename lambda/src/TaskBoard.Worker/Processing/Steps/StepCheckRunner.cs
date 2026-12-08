@@ -25,8 +25,75 @@ public sealed class StepCheckRunner(StepLoopOptions options, ITenantIdentifier t
     public const int OutputTailChars = 8000;
 
     /// <summary>Delegate seam for tests: (exe, args, cwd, timeoutSeconds, ct) → (exit, stdout, stderr).</summary>
-    internal Func<string, string[], string, int, CancellationToken, Task<(int, string, string)>> Run { get; set; } =
-        (exe, args, cwd, timeout, ct) => ProcessRunner.RunProcessAsync(exe, args, cwd, timeout, ct, agentName: "check");
+    internal Func<string, string[], string, int, CancellationToken, Task<(int, string, string)>> Run { get; set; } = RunBoundedAsync;
+
+    /// <summary>
+    /// Runs a process keeping only the last <see cref="OutputTailChars"/> of each stream while it drains,
+    /// so a check that prints without end can't fill the worker's memory before the timeout.
+    /// Throws <see cref="TimeoutException"/> on timeout (the caller removes the container).
+    /// </summary>
+    internal static async Task<(int, string, string)> RunBoundedAsync(string exe, string[] args, string cwd, int timeoutSeconds, CancellationToken ct)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo(exe)
+        {
+            WorkingDirectory = cwd,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        ProcessRunner.ConfigureUtf8Io(psi);
+
+        var stdout = new TailBuffer(OutputTailChars);
+        var stderr = new TailBuffer(OutputTailChars);
+        using var process = new System.Diagnostics.Process { StartInfo = psi };
+        process.OutputDataReceived += (_, e) => { if (e.Data is not null) stdout.AppendLine(e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderr.AppendLine(e.Data); };
+        process.Start();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            if (ct.IsCancellationRequested) throw;
+            throw new TimeoutException($"Check timed out after {timeoutSeconds}s.");
+        }
+        process.WaitForExit(); // flush the async readers
+        return (process.ExitCode, stdout.ToString(), stderr.ToString());
+    }
+
+    /// <summary>Keeps the last <c>max</c> characters appended (thread-safe).</summary>
+    internal sealed class TailBuffer(int max)
+    {
+        private readonly System.Text.StringBuilder _sb = new();
+        private bool _dropped;
+
+        public void AppendLine(string line)
+        {
+            lock (_sb)
+            {
+                _sb.Append(line).Append('\n');
+                if (_sb.Length > max * 2) { _sb.Remove(0, _sb.Length - max); _dropped = true; }
+            }
+        }
+
+        public override string ToString()
+        {
+            lock (_sb)
+            {
+                var s = _sb.ToString();
+                return _dropped || s.Length > max ? "…" + s[Math.Max(0, s.Length - max)..] : s;
+            }
+        }
+    }
 
     public async Task<CheckResult> RunAsync(
         string repoPath, string commitSha, string? checkCommand, string containerTag, CancellationToken ct)

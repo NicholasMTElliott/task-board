@@ -95,7 +95,9 @@ export function App() {
           <Home project={project} columns={columns} cards={cards} onChanged={refresh} />
         )}
         {project && route.card && (
-          <Ticket project={project} cardId={route.card} columns={columns} onChanged={refresh} />
+          // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
+          // response for the previous card can never be sent to or shown on this one.
+          <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} onChanged={refresh} />
         )}
       </main>
     </div>

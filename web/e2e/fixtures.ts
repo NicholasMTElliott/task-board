@@ -60,10 +60,10 @@ export class Seed {
     await this.db.end();
   }
 
-  async card(title: string, column: string, opts: { body?: string; labels?: string[]; priority?: string } = {}): Promise<string> {
+  async card(title: string, column: string, opts: { body?: string; labels?: string[]; priority?: string; parent?: string } = {}): Promise<string> {
     const r = await this.db.query(
-      "INSERT INTO board_card (project_id, title, body, column_name, labels, fields) VALUES ($1, $2, $3, $4, $5, $6) RETURNING card_id",
-      [this.project, title, opts.body ?? "", column, opts.labels ?? ["type:task"], opts.priority ? { priority: opts.priority } : {}],
+      "INSERT INTO board_card (project_id, title, body, column_name, labels, fields, parent_card_id) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING card_id",
+      [this.project, title, opts.body ?? "", column, opts.labels ?? ["type:task"], opts.priority ? { priority: opts.priority } : {}, opts.parent ?? null],
     );
     return String(r.rows[0].card_id);
   }

@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Npgsql;
+using TaskBoard.Board;
 using TaskBoard.Board.Artifacts;
 using TaskBoard.Board.Steps;
 
@@ -48,11 +49,9 @@ public static partial class BoardApi
             PgStepStore steps, WorkflowColumns wf, CancellationToken ct) =>
         {
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
-            if (await steps.GetContractStatusAsync(cardId, ct) != "proposed")
-                return Results.Conflict(new { error = "There is no proposed contract to approve." });
             if (wf.StepLoopColumn is null) return Results.Problem("Workflow has no step_loop state.");
-            await steps.SetContractStatusAsync(cardId, "approved", ct);
-            await Client(db, project, null).MoveCardToColumnAsync(id, wf.StepLoopColumn, ct);
+            if (!await steps.DecideContractAsync(cardId, approve: true, new CardEffect(MoveTo: wf.StepLoopColumn), ct))
+                return Results.Conflict(new { error = "There is no proposed contract to approve." });
             return Results.NoContent();
         });
 
@@ -62,12 +61,11 @@ public static partial class BoardApi
             if (await RequireCardAsync(db, project, id, ct) is not { } cardId) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
             if (req!.Note.Contains(AgentMarker)) return Results.BadRequest(new { error = "Note may not contain agent log markers." });
-            if (await steps.GetContractStatusAsync(cardId, ct) != "proposed")
-                return Results.Conflict(new { error = "There is no proposed contract to reject." });
             if (wf.ContractColumn is null) return Results.Problem("Workflow has no contract step.");
-            await steps.SetContractStatusAsync(cardId, "rejected", ct);
-            await Client(db, project, user).AppendAgentCommentAsync(id, "Contract change request: " + req.Note.Trim(), ct);
-            await Client(db, project, null).MoveCardToColumnAsync(id, wf.ContractColumn, ct);
+            var then = new CardEffect(MoveTo: wf.ContractColumn, Comment: "Contract change request: " + req.Note.Trim(),
+                CommentAuthor: user.Identity!.Name);
+            if (!await steps.DecideContractAsync(cardId, approve: false, then, ct))
+                return Results.Conflict(new { error = "There is no proposed contract to reject." });
             return Results.NoContent();
         });
 
@@ -75,9 +73,8 @@ public static partial class BoardApi
             PgStepStore steps, WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await OwnedAttemptAsync(steps, project, attemptId, ct) is not { } owner) return Results.NotFound();
-            if (!await steps.AcceptAsync(attemptId, user.Identity!.Name!, auto: false, ct))
+            if (!await steps.AcceptAsync(attemptId, user.Identity!.Name!, auto: false, ct, new CardEffect(MoveTo: wf.StepLoopColumn)))
                 return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
-            await ResumeStepLoopAsync(db, project, owner.CardId, wf, ct);
             return Results.NoContent();
         });
 
@@ -87,13 +84,12 @@ public static partial class BoardApi
             if (await OwnedAttemptAsync(steps, project, attemptId, ct) is not { } owner) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(req?.Note)) return Results.BadRequest(new { error = "Say what to change." });
             if (req!.Note.Contains(AgentMarker)) return Results.BadRequest(new { error = "Note may not contain agent log markers." });
-            if (!await steps.RejectAsync(attemptId, user.Identity!.Name!, req.Note.Trim(), ct))
-                return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
             // The note is also a card comment: later agents (code review, fix steps) read comments, not
             // attempt rows, and must know the owner asked for this change.
-            await Client(db, project, user).AppendAgentCommentAsync(owner.CardId.ToString(),
-                $"Change request for step {owner.StepLabel} ({owner.StepTitle}): {req.Note.Trim()}", ct);
-            await ResumeStepLoopAsync(db, project, owner.CardId, wf, ct);
+            var then = new CardEffect(MoveTo: wf.StepLoopColumn, CommentAuthor: user.Identity!.Name,
+                Comment: $"Change request for step {owner.StepLabel} ({owner.StepTitle}): {req.Note.Trim()}");
+            if (!await steps.RejectAsync(attemptId, user.Identity!.Name!, req.Note.Trim(), ct, then))
+                return Results.Conflict(new { error = "This attempt is no longer waiting for a decision." });
             return Results.NoContent();
         });
 
@@ -126,12 +122,5 @@ public static partial class BoardApi
     {
         var owner = await steps.GetAttemptOwnerAsync(attemptId, ct);
         return owner is not null && owner.ProjectId == project ? owner : null;
-    }
-
-    /// <summary>After an owner decision the worker takes over again from the step-loop column.</summary>
-    private static async Task ResumeStepLoopAsync(NpgsqlDataSource db, string project, long cardId, WorkflowColumns wf, CancellationToken ct)
-    {
-        if (wf.StepLoopColumn is not null)
-            await Client(db, project, null).MoveCardToColumnAsync(cardId.ToString(), wf.StepLoopColumn, ct);
     }
 }

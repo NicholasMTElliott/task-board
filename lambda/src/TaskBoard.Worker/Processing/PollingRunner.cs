@@ -51,6 +51,16 @@ public sealed class PollingRunner(
             totalCycles++;
             try
             {
+                if (stepLoopRunner is not null)
+                {
+                    // Cards a stopped worker left mid-step go back to their loop column for a retry.
+                    try { await stepLoopRunner.RecoverAbandonedAsync(boardId, cancellationToken); }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        logger.LogWarning(ex, "Could not recover abandoned step-loop cards");
+                    }
+                }
+
                 var cards = await boardClient.GetBoardCardsAsync(boardId, cancellationToken, workflowConfig.GetPollingExcludedColumnNames());
                 var selectionResult = CardSelector.SelectAll(cards, workflowConfig, executorResolver.AvailableProviders);
 

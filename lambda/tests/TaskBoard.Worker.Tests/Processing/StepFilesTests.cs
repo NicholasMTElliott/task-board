@@ -1,3 +1,4 @@
+using TaskBoard.Worker.Processing;
 using TaskBoard.Worker.Processing.Steps;
 
 namespace TaskBoard.Worker.Tests.Processing;
@@ -5,12 +6,14 @@ namespace TaskBoard.Worker.Tests.Processing;
 public class StepFilesTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "aiboard-stepfiles-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly string _outside = Path.Combine(Path.GetTempPath(), "aiboard-outside-" + Guid.NewGuid().ToString("N")[..8]);
 
     public StepFilesTests() => Directory.CreateDirectory(Path.Combine(_dir, ".aiboard", "evidence"));
 
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch { /* temp */ }
+        try { Directory.Delete(_outside, recursive: true); } catch { /* temp */ }
     }
 
     private void Write(string rel, string text) => File.WriteAllText(Path.Combine(_dir, rel), text);
@@ -135,5 +138,88 @@ public class StepFilesTests : IDisposable
         Assert.Equal((null, 0), (StepFiles.ReadStepResult(_dir).Verdict, StepFiles.ReadStepResult(_dir).Callouts.Count));
         Write(StepFiles.StepResultPath, "{ nope");
         Assert.Null(StepFiles.ReadStepResult(_dir).Verdict);
+    }
+
+    [Fact]
+    public void ReadStepResult_BlockerSurvivesTheCalloutCap()
+    {
+        var notes = string.Join(",", Enumerable.Range(1, 25).Select(i => $$"""{ "level": "NOTE", "text": "n{{i}}" }"""));
+        Write(StepFiles.StepResultPath, $$"""{ "callouts": [ {{notes}}, { "level": "BLOCKER", "text": "Stop" } ] }""");
+        var (_, callouts) = StepFiles.ReadStepResult(_dir);
+        Assert.Equal(StepFiles.MaxCallouts, callouts.Count);
+        Assert.Equal(("BLOCKER", "Stop"), (callouts[0].Level, callouts[0].Text));
+        Assert.EndsWith("(+6 more not shown)", callouts[^1].Text);
+    }
+
+    // ── links (agents must not make the worker read or write outside the worktree) ──
+
+    /// <summary>Directory symlink, or a junction where symlinks need privileges (Windows without dev mode).</summary>
+    private static void LinkDir(string link, string target)
+    {
+        try { Directory.CreateSymbolicLink(link, target); }
+        catch (Exception) when (OperatingSystem.IsWindows())
+        {
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                "cmd.exe", ["/c", "mklink", "/J", link, target]) { RedirectStandardOutput = true, UseShellExecute = false })!;
+            p.WaitForExit();
+            Assert.True(Directory.Exists(link), "could not create a junction");
+        }
+    }
+
+    [Fact]
+    public void ResolveEvidence_RejectsFilesUnderALinkedFolder()
+    {
+        Directory.CreateDirectory(_outside);
+        File.WriteAllText(Path.Combine(_outside, "secret.png"), "host file");
+        LinkDir(Path.Combine(_dir, ".aiboard", "evidence", "sub"), _outside);
+
+        var (item, problem) = StepFiles.ResolveEvidence(_dir, "sub/secret.png", null);
+        Assert.Null(item);
+        Assert.Contains("links are not allowed", problem);
+    }
+
+    [Fact]
+    public void ReadContract_ThroughALinkedAiboardFolder_IsRejected()
+    {
+        var worktree = Path.Combine(_dir, "wt");
+        Directory.CreateDirectory(worktree);
+        Directory.CreateDirectory(_outside);
+        File.WriteAllText(Path.Combine(_outside, "contract.json"), """{ "steps": [ { "title": "A", "doneCriteria": ["x"] } ] }""");
+        LinkDir(Path.Combine(worktree, ".aiboard"), _outside);
+
+        var (steps, error) = StepFiles.ReadContract(worktree);
+        Assert.Null(steps);
+        Assert.Contains("links are not allowed", error);
+    }
+
+    [Fact]
+    public void ScrubAiboard_RemovesLinksButNeverTheirTargets()
+    {
+        Directory.CreateDirectory(_outside);
+        File.WriteAllText(Path.Combine(_outside, "keep.txt"), "host file");
+        LinkDir(Path.Combine(_dir, ".aiboard", "tasks"), _outside);
+        LinkDir(Path.Combine(_dir, ".aiboard", "evidence", "deep"), _outside);
+        Write(".aiboard/evidence/real.png", "png");
+
+        var removed = WorktreeLinks.ScrubAiboard(_dir);
+
+        Assert.Equal([".aiboard/evidence/deep", ".aiboard/tasks"], removed.Order());
+        Assert.False(Directory.Exists(Path.Combine(_dir, ".aiboard", "tasks")));
+        Assert.True(File.Exists(Path.Combine(_outside, "keep.txt")));
+        Assert.True(File.Exists(Path.Combine(_dir, ".aiboard", "evidence", "real.png")));
+    }
+
+    [Fact]
+    public void ScrubAiboard_ReplacesALinkedAiboardFolder()
+    {
+        var worktree = Path.Combine(_dir, "wt");
+        Directory.CreateDirectory(worktree);
+        Directory.CreateDirectory(_outside);
+        File.WriteAllText(Path.Combine(_outside, "keep.txt"), "host file");
+        LinkDir(Path.Combine(worktree, ".aiboard"), _outside);
+
+        Assert.Equal([".aiboard"], WorktreeLinks.ScrubAiboard(worktree));
+        Assert.False(Directory.Exists(Path.Combine(worktree, ".aiboard")));
+        Assert.True(File.Exists(Path.Combine(_outside, "keep.txt")));
     }
 }

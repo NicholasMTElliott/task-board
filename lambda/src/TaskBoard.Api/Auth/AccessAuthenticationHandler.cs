@@ -24,6 +24,9 @@ public sealed class AccessAuthenticationHandler(
 {
     public const string SchemeName = "CloudflareAccess";
     public const string HeaderName = "Cf-Access-Jwt-Assertion";
+    public const string AuthMethodClaim = "aiboard:auth";
+    public const string DevAuthMethod = "dev-cookie";
+    public const string AccessAuthMethod = "access-jwt";
 
     private static readonly JsonWebTokenHandler TokenHandler = new();
 
@@ -62,7 +65,7 @@ public sealed class AccessAuthenticationHandler(
         if (string.IsNullOrEmpty(name))
             return AuthenticateResult.Fail("Access token has no email or common_name.");
 
-        return Success(name);
+        return Success(name, AccessAuthMethod);
     }
 
     private async Task<TokenValidationResult> ValidateAsync(string token, AccessOptions opts, bool forceRefresh)
@@ -84,9 +87,10 @@ public sealed class AccessAuthenticationHandler(
     private static string? Claim(TokenValidationResult r, string type) =>
         r.Claims.TryGetValue(type, out var v) ? v?.ToString() : null;
 
-    private static AuthenticateResult Success(string name) =>
+    private static AuthenticateResult Success(string name, string method) =>
         AuthenticateResult.Success(new AuthenticationTicket(
-            new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name)], SchemeName)), SchemeName));
+            new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name), new Claim(AuthMethodClaim, method)], SchemeName)),
+            SchemeName));
 
     private AuthenticateResult? TryDevUser(AccessOptions opts)
     {
@@ -100,6 +104,6 @@ public sealed class AccessAuthenticationHandler(
         var key = services.GetService<DevLoginKey>();
         if (key is null || !key.Matches(Request.Cookies[DevLoginKey.CookieName]))
             return null;
-        return Success(opts.DevUser);
+        return Success(opts.DevUser, DevAuthMethod);
     }
 }

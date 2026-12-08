@@ -28,6 +28,12 @@ public sealed class AccessOptions
     /// </summary>
     public string? DevUser { get; init; }
 
+    /// <summary>
+    /// The board's public origin behind the tunnel, e.g. <c>https://board.example.com</c>. Used only for the
+    /// CSRF Origin check when a browser sends no Sec-Fetch-Site header.
+    /// </summary>
+    public string? PublicOrigin { get; init; }
+
     /// <summary>Optional fixed dev-login key; a random one is generated per run when empty.</summary>
     public string? DevKey { get; init; }
 
@@ -37,10 +43,19 @@ public sealed class AccessOptions
 
     public bool IsConfigured => !string.IsNullOrWhiteSpace(TeamDomain) && !string.IsNullOrWhiteSpace(Audience);
 
-    public bool IsAllowed(string? name) =>
-        !string.IsNullOrEmpty(name) &&
-        (AllowedEmails.Contains(name, StringComparer.OrdinalIgnoreCase) ||
-         (DevUser is not null && string.Equals(name, DevUser, StringComparison.OrdinalIgnoreCase)));
+    /// <summary>
+    /// Allowlisted Access users, or the dev user — but only when signed in through the guarded dev
+    /// cookie. A real Access JWT naming the dev user is not enough.
+    /// </summary>
+    public bool IsAllowed(System.Security.Claims.ClaimsPrincipal user)
+    {
+        var name = user.Identity?.Name;
+        if (string.IsNullOrEmpty(name)) return false;
+        if (AllowedEmails.Contains(name, StringComparer.OrdinalIgnoreCase)) return true;
+        return DevUser is not null
+            && string.Equals(name, DevUser, StringComparison.OrdinalIgnoreCase)
+            && user.HasClaim(AccessAuthenticationHandler.AuthMethodClaim, AccessAuthenticationHandler.DevAuthMethod);
+    }
 }
 
 /// <summary>

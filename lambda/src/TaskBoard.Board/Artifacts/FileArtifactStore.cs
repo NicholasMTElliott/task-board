@@ -10,6 +10,20 @@ public sealed class FileArtifactStore(string root)
 {
     public const string SectionKey = "Artifacts:Root";
 
+    /// <summary>
+    /// The artifact folder both the worker (writes) and the API (serves) use: <c>Artifacts:Root</c> when
+    /// set, else one per-user folder, so the two processes agree by default wherever they run from.
+    /// A relative setting is rejected: it would resolve differently in each process.
+    /// </summary>
+    public static string ResolveRoot(string? configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "aiboard", "artifacts");
+        if (!Path.IsPathFullyQualified(configured))
+            throw new InvalidOperationException($"{SectionKey} must be an absolute path (got '{configured}'); the worker and the API must use the same folder.");
+        return configured;
+    }
+
     public string Root { get; } = Path.GetFullPath(root);
 
     /// <summary>Copies <paramref name="sourcePath"/> into the store; returns (sha256, bytes).</summary>

@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text;
 using Npgsql;
+using TaskBoard.Board;
 using TaskBoard.Board.Questions;
 using TaskBoard.Board.Steps;
 
@@ -62,44 +63,51 @@ public static partial class BoardApi
             }
 
             var by = user.Identity!.Name!;
-            if (!await questions.AnswerAllAsync(cardId, answers, by, ct))
-                return Results.Conflict(new { error = "The questions changed since you opened them. Reload and answer again." });
-
             var note = FormatAnswers(open, answers);
-            await Client(db, project, user).AppendAgentCommentAsync(id, note, ct);
 
-            // Where the card goes next.
+            // Where the card goes next: a step-loop question rejects the failed attempt (the answers are
+            // its change request) and resumes the loop; otherwise an orchestrator option's column, or the
+            // asking state's column. All of it commits with the answers or not at all.
             var attemptId = open.Select(q => q.AttemptId).FirstOrDefault(a => a is not null);
-            if (attemptId is { } attempt)
-            {
-                await steps.RejectAsync(attempt, by, note, ct); // CYCLE with the answers as the change request
-                var loop = wf.StepLoopColumn ?? open[0].ReturnColumn;
-                if (loop is not null && wf.Contains(loop)) await Client(db, project, null).MoveCardToColumnAsync(id, loop, ct);
-                return Results.Ok(new AnsweredDto(loop));
-            }
+            string? target;
+            if (attemptId is not null)
+                target = wf.StepLoopColumn ?? open[0].ReturnColumn;
+            else
+                target = open.Select(q => answers[q.Id].Selected.Count == 1 ? q.Options[answers[q.Id].Selected[0]].MoveTo : null)
+                    .FirstOrDefault(m => m is not null) ?? open[0].ReturnColumn;
+            if (target is not null && !wf.Contains(target)) target = null;
 
-            var chosenMove = open
-                .Select(q => answers[q.Id].Selected.Count == 1 ? q.Options[answers[q.Id].Selected[0]].MoveTo : null)
-                .FirstOrDefault(m => m is not null);
-            var target = chosenMove ?? open[0].ReturnColumn;
-            if (target is null || !wf.Contains(target)) return Results.Ok(new AnsweredDto(null));
-            await Client(db, project, null).MoveCardToColumnAsync(id, target, ct);
+            var then = new CardEffect(MoveTo: target, Comment: note, CommentAuthor: by);
+            if (!await questions.AnswerAllAsync(cardId, answers, by, ct, then, attemptId, note))
+                return Results.Conflict(new { error = "The questions changed since you opened them. Reload and answer again." });
             return Results.Ok(new AnsweredDto(target));
         });
     }
 
-    /// <summary>The owner's answers as plain text for the card history and the agent's next prompt.</summary>
+    /// <summary>
+    /// The owner's answers as plain text for the card history and the agent's next prompt. Question and
+    /// option text was written by the agent, so it is quoted ("> " lines, quoted labels) and its log
+    /// markers are neutralised; only the "Owner's …" lines are the owner's own words.
+    /// </summary>
     internal static string FormatAnswers(IReadOnlyList<QuestionView> open, IReadOnlyDictionary<long, QuestionAnswer> answers)
     {
-        var sb = new StringBuilder("Answers to the agent's questions:\n");
+        var sb = new StringBuilder("Answers to the agent's questions. Lines starting with \">\" and quoted option names are the agent's words; the owner's own words follow \"Owner's\".\n");
         foreach (var q in open)
         {
             var a = answers[q.Id];
-            sb.Append('\n').Append(q.Header is null ? q.Question : $"{q.Header}: {q.Question}").Append('\n');
-            var picked = a.Selected.Select(i => q.Options[i].Label).ToList();
-            if (picked.Count > 0) sb.Append("Chosen: ").Append(string.Join("; ", picked)).Append('\n');
-            if (a.Text is not null) sb.Append(picked.Count > 0 ? "Note: " : "Answer: ").Append(a.Text).Append('\n');
+            sb.Append('\n').Append(QuoteBlock(q.Header is null ? q.Question : $"{q.Header}: {q.Question}")).Append('\n');
+            var picked = a.Selected.Select(i => "\"" + OneLine(q.Options[i].Label) + "\"").ToList();
+            if (picked.Count > 0) sb.Append("Owner's choice: ").Append(string.Join("; ", picked)).Append('\n');
+            if (a.Text is not null) sb.Append(picked.Count > 0 ? "Owner's note: " : "Owner's answer: ").Append(a.Text).Append('\n');
         }
         return sb.ToString().TrimEnd();
     }
+
+    private static string Neutralise(string agentText) => agentText.Replace(AgentMarker, "aiboard_log", StringComparison.OrdinalIgnoreCase);
+
+    private static string QuoteBlock(string agentText) =>
+        string.Join("\n", Neutralise(agentText).Replace("\r", "").Split('\n').Select(l => "> " + l));
+
+    private static string OneLine(string agentText) =>
+        Neutralise(agentText).Replace("\r", " ").Replace("\n", " ").Replace("\"", "'").Trim();
 }

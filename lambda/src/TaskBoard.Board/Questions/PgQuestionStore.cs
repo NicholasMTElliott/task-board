@@ -116,7 +116,14 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
     /// Records answers for every open question on the card, atomically. Returns false when the set of
     /// open questions changed since the owner loaded them (answered elsewhere, or a newer batch).
     /// </summary>
-    public async Task<bool> AnswerAllAsync(long cardId, IReadOnlyDictionary<long, QuestionAnswer> answers, string answeredBy, CancellationToken ct)
+    /// <summary>
+    /// Answers every open question at once, then — in the same transaction — rejects the step attempt
+    /// that asked (if any, so the answers become its change request) and applies <paramref name="then"/>.
+    /// False (nothing changed) if the open set differs from <paramref name="answers"/> or the attempt was
+    /// already decided.
+    /// </summary>
+    public async Task<bool> AnswerAllAsync(long cardId, IReadOnlyDictionary<long, QuestionAnswer> answers, string answeredBy,
+        CancellationToken ct, CardEffect? then = null, long? rejectAttemptId = null, string? rejectNote = null)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -138,6 +145,10 @@ public sealed class PgQuestionStore(NpgsqlDataSource db)
             cmd.Parameters.AddWithValue(answeredBy);
             await cmd.ExecuteNonQueryAsync(ct);
         }
+        if (rejectAttemptId is { } attempt
+            && !await Steps.PgStepStore.RejectInTxAsync(conn, tx, attempt, answeredBy, rejectNote ?? "", ct))
+            return false;
+        if (then is not null) await then.ApplyAsync(conn, tx, cardId, ct);
         await tx.CommitAsync(ct);
         return true;
     }

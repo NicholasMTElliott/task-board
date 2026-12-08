@@ -30,6 +30,16 @@ public sealed class QueueDrivenRunner(
         string workspacePath,
         CancellationToken cancellationToken)
     {
+        // Queue mode only knows agent and merge runs; a step loop handed to AgentRunner would skip the
+        // planned steps. Step workflows need polling mode.
+        var stepLoops = workflowConfig.States.Values.Where(st => st.GateType == GateTypes.StepLoop).Select(st => st.Name).ToList();
+        if (stepLoops.Count > 0)
+        {
+            logger.LogError("Queue mode does not support step_loop states ({States}). Use --mode polling for this workflow.",
+                string.Join(", ", stepLoops));
+            return;
+        }
+
         var options = pgmqOptions.Value;
         var maxConcurrent = options.MaxConcurrentAgents;
         using var semaphore = maxConcurrent > 0 ? new SemaphoreSlim(maxConcurrent) : null;
@@ -193,6 +203,11 @@ public sealed class QueueDrivenRunner(
         try
         {
             var state = workflowConfig.ResolveState(card);
+            if (state?.GateType == GateTypes.StepLoop)
+            {
+                logger.LogError("Card {CardId} is in a step_loop state; queue mode can't run it", card.Id);
+                return;
+            }
             var result = string.Equals(state?.GateType, GateTypes.SystemMerge, StringComparison.OrdinalIgnoreCase)
                 ? await mergeRunner.ExecuteAsync(card.Id, boardId, workspacePath, cancellationToken)
                 : await agentRunner.ExecuteAsync(card.Id, boardId, workspacePath, cancellationToken);

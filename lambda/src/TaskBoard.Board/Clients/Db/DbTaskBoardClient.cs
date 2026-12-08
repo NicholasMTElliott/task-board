@@ -68,7 +68,7 @@ public sealed class DbTaskBoardClient(
             """
             WITH hit AS (
                 SELECT comment_id FROM board_comment
-                WHERE card_id = $1 AND strpos(body, $3) > 0
+                WHERE card_id = $1 AND author_kind = 'agent' AND strpos(body, $3) > 0
                 ORDER BY comment_id DESC LIMIT 1)
             UPDATE board_comment SET body = $2, updated_at_utc = NOW()
             WHERE comment_id IN (SELECT comment_id FROM hit)
@@ -90,7 +90,7 @@ public sealed class DbTaskBoardClient(
     {
         var id = await RequireCardAsync(cardId, cancellationToken);
         await using var cmd = dataSource.CreateCommand(
-            "DELETE FROM board_comment WHERE card_id = $1 AND strpos(body, $2) > 0");
+            "DELETE FROM board_comment WHERE card_id = $1 AND author_kind = 'agent' AND strpos(body, $2) > 0");
         cmd.Parameters.AddWithValue(id);
         cmd.Parameters.AddWithValue(markerSubstring);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
