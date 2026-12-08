@@ -46,6 +46,21 @@ public sealed class GitWorkspaceManager(
     /// <summary>Timeout for network git operations (fetch, push, pull). 2x local timeout.</summary>
     private readonly int _networkTimeout = gitTimeoutSeconds * 2;
 
+    // Concurrent `git worktree add|remove|prune|list` calls on one repository race on .git/worktrees/*
+    // (git reads a sibling's half-written entry: "failed to read .git/worktrees/N/commondir"). Candidate fan-out
+    // creates and removes several worktrees at once, so every `git worktree` call takes a per-repository gate.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> WorktreeGates =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static async Task<(int ExitCode, string Stdout, string Stderr)> RunWorktreeGitAsync(
+        string repoPath, string[] args, CancellationToken cancellationToken)
+    {
+        var gate = WorktreeGates.GetOrAdd(Path.GetFullPath(repoPath), _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        try { return await RunGitAsync(repoPath, args, cancellationToken); }
+        finally { gate.Release(); }
+    }
+
     // ── Worktree methods ──────────────────────────────────────────────
 
     internal static string GetWorktreePath(string repoPath, string branchName, string? worktreeBase = null)
@@ -79,7 +94,7 @@ public sealed class GitWorkspaceManager(
         {
             logger.LogWarning("Stale worktree directory at {Path} — removing and pruning", fullWorktreePath);
             Directory.Delete(fullWorktreePath, recursive: true);
-            try { await RunGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
+            try { await RunWorktreeGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
             catch (GitOperationException) { /* best effort */ }
         }
 
@@ -93,19 +108,19 @@ public sealed class GitWorkspaceManager(
         if (branchExistsLocally)
         {
             logger.LogInformation("Creating worktree at {Path} for existing local branch {Branch}", fullWorktreePath, branchName);
-            await RunGitAsync(repoPath, ["worktree", "add", fullWorktreePath, branchName], cancellationToken);
+            await RunWorktreeGitAsync(repoPath, ["worktree", "add", fullWorktreePath, branchName], cancellationToken);
         }
         else if (branchExistsOnRemote)
         {
             // Create local tracking branch from remote in one step
             logger.LogInformation("Creating worktree at {Path} tracking remote branch {Branch}", fullWorktreePath, branchName);
-            await RunGitAsync(repoPath,
+            await RunWorktreeGitAsync(repoPath,
                 ["worktree", "add", fullWorktreePath, "-b", branchName, $"origin/{branchName}"], cancellationToken);
         }
         else
         {
             logger.LogInformation("Creating worktree at {Path} with new branch {Branch}", fullWorktreePath, branchName);
-            await RunGitAsync(repoPath, ["worktree", "add", fullWorktreePath, "-b", branchName], cancellationToken);
+            await RunWorktreeGitAsync(repoPath, ["worktree", "add", fullWorktreePath, "-b", branchName], cancellationToken);
         }
 
         return fullWorktreePath;
@@ -147,7 +162,7 @@ public sealed class GitWorkspaceManager(
                 "Stale candidate worktree directory at {Path} — removing and pruning",
                 fullWorktreePath);
             Directory.Delete(fullWorktreePath, recursive: true);
-            try { await RunGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
+            try { await RunWorktreeGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
             catch (GitOperationException) { /* best effort */ }
         }
 
@@ -156,7 +171,7 @@ public sealed class GitWorkspaceManager(
         logger.LogInformation(
             "Creating candidate worktree at {Path} on new branch {Branch} from start point {Start}",
             fullWorktreePath, newBranchName, startPoint);
-        await RunGitAsync(repoPath,
+        await RunWorktreeGitAsync(repoPath,
             ["worktree", "add", fullWorktreePath, "-b", newBranchName, startPoint],
             cancellationToken);
 
@@ -226,7 +241,7 @@ public sealed class GitWorkspaceManager(
         // either way.
         try
         {
-            await RunGitAsync(repoPath, ["worktree", "remove", worktreePath, "--force"], cancellationToken);
+            await RunWorktreeGitAsync(repoPath, ["worktree", "remove", worktreePath, "--force"], cancellationToken);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -255,7 +270,7 @@ public sealed class GitWorkspaceManager(
         // over "directory exists" / "branch in use" errors.
         try
         {
-            await RunGitAsync(repoPath, ["worktree", "prune"], cancellationToken);
+            await RunWorktreeGitAsync(repoPath, ["worktree", "prune"], cancellationToken);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -363,7 +378,7 @@ public sealed class GitWorkspaceManager(
     internal async Task<bool> WorktreeExistsAsync(
         string repoPath, string worktreePath, CancellationToken cancellationToken)
     {
-        var (_, stdout, _) = await RunGitAsync(repoPath, ["worktree", "list", "--porcelain"], cancellationToken);
+        var (_, stdout, _) = await RunWorktreeGitAsync(repoPath, ["worktree", "list", "--porcelain"], cancellationToken);
         var normalizedTarget = Path.GetFullPath(worktreePath);
 
         foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
