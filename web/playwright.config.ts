@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 // Run: npm run test:e2e   (needs `docker compose up -d` for Postgres)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const PORT = 5099;
+export const PORT = Number(process.env.AIBOARD_E2E_PORT ?? 5099);
 export const DEV_KEY = "e2e-dev-key";
 export const DEV_USER = "owner@example.com";
 export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
