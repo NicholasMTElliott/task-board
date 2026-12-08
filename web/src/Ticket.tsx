@@ -7,6 +7,8 @@ import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { Sections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
+import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
+import { useFocusLayout } from "./viewport";
 import { actionsFor, askFor, clock, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
@@ -17,13 +19,25 @@ type Props = {
   cards?: CardSummary[];
   /** The owner got here by navigating inside the app: move focus to the heading once the card has loaded. */
   focusHeading: boolean;
+  /** "full" = the Full card view (`#/p/{p}/c/{id}/full`); unset = the card's own page, which is Focus on a phone for a decision. */
+  view?: "full";
   onChanged: () => void;
 };
 
-export function Ticket({ project, cardId, columns, user, queue, focusHeading, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, focusHeading, view, onChanged }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const nextRef = useRef<HTMLAnchorElement>(null);
   const headingFocused = useRef(false);
+  // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
+  const phone = useFocusLayout();
+  const focusLatch = useRef<boolean | null>(null);
+  // Moving between Focus and the Full card puts focus on the new page's heading.
+  const shownView = useRef(view);
+  useEffect(() => {
+    if (shownView.current === view) return;
+    shownView.current = view;
+    headingRef.current?.focus();
+  }, [view]);
   const [actionErr, setActionErr] = useState("");
   const [receipt, setReceipt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -97,11 +111,15 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       )
       : <p className="quiet">Loading…</p>;
   }
+  // The layout is chosen from the workflow too (lanes come from its columns), so a phone waits for both.
+  if (phone && focusLatch.current === null && columns.length === 0) return <p className="quiet">Loading…</p>;
   const loadErr = cardRes.res.status === "failed" ? cardRes.res.error : "";
 
   const card = detail.card;
   const next = queue.find((c) => c.id !== card.id);
   const lane = laneOf(card, columns);
+  if (focusLatch.current === null) focusLatch.current = phone && (lane === "you" || lane === "backlog") && !card.working;
+  const focus = focusLatch.current === true && view !== "full";
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
   const answering = card.column.endsWith("Questions");
@@ -138,6 +156,8 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   let decision: ReactNode = null;
   let generic = false;
   let stepShown = false;
+  // A real decision for the owner (not a loading, failure or "nothing waiting" notice), and what it asks, for "needs you again".
+  let againAsk = "";
   // The last answer was "no open questions" but the latest read failed: that may be out of date, so nothing can be sent yet.
   const decidable = lane === "you" || lane === "backlog";
   const unconfirmed = !settling && decidable && questions !== undefined && questions.length === 0 && questionsRes.res.status === "failed";
@@ -157,6 +177,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     if (decidable && questions === undefined) {
       decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
     } else if (decidable && questions !== undefined && questions.length > 0) {
+      againAsk = "The agent has questions.";
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
@@ -174,14 +195,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
           </>
         );
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blockReason={blockReason} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
+          againAsk = "Approve this plan?";
+          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blockReason={blockReason} compact={focus} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
+          againAsk = `Check step ${stepNow!.label}.`;
           decision = (
             <>
               {banner}
               <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason} compact={focus}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
@@ -196,6 +219,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       }
     } else if (ask) {
       generic = true;
+      againAsk = ask;
       // The note stays on screen; only sending waits for a confirmed read.
       if (unconfirmed) decision = <UnconfirmedBanner onRetry={retry} />;
     }
@@ -242,6 +266,50 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     }
   };
 
+  const designText = detail.sections?.find((s) => s.key === "design")?.content;
+  const readMore = [
+    ...(card.column === "Designed" && designText ? [{ label: "Read design", text: designText }] : []),
+    ...(card.column === "Backlog" && detail.body ? [{ label: "Read full brief", text: detail.body }] : []),
+  ];
+  const genericNode = showDecide && (
+    <GenericDecision verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
+      ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy} blockReason={blockReason}
+      actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} />
+  );
+  const dismissReceipt = () => { setReceipt(""); headingRef.current?.focus(); };
+
+  if (focus) {
+    // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue.
+    const again = !!receipt && !settling && againAsk !== "";
+    // The card moved on behind the owner's back (an agent took it, or another tab moved it).
+    const gone = !receipt && !settling && lane !== "you" && lane !== "backlog";
+    return (
+      <article className="ticket ticket-focus">
+        <FocusHeader project={project} card={card} headingRef={headingRef} />
+
+        {loadErr && <p className="banner error" role="alert">Can't refresh: {loadErr}. Showing the last loaded version.</p>}
+        {actionErr && !showDecide && <p className="error" role="alert">{actionErr}</p>}
+        {refusal && !(showDecide && actionErr === refusal) && (
+          <p className="banner error refusal" aria-live="polite">
+            {refusal} <button className="link" onClick={() => setRefusal("")}>Dismiss</button>
+          </p>
+        )}
+
+        {receipt && <Receipt text={receipt} project={project} cardId={cardId} next={next} nextRef={nextRef} compact onDismiss={dismissReceipt} />}
+        {again && <NeedsAgain ask={againAsk} onContinue={dismissReceipt} />}
+        {gone && <NoLongerNeeds project={project} card={card} next={next} />}
+
+        {!again && !gone && (
+          <>
+            {dependencyNote}
+            {decision}
+            {genericNode}
+          </>
+        )}
+      </article>
+    );
+  }
+
   return (
     <article className="ticket">
       <nav className="crumbs" aria-label="Breadcrumb">
@@ -249,6 +317,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
         {detail.parent && (
           <a href={`#/p/${project}/c/${detail.parent.id}`}>#{detail.parent.id} {detail.parent.title}</a>
         )}
+        {focusLatch.current === true && <a href={`#/p/${project}/c/${cardId}`}>Back to decision</a>}
       </nav>
 
       <header className="ticket-head">
@@ -275,20 +344,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
         </p>
       )}
 
-      {receipt && (
-        <div className="receipt">
-          <p role="status">{receipt}</p>
-          <p className="receipt-next">
-            {/* One node whose text and target follow the live queue, so focus on it survives a poll. */}
-            <a ref={nextRef} key="primary" className="next-link" href={next ? `#/p/${project}/c/${next.id}` : `#/p/${project}`}>
-              {next ? `Review next: #${next.id} ${next.title}` : "Back to inbox"}
-            </a>
-            {!next && <span className="receipt-empty"> Nothing else needs you right now.</span>}
-            {next && <a key="secondary" className="inbox-link" href={`#/p/${project}`}>Back to inbox</a>}
-            <button className="link" onClick={() => { setReceipt(""); headingRef.current?.focus(); }}>Dismiss</button>
-          </p>
-        </div>
-      )}
+      {receipt && <Receipt text={receipt} project={project} cardId={cardId} next={next} nextRef={nextRef} compact={false} onDismiss={dismissReceipt} />}
 
       {done && <p className="outcome">{done}</p>}
 
@@ -302,11 +358,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
 
       {decision}
 
-      {showDecide && (
-        <GenericDecision verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} ask={ask}
-          answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy} blockReason={blockReason}
-          actions={actionsFor(card, columns)} onMove={move} />
-      )}
+      {genericNode}
 
       {detail.children.length > 0 && (
         <section aria-labelledby="children-h">

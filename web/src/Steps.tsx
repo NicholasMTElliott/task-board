@@ -1,9 +1,10 @@
 import { useContext, useEffect, useId, useState, type ReactNode } from "react";
 import "./steps.css";
 import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
-import { BarButton, Composer, DecisionBar, RequestChangesButtons, useComposer } from "./DecisionBar";
+import { BarButton, Composer, DecisionBar, RequestChangesButtons, useBarGate, useComposer } from "./DecisionBar";
 import { useNoteDraft } from "./drafts";
-import { EvidenceList, EvidenceOpener } from "./Evidence";
+import { EvidenceList, EvidenceOpener, showEvidence } from "./Evidence";
+import { ClampedText, ProofSummary } from "./ProofParts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -115,8 +116,10 @@ function ApprovalModeControl({ mode, setMode, visibleLegend }: {
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, blockReason, onSubmit, onDone, onFailed, onModeChanged }: {
+export function ContractDecision({ project, cardId, info, blockReason, compact = false, onSubmit, onDone, onFailed, onModeChanged }: {
   project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Phone Focus layout: ask, proof summary, folded detail, then the bar. */
+  compact?: boolean;
   /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
   blockReason?: string;
   /** The server refused or failed: re-read, so what is on screen is the current decision. */
@@ -128,7 +131,8 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
   const [err, setErr] = useState("");
   const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
   const stops = planStops(info.steps, mode);
-  const composer = useComposer(note.trim() !== "");
+  const gate = useBarGate(compact);
+  const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
@@ -153,6 +157,55 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
     }
   };
 
+  if (compact) {
+    const quote = `${info.steps.length} ${info.steps.length === 1 ? "step" : "steps"}. ${stopSummary(stops, mode)}`;
+    return (
+      <section className="decide focus-decide" aria-label="Decision">
+        <h2 className="ask">Approve this plan?</h2>
+        <ProofSummary gate={gate}>
+          <p className="plan-sum">
+            {info.steps.length} {info.steps.length === 1 ? "step" : "steps"}, one commit each.{" "}
+            <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
+            Code review may add fix steps.
+          </p>
+          <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend />
+          {modeErr && <p className="error" role="alert">{modeErr}</p>}
+        </ProofSummary>
+        <details className="focus-extra">
+          <summary>Planned stops ({stops.stops})</summary>
+          {stops.stops === 0
+            ? <p className="quiet">No planned stops: each step is accepted when its check passes.</p>
+            : (
+              <ul className="plain-list">
+                {info.steps.map((s, i) => stops.reasons[i] && (
+                  <li key={s.id}><span className="step-label">{s.label}</span> {s.title} <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span></li>
+                ))}
+              </ul>
+            )}
+        </details>
+        <details className="focus-extra">
+          <summary>All {info.steps.length} step titles</summary>
+          <ol className="plain-list">
+            {info.steps.map((s) => <li key={s.id}>{s.title}</li>)}
+          </ol>
+        </details>
+        <details className="focus-extra">
+          <summary>Criteria, checks and proof</summary>
+          <PlanSteps steps={info.steps} stops={stops} />
+        </details>
+        <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err}
+          quote={quote} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
+        {err && !composer.open && <p className="error" role="alert">{err}</p>}
+        {!(composer.open) && (
+          <DecisionBar blockReason={blockReason} gate={gate}>
+            <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+            <BarButton primary busy={busy} onClick={() => act(true)}>Approve plan</BarButton>
+          </DecisionBar>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="decide" aria-label="Decision">
       <p className="ask">Approve this plan?</p>
@@ -163,20 +216,7 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
         <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
         Code review may add fix steps.
       </p>
-      <ol className="plan">
-        {info.steps.map((s, i) => (
-          <li key={s.id}>
-            <p className="plan-title">
-              {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
-            </p>
-            <ul className="criteria">
-              {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
-            </ul>
-            <p className="plan-meta">{s.checkCommand ? <>Check: <code>{s.checkCommand}</code></> : "No automatic check"}</p>
-            {s.proof && <p className="plan-meta">Proof: {s.proof}</p>}
-          </li>
-        ))}
-      </ol>
+      <PlanSteps steps={info.steps} stops={stops} />
       <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err} />
       {err && !composer.open && <p className="error" role="alert">{err}</p>}
       <DecisionBar blockReason={blockReason}>
@@ -187,10 +227,32 @@ export function ContractDecision({ project, cardId, info, blockReason, onSubmit,
   );
 }
 
+/** Every step of a proposed plan with its criteria, check and proof, and where it stops for the owner. */
+function PlanSteps({ steps, stops }: { steps: Step[]; stops: PlanStops }) {
+  return (
+    <ol className="plan">
+      {steps.map((s, i) => (
+        <li key={s.id}>
+          <p className="plan-title">
+            {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
+          </p>
+          <ul className="criteria">
+            {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
+          </ul>
+          <p className="plan-meta">{s.checkCommand ? <>Check: <code>{s.checkCommand}</code></> : "No automatic check"}</p>
+          {s.proof && <p className="plan-meta">Proof: {s.proof}</p>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, heading, blockReason, onSubmit, onDone, onFailed }: {
+export function StepDecision({ project, cardId, step, attempt, heading, blockReason, compact = false, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
+  /** Phone Focus layout: ask, proof summary, evidence strip, folded detail, then the bar. */
+  compact?: boolean;
   /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
   blockReason?: string;
   onFailed: (message: string) => void;
@@ -200,7 +262,10 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
-  const composer = useComposer(note.trim() !== "");
+  const gate = useBarGate(compact);
+  const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
+  const openEvidence = useContext(EvidenceOpener);
+  const [extrasOpen, setExtrasOpen] = useState(false);
 
   const act = async (accept: boolean) => {
     if (!accept && !note.trim()) {
@@ -224,6 +289,62 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
       setBusy(false);
     }
   };
+
+  if (compact) {
+    const askText = failed ? `Step ${step.label} stopped. What should the agent do?` : `Accept step ${step.label}: ${step.title}?`;
+    const shown = attempt.evidence.filter((e) => !e.duplicatesCheckOutput);
+    const linked = (i: number) => shown.some((e) => e.criterionIndex === i);
+    const unlinked = step.doneCriteria.filter((_, i) => !linked(i)).length;
+    const quote = [`Step ${step.label}: ${step.title}`, ...step.doneCriteria.map((c) => `- ${c}`)].join("\n");
+    // The evidence list sits in the folded section; opening an item there must show it first (the viewer, when it replaces the
+    // default opener, needs no list on screen).
+    const open = (id: string) => {
+      if (openEvidence === showEvidence) {
+        setExtrasOpen(true);
+        setTimeout(() => openEvidence(id), 0);
+      } else openEvidence(id);
+    };
+    const composing = failed || composer.open;
+    return (
+      <section className="decide focus-decide" aria-label="Decision">
+        <p className="step-pos">{heading}</p>
+        <h2 className="ask">{askText}</h2>
+        <ProofSummary gate={gate}>
+          {attempt.verdict && <ClampedText text={attempt.verdict} />}
+          {attempt.ownerNote && <OwnerAsk text={attempt.ownerNote} max={3} inline />}
+          <CheckRow attempt={attempt} />
+          <FocusCallouts callouts={attempt.callouts} />
+        </ProofSummary>
+        <FocusNotes callouts={attempt.callouts} />
+        <EvidenceStrip evidence={shown} attempt={attempt} onOpen={open} />
+        <details className="focus-extra" open={extrasOpen} onToggle={(e) => setExtrasOpen((e.target as HTMLDetailsElement).open)}>
+          <summary>
+            {step.doneCriteria.length} {step.doneCriteria.length === 1 ? "criterion" : "criteria"}
+            {unlinked > 0 ? `, ${unlinked} without linked evidence` : ""}
+          </summary>
+          <Criteria step={step} attempt={attempt} />
+          {/* Mounted when opened, so the images behind a closed fold aren't fetched. */}
+          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />}
+        </details>
+        {previous && (
+          <LazyDisclosure className="compare focus-extra" summary={`Compare with previous attempt (${previous.n})`}>
+            <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+          </LazyDisclosure>
+        )}
+        {/* A failed attempt can only be answered: its field is always open, with the main action inside it. */}
+        <Composer c={failed ? { ...composer, open: true } : composer} force={failed}
+          label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err}
+          quote={quote} sendLabel={failed ? "Retry with this answer" : undefined} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
+        {err && !composing && <p className="error" role="alert">{err}</p>}
+        {!composing && (
+          <DecisionBar blockReason={blockReason} gate={gate}>
+            <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+            <BarButton primary busy={busy} onClick={() => act(true)}>Accept step {step.label}</BarButton>
+          </DecisionBar>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="decide" aria-label="Decision">
@@ -368,14 +489,34 @@ function ServerCheck({ attempt }: { attempt: Attempt }) {
   );
 }
 
+/** Phone check row: the result and the size of the change on one line; with output, the row itself opens it ("View output"). */
+function CheckRow({ attempt }: { attempt: Attempt }) {
+  // The size of the change is on the server diff button below, so the row stays on one line.
+  const line = <CheckBadge attempt={attempt} withExit />;
+  if (!attempt.checkOutput?.trim()) return <p className="check-line">{line}</p>;
+  return (
+    <details className="server-check check-row">
+      <summary className="check-line">{line} <span className="more-link">View output</span></summary>
+      <p className="quiet"><span className="src src-server">From the server</span></p>
+      <pre className="agent-text">{attempt.checkOutput}</pre>
+    </details>
+  );
+}
+
 /** The owner's own change request that started this attempt; long ones collapse after 6 lines. Plain text. */
-function OwnerAsk({ text }: { text: string }) {
+function OwnerAsk({ text, max = 6, inline = false }: { text: string; max?: number; inline?: boolean }) {
   const lines = text.split("\n");
-  const rest = lines.slice(6).join("\n");
+  const rest = lines.slice(max).join("\n");
   return (
     <div className="you-asked">
-      <p className="you-asked-title">You asked:</p>
-      <pre className="agent-text">{lines.slice(0, 6).join("\n")}</pre>
+      {inline
+        ? <p className="agent-text you-asked-inline"><strong className="you-asked-title">You asked:</strong> {lines.slice(0, max).join("\n")}</p>
+        : (
+          <>
+            <p className="you-asked-title">You asked:</p>
+            <pre className="agent-text">{lines.slice(0, max).join("\n")}</pre>
+          </>
+        )}
       {rest.trim() && (
         <details>
           <summary>Show the rest of your request</summary>
@@ -430,6 +571,72 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
           <strong>{c.level}</strong> {c.text}
         </li>
       ))}
+    </ul>
+  );
+}
+
+/** One callout's text; a long blocker is capped at six lines with Show all, never hidden. */
+function CalloutText({ level, text }: { level: string; text: string }) {
+  const [all, setAll] = useState(false);
+  const long = text.length > 300 || text.split("\n").length > 6;
+  return (
+    <>
+      <span className={all ? undefined : "clamp-6"}><strong>{level}</strong> {text}</span>
+      {long && <button type="button" className="link show-all" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show less" : "Show all"}</button>}
+    </>
+  );
+}
+
+/** Phone callouts that decide: blockers and cautions, always visible (never inside a disclosure). Plain text. */
+function FocusCallouts({ callouts }: { callouts: Callout[] }) {
+  const shown = callouts.filter((c) => c.level !== "NOTE").sort((a, b) => calloutOrder[a.level] - calloutOrder[b.level]);
+  if (shown.length === 0) return null;
+  return (
+    <ul className="callouts">
+      {shown.map((c, i) => (
+        <li key={i} className={`callout callout-${c.level.toLowerCase()}`}>
+          <CalloutText level={c.level} text={c.text} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Notes are folded, below the proof summary. */
+function FocusNotes({ callouts }: { callouts: Callout[] }) {
+  const notes = callouts.filter((c) => c.level === "NOTE");
+  if (notes.length === 0) return null;
+  return (
+    <details className="notes-fold">
+      <summary>{notes.length === 1 ? "1 note" : `${notes.length} notes`}</summary>
+      <ul className="callouts">
+        {notes.map((c, i) => <li key={i} className="callout callout-note"><strong>NOTE</strong> {c.text}</li>)}
+      </ul>
+    </details>
+  );
+}
+
+const evidenceWord: Record<string, string> = { image: "image", video: "video", diff: "diff", log: "log", markdown: "note" };
+
+/** The evidence as a few big buttons: "Agent image: Home with progress", "Server diff: 2 files, +10 −3". */
+function EvidenceStrip({ evidence, attempt, onOpen }: { evidence: Attempt["evidence"]; attempt: Attempt; onOpen: (elementId: string) => void }) {
+  if (evidence.length === 0) return <p className="quiet no-evidence">No evidence attached.</p>;
+  return (
+    <ul className="ev-strip" aria-label="Evidence">
+      {evidence.map((e) => {
+        const who = e.source === "server" ? "Server" : "Agent";
+        const label = e.kind === "diff" && e.source === "server" && attempt.filesChanged !== null
+          ? `${attempt.filesChanged} ${attempt.filesChanged === 1 ? "file" : "files"}, +${attempt.linesAdded ?? 0} −${attempt.linesRemoved ?? 0}`
+          : e.caption;
+        return (
+          <li key={e.id}>
+            <button type="button" className="strip-item" onClick={() => onOpen(`ev-s-${e.id}`)}>
+              <span>{who} {evidenceWord[e.kind] ?? e.kind}: {label}</span>
+              <span aria-hidden="true">›</span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }

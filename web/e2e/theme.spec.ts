@@ -1,4 +1,5 @@
 import { test, expect, projectUrl, axe, samplePng } from "./fixtures";
+import { inFirstViewport, tapTargets } from "./ux";
 
 test.describe("Theme and layout", () => {
   test("dark mode follows the OS and keeps AA contrast", async ({ owner, seed }) => {
@@ -54,29 +55,41 @@ test.describe("Theme and layout", () => {
     }
 
     const decide = owner.getByRole("region", { name: "Decision" });
-    // The first screen holds the question and the check result; the large text is the question, not the title.
-    await expect(decide.locator(".ask")).toBeInViewport();
-    await expect(decide.locator(".check-line")).toBeInViewport();
     const isPhone = (owner.viewportSize()?.width ?? 1280) <= 640; // this test also runs in the desktop project
+    const accept = decide.getByRole("button", { name: "Accept step 1" });
     if (isPhone) {
+      // Focus: the question, the check result and the main action are all on the first screen, no scrolling, and
+      // everything a thumb has to hit is 44 px.
+      await inFirstViewport(decide.locator(".ask"), "the question");
+      await inFirstViewport(decide.locator(".check-line"), "the check result");
+      await inFirstViewport(accept, "Accept step 1");
+      expect(await tapTargets(owner), "controls under 44 px").toEqual([]);
       const sizes = await owner.evaluate(() => ({
-        h1: parseFloat(getComputedStyle(document.querySelector(".ticket-head h1")!).fontSize),
+        h1: parseFloat(getComputedStyle(document.querySelector(".focus-head h1")!).fontSize),
         ask: parseFloat(getComputedStyle(document.querySelector(".decide .ask")!).fontSize),
       }));
-      expect(sizes.h1).toBeLessThan(sizes.ask);
-    }
-    await expect(owner.locator(".ticket-head .where")).toHaveText("Task · P1 · Estimate 3 · in Step Review");
+      expect(sizes.h1, "the question is the large text, not the title").toBeLessThan(sizes.ask);
+      expect((await accept.boundingBox())!.height, "main action height").toBeGreaterThanOrEqual(48);
+      await expect(decide.getByRole("button", { name: "Request changes" })).toBeVisible();
+      // The timeline and the rest are on the Full card.
+      await owner.goto(projectUrl(seed, id) + "/full");
+      await expect(owner.locator(".steps")).toBeVisible();
+    } else {
+      // The first screen holds the question and the check result.
+      await expect(decide.locator(".ask")).toBeInViewport();
+      await expect(decide.locator(".check-line")).toBeInViewport();
+      await expect(owner.locator(".ticket-head .where")).toHaveText("Task · P1 · Estimate 3 · in Step Review");
 
-    // The evidence comes before the buttons, and no note box sits between them until it is asked for.
-    const accept = decide.getByRole("button", { name: "Accept step 1" });
-    const img = await decide.locator(".evidence-list img").boundingBox();
-    const box = await accept.boundingBox();
-    expect(img!.y, "first evidence image is above Accept").toBeLessThan(box!.y);
-    await expect(decide.locator("textarea")).toHaveCount(0);
-    await accept.scrollIntoViewIfNeeded();
-    await expect(accept).toBeInViewport();
-    expect(box!.height, "touch target height").toBeGreaterThanOrEqual(40);
-    await expect(decide.getByRole("button", { name: "Request changes" })).toBeVisible();
+      // The evidence comes before the buttons, and no note box sits between them until it is asked for.
+      const img = await decide.locator(".evidence-list img").boundingBox();
+      const box = await accept.boundingBox();
+      expect(img!.y, "first evidence image is above Accept").toBeLessThan(box!.y);
+      await expect(decide.locator("textarea")).toHaveCount(0);
+      await accept.scrollIntoViewIfNeeded();
+      await expect(accept).toBeInViewport();
+      expect(box!.height, "touch target height").toBeGreaterThanOrEqual(40);
+      await expect(decide.getByRole("button", { name: "Request changes" })).toBeVisible();
+    }
 
     // A timeline row's status chip sits on its own row, clear of the step number.
     for (const row of await owner.locator(".steps > li > details > summary").all()) {

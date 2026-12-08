@@ -120,6 +120,12 @@ test.describe("Touch targets and safe areas @phone-only", () => {
     await seed.depend(des, blocker);
     await open(owner, projectUrl(seed, des));
     await expect(owner.locator(".dependency-note")).toBeVisible();
+    await expectBigEnough(owner, "design approval in Focus (dependency note, Read design, Add note)");
+    await owner.getByText("Add note").click();
+    await expectBigEnough(owner, "design approval in Focus, note open");
+    // The sections and manual moves live on the Full card.
+    await open(owner, projectUrl(seed, des) + "/full");
+    await expect(owner.locator(".dependency-note")).toBeVisible();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await expectBigEnough(owner, "design approval with a dependency note and the section editor");
     await owner.getByRole("button", { name: "Cancel" }).click();
@@ -175,7 +181,7 @@ test.describe("Touch targets and safe areas @phone-only", () => {
 
   test("helpers: inFirstViewport accepts what is on the first screen and rejects what is not", async ({ owner, seed }) => {
     const id = await stepReview(seed);
-    await open(owner, projectUrl(seed, id));
+    await open(owner, projectUrl(seed, id) + "/full"); // the Full card has the comment box far below the first screen
     await inFirstViewport(owner.locator(".wordmark"), "wordmark");
     await expect(inFirstViewport(owner.locator(".comment-box button"), "Post comment")).rejects.toThrow(/Post comment/);
     // Scrolled pages are never "first viewport".

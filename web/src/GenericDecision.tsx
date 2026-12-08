@@ -1,18 +1,23 @@
+import { useState } from "react";
 import type { Action, Chunk } from "./board";
-import { clock } from "./board";
-import { BarButton, DecisionBar } from "./DecisionBar";
+import { clock, consequenceFor } from "./board";
+import { BarButton, DecisionBar, useBarGate } from "./DecisionBar";
+import { ClampedText, ProofSummary, ReadMore } from "./ProofParts";
 
 /**
  * The decision for a card that is only moved (Backlog, Designed, Tested, Error, plain answers): the agent's result,
  * the question, an optional note, then the column moves. All agent text renders as plain text.
+ * `compact` is the phone Focus layout: the question, a short proof summary, folded reading, then the bar.
  */
-export function GenericDecision({ verdict, headline, gateChunks, missingProof, ask, answering, note, onNote, actionErr, busy, blockReason, actions, onMove }: {
+export function GenericDecision({ verdict, headline, gateChunks, missingProof, hasHistory, ask, answering, note, onNote, actionErr, busy, blockReason, actions, onMove, compact = false, readMore = [] }: {
   /** The headline result split into its first paragraph and the rest. */
   verdict: { verdict: string; rest: string } | null;
   headline: Chunk | undefined;
   /** Same-run gate checks, shown after the headline. */
   gateChunks: Chunk[];
   missingProof: boolean;
+  /** The card has any history entries (so "read What happened" has something to point at). */
+  hasHistory: boolean;
   ask: string;
   /** The card is in a Questions column: the note is the answer. */
   answering: boolean;
@@ -24,43 +29,113 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, a
   blockReason?: string;
   actions: Action[];
   onMove: (to: string, needsAnswer: boolean) => void;
+  compact?: boolean;
+  /** Folded reading for the phone layout ("Read design", "Read full brief"): plain text. */
+  readMore?: { label: string; text: string }[];
 }) {
-  return (
-    <section className="decide" aria-label="Decision">
-      {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
-      {headline && (
-        <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
-      )}
-      {missingProof && (
-        <p className="proof-missing">No agent result is recorded for this decision. Read What happened below before deciding.</p>
-      )}
-      <p className="ask">{ask}</p>
+  const gate = useBarGate(compact);
+  // The phone's note: a field behind "Add note" with Done / Cancel; Cancel puts back what was there when it opened.
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteBefore, setNoteBefore] = useState("");
+  const ordered = [...actions.filter((a) => !a.primary), ...actions.filter((a) => a.primary)];
+  const primary = actions.find((a) => a.primary);
+  const buttons = ordered.map((a) => (
+    <BarButton key={a.to} primary={a.primary} busy={busy} onClick={() => onMove(a.to, answering && a.primary === true)}>
+      {answering && a.primary ? "Send answer" : a.label}
+    </BarButton>
+  ));
 
-      {headline && verdict?.rest && (
-        <div className="evidence">
-          <p className="evidence-title">From the agent: {headline.title}</p>
-          <pre className="agent-text">{verdict.rest.split("\n").slice(0, 10).join("\n")}</pre>
-        </div>
-      )}
-      {gateChunks.map((g) => (
-        <div className="evidence gate-warning" key={g.eventId}>
-          <p className="evidence-title">{g.title}, same run</p>
-          <pre className="agent-text">{g.text.split("\n").slice(0, 8).join("\n")}</pre>
-        </div>
-      ))}
+  if (!compact) {
+    return (
+      <section className="decide" aria-label="Decision">
+        {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
+        {headline && (
+          <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
+        )}
+        {missingProof && (
+          <p className="proof-missing">
+            No agent result is recorded for this decision.{hasHistory ? " Read What happened below before deciding." : ""}
+          </p>
+        )}
+        <p className="ask">{ask}</p>
 
-      <label className="note">
-        {answering ? "Your answer" : "Note for the agent (optional)"}
-        <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={answering ? 3 : 2} />
-      </label>
-      {actionErr && <p className="error" role="alert">{actionErr}</p>}
-      <DecisionBar blockReason={blockReason}>
-        {[...actions.filter((a) => !a.primary), ...actions.filter((a) => a.primary)].map((a) => (
-          <BarButton key={a.to} primary={a.primary} busy={busy} onClick={() => onMove(a.to, answering && a.primary === true)}>
-            {answering && a.primary ? "Send answer" : a.label}
-          </BarButton>
+        {headline && verdict?.rest && (
+          <div className="evidence">
+            <p className="evidence-title">From the agent: {headline.title}</p>
+            <pre className="agent-text">{verdict.rest.split("\n").slice(0, 10).join("\n")}</pre>
+          </div>
+        )}
+        {gateChunks.map((g) => (
+          <div className="evidence gate-warning" key={g.eventId}>
+            <p className="evidence-title">{g.title}, same run</p>
+            <pre className="agent-text">{g.text.split("\n").slice(0, 8).join("\n")}</pre>
+          </div>
         ))}
-      </DecisionBar>
+
+        <label className="note">
+          {answering ? "Your answer" : "Note for the agent (optional)"}
+          <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={answering ? 3 : 2} />
+        </label>
+        {actionErr && <p className="error" role="alert">{actionErr}</p>}
+        <DecisionBar blockReason={blockReason}>{buttons}</DecisionBar>
+      </section>
+    );
+  }
+
+  return (
+    <section className="decide focus-decide" aria-label="Decision">
+      <h2 className="ask">{ask}</h2>
+      <ProofSummary gate={gate}>
+        {verdict?.verdict && <ClampedText text={headline && verdict.rest ? `${verdict.verdict}\n${verdict.rest}` : verdict.verdict} />}
+        {headline && (
+          <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
+        )}
+        {missingProof && (
+          <p className="proof-missing">
+            No agent result is recorded for this decision.{hasHistory ? " The full card has what happened." : ""}
+          </p>
+        )}
+        {gateChunks.map((g) => {
+          const [first, ...rest] = g.text.split("\n").filter((l) => l.trim());
+          return (
+            <details className="gate-line" key={g.eventId}>
+              <summary><span>{g.title}, same run: {first ?? ""}</span> <span className="more-link">Details</span></summary>
+              {rest.length > 0 && <pre className="agent-text">{rest.join("\n")}</pre>}
+            </details>
+          );
+        })}
+      </ProofSummary>
+      {readMore.map((r) => <ReadMore key={r.label} label={r.label} text={r.text} />)}
+      {primary && !answering && <p className="consequence">{consequenceFor(primary.to)}</p>}
+
+      {answering
+        ? (
+          <label className="note">
+            Your answer
+            <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={4} />
+          </label>
+        )
+        : (
+          <details className="add-note focus-extra" open={noteOpen}>
+            {/* Controlled by this state alone (the native toggle is cancelled), so Done and Cancel can close it without racing the toggle event. */}
+            <summary onClick={(e) => {
+              e.preventDefault();
+              if (!noteOpen) setNoteBefore(note);
+              setNoteOpen(!noteOpen);
+            }}>{note.trim() ? "Edit note" : "Add note"}{note.trim() && !noteOpen ? " (kept)" : ""}</summary>
+            <label className="note">
+              Note for the agent (optional)
+              <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={4} />
+            </label>
+            <div className="actions">
+              <button type="button" onClick={() => { onNote(noteBefore); setNoteOpen(false); }}>Cancel</button>
+              <button type="button" className="note-done" onClick={() => setNoteOpen(false)}>Done</button>
+            </div>
+          </details>
+        )}
+      {actionErr && <p className="error" role="alert">{actionErr}</p>}
+      {/* Answering keeps the main action next to the field it sends; every other decision uses the pinned bar. */}
+      <DecisionBar blockReason={blockReason} gate={answering ? undefined : gate}>{buttons}</DecisionBar>
     </section>
   );
 }

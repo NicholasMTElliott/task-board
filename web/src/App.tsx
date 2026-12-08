@@ -89,7 +89,7 @@ export function App() {
           // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
           // response for the previous card can never be sent to or shown on this one.
           <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
-            queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} onChanged={refresh} />
+            queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view} onChanged={refresh} />
         )}
       </main>
     </div>

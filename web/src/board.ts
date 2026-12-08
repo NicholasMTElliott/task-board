@@ -224,6 +224,19 @@ export function receiptFor(to: string, posted: boolean): string {
   return `${sent}Moved to ${to}.`;
 }
 
+/** What the main action will do, said before the owner taps it (the receipt says it again afterwards, `receiptFor`). */
+export function consequenceFor(to: string): string {
+  if (to === "Ready for Contract") return "Approving lets an agent split the work into small steps for you to approve.";
+  if (to.startsWith("Ready for ")) {
+    const stage = to.slice("Ready for ".length).toLowerCase();
+    return `This queues the card for ${stage}. You hear back when the agent finishes ${stage}.`;
+  }
+  if (to === "Tested") return "This accepts the work as it is; the card then waits for your final approval.";
+  if (to === "Approved") return "Approval queues the merge. The worker records the commit after it lands.";
+  if (to === "Backlog") return "This parks the card in the backlog.";
+  return `This moves the card to ${to}.`;
+}
+
 /** "Step 2 of 5: Add the greeting", or "All 5 steps accepted". Empty when the card has no steps. */
 export function stepLine(card: CardSummary): string {
   const p = card.steps;

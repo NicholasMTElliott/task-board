@@ -4,3 +4,18 @@
 .bar-blocked { color: var(--stop); font-weight: 700; }
 button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 .composer { margin-top: 0.5rem; }
+
+/* Pinned bar: opaque paper with a control-coloured top edge, clear of the home indicator. Static where there is no room. */
+.decision-bar.sticky {
+  position: sticky; bottom: 0; z-index: 5; margin: 0.75rem -1.25rem 0; padding: 0.6rem 1.25rem calc(0.6rem + env(safe-area-inset-bottom));
+  background: var(--paper); border-top: 1px solid var(--control);
+}
+.decision-bar.sticky .bar-status { margin-bottom: 0.4rem; }
+.decision-bar.sticky .actions { flex-wrap: nowrap; }
+/* Sized by their words, then the leftover is shared: a label never wraps to a second line when it can have a few more pixels. */
+.decision-bar.sticky .actions > button { flex: 1 1 auto; min-width: 0; padding-inline: 0.7rem; }
+.decision-bar.sticky .actions > button.primary { flex: 1.6 1 auto; }
+@media (max-width: 40rem) {
+  .decision-bar .actions > button { flex: 1 1 auto; }
+}
+.decision-bar.away { visibility: hidden; }

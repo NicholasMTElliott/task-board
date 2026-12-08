@@ -193,7 +193,7 @@ test.describe("Card sections", () => {
     const long = "x".repeat(300);
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", long);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // the sections live on the Full card (Focus has none)
     await expect(owner.locator(".section-text")).toBeVisible();
     await owner.waitForLoadState("networkidle");
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
