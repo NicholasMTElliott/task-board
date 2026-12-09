@@ -98,7 +98,7 @@ public class ValidationRunnerTests
     [Fact]
     public async Task DockerProbeReportsMissingImage_EmitsWarning_NotError()
     {
-        // A workflow that registers docker-opencode in candidates but the
+        // A workflow that registers docker-claude-qwen in candidates but the
         // image isn't built locally — example-project's v0.0.15 reproduction. Validation
         // should warn (not error) so the operator sees the problem before
         // running a card.
@@ -115,7 +115,7 @@ public class ValidationRunnerTests
                     [
                         new WorkflowStep(
                             Name: "implement", Role: "ba", TaskPrompt: "do",
-                            Candidates: [new CandidateOverride("docker-opencode")],
+                            Candidates: [new CandidateOverride("docker-claude-qwen")],
                             Evaluator: new EvaluatorConfig("ba", TaskPrompt: "judge")),
                     ]),
                 ["Done"] = new("Done", null, "terminal", null, new Dictionary<string, TransitionTarget>()),
@@ -127,7 +127,7 @@ public class ValidationRunnerTests
 
         var dockerProbe = new FakeDockerProbe([
             new DockerImageCheck(
-                "docker-opencode", "aiboard-opencode-sandbox:latest",
+                "docker-claude-qwen", "aiboard-agent-sandbox:latest",
                 ExistsLocally: false,
                 ProbeError: "No such image"),
         ]);

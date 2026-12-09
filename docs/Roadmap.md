@@ -170,7 +170,7 @@ React UI ──HTTPS──▶ C# API + scheduler ── Postgres + artifact stor
 |---|---|---|
 | Claude Code | Subscription login (`claude -p` still bills the plan as of 2026-12) | Concurrent-run cap you set (default 2); extra jobs queue visibly. Switch per harness: `subscription \| apiKey \| off` |
 | Codex CLI | ChatGPT login, one writable `auth.json` per worker | Runs serialized per login so token refreshes persist |
-| Qwen (local llama.cpp) | None | Runs through `docker-claude-qwen` (Claude Code pointed at llama.cpp, D16); `docker-opencode` is deprecated. Not yet isolated: `llm-net` has internet access (see §7) |
+| Qwen (local llama.cpp) | None | Runs through `docker-claude-qwen` (Claude Code pointed at llama.cpp, D16). Not yet isolated: `llm-net` has internet access (see §7) |
 | Google (`agy`) | Consumer login | Medium priority. Built only if container sign-in works |
 
 **Quota out**: the job waits and the reset time is shown. A substitution is always announced and needs your OK.
@@ -348,6 +348,4 @@ The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every 
 - Agent containers must not reach Postgres or the API. Today's Docker executors default to `NetworkMode=host`, and the dev DB uses `aiboard/aiboard`; a prompt-injected agent could write board rows directly. Fix with the Phase 3 internal network + egress proxy, and a non-default DB password.
 
 - `llm-net` (the local-model network) is an ordinary Docker bridge with internet access, shared with ComfyUI, comfy-edit-chat and prompt-enhancer. A Qwen agent container can reach the internet and those services. Fix with the Phase 3 internal network + egress proxy.
-- Git refuses the bind-mounted `/workspace` ("dubious ownership") inside the agent images, and production sets no `safe.directory`, so an agent running `git` in its container fails. Add `safe.directory=/workspace` for agent containers.
-- Remove the deprecated `docker-opencode` executor, image and parser (D16). Known defects until then: it ignores `SchemaOverride` (no evaluator verdict), its stderr "404" heuristic fails runs, and `opencode run` is silent until done, so the 20-minute inactivity check can kill a working run.
 - Exact specialist-review shortlist (~8), chosen from usage data.

@@ -35,7 +35,7 @@ public class EvaluatorScoringDeserializationTests
               "taskPrompt": "design it",
               "candidates": [
                 { "provider": "docker-claude-cli" },
-                { "provider": "docker-opencode" }
+                { "provider": "docker-claude-qwen" }
               ],
               "evaluator": {
                 "role": "evaluator",
@@ -93,7 +93,7 @@ public class EvaluatorScoringDeserializationTests
                   "name": "create_design",
                   "role": "designer",
                   "taskPrompt": "design it",
-                  "candidates": [{ "provider": "docker-opencode" }],
+                  "candidates": [{ "provider": "docker-claude-qwen" }],
                   "evaluator": { "role": "evaluator", "taskPrompt": "judge" }
                 }
               ],

@@ -215,7 +215,7 @@ public class WorkflowConfigTests
     public void GetAllReferencedProviders_IncludesRoleAndCandidateProviders()
     {
         // Workflow uses claude-cli for the step's role but routes one candidate
-        // through codex and another through docker-opencode. The probe needs to
+        // through codex and another through docker-claude-qwen. The probe needs to
         // see ALL three providers so it can check ALL the relevant images.
         var config = MakeConfig(
             roles: new Dictionary<string, WorkflowRole>
@@ -230,7 +230,7 @@ public class WorkflowConfigTests
                     TaskPrompt: "do",
                     Candidates:
                     [
-                        new CandidateOverride("docker-opencode"),
+                        new CandidateOverride("docker-claude-qwen"),
                         new CandidateOverride("codex"),
                     ],
                     Evaluator: new EvaluatorConfig("impl", TaskPrompt: "judge")),
@@ -239,7 +239,7 @@ public class WorkflowConfigTests
         var providers = config.GetAllReferencedProviders();
 
         Assert.Contains("claude-cli", providers);
-        Assert.Contains("docker-opencode", providers);
+        Assert.Contains("docker-claude-qwen", providers);
         Assert.Contains("codex", providers);
     }
 

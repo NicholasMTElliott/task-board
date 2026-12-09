@@ -23,7 +23,15 @@ public static class StartupConfigValidator
     /// cross-check role/fallback provider names against the same source of
     /// truth without duplicating the list.
     /// </summary>
-    internal static readonly string[] KnownAgentExecutors = { "stub", "claude-cli", "docker-claude-cli", "docker-codex", "docker-opencode", "docker-claude-qwen", "codex" };
+    internal static readonly string[] KnownAgentExecutors = { "stub", "claude-cli", "docker-claude-cli", "docker-codex", "docker-claude-qwen", "codex" };
+
+    /// <summary>
+    /// Migration message when <paramref name="provider"/> names a removed executor, else null.
+    /// </summary>
+    internal static string? RemovedProviderMessage(string? provider) =>
+        string.Equals(provider?.Trim(), "docker-opencode", StringComparison.OrdinalIgnoreCase)
+            ? "`docker-opencode` was removed (D16). Use `docker-claude-qwen` for local Qwen."
+            : null;
 
     /// <summary>
     /// Runs all pre-flight checks against the merged configuration and returns
@@ -64,7 +72,11 @@ public static class StartupConfigValidator
         // Silently falling back to auto-detect on a typo is the exact misbehavior
         // pattern that hides config bugs.
         var rawExecutor = config["AgentExecutor"];
-        if (!string.IsNullOrWhiteSpace(rawExecutor) &&
+        if (RemovedProviderMessage(rawExecutor) is { } removedExecutor)
+        {
+            findings.Add(new Finding(Severity.Error, "AgentExecutor", removedExecutor));
+        }
+        else if (!string.IsNullOrWhiteSpace(rawExecutor) &&
             !KnownAgentExecutors.Contains(rawExecutor.Trim().ToLowerInvariant()))
         {
             findings.Add(new Finding(Severity.Error, "AgentExecutor",
@@ -74,7 +86,7 @@ public static class StartupConfigValidator
 
         // ── Error 9: legacy `Docker` section is deprecated ───────────────────
         // The legacy `Docker` section only binds to DockerClaudeAgentOptions —
-        // it does NOT affect docker-opencode or docker-claude-qwen. Operators
+        // it does NOT affect docker-claude-qwen. Operators
         // who set Docker:ImageName expecting it to apply to all Docker executors
         // get a silently-partial result. Force migration so each executor's image
         // is set explicitly in its own section.
@@ -85,8 +97,16 @@ public static class StartupConfigValidator
                 $"Config section '{DockerClaudeAgentOptions.LegacySectionName}' is populated. " +
                 $"This section is deprecated — migrate to '{DockerClaudeAgentOptions.SectionName}'. " +
                 "Note: the legacy section ONLY affected docker-claude-cli; if you also use " +
-                "docker-opencode or docker-claude-qwen, set their image / timeout / etc. " +
-                "explicitly under DockerAgents:OpenCode and DockerAgents:ClaudeQwen respectively."));
+                "docker-claude-qwen, set its image / timeout / etc. " +
+                "explicitly under DockerAgents:ClaudeQwen."));
+        }
+
+        // ── Error 9b: removed DockerAgents:OpenCode section ──────────────────
+        if (SectionHasValues(config.GetSection("DockerAgents:OpenCode")))
+        {
+            findings.Add(new Finding(Severity.Error, "DockerAgents:OpenCode",
+                "Config section 'DockerAgents:OpenCode' is populated. " +
+                RemovedProviderMessage("docker-opencode") + " Remove the section."));
         }
 
         // ── Error 10: CodexCli:MaxBudgetUsd is not supported ─────────────────
@@ -107,13 +127,11 @@ public static class StartupConfigValidator
         AddRootContainerUserFindings(findings, config, DockerClaudeAgentOptions.SectionName);
         AddRootContainerUserFindings(findings, config, DockerClaudeQwenAgentOptions.SectionName);
         AddRootContainerUserFindings(findings, config, DockerCodexAgentOptions.SectionName);
-        AddRootContainerUserFindings(findings, config, DockerOpenCodeAgentOptions.SectionName);
 
         // ── Error 12: Docker performance volume paths must be workspace-local ─
         AddPerformanceVolumeFindings(findings, config, DockerClaudeAgentOptions.SectionName);
         AddPerformanceVolumeFindings(findings, config, DockerClaudeQwenAgentOptions.SectionName);
         AddPerformanceVolumeFindings(findings, config, DockerCodexAgentOptions.SectionName);
-        AddPerformanceVolumeFindings(findings, config, DockerOpenCodeAgentOptions.SectionName);
 
         return findings;
     }

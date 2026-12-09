@@ -35,7 +35,7 @@ ARG CLAUDE_CLI_VERSION=2.1.126
 #   ca-certificates - HTTPS trust anchors. Required by curl when project
 #                     overlays (FROM aiboard-agent-sandbox:latest) fetch
 #                     their own dependencies over HTTPS, and matches what
-#                     the Codex/OpenCode sandboxes already ship.
+#                     the Codex sandbox already ships.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         git \

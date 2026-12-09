@@ -1,8 +1,8 @@
 # Multi-Agent Candidate Evaluation
 
-Run a step with N agents racing on the same task, then have an evaluator pick a winner. The losers get discarded; the winner's branch is promoted into the canonical workflow. Per-(role, provider) win-rate and quality-score metrics build up over time so you can decide whether a free local model (e.g. Qwen via OpenCode) is "close enough" to a paid one (e.g. Claude Opus) for a given role.
+Run a step with N agents racing on the same task, then have an evaluator pick a winner. The losers get discarded; the winner's branch is promoted into the canonical workflow. Per-(role, provider) win-rate and quality-score metrics build up over time so you can decide whether a free local model (e.g. Qwen via `docker-claude-qwen`) is "close enough" to a paid one (e.g. Claude Opus) for a given role.
 
-**Concurrency model**: every candidate in a slot runs **fully in parallel**, regardless of provider. So `[claude×2, opencode×1, codex×2]` runs all five concurrently — wall-clock time is bounded by the slowest *single* candidate, not by the sum or by per-provider group totals. Account-level rate limits (Anthropic, OpenAI) are handled by the per-candidate retry loop, which converts a 429 to an ERROR-with-rate-limit-flag for slot/chain-level fallback. Genuine concurrency caps (a single shared local llama.cpp server backing both `docker-opencode` and `docker-claude-qwen`) are expressed declaratively via the [resource pool](#named-resource-concurrency-pool). Earlier versions of aiboard grouped candidates by provider and serialised same-provider candidates within each group; that grouping was removed in v0.0.24 because it cost wall-clock without preventing real failures.
+**Concurrency model**: every candidate in a slot runs **fully in parallel**, regardless of provider. So `[claude×2, qwen×1, codex×2]` runs all five concurrently — wall-clock time is bounded by the slowest *single* candidate, not by the sum or by per-provider group totals. Account-level rate limits (Anthropic, OpenAI) are handled by the per-candidate retry loop, which converts a 429 to an ERROR-with-rate-limit-flag for slot/chain-level fallback. Genuine concurrency caps (a single shared local llama.cpp server backing `docker-claude-qwen`) are expressed declaratively via the [resource pool](#named-resource-concurrency-pool). Earlier versions of aiboard grouped candidates by provider and serialised same-provider candidates within each group; that grouping was removed in v0.0.24 because it cost wall-clock without preventing real failures.
 
 This is **opt-in per step**. Steps without `candidates` keep the existing single-agent path with zero behavioural changes.
 
@@ -29,7 +29,7 @@ For a step that declares `candidates`, the runtime:
 2. Runs all candidates concurrently via a single `Task.WhenAll`. For each candidate:
    - Creates a new branch off the canonical worktree's HEAD: `aiboard-cand/{cardId}-{groupShort}-{index}-{provider}`.
    - Spins up a fresh worktree, copies the canonical `.aiboard/{tasks,comments,images}/` into it.
-   - Runs the candidate's executor (`docker-claude-cli`, `docker-opencode`, etc.) against that worktree with the candidate's optional model + providerParams overrides.
+   - Runs the candidate's executor (`docker-claude-cli`, `docker-claude-qwen`, etc.) against that worktree with the candidate's optional model + providerParams overrides.
    - Commits the candidate's changes (commit-based git behaviors only — see "Limitations" below).
    - Saves a `step_result` row with `candidate_group_id`, `candidate_index`, `provider`, `selected = NULL`.
 3. **Short-circuits to ERROR** only if every candidate returned `ERROR` — no point running the evaluator on nothing but hard failures. `NEEDS_INFO` is evaluator-eligible and ranked alongside `COMPLETE`.
@@ -54,7 +54,7 @@ Add `candidates` and `evaluator` to any agent_run step. Example for the implemen
   "taskPromptFile": "prompts/states/ready_for_implementation.md",
   "candidates": [
     { "provider": "docker-claude-cli" },
-    { "provider": "docker-opencode", "model": "qwen3.6-35b-a3b" }
+    { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b" }
   ],
   "evaluator": {
     "role": "evaluator",
@@ -100,7 +100,7 @@ For multi-stage failover (e.g. "race subscription providers; if both fail, fall 
     },
     {
       "candidates": [
-        { "provider": "docker-opencode", "model": "qwen3.6-35b-a3b", "retries": 3 }
+        { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b", "retries": 3 }
       ]
     }
   ]
@@ -196,12 +196,12 @@ Rule of thumb: if your step's `gitBehavior` is `discard`, don't point at `code_r
   Role                        Provider                Runs  Wins    Win%  AvgScore    AvgDur       Cost$       InTok      OutTok  Struct%
   ──────────────────────────  ──────────────────────  ────  ────  ──────  ────────  ────────  ──────────  ──────────  ──────────  ───────
   implementer                 docker-claude-cli         12    9    75.0%      8.20      4.2m     $0.4128       18.2k        2.4k       —
-  implementer                 docker-opencode           12    3    25.0%      6.80      3.8m           —       42.1k        5.1k    18.2%
+  implementer                 docker-claude-qwen        12    3    25.0%      6.80      3.8m           —       42.1k        5.1k       —
 
 ── Head-to-Head (candidate pairs) ───────────────────────
   Role                        Provider A              Provider B                A    B  Tie
   ──────────────────────────  ──────────────────────  ──────────────────────  ───  ───  ───
-  implementer                 docker-claude-cli       docker-opencode           9    3    0
+  implementer                 docker-claude-cli       docker-claude-qwen        9    3    0
 
 ── Evaluator Reliability (winner regression rate) ───────
   Role                        Provider                Verdicts  Regressed    Rate
@@ -223,7 +223,7 @@ The **Grafana** dashboard (auto-provisioned in the local-dev stack) gets two new
 - **Win** = the evaluator picked this candidate as `winner_index`. *Short-loop* signal — the verdict happens within a single agent run.
 - **Score** = the evaluator's calibrated 0–10 quality assessment on the rubric supplied by the per-step-type evaluator prompt.
 - **Cost$ / InTok / OutTok** (V22) = total USD cost and total input/output tokens consumed by candidates of this `(role, provider)` over the time window. Cost is null for Codex (ChatGPT subscription) and local-LLM providers (no monetary cost). Tokens are populated whenever the CLI's wire format reports `usage.{input_tokens, output_tokens}` — for local LLMs against llama.cpp this is the **headline signal for context-fill pressure** on Qwen-target steps. Cache tokens (Claude only) are summed in the underlying view but not in the console table to keep it readable; query `v_provider_role_metrics` directly when you need them.
-- **Struct%** (V22) = share of this provider's candidates where the DockerOpenCode no-think structurer fallback recovered the result from prose narrative instead of the agent emitting a clean JSON envelope. High rates flag a thinking model that's struggling with the structured-output contract; consider routing through `docker-claude-qwen` (server-enforced schema) for that role instead.
+- **Struct%** (V22) = legacy structurer-fallback rate. No executor sets the flag any more, so it stays empty.
 - **Evaluator Reliability** (V22) = `regression_rate_percent` is the share of evaluator verdicts where the picked winner was later flagged `winner_regressed = true` by the same run's gate check. Answers "is this evaluator a reliable judge?" with data instead of opinion. Cross-run regressions are not yet detected.
 - **Cache Hit Rate** (V25) = share of step invocations where the rerun-redesign deterministic-skip cache reused a prior `COMPLETE` step_result instead of invoking the LLM. High rate means re-runs with unchanged inputs are being detected; low rate on a step that re-runs often signals input-bundle drift (operator-edited managed sections, comment churn, prompt or model changes). Replaces the V22 "Fast-Path Hit Rate" metric, which was tied to the (now-removed) LLM-judgment preamble.
 - **Downstream acceptance** (does the winner's work actually pass the gate check, the human Tested gate, and final merge?) is the union of `winner_regressed` (in-run signal, V22) plus the existing post-hoc analysis over `v_card_metrics` + `v_card_rework` + `selected`. The v1 metrics surface ships the in-run signal directly; cross-run analysis remains a join you write yourself.
@@ -303,7 +303,7 @@ V22 widens `step_result` further:
 | `input_tokens` / `output_tokens` | BIGINT NULL | Token counts from the CLI's `usage` block. Local-LLM rows include these so you can reason about Qwen prefix-cache pressure. |
 | `cache_read_tokens` / `cache_creation_tokens` | BIGINT NULL | Claude-specific cache token counts. |
 | `fast_path_hit` | BOOLEAN NULL | **Deprecated** (Round-4 rerun redesign). Was true when the re-run preamble was injected AND outcome was COMPLETE; column preserved on the schema for back-compat but no longer populated by the runtime. The cache decision is recorded in `execution_kind` instead (`'cache_hit'` vs `'full_run'`). |
-| `structurer_fallback_used` | BOOLEAN NULL | True only on DockerOpenCode rows where the no-think structurer recovered the result from prose narrative. |
+| `structurer_fallback_used` | BOOLEAN NULL | Legacy structurer-fallback flag; no executor sets it. |
 | `evaluator_prompt_chars` | INT NULL | Set on `:evaluator` rows so context-truncation trends are visible. |
 | `winner_regressed` | BOOLEAN NULL | Set true on candidate winners (`selected = true`) when the same run's gate check returned GATE_FAIL. |
 
@@ -316,9 +316,9 @@ V22 also adds `agent_run.rate_limit_events INT NOT NULL DEFAULT 0` (incremented 
 
 ## Named-resource concurrency pool
 
-Multiple providers can share the same external resource and shouldn't all hammer it concurrently. The canonical case is `docker-opencode` and `docker-claude-qwen` both targeting the local llama.cpp server on `llm-net` — `local-llm`'s `llama-server` runs `--parallel 1`, so two concurrent Qwen-target candidates fight over the single slot, the second blocks for minutes waiting on the first, and the inactivity timer fires before any tokens stream back.
+Multiple providers can share the same external resource and shouldn't all hammer it concurrently. The canonical case is several `docker-claude-qwen` candidates targeting the local llama.cpp server on `llm-net` — `local-llm`'s `llama-server` runs `--parallel 1`, so two concurrent Qwen-target candidates fight over the single slot, the second blocks for minutes waiting on the first, and the inactivity timer fires before any tokens stream back.
 
-**This is required, not optional, when both Qwen-target providers are present in the same candidate slot.** Earlier versions of aiboard happened to mask the contention by serialising same-provider candidates, but candidates now run fully in parallel (see Concurrency model above), so explicit declaration is mandatory.
+**This is required, not optional, when more than one Qwen-target candidate is present in the same candidate slot.** Earlier versions of aiboard happened to mask the contention by serialising same-provider candidates, but candidates now run fully in parallel (see Concurrency model above), so explicit declaration is mandatory.
 
 Declare resources with caps in `appsettings.json` (or `./.aiboard/appsettings.json`):
 
@@ -328,7 +328,6 @@ Declare resources with caps in `appsettings.json` (or `./.aiboard/appsettings.js
     "local-llm": { "MaxConcurrent": 1 }
   },
   "ProviderResources": {
-    "docker-opencode": ["local-llm"],
     "docker-claude-qwen": ["local-llm"]
   }
 }

@@ -32,6 +32,9 @@ public static class WorkflowConfigValidator
                     continue;
                 }
 
+                if (StartupConfigValidator.RemovedProviderMessage(fb.Provider) is not null)
+                    continue; // reported once, with the migration message, by Validate
+
                 if (!StartupConfigValidator.KnownAgentExecutors.Contains(
                         fb.Provider.Trim().ToLowerInvariant()))
                 {
@@ -217,6 +220,19 @@ public static class WorkflowConfigValidator
                 errors.Add($"Role '{roleId}' has no model.");
 
             ValidateRoleFallback(roleId, role, errors);
+        }
+
+        // Removed providers (e.g. docker-opencode) fail with a migration message.
+        var referenced = new HashSet<string>(config.GetAllReferencedProviders(), StringComparer.OrdinalIgnoreCase);
+        foreach (var st in config.States.Values)
+            foreach (var stStep in st.Steps ?? [])
+                foreach (var slot in stStep.GetEffectiveSlots())
+                    foreach (var c in slot.Candidates)
+                        if (!string.IsNullOrWhiteSpace(c.Provider)) referenced.Add(c.Provider);
+        foreach (var provider in referenced.Order(StringComparer.OrdinalIgnoreCase))
+        {
+            var removed = StartupConfigValidator.RemovedProviderMessage(provider);
+            if (removed is not null) errors.Add(removed);
         }
 
         // Track optional step names across the whole config (uniqueness)

@@ -72,17 +72,6 @@ public class AgentInitFileResolverTests : IDisposable
     }
 
     [Fact]
-    public void OnlySiblingExists_OpenCodeProvider_CreatesAgentsMd()
-    {
-        WriteFile("CLAUDE.md", "claude content");
-
-        Run(_tempDir, "docker-opencode");
-
-        Assert.True(File.Exists(Path_("AGENTS.md")));
-        Assert.Equal("claude content", File.ReadAllText(Path_("AGENTS.md")));
-    }
-
-    [Fact]
     public void OnlySiblingExists_CodexProvider_CreatesAgentsMd()
     {
         WriteFile("CLAUDE.md", "claude content");
@@ -132,7 +121,7 @@ public class AgentInitFileResolverTests : IDisposable
     {
         WriteFile("CLAUDE.md", "claude content");
 
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         Assert.True(File.Exists(Path_("AGENTS.md")));
         var firstMtime = File.GetLastWriteTimeUtc(Path_("AGENTS.md"));
@@ -140,7 +129,7 @@ public class AgentInitFileResolverTests : IDisposable
         // Wait a beat so any rewrite would be visible in mtime.
         Thread.Sleep(50);
 
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         // Second call sees the expected name already exists → no-op,
         // mtime unchanged.
@@ -153,7 +142,7 @@ public class AgentInitFileResolverTests : IDisposable
         WriteFile("CLAUDE.md", "claude content");
         WriteFile("AGENTS.md", "agents content (intentionally different)");
 
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         // Expected file already exists → user intent preserved.
         Assert.Equal("agents content (intentionally different)",
@@ -183,7 +172,7 @@ public class AgentInitFileResolverTests : IDisposable
             return;
         }
 
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         Assert.True(File.Exists(Path_("AGENTS.md")));
         Assert.Equal("claude content", File.ReadAllText(Path_("AGENTS.md")));
@@ -196,23 +185,23 @@ public class AgentInitFileResolverTests : IDisposable
         // observable contract is "file is readable, content matches".
         WriteFile("CLAUDE.md", "the quick brown fox\njumps over\n");
 
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         Assert.Equal("the quick brown fox\njumps over\n",
             File.ReadAllText(Path_("AGENTS.md")));
     }
 
     [Fact]
-    public void CrossProviderSequence_ClaudeThenOpenCode_BothFilesEndUpCorrect()
+    public void CrossProviderSequence_ClaudeThenCodex_BothFilesEndUpCorrect()
     {
         // Realistic multi-step run: step 1 uses claude-cli (no-op since
-        // CLAUDE.md is committed), step 2 uses docker-opencode (creates
+        // CLAUDE.md is committed), step 2 uses codex (creates
         // AGENTS.md via mirror). Both files must end up readable with
         // matching content.
         WriteFile("CLAUDE.md", "project orientation");
 
         Run(_tempDir, "claude-cli");
-        Run(_tempDir, "docker-opencode");
+        Run(_tempDir, "codex");
 
         Assert.True(File.Exists(Path_("CLAUDE.md")));
         Assert.True(File.Exists(Path_("AGENTS.md")));
@@ -252,7 +241,7 @@ public class AgentInitFileResolverTests : IDisposable
     {
         WriteFile("CLAUDE.md", "claude content");
 
-        var mirror = Run(_tempDir, "docker-opencode");
+        var mirror = Run(_tempDir, "codex");
 
         Assert.NotNull(mirror);
         Assert.Equal(Path_("AGENTS.md"), mirror!.MirrorPath);
@@ -267,7 +256,7 @@ public class AgentInitFileResolverTests : IDisposable
         // git add . && git commit and surface in the evaluator's diff.
         WriteFile("CLAUDE.md", "claude content");
 
-        var mirror = Run(_tempDir, "docker-opencode");
+        var mirror = Run(_tempDir, "codex");
         Assert.True(File.Exists(Path_("AGENTS.md")));
 
         Cleanup(mirror);
@@ -286,7 +275,7 @@ public class AgentInitFileResolverTests : IDisposable
         WriteFile("CLAUDE.md", "claude content");
         WriteFile("AGENTS.md", "operator-managed");
 
-        var mirror = Run(_tempDir, "docker-opencode");
+        var mirror = Run(_tempDir, "codex");
         Assert.Null(mirror);
 
         Cleanup(mirror);
@@ -326,7 +315,7 @@ public class AgentInitFileResolverTests : IDisposable
         // A defensive caller might call cleanup more than once on the same
         // mirror token. The second call must be a silent no-op.
         WriteFile("CLAUDE.md", "claude content");
-        var mirror = Run(_tempDir, "docker-opencode");
+        var mirror = Run(_tempDir, "codex");
 
         Cleanup(mirror);
         var ex = Record.Exception(() => Cleanup(mirror));
@@ -345,7 +334,7 @@ public class AgentInitFileResolverTests : IDisposable
         WriteFile("CLAUDE.md", "project orientation");
         var beforeFiles = Directory.GetFiles(_tempDir).OrderBy(x => x).ToArray();
 
-        var mirror = Run(_tempDir, "docker-opencode");
+        var mirror = Run(_tempDir, "codex");
         Cleanup(mirror);
 
         var afterFiles = Directory.GetFiles(_tempDir).OrderBy(x => x).ToArray();

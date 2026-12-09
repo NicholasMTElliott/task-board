@@ -37,7 +37,7 @@ public class AgentRunnerInitFileTests : IDisposable
 
         // Commit a CLAUDE.md so it survives `git checkout` into the worktree.
         // The resolver should mirror this to AGENTS.md when the role's
-        // provider is docker-opencode.
+        // provider is codex.
         File.WriteAllText(Path.Combine(_tempDir, "CLAUDE.md"),
             "# Project orientation\nKeep changes small.\n");
         RunGitSync(_tempDir, "add", "CLAUDE.md");
@@ -56,11 +56,11 @@ public class AgentRunnerInitFileTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_OpenCodeRole_AgentsMirroredFromClaude_BeforeExecutorRuns()
+    public async Task ExecuteAsync_CodexRole_AgentsMirroredFromClaude_BeforeExecutorRuns()
     {
         // Capture whether AGENTS.md existed at the moment the executor was called.
         // If the resolver wasn't wired, the bind-mount-equivalent host path
-        // would have only CLAUDE.md and the OpenCode agent would run blind.
+        // would have only CLAUDE.md and the Codex agent would run blind.
         bool? agentsExistedWhenExecutorRan = null;
         string? observedWorkspace = null;
 
@@ -75,7 +75,7 @@ public class AgentRunnerInitFileTests : IDisposable
                 return Task.FromResult(new AgentResult(AgentOutcome.COMPLETE, "ok"));
             });
 
-        var runner = CreateRunner(executor, BuildOpenCodeRoleConfig());
+        var runner = CreateRunner(executor, BuildCodexRoleConfig());
         SetupBoardCard();
 
         var result = await runner.ExecuteAsync(
@@ -84,7 +84,7 @@ public class AgentRunnerInitFileTests : IDisposable
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
         Assert.NotNull(observedWorkspace);
         Assert.True(agentsExistedWhenExecutorRan,
-            $"AGENTS.md should exist at {observedWorkspace}/AGENTS.md when the docker-opencode executor runs");
+            $"AGENTS.md should exist at {observedWorkspace}/AGENTS.md when the codex executor runs");
     }
 
     [Fact]
@@ -143,8 +143,8 @@ public class AgentRunnerInitFileTests : IDisposable
             .Returns(new List<CardComment>());
     }
 
-    private static WorkflowConfig BuildOpenCodeRoleConfig() =>
-        BuildConfigWithProvider("docker-opencode");
+    private static WorkflowConfig BuildCodexRoleConfig() =>
+        BuildConfigWithProvider("codex");
 
     private static WorkflowConfig BuildClaudeRoleConfig() =>
         BuildConfigWithProvider("claude-cli");
@@ -177,7 +177,7 @@ public class AgentRunnerInitFileTests : IDisposable
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["implementer"] = new(
-                    Model: provider == "docker-opencode" ? "qwen3.6-35b-a3b" : "claude-sonnet-4-6",
+                    Model: provider == "codex" ? "gpt-5.5" : "claude-sonnet-4-6",
                     SystemPrompt: "you are an implementer",
                     Sections: [],
                     SystemPromptFile: null,

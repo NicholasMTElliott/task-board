@@ -106,7 +106,7 @@ Example for Node/Vitest projects on Docker Desktop Windows:
 
 `MountHostDockerSocket` only provides daemon access. The sandbox image still needs Docker client tooling installed. For project-specific needs, add Docker CLI / Compose in a project overlay image, then enable the socket mount in that project's `.aiboard/appsettings.json`.
 
-Socket permissions are host-dependent. If Docker commands inside the sandbox fail with "permission denied" on `/var/run/docker.sock`, keep `ContainerUser` unset and add the socket group id with `GroupAdd`. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex/OpenCode credential lookup can drift to `/root`.
+Socket permissions are host-dependent. If Docker commands inside the sandbox fail with "permission denied" on `/var/run/docker.sock`, keep `ContainerUser` unset and add the socket group id with `GroupAdd`. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex credential lookup can drift to `/root`.
 
 ---
 

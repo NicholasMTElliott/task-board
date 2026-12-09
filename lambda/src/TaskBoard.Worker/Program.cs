@@ -222,14 +222,9 @@ builder.Services.AddSingleton<IDockerImageProbe, DockerImageProbe>();
 // AgentExecutor=docker-claude-cli → Docker executor registered under both
 //                                    "docker-claude-cli" and "claude-cli" keys
 //                                    (transparent substitution; fails if Docker unavailable)
-// AgentExecutor=docker-opencode   → OpenCode-in-Docker executor registered
-//                                    under "docker-opencode" (distinct provider key;
-//                                    no aliasing, fails if Docker unavailable)
 // AgentExecutor=docker-claude-qwen→ Claude-CLI-in-Docker pointed at the local
 //                                    llama.cpp proxy (Qwen3.6) registered under
-//                                    "docker-claude-qwen". Distinct from docker-opencode
-//                                    so both Qwen-target executors can be A/B'd via
-//                                    candidate evaluation. Fails if Docker unavailable.
+//                                    "docker-claude-qwen". Fails if Docker unavailable.
 // AgentExecutor=docker-codex      → Codex-CLI-in-Docker registered under
 //                                    "docker-codex" (sandboxed Codex with --yolo;
 //                                    container is the security boundary). Fails
@@ -237,7 +232,6 @@ builder.Services.AddSingleton<IDockerImageProbe, DockerImageProbe>();
 // Any other value (or unset)       → production mode: real providers are auto-detected
 var agentExecutorMode = builder.Configuration["AgentExecutor"]?.ToLowerInvariant() ?? "stub";
 var dockerModeRequested = agentExecutorMode == "docker-claude-cli";
-var openCodeModeRequested = agentExecutorMode == "docker-opencode";
 var claudeQwenModeRequested = agentExecutorMode == "docker-claude-qwen";
 var codexDockerModeRequested = agentExecutorMode == "docker-codex";
 
@@ -257,7 +251,7 @@ HashSet<string> detectedProviders;
 if (agentExecutorMode == "stub")
 {
     // Stub mode: all providers map to stub, all considered available
-    detectedProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli", "codex", "stub", "docker-claude-cli", "docker-codex", "docker-opencode", "docker-claude-qwen" };
+    detectedProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli", "codex", "stub", "docker-claude-cli", "docker-codex", "docker-claude-qwen" };
 }
 else
 {
@@ -329,26 +323,10 @@ else
             detectedProviders.Add("docker-claude-cli");
     }
 
-    // OpenCode-in-Docker executor (provider key: docker-opencode).
-    // Registered whenever Docker is available so workflow configs can route to it.
-    // If AgentExecutor=docker-opencode is explicitly requested but Docker is
-    // unavailable, the fail-fast check below will fire.
-    if (detectedProviders.Contains("docker") || openCodeModeRequested)
-    {
-        builder.Services.Configure<DockerOpenCodeAgentOptions>(
-            builder.Configuration.GetSection(DockerOpenCodeAgentOptions.SectionName));
-        builder.Services.AddSingleton<DockerOpenCodeMountBuilder>();
-        builder.Services.AddSingleton<DockerOpenCodeAgentExecutor>();
-
-        if (detectedProviders.Contains("docker"))
-            detectedProviders.Add("docker-opencode");
-    }
-
     // Claude-CLI-on-Qwen executor (provider key: docker-claude-qwen).
     // Same Claude CLI binary as docker-claude-cli but with the endpoint
     // redirected to the local llama-server proxy via env vars + a synthetic
-    // ~/.claude. Lives alongside docker-opencode so both Qwen-target executors
-    // can be candidate-evaluated against each other.
+    // ~/.claude.
     if (detectedProviders.Contains("docker") || claudeQwenModeRequested)
     {
         builder.Services.Configure<DockerClaudeQwenAgentOptions>(
@@ -411,11 +389,6 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
         // so workflow configs don't need modification.
         if (dockerModeRequested)
             executors["claude-cli"] = dockerExecutor;
-    }
-
-    if (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-opencode"))
-    {
-        executors["docker-opencode"] = sp.GetRequiredService<DockerOpenCodeAgentExecutor>();
     }
 
     if (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-claude-qwen"))
@@ -535,7 +508,6 @@ if (detectedProviders.Contains("docker"))
             sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
             sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
             sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
-            sp.GetRequiredService<IOptions<DockerOpenCodeAgentOptions>>().Value.ContainerNamePrefix,
         ],
         sp.GetRequiredService<ILogger<DockerContainerReaper>>()));
 }
@@ -577,14 +549,13 @@ void LogMissingConfig(string requiredKeys)
     if (rawAgentExec is not null
         && !string.Equals(rawAgentExec, "stub", StringComparison.OrdinalIgnoreCase)
         && !string.Equals(rawAgentExec, "docker-claude-cli", StringComparison.OrdinalIgnoreCase)
-        && !string.Equals(rawAgentExec, "docker-opencode", StringComparison.OrdinalIgnoreCase)
         && !string.Equals(rawAgentExec, "docker-claude-qwen", StringComparison.OrdinalIgnoreCase)
         && !string.Equals(rawAgentExec, "docker-codex", StringComparison.OrdinalIgnoreCase))
     {
         // Warn if AgentExecutor is set to a real provider name (now deprecated for provider selection)
         logger.LogWarning(
             "AgentExecutor is set to '{Value}' but this value is no longer used for provider selection — " +
-            "real providers are now auto-detected. Only 'stub', 'docker-claude-cli', 'docker-codex', 'docker-opencode', and 'docker-claude-qwen' retain special meaning.",
+            "real providers are now auto-detected. Only 'stub', 'docker-claude-cli', 'docker-codex', and 'docker-claude-qwen' retain special meaning.",
             rawAgentExec);
     }
 
@@ -594,17 +565,6 @@ void LogMissingConfig(string requiredKeys)
         logger.LogError(
             "AgentExecutor=docker-claude-cli is configured but Docker is not available. " +
             "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed).");
-        Environment.ExitCode = 1;
-        return;
-    }
-
-    // Fail fast when docker-opencode is explicitly requested but Docker is unavailable
-    if (openCodeModeRequested && !detectedProviders.Contains("docker-opencode"))
-    {
-        logger.LogError(
-            "AgentExecutor=docker-opencode is configured but Docker is not available. " +
-            "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
-            "and that the aiboard-opencode-sandbox image has been built (scripts/build-opencode-sandbox.ps1).");
         Environment.ExitCode = 1;
         return;
     }
@@ -777,17 +737,6 @@ if (dockerModeRequested && detectedProviders.Contains("docker-claude-cli"))
     logger.LogInformation(
         "DockerClaudeAgentOptions: ImageName={Image}, NetworkMode={Network}, MemoryLimit={Memory}, CredentialPath={Creds}",
         dockerOpts.ImageName, dockerOpts.NetworkMode, dockerOpts.MemoryLimit ?? "(none)", dockerOpts.CredentialPath);
-}
-if (detectedProviders.Contains("docker-opencode"))
-{
-    var openCodeOpts = host.Services.GetRequiredService<IOptions<DockerOpenCodeAgentOptions>>().Value;
-    logger.LogInformation(
-        "DockerOpenCodeAgentOptions: ImageName={Image}, NetworkMode={Network}, ProviderBaseUrl={Url}, ModelName={Model}",
-        openCodeOpts.ImageName, openCodeOpts.NetworkMode,
-        openCodeOpts.ProviderBaseUrl, openCodeOpts.ModelName);
-    logger.LogInformation(
-        "OpenCode executor registered. Ensure the 'llm-net' Docker network exists " +
-        "(start the local-llm compose project) before routing roles to 'docker-opencode'.");
 }
 if (detectedProviders.Contains("docker-claude-qwen"))
 {

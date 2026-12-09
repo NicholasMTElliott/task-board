@@ -12,7 +12,7 @@ namespace TaskBoard.Worker.Tests.Processing;
 public class ContainerReaperTests
 {
     private static readonly string Hash = TestProject.Key.ShortHash; // 9f86d081
-    private static readonly string[] Prefixes = ["aiboard-run", "aiboard-cdx", "aiboard-cq", "aiboard-oc"];
+    private static readonly string[] Prefixes = ["aiboard-run", "aiboard-cdx", "aiboard-cq"];
 
     private static readonly System.Text.RegularExpressions.Regex Card12 =
         DockerContainerReaper.NamePattern(Prefixes.Append("aiboard-chk").Append("aiboard"), Hash, "12");
@@ -21,8 +21,6 @@ public class ContainerReaperTests
     [InlineData("aiboard-run-9f86d081-12-1a2b3c4d")]   // DockerClaude
     [InlineData("aiboard-cdx-9f86d081-12-1a2b3c4d")]   // DockerCodex
     [InlineData("aiboard-cq-9f86d081-12-1a2b3c4d")]    // DockerClaudeQwen
-    [InlineData("aiboard-oc-9f86d081-12-1a2b3c4d")]    // DockerOpenCode
-    [InlineData("aiboard-oc-struct-9f86d081-12-1a2b3c4d")] // OpenCode structurer
     [InlineData("aiboard-chk-9f86d081-12-1-2-deadbeef")]   // step check: {card}-{label}-{n}
     [InlineData("aiboard-9f86d081-12")]                // session container
     public void Matches_ThisCardsContainers(string name) => Assert.Matches(Card12, name);

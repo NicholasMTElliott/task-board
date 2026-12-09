@@ -97,6 +97,7 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
             // can change per call.
             ["ANTHROPIC_MODEL"] = effectiveModel,
         };
+        AddGitEnvironment(envVars);
 
         // Cache-friendliness toggles per the local-llm/Qwen-3.6.md card. The
         // attribution header changes per request and busts llama.cpp's prefix

@@ -242,7 +242,7 @@ public class CandidateVerdictParserTests
         // Models sometimes draft a structure then revise it. The fenced block
         // (preferred) appears first in the parser's iteration order, so verdict
         // tracks that. If only naked JSON exists, the *last* balanced object
-        // wins — matching OpenCodeOutputParser's "last wins" rule.
+        // wins ("last wins" rule).
         var detail = """
             ```json
             {"outcome":"COMPLETE","winner_index":1,"scores":[{"index":1,"score":9}]}

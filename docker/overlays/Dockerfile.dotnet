@@ -7,13 +7,12 @@
 # ship a .NET SDK — that's a project-specific dependency, exactly the
 # use case docs/ProjectOverlays.md was written for.
 #
-# Single Dockerfile parameterised by BASE_IMAGE so all three executor
+# Single Dockerfile parameterised by BASE_IMAGE so both executor
 # families share the install layer. The matching build scripts pass
 # different BASE_IMAGE values and re-tag accordingly:
 #
 #   build-claude-dotnet.ps1   → aiboard-agent-sandbox:dotnet      (FROM aiboard-agent-sandbox:latest)
 #   build-codex-dotnet.ps1    → aiboard-codex-sandbox:dotnet      (FROM aiboard-codex-sandbox:latest)
-#   build-opencode-dotnet.ps1 → aiboard-opencode-sandbox:dotnet   (FROM aiboard-opencode-sandbox:latest)
 #
 # Build args:
 #   BASE_IMAGE      - The aiboard upstream image to overlay (no default —

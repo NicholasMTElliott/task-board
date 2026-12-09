@@ -93,6 +93,7 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
             ["HOME"] = ParentOfCredentialMount(
                 options.CredentialMountPoint ?? DefaultCredentialMountPoint),
         };
+        AddGitEnvironment(envVars);
 
         return new DockerMountContext(mounts, envVars, pathMap, tempFiles, tempDirs, envFiles);
     }

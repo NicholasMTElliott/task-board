@@ -1377,7 +1377,7 @@ public class AgentRunnerTests : IDisposable
                     "PARTIAL CANDIDATE 1", "PARTIAL WORKTREE 1", null, null, null, null,
                     now.AddMinutes(-8), now.AddMinutes(-7),
                     CandidateGroupId: groupId, CandidateIndex: 1, Selected: null),
-                new("interrupted-run", TargetCardId, "Implementation", "implement:cand-2:opencode", 0,
+                new("interrupted-run", TargetCardId, "Implementation", "implement:cand-2:qwen", 0,
                     "implementer", "model", AgentOutcome.ERROR,
                     "PARTIAL CANDIDATE 2", "PARTIAL WORKTREE 2", null, null, null, null,
                     now.AddMinutes(-6), now.AddMinutes(-5),
