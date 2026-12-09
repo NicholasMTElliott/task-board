@@ -90,9 +90,51 @@ public class ValidationRunnerTests
 
     private sealed class FakeDockerProbe(IReadOnlyList<DockerImageCheck> results) : IDockerImageProbe
     {
+        public HashSet<string> Requested { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public Task<IReadOnlyList<DockerImageCheck>> CheckAsync(
-            IReadOnlySet<string> providerKeys, CancellationToken ct) =>
-            Task.FromResult(results);
+            IReadOnlySet<string> providerKeys, CancellationToken ct)
+        {
+            Requested.UnionWith(providerKeys);
+            return Task.FromResult(results);
+        }
+    }
+
+    [Fact]
+    public async Task DockerProbe_IsAskedAboutLegacyAndSlotCandidateProviders()
+    {
+        var cfg = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Ready"] = new("Ready", null, "agent_run", null,
+                    new Dictionary<string, TransitionTarget>
+                    {
+                        ["COMPLETE"] = TransitionTarget.ForColumn("Done"),
+                    },
+                    PipelineOrder: 1,
+                    Steps:
+                    [
+                        new WorkflowStep(
+                            Name: "legacy", Role: "ba", TaskPrompt: "do",
+                            Candidates: [new CandidateOverride("docker-codex")],
+                            Evaluator: new EvaluatorConfig("ba", TaskPrompt: "judge")),
+                        new WorkflowStep(
+                            Name: "slotted", Role: "ba", TaskPrompt: "do",
+                            Slots: [new SlotConfig([new CandidateOverride("docker-claude-qwen")])]),
+                    ]),
+                ["Done"] = new("Done", null, "terminal", null, new Dictionary<string, TransitionTarget>()),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["ba"] = new("m", "s", ["S"]),
+            });
+
+        var probe = new FakeDockerProbe([]);
+        await new ValidationRunner(cfg, probe, NullLogger<ValidationRunner>.Instance)
+            .RunAsync(CancellationToken.None);
+
+        Assert.Contains("docker-codex", probe.Requested);
+        Assert.Contains("docker-claude-qwen", probe.Requested);
     }
 
     [Fact]
@@ -138,6 +180,8 @@ public class ValidationRunnerTests
 
         var exit = await runner.RunAsync(CancellationToken.None);
 
+        // The probe was asked about the candidate's provider.
+        Assert.Contains("docker-claude-qwen", dockerProbe.Requested);
         // Missing image is a warning, not an error → exit 0.
         Assert.Equal(0, exit);
     }

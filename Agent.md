@@ -482,7 +482,7 @@ Priority is the card's `priority` column. In `--mode polling`, the runner scans 
 
 ## 7. Agent executors — what's available and when to use which
 
-There are **six real executors** plus a stub. All implement `IAgentExecutor`; some additionally implement `ISessionableAgentExecutor` for container reuse across steps. Provider keys are matched case-insensitively.
+There are **five real executors** plus a stub. All implement `IAgentExecutor`; some additionally implement `ISessionableAgentExecutor` for container reuse across steps. Provider keys are matched case-insensitively.
 
 **Sandboxed by default.** As of this version, the Docker-wrapped executors are the default. The host CLI executors (`claude-cli`, `codex`) are gated behind a `--unsafe` CLI flag (or `Unsafe: true` in config) because they bypass the container filesystem boundary and run with full host credentials. Workflows referencing them refuse to start without `--unsafe`. Migrate `claude-cli` → `docker-claude-cli` and `codex` → `docker-codex` to keep working without the flag.
 
@@ -814,7 +814,7 @@ Both Claude (`stream-json` final result event) and Codex (`turn.completed`) repo
   implementer    docker-claude-qwen     12    3   25.0%      6.80    3.8m         —    42.1k     5.1k       —
 ```
 
-Local-LLM rows (e.g. `docker-claude-qwen`) have null cost (no monetary cost) but populated tokens, which is the **headline signal for context-fill pressure** on Qwen-target steps. The `Struct%` column is a legacy structurer-fallback rate and stays empty.
+Local-LLM rows (e.g. `docker-claude-qwen`) have null cost (no monetary cost) but populated tokens, which is the **headline signal for context-fill pressure** on Qwen-target steps. The `Struct%` column is historical (structurer fallback, no longer produced): the view yields 0.0% for new groups, and old OpenCode groups may still show nonzero values.
 
 Two new sections supplement this:
 

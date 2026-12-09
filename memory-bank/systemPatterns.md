@@ -673,7 +673,7 @@ Indexes: `(project_id, card_id)`, `(project_id, card_id, state_name)`, `(project
 | section_output_hash | TEXT NULL — the step's own section `content_hash` after the run (null = wrote none) |
 | section_update_json | JSONB NULL — raw `section_update` directive returned by the agent for replay/debugging |
 | source_run_id / source_step_result_id | TEXT NULL / UUID NULL — back-pointers from cache-hit rows to the source row whose result was reused |
-| structurer_fallback_used | BOOLEAN NULL — legacy flag; no executor sets it |
+| structurer_fallback_used | BOOLEAN NULL — historical (OpenCode structurer); no executor sets it; old rows may be true |
 | evaluator_prompt_chars | INT NULL — char length of evaluator prompt body on `:evaluator` rows |
 | winner_regressed | BOOLEAN NULL — true on selected candidate winners when the same run's gate check returned ERROR/GATE_FAIL; updated by `IRunStore.FlagWinnersRegressedForRunAsync` |
 

@@ -102,11 +102,22 @@ public static class StartupConfigValidator
         }
 
         // ── Error 9b: removed DockerAgents:OpenCode section ──────────────────
-        if (SectionHasValues(config.GetSection("DockerAgents:OpenCode")))
+        // Presence alone counts, even an empty object.
+        if (config.GetSection("DockerAgents").GetChildren().Any(c =>
+                string.Equals(c.Key, "OpenCode", StringComparison.OrdinalIgnoreCase)))
         {
             findings.Add(new Finding(Severity.Error, "DockerAgents:OpenCode",
-                "Config section 'DockerAgents:OpenCode' is populated. " +
+                "Config section 'DockerAgents:OpenCode' is present. " +
                 RemovedProviderMessage("docker-opencode") + " Remove the section."));
+        }
+
+        // ── Error 9c: removed docker-opencode ResourcePool binding ───────────
+        if (config.GetSection("ResourcePool:ProviderResources").GetChildren().Any(c =>
+                RemovedProviderMessage(c.Key) is not null))
+        {
+            findings.Add(new Finding(Severity.Error, "ResourcePool:ProviderResources:docker-opencode",
+                RemovedProviderMessage("docker-opencode") +
+                " Move the ResourcePool:ProviderResources binding to `docker-claude-qwen`."));
         }
 
         // ── Error 10: CodexCli:MaxBudgetUsd is not supported ─────────────────

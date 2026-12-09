@@ -235,6 +235,8 @@ public abstract class DockerMountBuilderBase
     /// <c>.git</c> is read-only) and a <c>safe.directory</c> entry for <see cref="WorkspaceMountPoint"/>
     /// via <c>GIT_CONFIG_COUNT</c>/<c>GIT_CONFIG_KEY_0</c>/<c>GIT_CONFIG_VALUE_0</c>. Without the latter
     /// git refuses the bind-mounted workspace ("detected dubious ownership"). Needs no image rebuild.
+    /// Note: setting <c>GIT_CONFIG_COUNT</c> overrides any indexed git config an overlay image sets via
+    /// env, so overlay images must not set <c>GIT_CONFIG_COUNT</c>.
     /// </summary>
     protected static void AddGitEnvironment(IDictionary<string, string> env)
     {

@@ -184,6 +184,35 @@ public class StartupConfigValidatorTests
         Assert.Contains("was removed (D16)", error.Message);
     }
 
+    [Theory]
+    [InlineData("""{ "DockerAgents": { "OpenCode": {} } }""")]
+    [InlineData("""{ "DockerAgents": { "opencode": { "ImageName": "" } } }""")]
+    public void RemovedDockerOpenCodeSection_EmptyOrBlank_StillProducesError(string json)
+    {
+        var config = new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json)))
+            .Build();
+
+        var findings = StartupConfigValidator.Validate(config);
+
+        Assert.Contains(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "DockerAgents:OpenCode");
+    }
+
+    [Fact]
+    public void RemovedDockerOpenCodeResourcePoolBinding_ProducesMigrationError()
+    {
+        var findings = StartupConfigValidator.Validate(Build(
+            ("ResourcePool:Pools:local-llm:MaxConcurrent", "1"),
+            ("ResourcePool:ProviderResources:docker-opencode:0", "local-llm")));
+
+        var error = Assert.Single(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error
+            && f.Key == "ResourcePool:ProviderResources:docker-opencode");
+        Assert.Contains("was removed (D16)", error.Message);
+        Assert.Contains("docker-claude-qwen", error.Message);
+    }
+
     [Fact]
     public void LegacyDockerSection_AlsoErrors_WhenNewSectionIsAlsoSet()
     {

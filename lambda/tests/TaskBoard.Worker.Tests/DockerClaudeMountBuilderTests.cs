@@ -1014,12 +1014,10 @@ public class DockerClaudeMountBuilderTests : IDisposable
         {
             args.Add("-e"); args.Add($"{k}={v}");
         }
-        // -c safe.directory=* tells git to trust the host-mounted workspace
-        // even when its UID doesn't match the container user (CI-only issue:
-        // the GitHub runner mounts repos owned by `runner` while the alpine
-        // container runs as root, triggering git's "dubious ownership" check).
+        // No `-c safe.directory`: the builder's GIT_CONFIG_* env (passed via -e above)
+        // must be what lets git trust the bind-mounted workspace.
         args.AddRange(["-w", DockerMountBuilderBase.WorkspaceMountPoint,
-            "alpine/git", "-c", "safe.directory=*", "log", "--oneline"]);
+            "alpine/git", "log", "--oneline"]);
         return args.ToArray();
     }
 

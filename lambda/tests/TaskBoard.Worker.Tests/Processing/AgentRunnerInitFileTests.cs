@@ -55,8 +55,10 @@ public class AgentRunnerInitFileTests : IDisposable
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    [Fact]
-    public async Task ExecuteAsync_CodexRole_AgentsMirroredFromClaude_BeforeExecutorRuns()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public async Task ExecuteAsync_CodexRole_AgentsMirroredFromClaude_BeforeExecutorRuns(string codexKey)
     {
         // Capture whether AGENTS.md existed at the moment the executor was called.
         // If the resolver wasn't wired, the bind-mount-equivalent host path
@@ -75,7 +77,7 @@ public class AgentRunnerInitFileTests : IDisposable
                 return Task.FromResult(new AgentResult(AgentOutcome.COMPLETE, "ok"));
             });
 
-        var runner = CreateRunner(executor, BuildCodexRoleConfig());
+        var runner = CreateRunner(executor, BuildConfigWithProvider(codexKey));
         SetupBoardCard();
 
         var result = await runner.ExecuteAsync(
@@ -143,9 +145,6 @@ public class AgentRunnerInitFileTests : IDisposable
             .Returns(new List<CardComment>());
     }
 
-    private static WorkflowConfig BuildCodexRoleConfig() =>
-        BuildConfigWithProvider("codex");
-
     private static WorkflowConfig BuildClaudeRoleConfig() =>
         BuildConfigWithProvider("claude-cli");
 
@@ -177,7 +176,7 @@ public class AgentRunnerInitFileTests : IDisposable
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["implementer"] = new(
-                    Model: provider == "codex" ? "gpt-5.5" : "claude-sonnet-4-6",
+                    Model: provider.EndsWith("codex", StringComparison.Ordinal) ? "gpt-5.5" : "claude-sonnet-4-6",
                     SystemPrompt: "you are an implementer",
                     Sections: [],
                     SystemPromptFile: null,

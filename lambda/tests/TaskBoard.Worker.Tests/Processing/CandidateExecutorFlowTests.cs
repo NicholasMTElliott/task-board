@@ -1015,8 +1015,10 @@ public class CandidateExecutorFlowTests : IDisposable
 
     // ── Cross-provider init-file mirroring (AgentInitFileResolver) ─────────
 
-    [Fact]
-    public async Task Candidate_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public async Task Candidate_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {
         // Project repo has CLAUDE.md only. A Codex candidate runs against
         // a worktree branched off canonical HEAD; AgentInitFileResolver should
@@ -1033,7 +1035,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // wire a scripted COMPLETE so the candidate-group flow can complete.
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["codex"] = capturingExecutor,
+            [codexKey] = capturingExecutor,
             ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 "OK.\n```json\n{\"outcome\":\"COMPLETE\",\"winner_index\":0," +
                 "\"scores\":[{\"index\":0,\"score\":8,\"reasoning\":\"\"}]}\n```"),
@@ -1043,7 +1045,7 @@ public class CandidateExecutorFlowTests : IDisposable
             _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
             cardEvents: _events);
 
-        var request = NewRequest("implement", ["codex"]);
+        var request = NewRequest("implement", [codexKey]);
         await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
         var snap = Assert.Single(snapshots);
@@ -1051,8 +1053,10 @@ public class CandidateExecutorFlowTests : IDisposable
             $"AGENTS.md should exist at {snap.Context.WorkspacePath} when the Codex candidate runs");
     }
 
-    [Fact]
-    public async Task Evaluator_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public async Task Evaluator_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {
         // Canonical worktree has CLAUDE.md only. An evaluator wired to
         // codex should see AGENTS.md mirrored at the canonical
@@ -1077,7 +1081,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = candidateExecutor,
-            ["codex"]             = evaluatorExecutor,
+            [codexKey]            = evaluatorExecutor,
         };
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
@@ -1117,7 +1121,7 @@ public class CandidateExecutorFlowTests : IDisposable
                     SystemPrompt: "you are an evaluator",
                     Sections: [],
                     SystemPromptFile: null,
-                    Provider: "codex"),
+                    Provider: codexKey),
             },
             StateProviderParams: null,
             TaskPrompt: "Do it.",

@@ -71,12 +71,14 @@ public class AgentInitFileResolverTests : IDisposable
         Assert.Equal("agents content", File.ReadAllText(Path_("CLAUDE.md")));
     }
 
-    [Fact]
-    public void OnlySiblingExists_CodexProvider_CreatesAgentsMd()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public void OnlySiblingExists_CodexProvider_CreatesAgentsMd(string codexKey)
     {
         WriteFile("CLAUDE.md", "claude content");
 
-        Run(_tempDir, "codex");
+        Run(_tempDir, codexKey);
 
         Assert.True(File.Exists(Path_("AGENTS.md")));
         Assert.Equal("claude content", File.ReadAllText(Path_("AGENTS.md")));

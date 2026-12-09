@@ -334,7 +334,7 @@ The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every 
 
 | Keep | Change | Drop |
 |---|---|---|
-| Executor interfaces + the 4 Docker executors | Polling → leased worker jobs | GitHub Projects + Trello clients, `scaffold-board`, the board-shape probe in `validation`, GitHub-specific `init` templates |
+| Executor interfaces + the 3 Docker executors | Polling → leased worker jobs | GitHub Projects + Trello clients, `scaffold-board`, the board-shape probe in `validation`, GitHub-specific `init` templates |
 | `ResourcePool` (basis for exclusive GPU) | Becomes DB-backed resources claimed with the job | |
 | Orchestrator-owned git, read-only `.git` | Commit per step | PGMQ / Lambda / Cloudflare-Worker queue path |
 | Rate-limit detection, failure classes, inactivity timeout | Credentials and network (see §4) | `--unsafe` host executors, Docker socket, host network |
@@ -348,4 +348,5 @@ The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every 
 - Agent containers must not reach Postgres or the API. Today's Docker executors default to `NetworkMode=host`, and the dev DB uses `aiboard/aiboard`; a prompt-injected agent could write board rows directly. Fix with the Phase 3 internal network + egress proxy, and a non-default DB password.
 
 - `llm-net` (the local-model network) is an ordinary Docker bridge with internet access, shared with ComfyUI, comfy-edit-chat and prompt-enhancer. A Qwen agent container can reach the internet and those services. Fix with the Phase 3 internal network + egress proxy.
+- `StepCheckRunner`'s check container mounts a linked worktree whose `.git` file points at a host path, so `git` inside a step check fails (no `.git` override or `safe.directory`, unlike the agent containers). Fix by giving the check container the same `.git` mount/override and git env as the agent containers.
 - Exact specialist-review shortlist (~8), chosen from usage data.

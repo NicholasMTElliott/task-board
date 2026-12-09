@@ -687,6 +687,41 @@ public class WorkflowConfigValidatorTests
         Assert.Contains(RemovedOpenCodeMessage, errors);
     }
 
+    private static WorkflowConfig ConfigWithSlots(List<SlotConfig> slots) =>
+        new(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Design"] = new WorkflowState(
+                    "Design", null, "agent_run",
+                    null, new Dictionary<string, TransitionTarget>(),
+                    Steps: new List<WorkflowStep>
+                    {
+                        new("design", "senior_engineer", TaskPrompt: "do it", Slots: slots),
+                    }),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("claude-opus-4-6", "prompt", new List<string> { "Design" },
+                    Provider: "docker-claude-cli"),
+            });
+
+    [Fact]
+    public void Step_ExplicitSlotWithDockerOpenCode_ReportsRemovedMessage()
+    {
+        var errors = WorkflowConfigValidator.Validate(
+            ConfigWithSlots([new SlotConfig([new CandidateOverride("docker-opencode")])]));
+
+        Assert.Contains(RemovedOpenCodeMessage, errors);
+    }
+
+    [Fact]
+    public void Step_SlotWithNullCandidates_ReportsNoCandidatesWithoutThrowing()
+    {
+        var errors = WorkflowConfigValidator.Validate(ConfigWithSlots([new SlotConfig(null!)]));
+
+        Assert.Contains(errors, e => e.Contains("has no candidates"));
+    }
+
     [Fact]
     public void Role_FallbackWithEmptyProvider_ReportsError()
     {

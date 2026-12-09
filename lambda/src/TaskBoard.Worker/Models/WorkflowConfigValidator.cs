@@ -223,13 +223,7 @@ public static class WorkflowConfigValidator
         }
 
         // Removed providers (e.g. docker-opencode) fail with a migration message.
-        var referenced = new HashSet<string>(config.GetAllReferencedProviders(), StringComparer.OrdinalIgnoreCase);
-        foreach (var st in config.States.Values)
-            foreach (var stStep in st.Steps ?? [])
-                foreach (var slot in stStep.GetEffectiveSlots())
-                    foreach (var c in slot.Candidates)
-                        if (!string.IsNullOrWhiteSpace(c.Provider)) referenced.Add(c.Provider);
-        foreach (var provider in referenced.Order(StringComparer.OrdinalIgnoreCase))
+        foreach (var provider in config.GetAllReferencedProviders().Order(StringComparer.OrdinalIgnoreCase))
         {
             var removed = StartupConfigValidator.RemovedProviderMessage(provider);
             if (removed is not null) errors.Add(removed);
