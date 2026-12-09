@@ -25,6 +25,8 @@ public sealed class AccessAuthenticationHandler(
     public const string SchemeName = "CloudflareAccess";
     public const string HeaderName = "Cf-Access-Jwt-Assertion";
     public const string AuthMethodClaim = "aiboard:auth";
+    /// <summary>Unix seconds when the validated Access token expires. Absent for the dev cookie. The live stream ends then.</summary>
+    public const string ExpClaim = "aiboard:exp";
     public const string DevAuthMethod = "dev-cookie";
     public const string AccessAuthMethod = "access-jwt";
 
@@ -65,7 +67,8 @@ public sealed class AccessAuthenticationHandler(
         if (string.IsNullOrEmpty(name))
             return AuthenticateResult.Fail("Access token has no email or common_name.");
 
-        return Success(name, AccessAuthMethod);
+        var exp = result.SecurityToken is { } st ? new DateTimeOffset(DateTime.SpecifyKind(st.ValidTo, DateTimeKind.Utc)).ToUnixTimeSeconds() : (long?)null;
+        return Success(name, AccessAuthMethod, exp);
     }
 
     private async Task<TokenValidationResult> ValidateAsync(string token, AccessOptions opts, bool forceRefresh)
@@ -87,10 +90,14 @@ public sealed class AccessAuthenticationHandler(
     private static string? Claim(TokenValidationResult r, string type) =>
         r.Claims.TryGetValue(type, out var v) ? v?.ToString() : null;
 
-    private static AuthenticateResult Success(string name, string method) =>
-        AuthenticateResult.Success(new AuthenticationTicket(
-            new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, name), new Claim(AuthMethodClaim, method)], SchemeName)),
-            SchemeName));
+    private static AuthenticateResult Success(string name, string method, long? expUnixSeconds = null)
+    {
+        var claims = new List<Claim> { new(ClaimTypes.Name, name), new(AuthMethodClaim, method) };
+        if (expUnixSeconds is { } exp)
+            claims.Add(new Claim(ExpClaim, exp.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        return AuthenticateResult.Success(new AuthenticationTicket(
+            new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeName)), SchemeName));
+    }
 
     private AuthenticateResult? TryDevUser(AccessOptions opts)
     {

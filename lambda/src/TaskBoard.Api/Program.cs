@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using TaskBoard.Api.Auth;
 using TaskBoard.Api.Board;
@@ -26,6 +27,10 @@ builder.Services.AddAuthorizationBuilder()
 var connectionString = builder.Configuration["Database:ConnectionString"]
     ?? throw new InvalidOperationException("Database:ConnectionString is required.");
 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+builder.Services.TryAddSingleton(TimeProvider.System);
+builder.Services.Configure<TaskBoard.Api.Live.LiveOptions>(builder.Configuration.GetSection(TaskBoard.Api.Live.LiveOptions.SectionName));
+builder.Services.AddSingleton<TaskBoard.Api.Live.LiveHub>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskBoard.Api.Live.LiveHub>());
 builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
 builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(

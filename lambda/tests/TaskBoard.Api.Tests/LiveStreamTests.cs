@@ -1,0 +1,316 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using TaskBoard.Api.Auth;
+using TaskBoard.Api.Live;
+
+namespace TaskBoard.Api.Tests;
+
+/// <summary>UX3 slice 2: <c>GET /api/projects/{p}/live</c> (SSE) against the real database.</summary>
+public class LiveStreamTests
+{
+    private sealed record Frame(string Event, JsonElement Data);
+
+    /// <summary>An open stream: frames are read with timeouts so a missing frame fails the test instead of hanging.</summary>
+    private sealed class Sse(HttpResponseMessage response, StreamReader reader, CancellationTokenSource cts) : IAsyncDisposable
+    {
+        public HttpResponseMessage Response => response;
+
+        public async Task<Frame?> NextAsync(TimeSpan timeout)
+        {
+            using var t = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            t.CancelAfter(timeout);
+            string? name = null, data = null;
+            try
+            {
+                while (true)
+                {
+                    var line = await reader.ReadLineAsync(t.Token);
+                    if (line is null) return null; // stream ended
+                    if (line.Length == 0)
+                    {
+                        if (name is not null) return new Frame(name, JsonDocument.Parse(data ?? "{}").RootElement.Clone());
+                        continue;
+                    }
+                    if (line.StartsWith("event: ", StringComparison.Ordinal)) name = line[7..];
+                    else if (line.StartsWith("data: ", StringComparison.Ordinal)) data = line[6..];
+                }
+            }
+            catch (OperationCanceledException) when (!cts.IsCancellationRequested) { throw new TimeoutException("No frame within " + timeout); }
+        }
+
+        public async Task<Frame> ExpectAsync(string name, double seconds = 5)
+        {
+            var f = await NextAsync(TimeSpan.FromSeconds(seconds));
+            Assert.NotNull(f);
+            Assert.Equal(name, f.Event);
+            return f;
+        }
+
+        /// <summary>Reads until a frame named <paramref name="name"/>; returns it (null if the stream ends first).</summary>
+        public async Task<Frame?> UntilAsync(string name, double seconds = 5)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < deadline)
+            {
+                var f = await NextAsync(deadline - DateTime.UtcNow);
+                if (f is null || f.Event == name) return f;
+            }
+            throw new TimeoutException("No " + name + " frame");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await cts.CancelAsync();
+            reader.Dispose();
+            response.Dispose();
+        }
+    }
+
+    private static async Task<Sse> OpenAsync(ApiFactory f, string project, string? token = null)
+    {
+        var client = f.ClientWith(token ?? ApiFactory.Token());
+        var cts = new CancellationTokenSource();
+        var res = await client.GetAsync($"/api/projects/{project}/live", HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        return new Sse(res, new StreamReader(await res.Content.ReadAsStreamAsync(cts.Token)), cts);
+    }
+
+    private static async Task WaitListeningAsync(ApiFactory f)
+    {
+        var hub = f.Services.GetRequiredService<LiveHub>();
+        for (var i = 0; i < 100 && !hub.Listening; i++) await Task.Delay(50);
+        Assert.True(hub.Listening, "the live listener never connected");
+    }
+
+    private static string[] Ids(Frame f, string key) => f.Data.GetProperty(key).EnumerateArray().Select(e => e.GetString()!).ToArray();
+
+    private static async Task WithAsync(ApiFactory f, Func<LiveDb, Task> body)
+    {
+        var db = await LiveDb.TryCreateAsync();
+        if (db is null) return;
+        await using (db)
+        {
+            await WaitListeningAsync(f);
+            await body(db);
+        }
+    }
+
+    [Fact]
+    public async Task Auth_Project_AndFlag_Gates()
+    {
+        await using var f = new ApiFactory();
+        var db = await LiveDb.TryCreateAsync();
+        if (db is null) return;
+        await using (db)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await f.ClientWith(null).GetAsync($"/api/projects/{db.Project}/live", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await f.ClientWith(ApiFactory.Token("stranger@example.com")).GetAsync($"/api/projects/{db.Project}/live", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await f.ClientWith(ApiFactory.Token()).GetAsync("/api/projects/no-such-project/live", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await f.ClientWith(ApiFactory.Token()).GetAsync("/api/projects/Bad_Slug/live", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+
+            await using var off = new ApiFactory { Settings = { ["LiveUpdates:Enabled"] = "false" } };
+            Assert.Equal(HttpStatusCode.NotFound, (await off.ClientWith(ApiFactory.Token()).GetAsync($"/api/projects/{db.Project}/live", HttpCompletionOption.ResponseHeadersRead)).StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task Headers_AndHelloFirst()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:RetryMs"] = "1234" } };
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            var h = sse.Response.Headers;
+            Assert.Equal("text/event-stream", sse.Response.Content.Headers.ContentType?.MediaType);
+            Assert.True(h.CacheControl!.NoCache && h.CacheControl.NoTransform);
+            Assert.Equal("no", h.GetValues("X-Accel-Buffering").Single());
+            var hello = await sse.ExpectAsync("hello");
+            Assert.True(hello.Data.GetProperty("live").GetBoolean());
+            Assert.True(DateTimeOffset.TryParse(hello.Data.GetProperty("serverTime").GetString(), out _));
+        });
+    }
+
+    [Fact]
+    public async Task ChangeReachesItsOwnProjectOnly()
+    {
+        await using var f = new ApiFactory();
+        var other = await LiveDb.TryCreateAsync();
+        if (other is null) return;
+        await using (other)
+            await WithAsync(f, async a =>
+            {
+                await using var sa = await OpenAsync(f, a.Project);
+                await using var sb = await OpenAsync(f, other.Project);
+                await sa.ExpectAsync("hello");
+                await sb.ExpectAsync("hello");
+                var ca = await a.NewCardAsync("Backlog");
+                await sa.ExpectAsync("change", 2);
+                var cb = await other.NewCardAsync("Backlog");
+                var fb = await sb.ExpectAsync("change", 2);
+                // B's first change names B's card only: A's change never leaked in.
+                Assert.Equal([cb.ToString()], Ids(fb, "list"));
+                Assert.NotEqual(ca, cb);
+            });
+    }
+
+    [Fact]
+    public async Task LeaseRenewal_SendsNothing_ARealChangeIsFirst()
+    {
+        await using var f = new ApiFactory();
+        await WithAsync(f, async db =>
+        {
+            var renewed = await db.NewCardAsync("Ready for Design");
+            await db.ExecAsync("UPDATE board_card SET claim_token = 't', claim_expires_utc = NOW() + interval '2 minutes', claimed_by = 'w', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1", renewed);
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            await db.ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() + interval '3 minutes' WHERE card_id = $1", renewed);
+            var real = await db.NewCardAsync("Backlog");
+            var change = await sse.ExpectAsync("change", 2);
+            Assert.Equal([real.ToString()], Ids(change, "list"));
+        });
+    }
+
+    [Fact]
+    public async Task Coalescing_OneFrame_DetailVsList()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:CoalesceMs"] = "1000" } };
+        await WithAsync(f, async db =>
+        {
+            var card = await db.NewCardAsync("Backlog");
+            var other = await db.NewCardAsync("Backlog");
+            await db.BarrierAsync();
+            await Task.Delay(300); // the hub has seen the setup notifications before the stream opens
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            for (var i = 0; i < 30; i++)
+                await db.ExecAsync("INSERT INTO card_event (card_id, kind, author, body) VALUES ($1, 'run', 'agent', 'b')", card);
+            var one = await sse.ExpectAsync("change", 4);
+            Assert.Equal([card.ToString()], Ids(one, "detail"));
+            Assert.Empty(Ids(one, "list"));
+            // Exactly one frame: the next one belongs to the next change, not to the 30 events.
+            await db.ExecAsync("UPDATE board_card SET column_name = 'Designed' WHERE card_id = $1", other);
+            var move = await sse.ExpectAsync("change", 4);
+            Assert.Equal([other.ToString()], Ids(move, "list"));
+            Assert.Empty(Ids(move, "detail"));
+            await db.ExecAsync("INSERT INTO board_comment (card_id, author, body) VALUES ($1, 'me', 'hi')", card);
+            var comment = await sse.ExpectAsync("change", 4);
+            Assert.Equal([card.ToString()], Ids(comment, "detail"));
+            Assert.Empty(Ids(comment, "list"));
+        });
+    }
+
+    [Fact]
+    public async Task Ping_ArrivesOnAnIdleStream()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:HeartbeatSeconds"] = "1" } };
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            await sse.ExpectAsync("ping", 3);
+        });
+    }
+
+    [Fact]
+    public async Task ShortLivedToken_Gets204()
+    {
+        await using var f = new ApiFactory();
+        var db = await LiveDb.TryCreateAsync();
+        if (db is null) return;
+        await using (db)
+        {
+            var token = ApiFactory.Token(expires: DateTime.UtcNow.AddSeconds(20));
+            var client = f.ClientWith(token);
+            for (var i = 0; i < 2; i++) // a reconnect attempt gets the same answer, never a hello
+            {
+                var r = await client.GetAsync($"/api/projects/{db.Project}/live", HttpCompletionOption.ResponseHeadersRead);
+                Assert.Equal(HttpStatusCode.NoContent, r.StatusCode);
+                Assert.Empty(await r.Content.ReadAsStringAsync());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StreamEndsAtTokenExpiry_WithByeAuth()
+    {
+        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        await using var f = new ApiFactory { Time = time };
+        await WithAsync(f, async db =>
+        {
+            var exp = DateTime.UtcNow.AddMinutes(5);
+            await using var sse = await OpenAsync(f, db.Project, ApiFactory.Token(expires: exp));
+            await sse.ExpectAsync("hello");
+            await Task.Run(() => time.Advance(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(2)));
+            var bye = await sse.UntilAsync("bye", 5);
+            Assert.NotNull(bye);
+            Assert.Equal("auth", bye.Data.GetProperty("reason").GetString());
+            Assert.Null(await sse.NextAsync(TimeSpan.FromSeconds(3))); // and the response ends
+        });
+    }
+
+    [Fact]
+    public async Task HostShutdown_SendsByeShutdown_AndEndsQuickly()
+    {
+        await using var f = new ApiFactory();
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            var stop = Task.Run(() => f.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication());
+            var bye = await sse.UntilAsync("bye", 2);
+            await stop;
+            Assert.NotNull(bye);
+            Assert.Equal("shutdown", bye.Data.GetProperty("reason").GetString());
+            Assert.Null(await sse.NextAsync(TimeSpan.FromSeconds(2)));
+        });
+    }
+
+    [Fact]
+    public async Task ListenerLost_SendsDown_ThenReset()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:ReconnectSeconds"] = "1" } };
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            var hub = f.Services.GetRequiredService<LiveHub>();
+            await db.ExecAsync("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", hub.ApplicationName);
+            await sse.ExpectAsync("down", 5);
+            await sse.ExpectAsync("reset", 8);
+        });
+    }
+
+    [Fact]
+    public async Task ManyChanges_CollapseToOneReset()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:CoalesceMs"] = "1000" } };
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            await db.ExecAsync("INSERT INTO board_card (project_id, title, column_name) SELECT $1, 't', 'Backlog' FROM generate_series(1, 300)", db.Project);
+            await sse.ExpectAsync("reset", 4);
+            var control = await db.NewCardAsync("Backlog"); // positive control: nothing else was queued before it
+            var next = await sse.ExpectAsync("change", 4);
+            Assert.Equal([control.ToString()], Ids(next, "list"));
+        });
+    }
+
+    [Fact]
+    public async Task MaxStreams_RefusesTheNext_With503()
+    {
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:MaxStreams"] = "1" } };
+        await WithAsync(f, async db =>
+        {
+            await using var first = await OpenAsync(f, db.Project);
+            await first.ExpectAsync("hello");
+            var r = await f.ClientWith(ApiFactory.Token()).GetAsync($"/api/projects/{db.Project}/live", HttpCompletionOption.ResponseHeadersRead);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, r.StatusCode);
+            Assert.Contains("error", await r.Content.ReadAsStringAsync());
+        });
+    }
+}
