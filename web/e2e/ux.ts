@@ -28,7 +28,8 @@ export async function inFirstViewport(loc: Locator, what = "element") {
     const box = el.getBoundingClientRect();
     const barEl = document.querySelector(bar);
     const inBar = !!el.closest(bar);
-    const barTop = barEl && !inBar ? barEl.getBoundingClientRect().top : innerHeight;
+    // Never lower than the viewport itself: a bar that sits below the fold doesn't make room for a box that spills past it.
+    const barTop = Math.min(barEl && !inBar ? barEl.getBoundingClientRect().top : innerHeight, innerHeight);
     const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
     return {
       scrollY: Math.round(scrollY), top: box.top, bottom: box.bottom, left: box.left, right: box.right,
@@ -82,8 +83,10 @@ export async function tapTargets(scope: Locator | Page, min = 44): Promise<TapFa
     el.querySelectorAll("button, a[href], summary, select, textarea, [role=button], input[type=radio], input[type=checkbox], input[type=text], input:not([type])").forEach((e) => {
       if (e instanceof HTMLAnchorElement && proseLink(e)) return;
       if (e instanceof HTMLInputElement) {
-        const label = e.closest("label");
-        check(label ?? e); // a wrapped radio/checkbox is tapped through its label
+        // A text field is measured itself (a big wrapping label doesn't make a small field easy to hit); a wrapped
+        // radio/checkbox is tapped through its label.
+        const textual = e.type === "text" || !e.getAttribute("type");
+        check(textual ? e : e.closest("label") ?? e);
         return;
       }
       check(e);

@@ -414,8 +414,12 @@ test.describe("Focus layout on a phone @phone-only", () => {
     await owner.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
     const bar = owner.locator(".decision-bar");
     await expect(bar).toHaveClass(/sticky/);
-    const r = await bar.evaluate((el) => ({ bottom: el.getBoundingClientRect().bottom, h: innerHeight }));
+    const r = await bar.evaluate((el) => ({
+      bottom: el.getBoundingClientRect().bottom, h: innerHeight, barH: el.getBoundingClientRect().height,
+      pad: parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom),
+    }));
     expect(r.bottom).toBeLessThanOrEqual(r.h + 1);
+    expect(r.pad, "scroll padding clears the measured bar height").toBeGreaterThanOrEqual(r.barH - 1);
     await expect(owner.getByRole("button", { name: "Accept step 2" })).toBeInViewport();
   });
 
