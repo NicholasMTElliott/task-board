@@ -2,14 +2,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { Action, Chunk } from "./board";
 import { clock, consequenceFor } from "./board";
 import { BarButton, DecisionBar, useBarGate } from "./DecisionBar";
-import { ClampedText, ErrorText, ProofSummary, ReadMore } from "./ProofParts";
+import { ClampedText, EarlierNote, ErrorText, ProofSummary, ReadMore } from "./ProofParts";
 
 /**
  * The decision for a card that is only moved (Backlog, Designed, Tested, Error, plain answers): the agent's result,
  * the question, an optional note, then the column moves. All agent text renders as plain text.
  * `compact` is the phone Focus layout: the question, a short proof summary, folded reading, then the bar.
  */
-export function GenericDecision({ verdict, headline, gateChunks, missingProof, hasHistory, ask, answering, note, onNote, actionErr, busy, blockReason, actions, onMove, compact = false, readMore = [], retry, brief }: {
+export function GenericDecision({ verdict, headline, gateChunks, missingProof, hasHistory, ask, answering, note, onNote, actionErr, busy, blockReason, actions, onMove, compact = false, readMore = [], retry, brief, earlier }: {
   /** The headline result split into its first paragraph and the rest. */
   verdict: { verdict: string; rest: string } | null;
   headline: Chunk | undefined;
@@ -36,6 +36,8 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
   retry?: { stages: string[]; value: string; onChange: (stage: string) => void };
   /** A Backlog card's brief, shown (clamped) above Send to design on the phone. */
   brief?: string;
+  /** The owner's note from an earlier decision of this card, offered for reuse (never applied by itself). */
+  earlier?: string;
 }) {
   const gate = useBarGate(compact);
   // The phone's note: a field behind "Add note" with Done / Cancel; Cancel puts back what was there when it opened.
@@ -108,6 +110,7 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
           </div>
         ))}
 
+        {earlier && <EarlierNote text={earlier} onUse={() => onNote(earlier)} />}
         <label className="note">
           {answering ? "Your answer" : "Note for the agent (optional)"}
           <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={answering ? 3 : 2} />
@@ -147,6 +150,9 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
       {readMore.map((r) => <ReadMore key={r.label} label={r.label} text={r.text} />)}
       {primary && !answering && <p className="consequence">{consequenceFor(primary.to)}</p>}
 
+      {earlier && (
+        <EarlierNote text={earlier} onUse={() => { setNoteBefore(""); onNote(earlier); noteFocus.current = "field"; setNoteOpen(true); }} />
+      )}
       {answering
         ? (
           <label className="note">

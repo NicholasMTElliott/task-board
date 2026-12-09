@@ -107,7 +107,7 @@ function EvidenceItem({ project, e, elementId, provenance, criterion }: {
       </figure>
     );
   }
-  if (e.kind === "video") {
+  if (e.kind === "video" && !(open && matchesFocusLayout())) {
     return (
       <figure>
         <video src={url} controls preload="metadata" />
@@ -115,7 +115,7 @@ function EvidenceItem({ project, e, elementId, provenance, criterion }: {
       </figure>
     );
   }
-  // On a phone (the Focus policy) diffs, logs and notes open in the viewer like images; wide screens keep them inline.
+  // On a phone (the Focus policy) videos, diffs, logs and notes open in the viewer like images; wide screens keep them inline.
   if (open && matchesFocusLayout()) {
     return (
       <button type="button" className="ev-text-open" onClick={(ev) => open({ elementId, project, evidence: e, provenance, criterion }, ev.currentTarget)}>

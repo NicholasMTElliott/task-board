@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import "./ticket.css";
 import { api, type Blocker, type CardSummary, type Column, type DependencyGate } from "./api";
-import { useNoteDraft, useQuestionDrafts } from "./drafts";
+import { earlierNote, useNoteDraft, useQuestionDrafts } from "./drafts";
 import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
@@ -27,7 +27,8 @@ type Props = {
 export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const missingRef = useRef<HTMLAnchorElement>(null);
-  const [retryTo, setRetryTo] = useState<string | null>(null);
+  // The stage chosen for a retry belongs to the failure it was chosen for (the column entry): a card that fails again starts unchosen.
+  const [retryTo, setRetryTo] = useState<{ entry: string; stage: string } | null>(null);
   const nextRef = useRef<HTMLAnchorElement>(null);
   const headingFocused = useRef(false);
   // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
@@ -79,7 +80,8 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const drafts = useQuestionDrafts(project, cardId, questions);
   // Section editors with unsaved text (a draft restored after a reload counts). Approving, planning and step decisions wait on it.
   const dirty = useDirtySections(project, cardId, detail?.sections);
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, detail ? `generic-${detail.card.column}-${detail.card.waitingSince ?? ""}` : "generic");
+  const entryKey = detail ? `${detail.card.column}-${detail.card.waitingSince ?? ""}` : "";
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, entryKey ? `generic-${entryKey}` : "generic");
 
   // The server said there is no such card (not a network failure): that screen shows even when an older read is on hand.
   const missing = cardRes.res.status === "failed" && cardRes.res.code === 404;
@@ -98,7 +100,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     return ok;
   }, [reloadCard, reloadSteps, reloadQuestions]);
 
-  const refused = (message: string) => { unlock(); setRefusal(message); load(); };
+  // A refused, failed or unconfirmed send keeps every decision locked until the card has been read again, so what is shown
+  // is what the server holds before anything else can be sent (a failed re-read unlocks too: the banner says what happened).
+  const refused = (message: string) => { setRefusal(message); load().finally(unlock); };
 
   // The heading isn't rendered while the card loads (and, on a phone, while the workflow loads: the layout waits for it),
   // so focus is only recorded as done once the heading node exists.
@@ -217,7 +221,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
-          <QuestionsDecision key={questions.map((q) => q.id).join("-")} project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} />
+          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
     } else if (lane === "you" && planOrStepColumn) {
@@ -310,19 +314,26 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   // An Error card is retried from a stage: the one the failed run was in when it is a real column, else the owner picks.
   const stages = retryStages(columns);
   const retryPlan = card.column === "Error"
-    ? { stages, value: retryTo ?? failedStage(headline, stages), onChange: setRetryTo }
+    ? {
+      stages,
+      value: retryTo?.entry === entryKey ? retryTo.stage : failedStage(headline, stages),
+      onChange: (stage: string) => setRetryTo({ entry: entryKey, stage }),
+    }
     : undefined;
+  const genericKind = `generic-${entryKey}`;
+  const earlierGeneric = note.trim() ? null : earlierNote(project, cardId, "generic-", genericKind);
   const genericNode = showDecide && (
     // Keyed by the decision it is for, so a revealed bar or an open note never carries over to the next decision.
     <GenericDecision key={`${card.column}-${card.waitingSince ?? ""}`} verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
       ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy || locked} blockReason={blockReason}
       actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} retry={retryPlan}
+      earlier={earlierGeneric ?? undefined}
       brief={focus && card.column === "Backlog" && detail.body ? detail.body : undefined} />
   );
   const dismissReceipt = () => { setReceipt(""); headingRef.current?.focus(); };
-  // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue. Same on a
-  // phone's Full card (reached from the receipt's Details), so a live bar never sits under a receipt.
-  const again = phone && !!receipt && !settling && againAsk !== "";
+  // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue. Same on the
+  // Full card at every width, so a live bar never sits under a receipt.
+  const again = !!receipt && !settling && againAsk !== "";
   const fullHref = `#/p/${project}/c/${cardId}/full`;
 
   if (focus) {
@@ -398,7 +409,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} />
+        working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} memory={dirty.memory} />
 
       {(decision || showDecide) && dependencyNote}
 
@@ -438,7 +449,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
       {steps && steps.steps.length > 0 && !planDecision && (
         <StepTimeline project={project} cardId={cardId} info={steps} onChanged={reloadSteps} working={!!card.working}
-          decidingStepId={stepShown ? stepNow!.id : undefined} finished={lane === "done"} />
+          decidingStepId={stepShown && !again ? stepNow!.id : undefined} finished={lane === "done"} />
       )}
 
       <History chunks={chunks} collapsed={lane === "done" || phone} />

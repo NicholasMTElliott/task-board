@@ -113,6 +113,21 @@ export function useQuestionDrafts(project: string, cardId: string, questions: Qu
   return { get, set, orphans, dismiss, clear };
 }
 
+/**
+ * A note kept for this card under another key of the same kind (`prefix`: "generic-", "step-", "plan-"): what the owner wrote
+ * for an earlier attempt, plan or decision. Offered for explicit reuse; never applied by itself. Null when there is none.
+ */
+export function earlierNote(project: string, cardId: string, prefix: string, currentKind: string): string | null {
+  const own = noteKey(project, cardId, currentKind);
+  let found: string | null = null;
+  for (const k of store.keys(noteKey(project, cardId, prefix))) {
+    if (k === own) continue;
+    const v = store.get(k);
+    if (v && v.trim()) found = v;
+  }
+  return found;
+}
+
 /** One note (step or plan send-back note, generic decision note) kept per card. */
 export function useNoteDraft(project: string, cardId: string, kind: string): [string, (v: string) => void, () => void] {
   const key = noteKey(project, cardId, kind);

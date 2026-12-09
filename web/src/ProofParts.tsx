@@ -60,6 +60,17 @@ export function ErrorText({ text }: { text: string }) {
   );
 }
 
+/** The owner's own note from an earlier attempt or decision, offered back. Copying it in is their choice, never automatic. */
+export function EarlierNote({ text, onUse }: { text: string; onUse: () => void }) {
+  const short = text.trim().replace(/\s+/g, " ");
+  return (
+    <p className="earlier-note">
+      <button type="button" className="link" onClick={onUse}>Use your earlier note</button>{" "}
+      <span className="quiet">“{short.length > 70 ? `${short.slice(0, 70)}…` : short}”</span>
+    </p>
+  );
+}
+
 /** A plain-text disclosure ("Read design", "Read full brief"). Closed until opened. */
 export function ReadMore({ label, text }: { label: string; text: string }) {
   return (

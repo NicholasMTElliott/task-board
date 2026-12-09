@@ -246,6 +246,11 @@ test.describe("Review next", () => {
     await expect(owner.locator("h1")).toBeFocused();
     await seed.moveCard(id, "Tested"); // returned for another look
     await owner.clock.runFor(10_500);
+    // A7: the card needs the owner again while its receipt shows, so there is no live bar under the receipt, at any width.
+    // (UX1 had the next decision appear beside the receipt; the owner now presses Continue first.)
+    await expect(owner.getByText("This card needs you again: Approve and merge?")).toBeVisible();
+    await expect(owner.getByRole("button", { name: "Approve and merge" })).toHaveCount(0);
+    await owner.getByRole("button", { name: "Continue" }).click();
     await owner.getByRole("button", { name: "Approve and merge" }).click();
     await expect(owner.getByRole("status")).toContainText("Approved. Merge queued"); // the same text
     await expect(back).toBeFocused();

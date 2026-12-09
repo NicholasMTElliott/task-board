@@ -362,7 +362,15 @@ test.describe("Focus layout on a phone @phone-only", () => {
     await expect(owner.getByText("Can't send until this refreshes.").first()).toBeVisible({ timeout: 20_000 });
     await expect(approve).toBeDisabled(); // aria-disabled counts
     await expect(approve).toHaveAttribute("aria-describedby", /.+/);
+    // Every activation is intercepted: no decision request may leave the page while the actions are off.
+    const sent: string[] = [];
+    await owner.route("**/api/projects/*/cards/*/decide", (route) => { sent.push(route.request().method()); return route.continue(); });
     await approve.click({ force: true });
+    await approve.focus();
+    await owner.keyboard.press("Enter");
+    await approve.dispatchEvent("click");
+    await owner.evaluate(() => new Promise((r) => setTimeout(r, 300))); // a request would have left by now
+    expect(sent).toEqual([]);
     expect(await seed.column(id)).toBe("Designed");
   });
 

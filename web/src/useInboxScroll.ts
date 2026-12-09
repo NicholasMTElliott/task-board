@@ -25,12 +25,22 @@ export function useInboxScroll(route: Route, homeReady: boolean): void {
   useEffect(() => {
     const prior = history.scrollRestoration;
     history.scrollRestoration = "manual";
-    const onScroll = () => { y.current = scrollY; };
+    // Every scroll is kept under the entry on screen, so a page left by a link (no popstate) still has its position: the scroll
+    // a shorter next page causes is filed under that next page's entry.
+    const onScroll = () => {
+      // A page too short to scroll reports 0 because the browser clamped it, not because the owner was at the top: not a position.
+      if (scrollY === 0 && document.documentElement.scrollHeight <= innerHeight + 1) return;
+      y.current = scrollY;
+      if (current.current !== undefined) positions.current.set(current.current, scrollY);
+    };
     const onPop = () => {
       const state = history.state as { idx?: number; viewer?: boolean } | null;
       if (state?.viewer) return; // forward into the viewer entry (it is pushed, so this does not normally fire)
       if (location.hash === hash.current && state?.idx === current.current) return; // same entry: the viewer closing
-      if (current.current !== undefined) positions.current.set(current.current, y.current);
+      // The page is still the one being left (the next one hasn't rendered), so its real scroll position beats the last
+      // scroll event, which may not have been delivered yet.
+      const here = document.documentElement.scrollHeight > innerHeight + 1 ? scrollY : y.current;
+      if (current.current !== undefined) positions.current.set(current.current, here);
       pending.current = state?.idx !== undefined ? positions.current.get(state.idx) ?? 0 : 0;
     };
     addEventListener("scroll", onScroll, { passive: true });

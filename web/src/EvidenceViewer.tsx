@@ -12,8 +12,30 @@ import { EvidenceOpener, EvidenceViewerContext, describeEvidence, lookupEvidence
 const MAX_CHARS = 300_000;
 const phone = matchesFocusLayout;
 
-/** `hash` = the route it opened on; `vid` = its history entry, so Forward can tell its own entry from a stale one. */
-type Open = { item: ViewItem; trigger: HTMLElement | null; scrollY: number; context: string | null; criterion: string | null; hash: string; vid: number };
+/**
+ * `hash` = the route it opened on; `vid` = its history entry (unique across reloads), so Forward can tell its own entry from a
+ * stale one left by an earlier page load.
+ */
+type Open = { item: ViewItem; trigger: HTMLElement | null; scrollY: number; context: string | null; criterion: string | null; hash: string; vid: string };
+
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const markerOf = () => (history.state as { viewer?: boolean; vid?: string } | null);
+
+// A page that is reloaded while its viewer is open keeps the viewer's marker on the current entry, with no dialog: it is stale.
+if (markerOf()?.viewer) history.replaceState(null, "");
+
+// The Navigation API (Chromium) says which way a traversal went; without it a stale marker is neutralised in place.
+type Nav = { currentEntry?: { index: number } | null; canGoBack?: boolean; canGoForward?: boolean };
+const nav = () => (window as unknown as { navigation?: Nav }).navigation;
+const navIndex = () => nav()?.currentEntry?.index ?? null;
+
+/** Steps over a stale viewer marker in the direction of travel; when that isn't known or possible, the marker is cleared where it is. */
+function skipStale(dir: number) {
+  const n = nav();
+  if (dir > 0 && n?.canGoForward) history.go(1);
+  else if (dir < 0 && n?.canGoBack) history.go(-1);
+  else history.replaceState(null, "");
+}
 
 export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<Open | null>(null);
@@ -22,7 +44,7 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   // Focus and scroll go back only once the dialog is gone from the page (a modal dialog keeps everything behind it inert).
   const pending = useRef<Open | null>(null);
   const lastClosed = useRef<Open | null>(null);
-  const seq = useRef(0);
+  const position = useRef<number | null>(navIndex());
   useEffect(() => {
     if (!view && pending.current) {
       restore(pending.current);
@@ -33,8 +55,9 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   const open = useCallback((item: ViewItem, trigger: HTMLElement | null) => {
     if (viewRef.current) return;
     const { context, criterion } = describeEvidence(item);
-    const vid = ++seq.current;
+    const vid = newId();
     history.pushState({ viewer: true, vid }, "");
+    position.current = navIndex();
     lastClosed.current = null;
     setView({
       item, trigger: trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null),
@@ -54,32 +77,43 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   // page, or another viewer since) is stepped back over, so Back never lands on a blank stop.
   useEffect(() => {
     const onPop = () => {
+      // Which way the browser went (Navigation API); 0 = unknown.
+      const now = navIndex();
+      const dir = now !== null && position.current !== null ? Math.sign(now - position.current) : 0;
+      position.current = now;
       const v = viewRef.current;
+      const marker = markerOf();
       if (v) {
         pending.current = v;
         lastClosed.current = v;
         setView(null);
+        if (marker?.viewer && marker.vid !== v.vid) skipStale(dir); // landed on another viewer's leftover entry
         return;
       }
-      const state = history.state as { viewer?: boolean; vid?: number } | null;
-      if (!state?.viewer) return;
+      if (!marker?.viewer) return;
       const last = lastClosed.current;
-      if (last && last.vid === state.vid && last.hash === location.hash) setView(last);
-      else history.back();
+      if (last && last.vid === marker.vid && last.hash === location.hash) setView(last);
+      else skipStale(dir);
     };
+    const track = () => { position.current = navIndex(); };
     addEventListener("popstate", onPop);
+    addEventListener("hashchange", track);
     return () => {
       removeEventListener("popstate", onPop);
-      if (history.state?.viewer) history.back(); // unmounted while open: drop its entry
+      removeEventListener("hashchange", track);
+      if (markerOf()?.viewer) history.back(); // unmounted while open: drop its entry
     };
   }, []);
 
   const closed = useCallback(() => {
-    // Close button or Escape: the entry is still ours, so go back through it; popstate then removes the dialog.
-    if (history.state?.viewer) history.back();
-    else if (viewRef.current) {
-      pending.current = viewRef.current;
-      lastClosed.current = viewRef.current;
+    const v = viewRef.current;
+    if (!v) return;
+    // Close button or Escape: if the current entry is this viewer's own, go back through it and popstate removes the dialog;
+    // if it isn't (the entry changed under it), just close without touching history.
+    if (markerOf()?.vid === v.vid) history.back();
+    else {
+      pending.current = v;
+      lastClosed.current = v;
       setView(null);
     }
   }, []);

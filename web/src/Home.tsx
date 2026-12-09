@@ -8,10 +8,18 @@ type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChang
 
 // Which lane disclosures the owner opened, kept for the session: Back from a ticket remounts Home, and the scroll position
 // it restores belongs to the page as it was (with the lists open).
-const openLanes = new Set<string>();
+// Kept per history entry (the index useInboxScroll tags it with), so a later visit to the inbox can't change the height of an
+// earlier one the owner comes Back to.
+const openLanes = new Map<number | string, Set<string>>();
+const entryOf = () => (history.state as { idx?: number } | null)?.idx ?? "new";
 const laneToggle = (key: string) => ({
-  open: openLanes.has(key) || undefined,
-  onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => { if (e.currentTarget.open) openLanes.add(key); else openLanes.delete(key); },
+  open: openLanes.get(entryOf())?.has(key) || undefined,
+  onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => {
+    const at = entryOf();
+    const set = openLanes.get(at) ?? new Set<string>();
+    if (e.currentTarget.open) set.add(key); else set.delete(key);
+    openLanes.set(at, set);
+  },
 });
 
 export function Home({ project, columns, cards, onChanged }: Props) {

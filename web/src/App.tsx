@@ -46,10 +46,15 @@ export function App() {
   // (and with it an old "Review next" target).
   const listStarted = useRef(0);
   const listApplied = useRef(0);
+  // The project on screen: a list that was asked for another project (the owner has since moved away) is dropped, so a late
+  // answer can't replace the list under a page that is being restored.
+  const activeProject = useRef(project);
+  activeProject.current = project;
   const refresh = useCallback(() => {
     if (!project) return;
     const mine = ++listStarted.current;
     api.cards(project).then((cs) => {
+      if (activeProject.current !== project) return;
       if (mine < listApplied.current) return;
       listApplied.current = mine;
       setCards(cs);

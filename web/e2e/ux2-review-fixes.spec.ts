@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { test, expect, projectUrl, samplePng, type Seed } from "./fixtures";
+import { test, expect, projectUrl, samplePng, Seed } from "./fixtures";
 import { axeBoth } from "./ux";
 
 // Fixes from the whole-branch review of UX2: the unsaved-edit guard across layouts, one send at a time, decisions that
@@ -88,12 +88,13 @@ test.describe("One decision is sent once", () => {
     await owner.getByRole("button", { name: "Approve, plan the steps" }).click();
     await owner.goto(projectUrl(seed, id) + "/full"); // the decision remounts there
     const approve = owner.getByRole("button", { name: "Approve, plan the steps" });
-    if (await approve.count()) {
-      await approve.click({ force: true }).catch(() => {});
-      await expect(approve).toBeDisabled();
-    }
+    await expect(approve).toBeVisible();
+    await expect(approve).toBeDisabled(); // the lock holds across the remount
+    await approve.dispatchEvent("click"); // a click that reaches the handler anyway
+    await approve.focus();
+    await owner.keyboard.press("Enter");
     await expect(owner.getByRole("status")).toContainText("Design approved", { timeout: 10_000 });
-    expect(posts).toHaveLength(1);
+    expect(posts, "only the first send went out").toHaveLength(1);
   });
 
   test("an incomplete Send sends nothing; a complete one, tapped twice, sends once @phone @phone-only", async ({ owner, seed }) => {
@@ -131,6 +132,84 @@ test.describe("A decision doesn't inherit another's draft", () => {
     await seed.moveCard(id, "Tested"); // another tab moved it; the next poll shows Approve and merge
     await expect(owner.getByRole("button", { name: "Approve and merge" })).toBeVisible({ timeout: 25_000 });
     await expect(owner.getByLabel("Note for the agent (optional)")).toHaveValue("");
+    // The earlier text is offered, and only used when the owner says so.
+    await expect(owner.getByText("Use your earlier note")).toBeVisible();
+    await owner.getByRole("button", { name: "Use your earlier note" }).click();
+    await expect(owner.getByLabel("Note for the agent (optional)")).toHaveValue("Ship it; skip Excel.");
+  });
+
+  test("a retry stage chosen for one failure isn't carried to the next one", async ({ owner, seed }) => {
+    const id = await seed.card("Sync job fails", "Error");
+    await seed.event(id, "run", "The agent crashed.", { state: "Some Retired State", outcome: "error", runId: "r1" });
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const stage = owner.getByLabel("Choose retry stage");
+    await stage.selectOption("Steps");
+    await expect(stage).toHaveValue("Steps");
+    await seed.moveCard(id, "Backlog");
+    await seed.moveCard(id, "Error"); // fails again: a new entry into the column
+    await seed.event(id, "run", "The agent crashed again.", { state: "Some Retired State", outcome: "error", runId: "r2" });
+    await expect(owner.getByText("The agent crashed again.").first()).toBeVisible({ timeout: 25_000 });
+    await expect(owner.getByLabel("Choose retry stage")).toHaveValue("");
+  });
+
+  test("a send that never answers is given up after 30 s, the card is re-read, and the owner can try again", async ({ owner, seed }) => {
+    const id = await designed(seed);
+    await owner.clock.install();
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const decide = "**/api/projects/*/cards/*/decide";
+    let sent = 0;
+    await owner.route(decide, async () => { sent++; /* never answers */ });
+    const approve = owner.getByRole("button", { name: "Approve, plan the steps" });
+    await approve.click();
+    await expect.poll(() => sent).toBe(1);
+    await expect(approve).toBeDisabled(); // locked while it is pending
+    await owner.clock.runFor(31_000);
+    await expect(owner.getByText("Couldn't confirm your decision. Check the card below before trying again.")).toBeVisible();
+    await owner.unroute(decide);
+    await expect(approve).toBeEnabled(); // after the re-read
+    await approve.click();
+    await expect(owner.getByRole("status")).toContainText("Design approved");
+  });
+});
+
+test.describe("Plan notes and question fields", () => {
+  test("a note typed for one plan isn't carried to a replaced plan, but can be reused on purpose", async ({ owner, seed }) => {
+    const id = await seed.card("Plan card", "Contract Review");
+    await seed.contract(id, "proposed");
+    await seed.steps(id, [{ title: "Add greet function", check: "dotnet test" }]);
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const decide = owner.getByRole("region", { name: "Decision" });
+    await decide.getByRole("button", { name: "Request changes" }).click();
+    await decide.getByLabel("What to change (needed to send it back)").fill("Split step 1 in two.");
+    await decide.getByRole("button", { name: "Cancel" }).click();
+    // The plan changes (another step id joins it): the note was for the old plan, so the field starts fresh and offers it.
+    await seed.steps(id, [{ title: "Show greeting on home", check: "dotnet test" }], 1);
+    await expect(decide.getByText("Use your earlier note")).toBeVisible({ timeout: 25_000 });
+    await expect(decide.getByLabel("What to change (needed to send it back)")).toHaveCount(0);
+    await decide.getByRole("button", { name: "Use your earlier note" }).click();
+    await expect(decide.getByLabel("What to change (needed to send it back)")).toHaveValue("Split step 1 in two.");
+  });
+
+  test("question fields stay mounted when the batch gains a question (caret and focus survive)", async ({ owner, seed }) => {
+    const id = await seed.card("Import tool", "Design Questions");
+    await seed.question(id, [
+      { header: "Database", question: "Which database?", options: [{ label: "Postgres" }, { label: "SQLite" }] },
+      { header: "Naming", question: "Rejects table name?", options: [] },
+    ], { returnColumn: "Ready for Design" });
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const naming = owner.locator("fieldset.question", { has: owner.locator(".q-header", { hasText: "Naming" }) }).getByRole("textbox");
+    await naming.fill("rejec");
+    await owner.evaluate(() => { (document.querySelector("fieldset.question textarea, fieldset.question input[type=text]") as HTMLElement | null)?.setAttribute("data-mark", "same"); });
+    await naming.focus();
+    await seed.question(id, [{ header: "Formats", question: "Which formats?", options: [{ label: "CSV" }] }], { returnColumn: "Ready for Design" });
+    await expect(owner.locator("fieldset.question")).toHaveCount(3, { timeout: 25_000 });
+    await expect(naming).toBeFocused();
+    await expect(naming).toHaveValue("rejec");
+    await expect(owner.locator("[data-mark=same]")).toHaveCount(1);
   });
 });
 
@@ -200,8 +279,49 @@ test.describe("Section conflict recovery", () => {
     await box.fill("Second text that does not fit in storage.");
     await expect(owner.getByText("This edit can't be kept if you reload")).toBeVisible();
     await owner.reload();
+    await expect(owner.getByRole("button", { name: "Edit Design" })).toBeVisible(); // the sections have loaded
     await expect(owner.getByText("Your unsaved edit is restored.")).toHaveCount(0);
     await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveCount(0);
+  });
+
+  test("a draft that storage refused still blocks Focus and comes back on the Full card @phone @phone-only", async ({ owner, seed }) => {
+    const id = await designed(seed);
+    await owner.addInitScript(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k: string, v: string) {
+        if (k.startsWith("aiboard:s:")) throw new DOMException("full", "QuotaExceededError");
+        return set.call(this, k, v);
+      };
+    });
+    await owner.goto(projectUrl(seed, id) + "/full");
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("Only in memory.");
+    await expect(owner.getByText("This edit can't be kept if you reload")).toBeVisible();
+    await owner.goto(projectUrl(seed, id)); // Focus: the editor unmounts, storage has nothing, memory has the text
+    await expect(owner.getByRole("button", { name: "Approve, plan the steps" })).toHaveAttribute("aria-disabled", "true");
+    await owner.getByRole("link", { name: "Go to your edit" }).click();
+    await expect(owner.getByRole("textbox", { name: "Edit Design" })).toHaveValue("Only in memory.");
+  });
+
+  test("after a failed comparison read an open compare can't be saved until it is read again", async ({ owner, seed }) => {
+    const id = await designed(seed);
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    await owner.getByRole("button", { name: "Edit Design" }).click();
+    await owner.getByRole("textbox", { name: "Edit Design" }).fill("My rewrite.");
+    await seed.changeSection(id, "design", "First other change.");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toContainText("First other change.");
+    await seed.changeSection(id, "design", "Second other change.");
+    const url = new RegExp(`/api/projects/${seed.project}/cards/${id}$`);
+    await owner.route(url, (r) => r.fulfill({ status: 500, body: "{}" }));
+    await owner.getByRole("button", { name: "Save my draft" }).click();
+    await expect(owner.locator(".section-edit .error", { hasText: "Couldn't read the latest text to compare." })).toBeVisible();
+    await expect(owner.getByRole("button", { name: "Save my draft" })).toBeDisabled();
+    await owner.unroute(url);
+    await owner.getByRole("button", { name: "Try again" }).click();
+    await expect(owner.getByRole("group", { name: "Latest saved" })).toContainText("Second other change.");
+    await expect(owner.getByRole("button", { name: "Save my draft" })).toBeEnabled();
   });
 
   test("a trailing newline alone is not an unsaved edit", async ({ owner, seed }) => {
@@ -263,6 +383,47 @@ test.describe("Evidence viewer history and provenance @phone @phone-only", () =>
     expect(owner.url()).toBe(card);
   });
 
+  test("a reload with the viewer open leaves no blank Back stop", async ({ owner, seed }) => {
+    const id = await stepWithImages(seed);
+    await owner.goto(projectUrl(seed));
+    const home = owner.url();
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const card = owner.url();
+    await owner.getByRole("button", { name: /Agent image: Greeting at the top/ }).click();
+    await expect(owner.getByRole("dialog")).toBeVisible();
+    await owner.reload(); // the page comes back on the viewer's entry, with no dialog
+    await expect(owner.getByRole("heading", { level: 1 })).toBeVisible();
+    await expect(owner.getByRole("dialog")).toHaveCount(0);
+    expect(await owner.evaluate(() => !!history.state?.viewer), "the leftover marker is cleared").toBe(false);
+    await owner.goBack(); // the card's own entry (the cleared marker is an ordinary entry now)
+    await expect.poll(() => owner.url()).toBe(card);
+    await expect(owner.getByRole("heading", { level: 1 })).toBeVisible();
+    await owner.goBack(); // and then the page before the card, never a blank stop
+    await expect.poll(() => owner.url()).toBe(home);
+  });
+
+  test("stale viewer markers are stepped over in the direction of travel, so neither Back nor Forward is trapped", async ({ owner, seed }) => {
+    const id = await stepWithImages(seed);
+    await owner.goto(projectUrl(seed));
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    const card = owner.url();
+    await owner.getByRole("button", { name: /Agent image: Greeting at the top/ }).click();
+    await expect(owner.getByRole("dialog")).toBeVisible();
+    // Another page is reached while the viewer's entry is behind: history is [home, card, viewer, other].
+    await owner.evaluate((h) => { location.hash = h; }, `#/p/${seed.project}/c/${id}/full`);
+    await owner.reload(); // the page forgets its viewer; the viewer's entry stays in history, stale
+    const other = owner.url();
+    expect(other).toMatch(/\/full$/);
+    await owner.goBack(); // lands on the stale marker: stepped over backwards, to the card
+    await expect.poll(() => owner.url()).toBe(card);
+    await expect(owner.getByRole("dialog")).toHaveCount(0);
+    await owner.goForward(); // lands on the stale marker again: stepped over forwards, to the other page
+    await expect.poll(() => owner.url()).toBe(other);
+    await expect(owner.getByRole("dialog")).toHaveCount(0);
+  });
+
   test("a previous attempt's image says which attempt it is from, with its criterion", async ({ owner, seed }) => {
     const id = await stepWithImages(seed);
     await owner.goto(projectUrl(seed, id));
@@ -288,6 +449,21 @@ test.describe("Evidence viewer history and provenance @phone @phone-only", () =>
     const viewer = owner.getByRole("dialog");
     await expect(viewer).toContainText("Question: Database");
     await expect(viewer.locator("pre")).toContainText("rejected: 2");
+  });
+
+  test("a question's video opens in the viewer on a phone", async ({ owner, seed }) => {
+    const id = await seed.card("Import tool", "Design Questions");
+    await seed.question(id, [{
+      header: "Database", question: "Which database?", options: [{ label: "Postgres" }, { label: "SQLite" }],
+      evidence: [{ kind: "video", caption: "Import run", content: Buffer.from("not a real video"), contentType: "video/mp4" }],
+    }], { returnColumn: "Ready for Design" });
+    await owner.goto(projectUrl(seed, id));
+    await owner.reload();
+    await expect(owner.locator(".question video")).toHaveCount(0); // not inline
+    await owner.getByRole("button", { name: /Import run/ }).click();
+    const viewer = owner.getByRole("dialog");
+    await expect(viewer).toContainText("Question: Database");
+    await expect(viewer.locator("video")).toHaveCount(1);
   });
 
   test("on a phone in landscape a criterion's evidence button opens the viewer too", async ({ owner, seed }) => {
@@ -369,5 +545,37 @@ test.describe("The inbox keeps its place @phone @phone-only", () => {
     await owner.goBack();
     await expect(owner.locator(".backlog-more")).toHaveAttribute("open", "");
     await expect.poll(() => owner.evaluate(() => Math.round(scrollY))).toBeGreaterThanOrEqual(before - 3);
+    expect(Math.abs((await owner.evaluate(() => Math.round(scrollY))) - before), "restored to the same place, not further").toBeLessThanOrEqual(3);
+  });
+
+  test("a late answer for another project can't undo the restore after A, B, Back", async ({ owner, seed }) => {
+    const other = await Seed.open(); // a second project in the same database
+    try {
+      for (let i = 1; i <= 14; i++) await seed.card(`Backlog idea ${i}: something someday`, "Backlog");
+      await other.card("Only card of the other project", "Backlog");
+      await owner.goto(projectUrl(seed));
+      await owner.reload();
+      await owner.locator(".backlog-more > summary").click();
+      await owner.locator(".backlog-more .row").nth(9).scrollIntoViewIfNeeded();
+      const before = await owner.evaluate(() => Math.round(scrollY));
+      expect(before).toBeGreaterThan(300);
+
+      // The other project's list answers late.
+      let release!: () => void;
+      const held = new Promise<void>((r) => { release = r; });
+      await owner.route(`**/api/projects/${other.project}/cards`, async (route) => { await held; await route.continue(); });
+      await owner.evaluate((h) => { location.hash = h; }, `#/p/${other.project}`);
+      await expect(owner.getByText("Loading…")).toBeVisible();
+      await owner.goBack();
+      await expect(owner.locator(".backlog-more")).toHaveAttribute("open", "");
+      await expect.poll(() => owner.evaluate(() => Math.round(scrollY))).toBeGreaterThanOrEqual(before - 3);
+
+      release();
+      await owner.waitForTimeout(500); // B's answer arrives now and must be dropped
+      await expect(owner.locator(".backlog-more .row")).toHaveCount(14);
+      expect(Math.abs((await owner.evaluate(() => Math.round(scrollY))) - before)).toBeLessThanOrEqual(3);
+    } finally {
+      await other.close();
+    }
   });
 });

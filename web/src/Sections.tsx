@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./sections.css";
 import { ApiError, api, type Section } from "./api";
-import { clearSectionDraft, readSectionDraft, sameText, writeSectionDraft } from "./drafts";
+import { clearSectionDraft, readSectionDraft, sameText, writeSectionDraft, type SectionDraft } from "./drafts";
 import { SectionConflict, type LatestSection } from "./SectionConflict";
 
 // Card sections: what agents wrote about a card (the design, reviews). The brief is separate and
@@ -23,6 +23,8 @@ type Props = {
   reload: () => Promise<void | boolean>;
   /** A section's editor has (true) or no longer has (false) text that differs from what it opened with. */
   onDirtyChange?: (key: string, dirty: boolean) => void;
+  /** The newest text of every open edit (from `useDirtySections`): a draft outlives its editor and a full storage. */
+  memory?: Map<string, SectionDraft>;
 };
 
 // ── what a decision screen needs ───────────────────────────────────────
@@ -37,11 +39,15 @@ export function useDirtySections(project: string, cardId: string, sections: Sect
   // (Focus has no sections, the Full card's editors unmount when the owner leaves it) and a reload (read at render, so
   // decisions never show enabled before the draft is known).
   const [live, setLive] = useState<string[]>([]);
+  // The newest text of every open edit, in memory: it outlives the editor (Full → Focus) and a storage that refuses writes.
+  const memory = useRef(new Map<string, SectionDraft>()).current;
   const onDirtyChange = useCallback((key: string, dirty: boolean) => {
     setLive((cur) => (dirty ? (cur.includes(key) ? cur : [...cur, key]) : cur.includes(key) ? cur.filter((k) => k !== key) : cur));
   }, []);
   const dirtyKeys = (sections ?? []).map((s) => s.key).filter((k) => {
     if (live.includes(k)) return true;
+    const m = memory.get(k);
+    if (m && !sameText(m.text, m.baseContent)) return true;
     const d = readSectionDraft(project, cardId, k);
     return !!d && !sameText(d.text, d.baseContent);
   });
@@ -50,7 +56,7 @@ export function useDirtySections(project: string, cardId: string, sections: Sect
     ? undefined
     : `Save or discard your edit to ${names.join(" and ")} first. Approving now would use the saved text.`;
   const goToEdit = useCallback(() => goToSectionEdit(dirtyKeys[0]), [dirtyKeys]);
-  return { onDirtyChange, dirtyKeys, reason, goToEdit };
+  return { onDirtyChange, dirtyKeys, reason, goToEdit, memory };
 }
 
 /** Opens the section's (collapsed) panel and moves focus to its editor. */
@@ -78,7 +84,7 @@ export function DirtyEditNotice({ reason, onGo, href }: { reason: string | undef
 
 // ── the panel ───────────────────────────────────────────────────────────
 
-export function Sections({ project, cardId, sections, column, working, user, reload, onDirtyChange }: Props) {
+export function Sections({ project, cardId, sections, column, working, user, reload, onDirtyChange, memory }: Props) {
   // No sections, no panel: an empty heading would promise content that isn't there.
   if (sections.length === 0) return null;
   return (
@@ -87,7 +93,7 @@ export function Sections({ project, cardId, sections, column, working, user, rel
       {working && <p className="quiet">Editing is off while an agent is working on this card.</p>}
       {sections.map((s) => (
         <SectionView key={s.key} project={project} cardId={cardId} section={s} open={s.key === "design" && column === "Designed"}
-          working={working} user={user} reload={reload} onDirtyChange={onDirtyChange} />
+          working={working} user={user} reload={reload} onDirtyChange={onDirtyChange} memory={memory} />
       ))}
     </section>
   );
@@ -100,8 +106,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type Editor = { editing: boolean; draft: string; baseText: string; baseHash: string; restored: boolean; conflict: LatestSection | null };
 
 /** A draft kept from before a reload reopens the editor; one whose section changed since opens the compare. */
-function initialEditor(project: string, cardId: string, section: Section): Editor {
-  const stored = readSectionDraft(project, cardId, section.key);
+function initialEditor(project: string, cardId: string, section: Section, memory?: Map<string, SectionDraft>): Editor {
+  // The in-memory copy is the newest (it also exists when the tab's storage refused the write).
+  const stored = memory?.get(section.key) ?? readSectionDraft(project, cardId, section.key);
   if (stored && !sameText(stored.text, stored.baseContent)) {
     return {
       editing: true, draft: stored.text, baseText: stored.baseContent, baseHash: stored.baseHash, restored: true,
@@ -109,14 +116,15 @@ function initialEditor(project: string, cardId: string, section: Section): Edito
     };
   }
   if (stored) clearSectionDraft(project, cardId, section.key);
+  memory?.delete(section.key);
   return { editing: false, draft: "", baseText: "", baseHash: "", restored: false, conflict: null };
 }
 
-function SectionView({ project, cardId, section, open, working, user, reload, onDirtyChange }: {
+function SectionView({ project, cardId, section, open, working, user, reload, onDirtyChange, memory }: {
   project: string; cardId: string; section: Section; open: boolean; working: boolean; user: string; reload: Props["reload"];
-  onDirtyChange?: (key: string, dirty: boolean) => void;
+  onDirtyChange?: (key: string, dirty: boolean) => void; memory?: Map<string, SectionDraft>;
 }) {
-  const [init] = useState(() => initialEditor(project, cardId, section));
+  const [init] = useState(() => initialEditor(project, cardId, section, memory));
   const [editing, setEditing] = useState(init.editing);
   const [draft, setDraft] = useState(init.draft);
   const [baseText, setBaseText] = useState(init.baseText);
@@ -151,14 +159,16 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
   useEffect(() => {
     if (!editing) return;
     if (!sameText(draft, baseText)) {
+      memory?.set(key, { text: draft, baseHash, baseContent: baseText });
       const kept = writeSectionDraft(project, cardId, key, { text: draft, baseHash, baseContent: baseText });
       if (!kept) clearSectionDraft(project, cardId, key);
       setUnkept(!kept);
     } else {
+      memory?.delete(key);
       clearSectionDraft(project, cardId, key);
       setUnkept(false);
     }
-  }, [editing, draft, baseText, baseHash, project, cardId, key]);
+  }, [editing, draft, baseText, baseHash, project, cardId, key, memory]);
 
   // After leaving the editor, focus goes back to the button that opened it.
   useEffect(() => {
@@ -190,6 +200,7 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
   };
   const leave = () => {
     clearSectionDraft(project, cardId, key);
+    memory?.delete(key);
     restoreFocus.current = true;
     setConflict(null);
     setRestored(false);
@@ -269,20 +280,20 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
             <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={12} autoFocus={focusEditor.current} />
           </label>
           {err && <p className="error" role="alert">{err}</p>}
-          {retryRead && !conflict && (
+          {retryRead && (
             <p><button type="button" disabled={busy} onClick={() => { setBusy(true); afterRefusal(retryRead.message, retryRead.sentHash).finally(() => setBusy(false)); }}>Try again</button></p>
           )}
           <div className="actions">
             {conflict
               ? (
                 <>
-                  <button className="primary" disabled={busy} onClick={save}>Save my draft</button>
+                  <button className="primary" disabled={busy || !!retryRead} onClick={save}>Save my draft</button>
                   <button disabled={busy} onClick={leave}>Discard my draft</button>
                 </>
               )
               : (
                 <>
-                  <button className="primary" disabled={busy} onClick={save}>Save</button>
+                  <button className="primary" disabled={busy || !!retryRead} onClick={save}>Save</button>
                   <button disabled={busy} onClick={leave}>Cancel</button>
                 </>
               )}

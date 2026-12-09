@@ -2,9 +2,9 @@ import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type R
 import "./steps.css";
 import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
 import { BarButton, Composer, DecisionBar, RequestChangesButtons, useBarGate, useComposer } from "./DecisionBar";
-import { useNoteDraft } from "./drafts";
+import { earlierNote, useNoteDraft } from "./drafts";
 import { EvidenceList, EvidenceOpener, EvidenceViewerContext, showEvidence } from "./Evidence";
-import { ClampedText, ProofSummary } from "./ProofParts";
+import { ClampedText, EarlierNote, ProofSummary } from "./ProofParts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -128,7 +128,10 @@ export function ContractDecision({ project, cardId, info, blockReason, compact =
   onFailed: (message: string) => void;
   onModeChanged: () => void;
 }) {
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
+  // The note belongs to this plan proposal: a replaced plan starts empty; the earlier text is offered, not applied.
+  const planKind = `plan-${info.steps.map((s) => s.id).join("-")}`;
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, planKind);
+  const earlier = note.trim() ? null : earlierNote(project, cardId, "plan-", planKind);
   const [sending, setBusy] = useState(false);
   const busy = sending || locked;
   const [err, setErr] = useState("");
@@ -196,6 +199,7 @@ export function ContractDecision({ project, cardId, info, blockReason, compact =
           <summary>Criteria, checks and proof</summary>
           <PlanSteps steps={info.steps} stops={stops} />
         </details>
+        {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
         <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err}
           quote={quote} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
         {err && !composer.open && <p className="error" role="alert">{err}</p>}
@@ -220,6 +224,7 @@ export function ContractDecision({ project, cardId, info, blockReason, compact =
         Code review may add fix steps.
       </p>
       <PlanSteps steps={info.steps} stops={stops} />
+      {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
       <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err} />
       {err && !composer.open && <p className="error" role="alert">{err}</p>}
       <DecisionBar blockReason={blockReason}>
@@ -270,6 +275,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
   const busy = sending || locked;
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
+  const earlier = note.trim() ? null : earlierNote(project, cardId, "step-", `step-${step.id}-a${attempt.id}`);
   const gate = useBarGate(compact);
   const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
   const openEvidence = useContext(EvidenceOpener);
@@ -344,6 +350,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
           </LazyDisclosure>
         )}
         {/* A failed attempt can only be answered: its field is always open, with the main action inside it. */}
+        {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
         <Composer c={failed ? { ...composer, open: true } : composer} force={failed}
           label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err}
           quote={quote} sendLabel={failed ? "Retry with this answer" : undefined} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
@@ -379,6 +386,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
         </LazyDisclosure>
       )}
       {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
+      {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
       <Composer c={failed ? { ...composer, open: true } : composer}
         label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err} />
       {err && !composer.open && !failed && <p className="error" role="alert">{err}</p>}
