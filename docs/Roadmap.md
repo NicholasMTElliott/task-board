@@ -255,6 +255,39 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md). Plan: [plans/U
 
 **Status: Done 2026-12-08** (UX1 tests green: API, web e2e desktop and phone). Next: stage UX2 (focus view, section conflict compare).
 
+### Stage UX2: Phone Focus and section conflict compare (D15)
+
+From [the phone UX review](reviews/2026-12-08-phone-ux-review.md). Plan: [plans/UX2-phone-focus.md](plans/UX2-phone-focus.md). Detail: [WebBoard.md](WebBoard.md). No API changes.
+
+| # | Slice | Proof |
+|---|---|---|
+| 0 | **Harness and baseline.** `phone-390` project, `ux.ts` helpers, tour with first-screen shots and a y-position table. **Done.** | The tour's `INDEX.md` lists where the question, check, blocker and main action sit. |
+| 1 | **Section drafts and conflict compare.** An unsaved edit survives a reload and blocks approve, plan and step decisions (not questions); a 409 shows Latest saved with Added/Removed marks beside Your draft. **Done.** | Edit a design, change it from another tab, press Save: both texts are on screen and Save my draft works. |
+| 2 | **Touch targets and safe areas.** 44 px controls (main action 48) at 390 and 412, `viewport-fit=cover`. **Done.** | `tapTargets` finds nothing under 44 px on Home, ticket and receipt. |
+| 3 | **Decision bar and note composer at every width.** Secondary actions first, `aria-disabled` with a stated reason, Request changes quotes the proof. **Done.** | A disabled Accept says why and screen readers read it. |
+| 4 | **Focus layout on a phone.** The decision card opens as the question, proof summary, evidence strip and a pinned bar; Full card at `/full`; one receipt. **Done.** | Step Accept moves from y 2,097 to 781 (table below). |
+| 5 | **Evidence viewer.** Full-screen, provenance, wrap, Back and Escape return focus. **Done.** | Open an image from the strip; Back closes it and the URL does not change. |
+| 6 | **Question progress and first-missing focus.** **Done.** | An incomplete Send lands focus on the first unanswered question. |
+| 7 | **Home compaction, New card page, inbox Back restores scroll.** **Done.** | The phone top bar is one row; Back from a ticket restores the inbox position. |
+| 8 | **Recovery.** Failure text folds (repeats, stack trace); Retry from a chosen stage (preselected from the failed run); a missing card says so. **Done.** | An Error card shows the cause first and retries from Ready for Design in two taps. |
+| 9 | **Status, receipts, Done.** Child rows show their lane, Done shows how steps were checked as text, "Will retry automatically" in the agent colour, Backlog brief above Send to design, history and comment box folded on the phone Full card. **Done.** | Tour screens 15, 28 to 34. |
+
+**Proof: where the decision sits on the first screen** (distance in px from the top of the page, before = the UX1 page, after = Focus; the phone shows 839 px, the narrow phone 844 px; from the phone tour, `phone-tour-before` vs `phone-tour`).
+
+| Screen | Question (before to after) | Check | Blocker | Main action |
+|---|---|---|---|---|
+| Design approval | 1569 to 146 | none | none | 2280 to 547 |
+| Plan review | 509 to 146 | none | none | 1612 to 574 |
+| Step review | 954 to 170 | 1107 to 435 | 1221 to 484 | 2097 to 781 |
+| Agent questions (3) | 383 to 146 | none | none | 2495 to 781 |
+| Approve and merge | 747 to 146 | none | none | 997 to 494 |
+| Error | 460 to 146 | none | none | not shown to 611 |
+| Backlog | 334 to 146 | none | none | 540 to 336 |
+
+The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every decision screen has all four under the viewport height and no sideways scroll.
+
+**Status: Done 2026-12-08** (UX2 tests green: API 126; web e2e 331 = desktop 179, phone 76, phone-390 76). Manual checks still open: real soft keyboard (Android Chrome, iOS Safari), the Access round trip with a restored draft, the iPhone safe areas in landscape, pinch zoom in the viewer. Next: UX3 (live push, split inbox and focus on desktop), then Phase 3.
+
 ### Phase 3: Safe by default
 
 - Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first).

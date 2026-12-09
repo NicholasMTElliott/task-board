@@ -115,13 +115,38 @@ export class ApiError extends Error {
   }
 }
 
+/** A change (POST, PUT) got no answer in time: it may or may not have happened. The page re-reads before anything else is sent. */
+export class UnconfirmedError extends Error {
+  constructor() {
+    super("Couldn't confirm your decision. Check the card below before trying again.");
+  }
+}
+
+/** Changes give up after this long (request and body); reads are left to the browser. */
+const MUTATION_TIMEOUT_MS = 30_000;
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: "same-origin",
-  });
+  if (method === "GET") return settle<T>(await fetch(path, { method, credentials: "same-origin" }));
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), MUTATION_TIMEOUT_MS);
+  try {
+    const res = await fetch(path, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      signal: ctl.signal,
+    });
+    return await settle<T>(res);
+  } catch (e) {
+    if (ctl.signal.aborted) throw new UnconfirmedError();
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function settle<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
     try {

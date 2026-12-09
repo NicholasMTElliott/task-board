@@ -12,7 +12,7 @@ Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + arti
 - Harnesses: Claude, Codex, Qwen required; Google medium. Subscription auth preferred; per-harness `subscription|apiKey|off`. Quota out → wait + announced substitution.
 - Agents: Docker only, egress allowlist, no host shell; host work via pinned broker scripts; GPU game captures only on dedicated secret-free worker.
 - Remote access: Cloudflare Tunnel + Access + API JWT check.
-- Status: Phases 1, 2, 2B (B1–B8) built (B7b token file = D13, B8 step merge guard = D14); open: Phase 0 spike rows, then Phase 3. Per-row status: docs/Roadmap.md. Everything below describes the existing implementation until replaced.
+- Status: Phases 1, 2, 2B (B1–B8) built (B7b token file = D13, B8 step merge guard = D14); web UX stages UX1 (decision trust) and UX2 (phone Focus, section conflict compare) built; open: Phase 0 spike rows, then Phase 3. Per-row status: docs/Roadmap.md. Everything below describes the existing implementation until replaced.
 
 ## v1 Success Target
 A single founder/operator can place a card in a "Ready for" column on their kanban board, run a CLI command, and the system will autonomously execute the appropriate agent, update the card, and move it to the next state — pausing at manual approval gates for human confirmation.

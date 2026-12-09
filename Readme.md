@@ -21,6 +21,7 @@ Agents execute work in isolated git worktrees.
 | [docs/Decisions.md](docs/Decisions.md) | Owner decisions log, one line each |
 | [docs/reviews/2026-12-07-ux-review.md](docs/reviews/2026-12-07-ux-review.md) | Independent UX review of the web board (ranked problems, step-card and home designs, theme options) and what was adopted |
 | [docs/reviews/2026-12-08-ux-review.md](docs/reviews/2026-12-08-ux-review.md) | Board-native UX re-review after Phase 2B: what our own data makes possible, ranked problems, inbox + Focus layout, delivery order |
+| [docs/reviews/2026-12-08-phone-ux-review.md](docs/reviews/2026-12-08-phone-ux-review.md) | Phone review after UX1 (29-screen phone tour): screen-by-screen findings, phone Focus wireframes, ranked changes for UX2 |
 | [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, Playwright UX tests; run locally and publish |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
@@ -31,7 +32,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B and the web UX stages (UX1 decision trust, UX2 phone Focus) |
 
 ---
 

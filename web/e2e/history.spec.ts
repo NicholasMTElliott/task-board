@@ -121,7 +121,7 @@ test.describe("History: one timeline of comments and run events", () => {
   test("phone: the history does not scroll sideways @phone", async ({ owner, seed }) => {
     const id = await seedHistory(seed);
     await seed.event(id, "run", "x".repeat(400));
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(projectUrl(seed, id) + "/full"); // on a phone the card's own page is Focus; the history is on the Full card
     await expect(owner.locator(".history > li")).toHaveCount(5);
     await owner.waitForLoadState("networkidle");
     const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);

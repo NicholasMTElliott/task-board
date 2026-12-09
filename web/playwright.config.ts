@@ -7,13 +7,16 @@ import { fileURLToPath } from "node:url";
 // Run: npm run test:e2e   (needs `docker compose up -d` for Postgres)
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const PORT = 5099;
+export const PORT = Number(process.env.AIBOARD_E2E_PORT ?? 5099);
 export const DEV_KEY = "e2e-dev-key";
 export const DEV_USER = "owner@example.com";
 export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
 
 export default defineConfig({
   testDir: "./e2e",
+  // Playwright empties its output dir at the start of every run. Keep that to traces and failure
+  // artifacts, so screenshots written under test-results/screens (the tour baselines) survive.
+  outputDir: "test-results/artifacts",
   fullyParallel: false,
   workers: 1,
   retries: 0,
@@ -24,8 +27,10 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } } },
+    // Phone-only specs (the tour, Focus) are tagged @phone-only: desktop skips them, both phone projects run them.
+    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 900 } }, grepInvert: /@phone-only/ },
     { name: "phone", use: { ...devices["Pixel 7"] }, grep: /@phone/ },
+    { name: "phone-390", use: { ...devices["Pixel 7"], viewport: { width: 390, height: 844 } }, grep: /@phone/ },
   ],
   webServer: {
     command: "dotnet run --project ../lambda/src/TaskBoard.Api --no-launch-profile",

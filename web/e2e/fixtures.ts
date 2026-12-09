@@ -159,15 +159,16 @@ export class Seed {
     return (await this.db.query("SELECT approval_mode FROM board_card WHERE card_id = $1", [cardId])).rows[0].approval_mode;
   }
 
-  async steps(cardId: string, steps: StepSeed[]): Promise<number[]> {
+  /** `after` = how many planned steps the card already has (to append more: another proposal of the plan). */
+  async steps(cardId: string, steps: StepSeed[], after = 0): Promise<number[]> {
     const ids: number[] = [];
-    let planned = 0, fixes = 0;
+    let planned = after, fixes = 0;
     for (const [i, s] of steps.entries()) {
       const label = s.kind === "fix" ? `F-${++fixes}` : String(++planned);
       const r = await this.db.query(
         `INSERT INTO task_step (card_id, seq, label, title, done_criteria, check_command, proof, needs_owner, kind, status)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10) RETURNING step_id`,
-        [cardId, i + 1, label, s.title, JSON.stringify(s.criteria ?? [`shall ${s.title.toLowerCase()}`]),
+        [cardId, i + 1 + after, label, s.title, JSON.stringify(s.criteria ?? [`shall ${s.title.toLowerCase()}`]),
           s.check === undefined ? "dotnet test" : s.check, s.proof ?? "", s.needsOwner ?? false, s.kind ?? "planned", s.status ?? "queued"],
       );
       ids.push(Number(r.rows[0].step_id));

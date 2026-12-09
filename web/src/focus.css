@@ -1,0 +1,72 @@
+/* ── Focus: the phone layout for a card that needs a decision ─────────────── */
+.focus-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.5rem; align-items: center; margin: 0 0 0.5rem; }
+.focus-head a {
+  display: inline-flex; align-items: center; min-height: var(--tap-min, 44px); min-width: var(--tap-min, 44px);
+  font-weight: 700; color: var(--you);
+}
+.focus-head h1 {
+  margin: 0; font-size: var(--step-0); line-height: 1.25; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.focus-head h1:focus { outline: none; }
+
+.ticket.ticket-focus section.decide { margin-top: 0.25rem; }
+.focus-decide { border: 0; background: transparent; padding: 0; }
+.ticket.ticket-focus .decide.focus-decide { border: 0; background: transparent; padding: 0; }
+.focus-decide .ask { font-size: 1.125rem; line-height: 1.25; max-width: none; margin: 0 0 0.4rem; }
+.focus-decide .step-pos { margin-bottom: 0.1rem; }
+.focus-decide .verdict { font-size: var(--step-0); line-height: 1.4; margin: 0 0 0.1rem; }
+.focus-decide .check-line { margin: 0 0 0.1rem; }
+.focus-decide .callouts { margin: 0 0 0.4rem; }
+.focus-decide .callouts { gap: 0.3rem; }
+.focus-decide .callouts .callout { margin-top: 0; padding: 0.35rem 0.6rem; line-height: 1.4; }
+.focus-decide .you-asked { margin: 0.2rem 0 0.3rem; padding-left: 0.6rem; }
+.focus-decide .you-asked p { margin: 0; line-height: 1.4; }
+.focus-decide .server-check, .focus-decide .notes-fold, .focus-decide .read-more { margin: 0 0 0.2rem; }
+.focus-decide .proof-from { margin: 0 0 0.3rem; }
+.note-done { font-weight: 700; }
+.proof-summary:focus { outline: none; }
+.proof-summary:focus-visible { outline: 3px solid var(--you); outline-offset: 4px; }
+.proof-end { display: block; height: 0; }
+.clamp-3, .clamp-6 { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.clamp-3 { -webkit-line-clamp: 3; }
+.clamp-6 { -webkit-line-clamp: 6; }
+.read-more > summary, .server-check > summary, .gate-line > summary { cursor: pointer; font-weight: 700; }
+.more-link { color: var(--you); text-decoration: underline; white-space: nowrap; }
+.verdict-fold > summary { display: block; padding-block: 0.1rem; }
+.verdict-fold > summary .more-link { display: block; margin-top: 0.1rem; }
+.verdict-fold > pre { margin: 0.4rem 0; }
+.check-row > summary { cursor: pointer; margin: 0; padding-block: 0; }
+.check-row pre { margin: 0.3rem 0 0.4rem; }
+.gate-line { margin: 0 0 0.4rem; }
+.focus-extra { border-top: 1px solid var(--rule); margin: 0; }
+.focus-extra > summary { cursor: pointer; font-weight: 700; display: flex; align-items: center; min-height: var(--tap-min, 44px); }
+.focus-extra:last-of-type { border-bottom: 1px solid var(--rule); }
+.consequence { color: var(--muted); font-size: var(--step--1); margin: 0.75rem 0 0.25rem; }
+.show-all { font-size: var(--step--1); }
+.no-evidence { margin: 0.25rem 0 0.5rem; font-size: var(--step--1); }
+.plain-list { margin: 0.3rem 0 0.8rem; padding-left: 1.2rem; display: grid; gap: 0.4rem; }
+.ev-strip { list-style: none; margin: 0.25rem 0 0.6rem; padding: 0; display: grid; gap: 0.4rem; }
+.strip-item { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; text-align: left; font-weight: 400; min-height: var(--tap-min, 44px); }
+.strip-item span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.add-note textarea { margin-bottom: 0.5rem; }
+
+.composer-quote { border-left: 3px solid var(--rule); padding-left: 0.75rem; margin: 0 0 0.75rem; }
+.composer-quote-title { margin: 0 0 0.2rem; font-weight: 700; font-size: var(--step--1); color: var(--muted); }
+.composer-quote pre { max-height: 8rem; overflow: auto; }
+.composer-kept { margin: 0.5rem 0; color: var(--muted); }
+.composer-actions { margin-top: 0.25rem; }
+
+.receipt-focus .receipt-next { gap: 0.4rem 0.75rem; }
+.receipt-focus .receipt-empty { margin-top: 0.4rem; font-weight: 400; }
+.focus-notice { background: var(--you-wash); border: 1px solid var(--you); border-radius: 6px; padding: 0.75rem 1rem; margin: 1rem 0 0; }
+.focus-notice p { margin: 0 0 0.5rem; }
+.focus-notice p:last-child { margin-bottom: 0; }
+.focus-notice a { color: var(--ink); font-weight: 700; }
+
+/* The receipt's main action is a real button, like the bar's. */
+.receipt-focus .next-link {
+  display: block; flex: 1 1 100%; background: var(--agent); color: var(--agent-wash); padding: 0.6rem 1rem; border-radius: 6px;
+  text-decoration: none; font-size: var(--step-0);
+}
+.verdict-fold > summary .verdict { font-weight: 400; }

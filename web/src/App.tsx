@@ -2,21 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CardSummary, type Column, type Project } from "./api";
 import { Home } from "./Home";
 import { Ticket } from "./Ticket";
+import { TopBar } from "./TopBar";
 import { laneOf, rankForOwner } from "./board";
-
-// Routes (hash): #/            → first project
-//                #/p/{project} → project home
-//                #/p/{project}/c/{id} → ticket
-type Route = { project?: string; card?: string };
-
-function parseHash(): Route {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  return { project: parts[0] === "p" ? parts[1] : undefined, card: parts[2] === "c" ? parts[3] : undefined };
-}
-
-export const go = (project: string, card?: string) => {
-  location.hash = `#/p/${encodeURIComponent(project)}` + (card ? `/c/${encodeURIComponent(card)}` : "");
-};
+import { go, parseHash, type Route } from "./route";
+import { useInboxScroll } from "./useInboxScroll";
 
 export function App() {
   const [route, setRoute] = useState<Route>(parseHash);
@@ -51,15 +40,21 @@ export function App() {
   }, []);
 
   const project = route.project ?? projects?.[0]?.id;
+  useInboxScroll(route, !!project && cardsFor === project);
 
   // A list response older than the newest one already applied is dropped: a slow poll must not bring back an old queue
   // (and with it an old "Review next" target).
   const listStarted = useRef(0);
   const listApplied = useRef(0);
+  // The project on screen: a list that was asked for another project (the owner has since moved away) is dropped, so a late
+  // answer can't replace the list under a page that is being restored.
+  const activeProject = useRef(project);
+  activeProject.current = project;
   const refresh = useCallback(() => {
     if (!project) return;
     const mine = ++listStarted.current;
     api.cards(project).then((cs) => {
+      if (activeProject.current !== project) return;
       if (mine < listApplied.current) return;
       listApplied.current = mine;
       setCards(cs);
@@ -80,25 +75,7 @@ export function App() {
 
   return (
     <div className="shell">
-      <header className="topbar">
-        <a className="wordmark" href="#/">aiboard</a>
-        {projects && projects.length > 0 && (
-          <label className="project-pick">
-            <span className="visually-hidden">Project</span>
-            <select value={project} onChange={(e) => go(e.target.value)}>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
-          </label>
-        )}
-        {project && cardsFor === project && (
-          <a className={needYou ? "need-count has" : "need-count"} href={`#/p/${project}`}>
-            {needYou === 0 ? "Nothing needs you" : needYou === 1 ? "1 needs you" : `${needYou} need you`}
-          </a>
-        )}
-        <span className="user">{user}</span>
-      </header>
+      <TopBar projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
 
       {error && (
         <p className="banner error" role="alert">
@@ -117,7 +94,7 @@ export function App() {
           // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
           // response for the previous card can never be sent to or shown on this one.
           <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
-            queue={queue} focusHeading={navigated.current} onChanged={refresh} />
+            queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view} onChanged={refresh} />
         )}
       </main>
     </div>

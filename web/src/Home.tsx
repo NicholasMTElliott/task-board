@@ -1,10 +1,36 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
+import "./home.css";
 import { api, type CardSummary, type Column } from "./api";
 import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
+import { parseHash } from "./route";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
+// Which lane disclosures the owner opened, kept for the session: Back from a ticket remounts Home, and the scroll position
+// it restores belongs to the page as it was (with the lists open).
+// Kept per history entry (the index useInboxScroll tags it with), so a later visit to the inbox can't change the height of an
+// earlier one the owner comes Back to.
+const openLanes = new Map<number | string, Set<string>>();
+const entryOf = () => (history.state as { idx?: number } | null)?.idx ?? "new";
+const laneToggle = (key: string) => ({
+  open: openLanes.get(entryOf())?.has(key) || undefined,
+  onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => {
+    const at = entryOf();
+    const set = openLanes.get(at) ?? new Set<string>();
+    if (e.currentTarget.open) set.add(key); else set.delete(key);
+    openLanes.set(at, set);
+  },
+});
+
 export function Home({ project, columns, cards, onChanged }: Props) {
+  // Both the inbox and the New card page (#/p/{p}/new) render here: App re-renders on every hash change, and the
+  // note "Added #57 to the backlog." has to survive the trip from the page back to the inbox.
+  const [added, setAdded] = useState("");
+  const isNew = !!parseHash().isNew;
+  const created = (id: string) => {
+    setAdded(`Added #${id} to the backlog.`);
+    onChanged();
+  };
   const by = (lane: Lane) => cards.filter((c) => laneOf(c, columns) === lane);
   const you = rankForOwner(by("you"));
   const reason = rankReason(you);
@@ -14,7 +40,11 @@ export function Home({ project, columns, cards, onChanged }: Props) {
   const done = by("done");
   const waiting = by("other");
 
+  if (isNew) return <NewCardPage project={project} onCreated={created} />;
+
   return (
+    <>
+    {added && <p className="banner flash" role="status">{added}</p>}
     <div className="home">
       <section className="lane-you" aria-labelledby="you-h">
         <h2 id="you-h">Waiting on you</h2>
@@ -31,7 +61,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
                   </span>
                   <span className="decision-ask">{c.question ? questionLine(c.question) : askFor(c, columns)}</span>
                   {stepLine(c) && <StepMeter card={c} />}
-                  <span className="decision-where"><Priority card={c} />{kindOf(c)} in {c.column}<Waiting card={c} /></span>
+                  <span className="decision-where"><Priority card={c} />{kindOf(c)}<span className="where-in"> in {c.column}</span><Waiting card={c} /></span>
                   {i === 0 && reason && <span className="decision-reason">{reason}</span>}
                 </a>
               </li>
@@ -55,9 +85,9 @@ export function Home({ project, columns, cards, onChanged }: Props) {
 
       <section className="lane-backlog" aria-labelledby="backlog-h">
         <h2 id="backlog-h">Backlog</h2>
-        <NewCard project={project} onCreated={onChanged} />
+        <NewCard project={project} onCreated={created} />
         {backlog.length > BACKLOG_SHOWN ? (
-          <details className="backlog-more">
+          <details className="backlog-more" {...laneToggle(`${project}:backlog`)}>
             <summary>Backlog cards ({backlog.length})</summary>
             <ul className="run-list">
               {backlog.map((c) => <Row key={c.id} project={project} card={c} lane="backlog" />)}
@@ -71,7 +101,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
       </section>
 
       {done.length > 0 && (
-        <details className="lane-done">
+        <details className="lane-done" {...laneToggle(`${project}:done`)}>
           <summary>Done ({done.length})</summary>
           <ul className="run-list">
             {done.map((c) => <Row key={c.id} project={project} card={c} lane="done" />)}
@@ -79,6 +109,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
         </details>
       )}
     </div>
+    </>
   );
 }
 
@@ -133,15 +164,35 @@ function StepMeter({ card }: { card: CardSummary }) {
   );
 }
 
-function NewCard({ project, onCreated }: { project: string; onCreated: () => void }) {
+/** The Backlog lane's button: opens the form in place. */
+function NewCard({ project, onCreated }: { project: string; onCreated: (id: string) => void }) {
   const [open, setOpen] = useState(false);
+  if (!open) return <button onClick={() => setOpen(true)}>New card</button>;
+  return <NewCardForm project={project} autoFocusTitle onCreated={(id) => { setOpen(false); onCreated(id); }} onCancel={() => setOpen(false)} />;
+}
+
+/** The New card page (#/p/{project}/new): the same form on its own screen. Adding returns to the inbox, which says what was added. */
+export function NewCardPage({ project, onCreated }: { project: string; onCreated: (id: string) => void }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  const inbox = `#/p/${encodeURIComponent(project)}`;
+  return (
+    <section className="new-card-page" aria-labelledby="new-card-h">
+      <p className="crumbs"><a href={inbox}>Back to inbox</a></p>
+      <h1 id="new-card-h" ref={heading} tabIndex={-1}>New card</h1>
+      <NewCardForm project={project} onCreated={(id) => { onCreated(id); location.hash = inbox; }} onCancel={() => { location.hash = inbox; }} />
+    </section>
+  );
+}
+
+function NewCardForm({ project, autoFocusTitle = false, onCreated, onCancel }: {
+  project: string; autoFocusTitle?: boolean; onCreated: (id: string) => void; onCancel: () => void;
+}) {
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [kind, setKind] = useState<"task" | "story" | "epic">("task");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-
-  if (!open) return <button onClick={() => setOpen(true)}>New card</button>;
 
   return (
     <form
@@ -150,21 +201,17 @@ function NewCard({ project, onCreated }: { project: string; onCreated: () => voi
         e.preventDefault();
         setBusy(true);
         try {
-          await api.createCard(project, { title, body, type: kind });
-          setTitle("");
-          setBody("");
-          setOpen(false);
-          onCreated();
+          const made = await api.createCard(project, { title, body, type: kind });
+          onCreated(made.id);
         } catch (x) {
           setErr((x as Error).message);
-        } finally {
           setBusy(false);
         }
       }}
     >
       <label>
         Title
-        <input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus maxLength={200} />
+        <input value={title} onChange={(e) => setTitle(e.target.value)} required autoFocus={autoFocusTitle} maxLength={200} />
       </label>
       <fieldset className="kind-pick">
         <legend>Card type</legend>
@@ -179,10 +226,10 @@ function NewCard({ project, onCreated }: { project: string; onCreated: () => voi
         What should be true when it's done?
         <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={5} />
       </label>
-      {err && <p className="error">{err}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
       <div className="actions">
         <button className="primary" disabled={busy}>Add to backlog</button>
-        <button type="button" onClick={() => setOpen(false)}>Cancel</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
       </div>
     </form>
   );

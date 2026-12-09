@@ -113,18 +113,75 @@ export function useQuestionDrafts(project: string, cardId: string, questions: Qu
   return { get, set, orphans, dismiss, clear };
 }
 
+/**
+ * A note kept for this card under another key of the same kind (`prefix`: "generic-", "step-", "plan-"): what the owner wrote
+ * for an earlier attempt, plan or decision. Offered for explicit reuse; never applied by itself. Null when there is none.
+ */
+export function earlierNote(project: string, cardId: string, prefix: string, currentKind: string): string | null {
+  const own = noteKey(project, cardId, currentKind);
+  let found: string | null = null;
+  for (const k of store.keys(noteKey(project, cardId, prefix))) {
+    if (k === own) continue;
+    const v = store.get(k);
+    if (v && v.trim()) found = v;
+  }
+  return found;
+}
+
 /** One note (step or plan send-back note, generic decision note) kept per card. */
 export function useNoteDraft(project: string, cardId: string, kind: string): [string, (v: string) => void, () => void] {
   const key = noteKey(project, cardId, kind);
-  const [value, setValue] = useState(() => store.get(key) ?? "");
+  // The note belongs to `kind`: when it changes (the decision became another one) the field shows what was kept for that
+  // decision, not the old one's text, which stays stored under its own key.
+  const [held, setHeld] = useState(() => ({ key, value: store.get(key) ?? "" }));
+  let value = held.value;
+  if (held.key !== key) {
+    value = store.get(key) ?? "";
+    setHeld({ key, value });
+  }
   const set = useCallback((v: string) => {
-    setValue(v);
+    setHeld({ key, value: v });
     if (v) store.set(key, v);
     else store.remove(key);
   }, [key]);
   const clear = useCallback(() => {
     store.remove(key);
-    setValue("");
+    setHeld({ key, value: "" });
   }, [key]);
   return [value, set, clear];
+}
+
+// ── section drafts ──────────────────────────────────────────────────────
+// An open section edit is saved per tab so a reload or an Access round trip brings it back.
+// Key: aiboard:s:{project}:{card}:{sectionKey}. `baseHash`/`baseContent` are what the editor opened with, so a
+// restored draft can tell whether the section changed in the meantime. Storage can fail (blocked, or full:
+// sections hold up to 100,000 characters); the write reports it instead of pretending.
+
+export type SectionDraft = { text: string; baseHash: string; baseContent: string };
+
+const sectionKey = (project: string, cardId: string, key: string) => `aiboard:s:${project}:${cardId}:${key}`;
+
+export function readSectionDraft(project: string, cardId: string, key: string): SectionDraft | null {
+  try {
+    const v = JSON.parse(store.get(sectionKey(project, cardId, key)) ?? "null") as SectionDraft | null;
+    if (v && typeof v.text === "string" && typeof v.baseHash === "string" && typeof v.baseContent === "string") return v;
+  } catch { /* ignore a corrupt entry */ }
+  return null;
+}
+
+/** One trailing newline is not a difference: a draft and its base are compared after the same normalisation everywhere. */
+export const sameText = (a: string, b: string) => a.replace(/\n$/, "") === b.replace(/\n$/, "");
+
+/** True when the draft was stored. */
+export function writeSectionDraft(project: string, cardId: string, key: string, draft: SectionDraft): boolean {
+  try {
+    sessionStorage.setItem(sectionKey(project, cardId, key), JSON.stringify(draft));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearSectionDraft(project: string, cardId: string, key: string) {
+  store.remove(sectionKey(project, cardId, key));
 }

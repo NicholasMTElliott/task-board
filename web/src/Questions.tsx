@@ -1,33 +1,53 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, type Answer, type Question } from "./api";
-import { EvidenceList } from "./Steps";
+import "./questions.css";
+import { BarButton, DecisionBar, scrollBehavior, useBarGate } from "./DecisionBar";
+import { EvidenceList } from "./Evidence";
 import type { Draft, QuestionDrafts } from "./drafts";
 
 // Agent questions as decisions: what is being decided, the situation, the evidence, then a few
 // options with pros, cons and what happens next. The owner can always type their own answer.
 // All agent text renders as plain text.
 
-export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit, onDone, onFailed }: {
+export function QuestionsDecision({ project, cardId, questions, drafts, compact = false, locked = false, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; questions: Question[]; drafts: QuestionDrafts;
-  /** Called when a send starts: the page drops responses to requests made before it. */
-  onSubmit: () => void; onDone: (receipt: string) => void; onFailed: (message: string) => void;
+  /** Phone Focus layout: the bar is pinned to the bottom of the screen. */
+  compact?: boolean;
+  /** A decision for this card is being sent (maybe from the other layout). */
+  locked?: boolean;
+  /** Called when a send starts: the page drops responses to requests made before it. false = another send holds the card; do nothing. */
+  onSubmit: () => boolean; onDone: (receipt: string) => void; onFailed: (message: string) => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
 
   const draft = (q: Question): Draft => drafts.get(q);
   const update = (q: Question, d: Partial<Draft>) => drafts.set(q, d);
   const answered = (q: Question) => draft(q).selected.length > 0 || draft(q).text.trim().length > 0;
   const missing = questions.filter((q) => !answered(q));
+  const gate = useBarGate(compact);
+  // Every question block stays mounted; the jump row, Go to unanswered and an incomplete Send move focus to a block's fieldset.
+  const blocks = useRef(new Map<number, HTMLFieldSetElement>());
+  const jump = (q: Question) => {
+    const el = blocks.current.get(q.id);
+    if (!el) return;
+    el.scrollIntoView({ block: "start", behavior: scrollBehavior() });
+    el.focus({ preventScroll: true });
+  };
+  const label = (q: Question) => q.header ?? `Question ${q.seq}`;
+  const many = questions.length > 1;
+  const Ask = compact ? "h2" : "p";
 
   const send = async () => {
     if (missing.length > 0) {
       setErr(`Answer ${missing.map((q) => q.header ?? `question ${q.seq}`).join(", ")} first.`);
+      jump(missing[0]);
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       const answers: Answer[] = questions.map((q) => ({
         questionId: q.id, selected: draft(q).selected, text: draft(q).text.trim() || null,
@@ -46,10 +66,26 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
   };
 
   return (
-    <section className="decide questions" aria-label="Decision">
-      <p className="ask">
+    <section className={`decide questions${compact ? " focus-decide" : ""}`} aria-label="Decision">
+      <Ask className="ask">
         {questions.length === 1 ? "The agent needs one answer to continue." : `The agent needs ${questions.length} answers to continue.`}
-      </p>
+      </Ask>
+      {many && (
+        <>
+          {/* Not a live region: it would chatter on every keystroke. */}
+          <p className="q-progress">{questions.length} questions · {questions.length - missing.length} answered</p>
+          <ul className="q-jump" aria-label="Jump to a question">
+            {questions.map((q) => (
+              <li key={q.id}>
+                <button type="button" onClick={() => jump(q)}>
+                  {label(q)}
+                  {answered(q) && <><span aria-hidden="true"> ✓</span><span className="visually-hidden"> Answered</span></>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       {drafts.orphans.length > 0 && (
         <section className="callout notice" aria-label="Questions changed">
           <p><strong>The agent changed its questions.</strong> Your earlier notes are kept here as text. Copy anything you still need.</p>
@@ -68,21 +104,23 @@ export function QuestionsDecision({ project, cardId, questions, drafts, onSubmit
         </section>
       )}
       {questions.map((q) => (
-        <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} frozen={busy} onChange={(d) => update(q, d)} />
+        <QuestionBlock key={q.id} project={project} q={q} d={draft(q)} frozen={busy} onChange={(d) => update(q, d)}
+          fieldsetRef={(el) => { if (el) blocks.current.set(q.id, el); else blocks.current.delete(q.id); }} />
       ))}
       {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        <button className="primary" disabled={busy} onClick={send}>
+      <DecisionBar gate={gate} status={many ? `${questions.length - missing.length} of ${questions.length} answered` : undefined}>
+        {many && missing.length > 0 && <BarButton busy={busy} onClick={() => jump(missing[0])}>Go to unanswered</BarButton>}
+        <BarButton primary busy={busy} onClick={send}>
           {questions.length === 1 ? "Send answer" : "Send answers"}
-        </button>
-        {questions.length > 1 && <span className="quiet">{questions.length - missing.length} of {questions.length} answered</span>}
-      </div>
+        </BarButton>
+      </DecisionBar>
     </section>
   );
 }
 
-function QuestionBlock({ project, q, d, frozen, onChange }: {
+function QuestionBlock({ project, q, d, frozen, onChange, fieldsetRef }: {
   project: string; q: Question; d: Draft; frozen: boolean; onChange: (d: Partial<Draft>) => void;
+  fieldsetRef: (el: HTMLFieldSetElement | null) => void;
 }) {
   const name = `q-${q.id}`;
   const toggle = (i: number) => {
@@ -93,14 +131,14 @@ function QuestionBlock({ project, q, d, frozen, onChange }: {
 
   return (
     // Frozen while the answers are being sent: what is typed now would not be in the request, and a success would erase it.
-    <fieldset className="question" disabled={frozen}>
+    <fieldset ref={fieldsetRef} tabIndex={-1} className="question" disabled={frozen}>
       <legend>
         {q.header && <span className="q-header">{q.header}</span>}
         <span className="q-text">{q.question}</span>
       </legend>
       {q.context && <p className="q-context">{q.context}</p>}
       {q.evidence.length > 0 && (
-        <EvidenceList project={project} idPrefix="ev-q" evidence={q.evidence.map((e, i) => ({
+        <EvidenceList project={project} idPrefix="ev-q" provenance={q.header ? `Question: ${q.header}` : "Question"} evidence={q.evidence.map((e, i) => ({
           id: q.id * 100 + i, seq: i + 1, kind: e.kind, caption: e.caption, criterionIndex: null,
           sha256: e.sha256, contentType: e.contentType, bytes: e.bytes,
         }))} />

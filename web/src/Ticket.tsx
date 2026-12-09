@@ -1,40 +1,73 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import "./ticket.css";
 import { api, type Blocker, type CardSummary, type Column, type DependencyGate } from "./api";
-import { useNoteDraft, useQuestionDrafts } from "./drafts";
+import { earlierNote, useNoteDraft, useQuestionDrafts } from "./drafts";
+import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
-import { Sections } from "./Sections";
+import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
-import { actionsFor, askFor, kindOf, laneOf, laneText, outcomeLine, receiptFor, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
+import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
+import { useFocusLayout } from "./viewport";
+import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
   project: string; cardId: string; columns: Column[]; user: string;
   /** The owner's queue in Home's order; "Review next" is its first card that isn't this one. */
   queue: CardSummary[];
+  /** The project's card list when it belongs to this project (undefined while it loads); children look their status up here. */
+  cards?: CardSummary[];
   /** The owner got here by navigating inside the app: move focus to the heading once the card has loaded. */
   focusHeading: boolean;
+  /** "full" = the Full card view (`#/p/{p}/c/{id}/full`); unset = the card's own page, which is Focus on a phone for a decision. */
+  view?: "full";
   onChanged: () => void;
 };
 
-export function Ticket({ project, cardId, columns, user, queue, focusHeading, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const missingRef = useRef<HTMLAnchorElement>(null);
+  // The stage chosen for a retry belongs to the failure it was chosen for (the column entry): a card that fails again starts unchosen.
+  const [retryTo, setRetryTo] = useState<{ entry: string; stage: string } | null>(null);
   const nextRef = useRef<HTMLAnchorElement>(null);
   const headingFocused = useRef(false);
+  // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
+  const phone = useFocusLayout();
+  const focusLatch = useRef<boolean | null>(null);
+  // Moving between Focus and the Full card puts focus on the new page's heading.
+  const shownView = useRef(view);
+  useEffect(() => {
+    if (shownView.current === view) return;
+    shownView.current = view;
+    headingRef.current?.focus();
+  }, [view]);
   const [actionErr, setActionErr] = useState("");
   const [receipt, setReceipt] = useState("");
   const [busy, setBusy] = useState(false);
   // Bumped when the owner submits a decision: responses to requests made before it are dropped.
   const epoch = useRef(0);
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "generic");
+  // The note belongs to the decision it was written for (this column, entered at this time): when a poll shows another
+  // decision the field starts empty; the earlier text stays in the tab under its own key.
   // A server refusal (the card or plan changed under the owner) stays visible even if its form is replaced.
   const [refusal, setRefusal] = useState("");
-  const submitted = useCallback(() => { epoch.current++; setRefusal(""); }, []);
+  // One decision is sent at a time, whichever layout or form it came from: the lock is taken synchronously (a second tap, or
+  // a form that remounted after Details / Full card, can't send again) and given back when the send ends either way.
+  const lock = useRef(false);
+  const [locked, setLocked] = useState(false);
+  const unlock = useCallback(() => { lock.current = false; setLocked(false); }, []);
+  const submitted = useCallback((): boolean => {
+    if (lock.current) return false;
+    lock.current = true;
+    setLocked(true);
+    epoch.current++;
+    setRefusal("");
+    return true;
+  }, []);
   // After a decision the old form must not come back until a re-read has succeeded (a failed re-read keeps it hidden).
   const [settling, setSettling] = useState(false);
   const [settleFailed, setSettleFailed] = useState(false);
   // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
   const [decisionCount, setDecisionCount] = useState(0);
-
   const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
   const fetchSteps = useCallback(() => api.steps(project, cardId), [project, cardId]);
   const fetchQuestions = useCallback(() => api.questions(project, cardId), [project, cardId]);
@@ -45,6 +78,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const steps = dataOf(stepsRes.res);
   const questions = dataOf(questionsRes.res);
   const drafts = useQuestionDrafts(project, cardId, questions);
+  // Section editors with unsaved text (a draft restored after a reload counts). Approving, planning and step decisions wait on it.
+  const dirty = useDirtySections(project, cardId, detail?.sections);
+  const entryKey = detail ? `${detail.card.column}-${detail.card.waitingSince ?? ""}` : "";
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, entryKey ? `generic-${entryKey}` : "generic");
+
+  // The server said there is no such card (not a network failure): that screen shows even when an older read is on hand.
+  const missing = cardRes.res.status === "failed" && cardRes.res.code === 404;
+  useEffect(() => {
+    if (missing) missingRef.current?.focus();
+  }, [missing]);
 
   const { reload: reloadCard } = cardRes;
   const { reload: reloadSteps } = stepsRes;
@@ -57,16 +100,20 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     return ok;
   }, [reloadCard, reloadSteps, reloadQuestions]);
 
-  const refused = (message: string) => { setRefusal(message); load(); };
+  // A refused, failed or unconfirmed send keeps every decision locked until the card has been read again, so what is shown
+  // is what the server holds before anything else can be sent (a failed re-read unlocks too: the banner says what happened).
+  const refused = (message: string) => { setRefusal(message); load().finally(unlock); };
 
-  // The heading isn't rendered while the card loads, so focus waits for the first successful load.
+  // The heading isn't rendered while the card loads (and, on a phone, while the workflow loads: the layout waits for it),
+  // so focus is only recorded as done once the heading node exists.
   const loaded = detail !== undefined;
+  const layoutKnown = !phone || columns.length > 0;
   useEffect(() => {
-    if (focusHeading && loaded && !headingFocused.current) {
+    if (focusHeading && loaded && layoutKnown && !headingFocused.current && headingRef.current) {
       headingFocused.current = true;
-      headingRef.current?.focus();
+      headingRef.current.focus();
     }
-  }, [focusHeading, loaded]);
+  }, [focusHeading, loaded, layoutKnown]);
 
   // A decision was recorded: keep the receipt and put focus on what to do next.
   useEffect(() => {
@@ -79,20 +126,39 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     return () => clearInterval(t);
   }, [load]);
 
+  if (missing) {
+    return (
+      <section className="ticket missing-card" aria-label="Card not found">
+        <h1 className="missing-title">Card #{cardId} isn't on this board.</h1>
+        <p className="quiet">It may have been deleted, or the link may be for another project.</p>
+        <p className="actions">
+          <a ref={missingRef} className="button primary" href={`#/p/${project}`}>Back to inbox</a>
+        </p>
+      </section>
+    );
+  }
   if (!detail) {
     return cardRes.res.status === "failed"
       ? (
-        <p className="error" role="alert">
-          {cardRes.res.error} <button onClick={() => load()}>Try again</button> <a href={`#/p/${project}`}>Back to board</a>
-        </p>
+        <section className="ticket load-failed" aria-label="Card could not load">
+          <p className="error" role="alert">{cardRes.res.error}</p>
+          <p className="actions">
+            <a className="button" href={`#/p/${project}`}>Back to inbox</a>
+            <button className="primary" onClick={() => load()}>Try again</button>
+          </p>
+        </section>
       )
       : <p className="quiet">Loading…</p>;
   }
+  // The layout is chosen from the workflow too (lanes come from its columns), so a phone waits for both.
+  if (phone && focusLatch.current === null && columns.length === 0) return <p className="quiet">Loading…</p>;
   const loadErr = cardRes.res.status === "failed" ? cardRes.res.error : "";
 
   const card = detail.card;
   const next = queue.find((c) => c.id !== card.id);
   const lane = laneOf(card, columns);
+  if (focusLatch.current === null) focusLatch.current = phone && (lane === "you" || lane === "backlog") && !card.working;
+  const focus = focusLatch.current === true && view !== "full";
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
   const answering = card.column.endsWith("Questions");
@@ -112,6 +178,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   const decided = (text: string) => {
     // New epoch: only reads that start now count, so a poll that began before the decision committed can't end the wait.
     epoch.current++;
+    unlock();
     setReceipt(text);
     setDecisionCount((n) => n + 1);
     setSettling(true);
@@ -129,9 +196,12 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
   let decision: ReactNode = null;
   let generic = false;
   let stepShown = false;
+  // A real decision for the owner (not a loading, failure or "nothing waiting" notice), and what it asks, for "needs you again".
+  let againAsk = "";
   // The last answer was "no open questions" but the latest read failed: that may be out of date, so nothing can be sent yet.
   const decidable = lane === "you" || lane === "backlog";
   const unconfirmed = !settling && decidable && questions !== undefined && questions.length === 0 && questionsRes.res.status === "failed";
+  const blockReason = unconfirmed ? "unconfirmed" : dirty.reason;
   const retry = () => { load(); };
   if (settling) {
     if (settleFailed) {
@@ -147,10 +217,11 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
     if (decidable && questions === undefined) {
       decision = <Unresolved res={questionsRes.res} onRetry={retry} />;
     } else if (decidable && questions !== undefined && questions.length > 0) {
+      againAsk = "The agent has questions.";
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
-          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} onSubmit={submitted} onDone={decided} onFailed={refused} />
+          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
     } else if (lane === "you" && planOrStepColumn) {
@@ -164,14 +235,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
           </>
         );
         if (planDecision) {
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blocked={unconfirmed} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
+          againAsk = "Approve this plan?";
+          decision = <>{banner}<ContractDecision key={`plan-${steps.steps.map((s) => s.id).join("-")}`} project={project} cardId={cardId} info={steps} blockReason={blockReason} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
+          againAsk = `Check step ${stepNow!.label}.`;
           decision = (
             <>
               {banner}
-              <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blocked={unconfirmed}
+              <StepDecision key={`${stepNow!.id}-${attemptNow!.id}`} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason} compact={focus} locked={locked}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
@@ -186,6 +259,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       }
     } else if (ask) {
       generic = true;
+      againAsk = ask;
       // The note stays on screen; only sending waits for a confirmed read.
       if (unconfirmed) decision = <UnconfirmedBanner onRetry={retry} />;
     }
@@ -199,16 +273,16 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       setActionErr("Write your answer first.");
       return;
     }
+    if (!submitted()) return;
     setBusy(true);
     setActionErr("");
-    submitted();
     try {
       // The note and the move are one request: either both happen or neither, and it is refused
       // if the card left the column the owner was looking at.
       const posted = note.trim().length > 0;
       await api.decide(project, cardId, card.column, to, note.trim(), card.waitingSince);
       clearNote();
-      decided(receiptFor(to, posted));
+      decided(receiptFor(to, posted, card.column));
     } catch (x) {
       setActionErr((x as Error).message);
       refused((x as Error).message); // a refusal means the card changed: show what it is waiting on now
@@ -219,18 +293,79 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
 
   // Manual "Move to…" only moves; it never posts the decision note.
   const manualMove = async (to: string) => {
+    if (!submitted()) return;
     setBusy(true);
     setActionErr("");
-    submitted();
     try {
       await api.move(project, cardId, to);
       decided(receiptFor(to, false));
     } catch (x) {
+      unlock();
       setActionErr((x as Error).message);
     } finally {
       setBusy(false);
     }
   };
+
+  const designText = detail.sections?.find((s) => s.key === "design")?.content;
+  const readMore = [
+    ...(card.column === "Designed" && designText ? [{ label: "Read design", text: designText }] : []),
+  ];
+  // An Error card is retried from a stage: the one the failed run was in when it is a real column, else the owner picks.
+  const stages = retryStages(columns);
+  const retryPlan = card.column === "Error"
+    ? {
+      stages,
+      value: retryTo?.entry === entryKey ? retryTo.stage : failedStage(headline, stages),
+      onChange: (stage: string) => setRetryTo({ entry: entryKey, stage }),
+    }
+    : undefined;
+  const genericKind = `generic-${entryKey}`;
+  const earlierGeneric = note.trim() ? null : earlierNote(project, cardId, "generic-", genericKind);
+  const genericNode = showDecide && (
+    // Keyed by the decision it is for, so a revealed bar or an open note never carries over to the next decision.
+    <GenericDecision key={`${card.column}-${card.waitingSince ?? ""}`} verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
+      ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy || locked} blockReason={blockReason}
+      actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} retry={retryPlan}
+      earlier={earlierGeneric ?? undefined}
+      brief={focus && card.column === "Backlog" && detail.body ? detail.body : undefined} />
+  );
+  const dismissReceipt = () => { setReceipt(""); headingRef.current?.focus(); };
+  // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue. Same on the
+  // Full card at every width, so a live bar never sits under a receipt.
+  const again = !!receipt && !settling && againAsk !== "";
+  const fullHref = `#/p/${project}/c/${cardId}/full`;
+
+  if (focus) {
+    // The card moved on behind the owner's back (an agent took it, or another tab moved it); never after the owner's own decision.
+    const gone = decisionCount === 0 && !settling && lane !== "you" && lane !== "backlog";
+    return (
+      <article className="ticket ticket-focus">
+        <FocusHeader project={project} card={card} headingRef={headingRef} />
+
+        {loadErr && <p className="banner error" role="alert">Can't refresh: {loadErr}. Showing the last loaded version.</p>}
+        {actionErr && !showDecide && <p className="error" role="alert">{actionErr}</p>}
+        {refusal && !(showDecide && actionErr === refusal) && (
+          <p className="banner error refusal" aria-live="polite">
+            {refusal} <button className="link" onClick={() => setRefusal("")}>Dismiss</button>
+          </p>
+        )}
+
+        {receipt && <Receipt text={receipt} project={project} cardId={cardId} next={next} nextRef={nextRef} compact onDismiss={dismissReceipt} />}
+        {again && <NeedsAgain ask={againAsk} onContinue={dismissReceipt} />}
+        {gone && <NoLongerNeeds project={project} card={card} next={next} />}
+
+        {!again && !gone && (
+          <>
+            {dependencyNote}
+            {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} href={fullHref} />}
+            {decision}
+            {genericNode}
+          </>
+        )}
+      </article>
+    );
+  }
 
   return (
     <article className="ticket">
@@ -239,6 +374,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
         {detail.parent && (
           <a href={`#/p/${project}/c/${detail.parent.id}`}>#{detail.parent.id} {detail.parent.title}</a>
         )}
+        {focusLatch.current === true && <a href={`#/p/${project}/c/${cardId}`}>Back to decision</a>}
       </nav>
 
       <header className="ticket-head">
@@ -265,20 +401,7 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
         </p>
       )}
 
-      {receipt && (
-        <div className="receipt">
-          <p role="status">{receipt}</p>
-          <p className="receipt-next">
-            {/* One node whose text and target follow the live queue, so focus on it survives a poll. */}
-            <a ref={nextRef} key="primary" className="next-link" href={next ? `#/p/${project}/c/${next.id}` : `#/p/${project}`}>
-              {next ? `Review next: #${next.id} ${next.title}` : "Back to inbox"}
-            </a>
-            {!next && <span className="receipt-empty"> Nothing else needs you right now.</span>}
-            {next && <a key="secondary" className="inbox-link" href={`#/p/${project}`}>Back to inbox</a>}
-            <button className="link" onClick={() => { setReceipt(""); headingRef.current?.focus(); }}>Dismiss</button>
-          </p>
-        </div>
-      )}
+      {receipt && <Receipt text={receipt} project={project} cardId={cardId} next={next} nextRef={nextRef} compact={false} onDismiss={dismissReceipt} />}
 
       {done && <p className="outcome">{done}</p>}
 
@@ -286,76 +409,54 @@ export function Ticket({ project, cardId, columns, user, queue, focusHeading, on
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={async () => { await load(); }} />
+        working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} memory={dirty.memory} />
 
       {(decision || showDecide) && dependencyNote}
 
-      {decision}
+      {again && <NeedsAgain ask={againAsk} onContinue={dismissReceipt} />}
 
-      {showDecide && (
-        <section className="decide" aria-label="Decision">
-          {verdict?.verdict && <p className="verdict">{verdict.verdict}</p>}
-          {headline && (
-            <p className="proof-from">From: {headline.title} · <time dateTime={headline.when.toISOString()}>{clock(headline.when.toISOString())}</time></p>
-          )}
-          {missingProof && (
-            <p className="proof-missing">No agent result is recorded for this decision. Read What happened below before deciding.</p>
-          )}
-          <p className="ask">{ask}</p>
+      {!again && (stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} />}
 
-          {headline && verdict?.rest && (
-            <div className="evidence">
-              <p className="evidence-title">From the agent: {headline.title}</p>
-              <pre className="agent-text">{verdict.rest.split("\n").slice(0, 10).join("\n")}</pre>
-            </div>
-          )}
-          {gateChunks.map((g) => (
-            <div className="evidence gate-warning" key={g.eventId}>
-              <p className="evidence-title">{g.title}, same run</p>
-              <pre className="agent-text">{g.text.split("\n").slice(0, 8).join("\n")}</pre>
-            </div>
-          ))}
+      {!again && decision}
 
-          <label className="note">
-            {answering ? "Your answer" : "Note for the agent (optional)"}
-            <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={answering ? 3 : 2} />
-          </label>
-          {actionErr && <p className="error" role="alert">{actionErr}</p>}
-          <div className="actions">
-            {actionsFor(card, columns).map((a) => (
-              <button key={a.to} className={a.primary ? "primary" : ""} disabled={busy || unconfirmed} onClick={() => move(a.to, answering && a.primary)}>
-                {answering && a.primary ? "Send answer" : a.label}
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
+      {!again && genericNode}
 
       {detail.children.length > 0 && (
         <section aria-labelledby="children-h">
           <h2 id="children-h">{kindOf(card) === "Epic" ? "Stories" : "Tasks"}</h2>
           <ul className="run-list">
-            {detail.children.map((c) => (
-              <li key={c.id}>
-                <a className="row" href={`#/p/${project}/c/${c.id}`}>
-                  <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
-                </a>
-              </li>
-            ))}
+            {detail.children.map((c) => {
+              // Status comes from the project's card list; a child it doesn't list shows no tag rather than a guess.
+              const known = cards?.find((x) => x.id === c.id);
+              const childLane = known ? laneOf(known, columns) : null;
+              return (
+                <li key={c.id}>
+                  <a className="row" href={`#/p/${project}/c/${c.id}`}>
+                    <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
+                    {known && childLane && (
+                      <span className="row-meta">
+                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known) : laneText[childLane]}</span>
+                        <span className="row-kind">in {known.column}</span>
+                      </span>
+                    )}
+                  </a>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
 
       {steps && steps.steps.length > 0 && !planDecision && (
         <StepTimeline project={project} cardId={cardId} info={steps} onChanged={reloadSteps} working={!!card.working}
-          decidingStepId={stepShown ? stepNow!.id : undefined} />
+          decidingStepId={stepShown && !again ? stepNow!.id : undefined} finished={lane === "done"} />
       )}
 
-      <History chunks={chunks} collapsed={lane === "done"} />
+      <History chunks={chunks} collapsed={lane === "done" || phone} />
 
       <section aria-labelledby="comment-h">
         <h2 id="comment-h" className="visually-hidden">Comment</h2>
-        <CommentBox project={project} cardId={cardId} onPosted={load} />
+        <CommentBox project={project} cardId={cardId} onPosted={load} folded={phone} />
       </section>
 
       <details className="details">
@@ -441,8 +542,6 @@ function RefreshBanner({ what, onRetry }: { what: "answers" | "note"; onRetry: (
   );
 }
 
-const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
 function History({ chunks, collapsed }: { chunks: Chunk[]; collapsed: boolean }) {
   const list = chunks.length === 0
     ? <p className="empty">No history yet. Entries appear here as agents and people work on the card.</p>
@@ -505,10 +604,10 @@ function MoveTo({ columns, current, disabled, onMove }: {
   );
 }
 
-function CommentBox({ project, cardId, onPosted }: { project: string; cardId: string; onPosted: () => void }) {
+function CommentBox({ project, cardId, onPosted, folded = false }: { project: string; cardId: string; onPosted: () => void; folded?: boolean }) {
   const [text, setText] = useState("");
   const [err, setErr] = useState("");
-  return (
+  const form = (
     <form
       className="comment-box"
       onSubmit={async (e) => {
@@ -524,11 +623,13 @@ function CommentBox({ project, cardId, onPosted }: { project: string; cardId: st
       }}
     >
       <label>
-        Add a comment
-        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={2} />
+        {folded ? "Comment" : "Add a comment"}
+        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={folded ? 4 : 2} />
       </label>
       {err && <p className="error">{err}</p>}
       <button disabled={!text.trim()}>Post comment</button>
     </form>
   );
+  // On a phone the field stays out of the way until asked for; text typed before folding it again is kept (the form stays mounted).
+  return folded ? <details className="add-comment"><summary>Add a comment</summary>{form}</details> : form;
 }

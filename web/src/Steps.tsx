@@ -1,6 +1,10 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { api, type Attempt, type Callout, type Evidence, type Step, type StepsInfo } from "./api";
-import { useNoteDraft } from "./drafts";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import "./steps.css";
+import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
+import { BarButton, Composer, DecisionBar, RequestChangesButtons, useBarGate, useComposer } from "./DecisionBar";
+import { earlierNote, useNoteDraft } from "./drafts";
+import { EvidenceList, EvidenceOpener, EvidenceViewerContext, showEvidence } from "./Evidence";
+import { ClampedText, EarlierNote, ProofSummary } from "./ProofParts";
 
 // Phase 2 step views: the plan (contract) decision, the step decision, and the step timeline.
 // Agent text is untrusted: everything renders as plain text; evidence files come from the
@@ -112,29 +116,38 @@ function ApprovalModeControl({ mode, setMode, visibleLegend }: {
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, blocked = false, onSubmit, onDone, onFailed, onModeChanged }: {
-  project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
-  /** Sending waits (open questions couldn't be checked); what is typed stays. */
-  blocked?: boolean;
+export function ContractDecision({ project, cardId, info, blockReason, compact = false, locked = false, onSubmit, onDone, onFailed, onModeChanged }: {
+  project: string; cardId: string; info: StepsInfo; onSubmit: () => boolean; onDone: (receipt: string) => void;
+  /** A decision for this card is being sent (maybe from the other layout): nothing here can be sent until it ends. */
+  locked?: boolean;
+  /** Phone Focus layout: ask, proof summary, folded detail, then the bar. */
+  compact?: boolean;
+  /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
+  blockReason?: string;
   /** The server refused or failed: re-read, so what is on screen is the current decision. */
   onFailed: (message: string) => void;
   onModeChanged: () => void;
 }) {
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
-  const [busy, setBusy] = useState(false);
+  // The note belongs to this plan proposal: a replaced plan starts empty; the earlier text is offered, not applied.
+  const planKind = `plan-${info.steps.map((s) => s.id).join("-")}`;
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, planKind);
+  const earlier = note.trim() ? null : earlierNote(project, cardId, "plan-", planKind);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
   const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
   const stops = planStops(info.steps, mode);
-  const reveal = useReveal(note.trim() !== "");
+  const gate = useBarGate(compact);
+  const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
 
   const act = async (approve: boolean) => {
     if (!approve && !note.trim()) {
       setErr("Say what to change first.");
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       if (approve) await api.approveContract(project, cardId, info.steps.map((s) => s.id));
       else await api.rejectContract(project, cardId, note.trim());
@@ -150,6 +163,56 @@ export function ContractDecision({ project, cardId, info, blocked = false, onSub
     }
   };
 
+  if (compact) {
+    const quote = `${info.steps.length} ${info.steps.length === 1 ? "step" : "steps"}. ${stopSummary(stops, mode)}`;
+    return (
+      <section className="decide focus-decide" aria-label="Decision">
+        <h2 className="ask">Approve this plan?</h2>
+        <ProofSummary gate={gate}>
+          <p className="plan-sum">
+            {info.steps.length} {info.steps.length === 1 ? "step" : "steps"}, one commit each.{" "}
+            <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
+            Code review may add fix steps.
+          </p>
+          <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend />
+          {modeErr && <p className="error" role="alert">{modeErr}</p>}
+        </ProofSummary>
+        <details className="focus-extra">
+          <summary>Planned stops ({stops.stops})</summary>
+          {stops.stops === 0
+            ? <p className="quiet">No planned stops: each step is accepted when its check passes.</p>
+            : (
+              <ul className="plain-list">
+                {info.steps.map((s, i) => stops.reasons[i] && (
+                  <li key={s.id}><span className="step-label">{s.label}</span> {s.title} <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span></li>
+                ))}
+              </ul>
+            )}
+        </details>
+        <details className="focus-extra">
+          <summary>All {info.steps.length} step titles</summary>
+          <ol className="plain-list">
+            {info.steps.map((s) => <li key={s.id}>{s.title}</li>)}
+          </ol>
+        </details>
+        <details className="focus-extra">
+          <summary>Criteria, checks and proof</summary>
+          <PlanSteps steps={info.steps} stops={stops} />
+        </details>
+        {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
+        <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err}
+          quote={quote} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
+        {err && !composer.open && <p className="error" role="alert">{err}</p>}
+        {!(composer.open) && (
+          <DecisionBar blockReason={blockReason} gate={gate}>
+            <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+            <BarButton primary busy={busy} onClick={() => act(true)}>Approve plan</BarButton>
+          </DecisionBar>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="decide" aria-label="Decision">
       <p className="ask">Approve this plan?</p>
@@ -160,87 +223,73 @@ export function ContractDecision({ project, cardId, info, blocked = false, onSub
         <span className="stop-count">{stopSummary(stops, mode)}</span>{" "}
         Code review may add fix steps.
       </p>
-      <ol className="plan">
-        {info.steps.map((s, i) => (
-          <li key={s.id}>
-            <p className="plan-title">
-              {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
-            </p>
-            <ul className="criteria">
-              {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
-            </ul>
-            <p className="plan-meta">{s.checkCommand ? <>Check: <code>{s.checkCommand}</code></> : "No automatic check"}</p>
-            {s.proof && <p className="plan-meta">Proof: {s.proof}</p>}
-          </li>
-        ))}
-      </ol>
-      {reveal.open && (
-        <label className="note">
-          What to change (needed to send it back)
-          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-        </label>
-      )}
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Approve plan</button>
-        <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />
-      </div>
+      <PlanSteps steps={info.steps} stops={stops} />
+      {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
+      <Composer c={composer} label="What to change (needed to send it back)" value={note} onChange={setNote} error={err} />
+      {err && !composer.open && <p className="error" role="alert">{err}</p>}
+      <DecisionBar blockReason={blockReason}>
+        <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+        <BarButton primary busy={busy} onClick={() => act(true)}>Approve plan</BarButton>
+      </DecisionBar>
     </section>
   );
 }
 
-/** "Request changes" reveals the note box (focused); the text is kept if the owner cancels and comes back. */
-function useReveal(startOpen: boolean) {
-  const [open, setOpen] = useState(startOpen);
-  const textRef = useRef<HTMLTextAreaElement>(null);
-  const requestRef = useRef<HTMLButtonElement>(null);
-  const focusNext = useRef<"text" | "request" | null>(null);
-  useEffect(() => {
-    if (focusNext.current === "text") textRef.current?.focus();
-    else if (focusNext.current === "request") requestRef.current?.focus();
-    focusNext.current = null;
-  }, [open]);
-  return {
-    open, textRef, requestRef,
-    show: () => { focusNext.current = "text"; setOpen(true); },
-    hide: () => { focusNext.current = "request"; setOpen(false); },
-  };
-}
-
-function RequestChangesButtons({ reveal, busy, onSend }: { reveal: ReturnType<typeof useReveal>; busy: boolean; onSend: () => void }) {
-  return reveal.open
-    ? (
-      <>
-        <button disabled={busy} onClick={onSend}>Send back with changes</button>
-        <button type="button" disabled={busy} onClick={reveal.hide}>Cancel</button>
-      </>
-    )
-    : <button ref={reveal.requestRef} type="button" disabled={busy} onClick={reveal.show}>Request changes</button>;
+/** Every step of a proposed plan with its criteria, check and proof, and where it stops for the owner. */
+function PlanSteps({ steps, stops }: { steps: Step[]; stops: PlanStops }) {
+  return (
+    <ol className="plan">
+      {steps.map((s, i) => (
+        <li key={s.id}>
+          <p className="plan-title">
+            {s.title} {stops.reasons[i] && <span className="tag tag-you">{stopTag[stops.reasons[i]!]}</span>}
+          </p>
+          <ul className="criteria">
+            {s.doneCriteria.map((c, i) => <li key={i}>{c}</li>)}
+          </ul>
+          <p className="plan-meta">{s.checkCommand ? <>Check: <code>{s.checkCommand}</code></> : "No automatic check"}</p>
+          {s.proof && <p className="plan-meta">Proof: {s.proof}</p>}
+        </li>
+      ))}
+    </ol>
+  );
 }
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, heading, blocked = false, onSubmit, onDone, onFailed }: {
-  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
-  /** Sending waits (open questions couldn't be checked); what is typed stays. */
-  blocked?: boolean;
+export function StepDecision({ project, cardId, step, attempt, heading, blockReason, compact = false, locked = false, onSubmit, onDone, onFailed }: {
+  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => boolean; onDone: (receipt: string) => void;
+  /** A decision for this card is being sent (maybe from the other layout): nothing here can be sent until it ends. */
+  locked?: boolean;
+  /** Phone Focus layout: ask, proof summary, evidence strip, folded detail, then the bar. */
+  compact?: boolean;
+  /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
+  blockReason?: string;
   onFailed: (message: string) => void;
 }) {
   const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
-  const [busy, setBusy] = useState(false);
+  const previousLabel = previous ? heading.replace(/Attempt \d+$/, `Attempt ${previous.n}`) : "";
+  // The note belongs to this attempt: a new attempt of the step (or another decision) starts empty; the earlier text stays in the tab.
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}-a${attempt.id}`);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
-  const reveal = useReveal(note.trim() !== "");
+  const earlier = note.trim() ? null : earlierNote(project, cardId, "step-", `step-${step.id}-a${attempt.id}`);
+  const gate = useBarGate(compact);
+  const composer = useComposer(note.trim() !== "", compact, gate.focusSummary);
+  const openEvidence = useContext(EvidenceOpener);
+  const viewer = useContext(EvidenceViewerContext);
+  const [extrasOpen, setExtrasOpen] = useState(false);
 
   const act = async (accept: boolean) => {
     if (!accept && !note.trim()) {
       setErr(failed ? "Tell the agent what to do differently." : "Say what to change first.");
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       if (accept) await api.acceptAttempt(project, attempt.id);
       else await api.rejectAttempt(project, attempt.id, note.trim());
@@ -256,6 +305,66 @@ export function StepDecision({ project, cardId, step, attempt, heading, blocked 
     }
   };
 
+  if (compact) {
+    const askText = failed ? `Step ${step.label} stopped. What should the agent do?` : `Accept step ${step.label}: ${step.title}?`;
+    const shown = attempt.evidence.filter((e) => !e.duplicatesCheckOutput);
+    const linked = (i: number) => shown.some((e) => e.criterionIndex === i);
+    const unlinked = step.doneCriteria.filter((_, i) => !linked(i)).length;
+    const quote = [`Step ${step.label}: ${step.title}`, ...step.doneCriteria.map((c) => `- ${c}`)].join("\n");
+    // The evidence list sits in the folded section; opening an item there must show it first (the viewer, when it replaces the
+    // default opener, needs no list on screen).
+    // The strip knows its items, so the viewer opens from the item itself (the list behind the fold isn't mounted to be looked up).
+    const open = (e: Attempt["evidence"][number], trigger: HTMLElement) => {
+      const id = `ev-s-${e.id}`;
+      if (viewer) viewer({ elementId: id, project, evidence: e, provenance: heading, criterion: e.criterionIndex !== null ? step.doneCriteria[e.criterionIndex] ?? null : null }, trigger);
+      else if (openEvidence === showEvidence) {
+        setExtrasOpen(true);
+        setTimeout(() => openEvidence(id), 0);
+      } else openEvidence(id);
+    };
+    const composing = failed || composer.open;
+    return (
+      <section className="decide focus-decide" aria-label="Decision">
+        <p className="step-pos">{heading}</p>
+        <h2 className="ask">{askText}</h2>
+        <ProofSummary gate={gate}>
+          {attempt.verdict && <ClampedText text={attempt.verdict} />}
+          {attempt.ownerNote && <OwnerAsk text={attempt.ownerNote} max={3} inline />}
+          <CheckRow attempt={attempt} />
+          <FocusCallouts callouts={attempt.callouts} />
+        </ProofSummary>
+        <FocusNotes callouts={attempt.callouts} />
+        <EvidenceStrip evidence={shown} attempt={attempt} onOpen={open} />
+        <details className="focus-extra" open={extrasOpen} onToggle={(e) => setExtrasOpen((e.target as HTMLDetailsElement).open)}>
+          <summary>
+            {step.doneCriteria.length} {step.doneCriteria.length === 1 ? "criterion" : "criteria"}
+            {unlinked > 0 ? `, ${unlinked} without linked evidence` : ""}
+          </summary>
+          <Criteria step={step} attempt={attempt} />
+          {/* Mounted when opened, so the images behind a closed fold aren't fetched. */}
+          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} criteria={step.doneCriteria} />}
+        </details>
+        {previous && (
+          <LazyDisclosure className="compare focus-extra" summary={`Compare with previous attempt (${previous.n})`}>
+            <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" provenance={previousLabel} criteria={step.doneCriteria} />
+          </LazyDisclosure>
+        )}
+        {/* A failed attempt can only be answered: its field is always open, with the main action inside it. */}
+        {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
+        <Composer c={failed ? { ...composer, open: true } : composer} force={failed}
+          label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err}
+          quote={quote} sendLabel={failed ? "Retry with this answer" : undefined} busy={busy} blockReason={blockReason} onSend={() => act(false)} />
+        {err && !composing && <p className="error" role="alert">{err}</p>}
+        {!composing && (
+          <DecisionBar blockReason={blockReason} gate={gate}>
+            <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+            <BarButton primary busy={busy} onClick={() => act(true)}>Accept step {step.label}</BarButton>
+          </DecisionBar>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="decide" aria-label="Decision">
       <p className="step-pos">{heading}</p>
@@ -270,34 +379,37 @@ export function StepDecision({ project, cardId, step, attempt, heading, blocked 
       <ServerCheck attempt={attempt} />
       <Callouts callouts={attempt.callouts} />
       <Criteria step={step} attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} criteria={step.doneCriteria} />
       {previous && (
         <LazyDisclosure className="compare" summary={`Compare with previous attempt (${previous.n})`}>
-          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" provenance={previousLabel} criteria={step.doneCriteria} />
         </LazyDisclosure>
       )}
       {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
-      {(failed || reveal.open) && (
-        <label className="note">
-          {failed ? "Your answer for the agent" : "What to change (needed to send it back)"}
-          <textarea ref={reveal.textRef} value={note} onChange={(e) => setNote(e.target.value)} rows={2} />
-        </label>
-      )}
-      {err && <p className="error" role="alert">{err}</p>}
-      <div className="actions">
-        {!failed && <button className="primary" disabled={busy || blocked} onClick={() => act(true)}>Accept step {step.label}</button>}
+      {earlier && <EarlierNote text={earlier} onUse={() => { setNote(earlier); composer.show(); }} />}
+      <Composer c={failed ? { ...composer, open: true } : composer}
+        label={failed ? "Your answer for the agent" : "What to change (needed to send it back)"} value={note} onChange={setNote} error={err} />
+      {err && !composer.open && !failed && <p className="error" role="alert">{err}</p>}
+      <DecisionBar blockReason={blockReason}>
         {failed
-          ? <button className="primary" disabled={busy || blocked} onClick={() => act(false)}>Retry with this answer</button>
-          : <RequestChangesButtons reveal={reveal} busy={busy || blocked} onSend={() => act(false)} />}
-      </div>
+          ? <BarButton primary busy={busy} onClick={() => act(false)}>Retry with this answer</BarButton>
+          : (
+            <>
+              <RequestChangesButtons c={composer} busy={busy} onSend={() => act(false)} />
+              <BarButton primary busy={busy} onClick={() => act(true)}>Accept step {step.label}</BarButton>
+            </>
+          )}
+      </DecisionBar>
     </section>
   );
 }
 
 // ── timeline ─────────────────────────────────────────────────────────
 
-export function StepTimeline({ project, cardId, info, onChanged, decidingStepId, working }: {
+export function StepTimeline({ project, cardId, info, onChanged, decidingStepId, working, finished = false }: {
   project: string; cardId: string; info: StepsInfo; onChanged: () => void; decidingStepId?: number;
+  /** The card is Done: how steps were checked is history, shown as text instead of a control. */
+  finished?: boolean;
   /** The card has a live worker claim. A running step without one means the worker stopped. */
   working: boolean;
 }) {
@@ -308,7 +420,9 @@ export function StepTimeline({ project, cardId, info, onChanged, decidingStepId,
     <section aria-labelledby="steps-h">
       <div className="steps-head">
         <h2 id="steps-h">Plan: {planPosition(info.steps)}</h2>
-        <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />
+        {finished
+          ? <p className="mode-text quiet">{mode === "every_step" ? "Every step was checked by you." : "Steps were checked at planned stops only."}</p>
+          : <ApprovalModeControl mode={mode} setMode={setMode} visibleLegend={false} />}
       </div>
       {err && <p className="error" role="alert">{err}</p>}
       <ol className="steps">
@@ -342,6 +456,7 @@ function StepRow({ project, step, open, shownAbove, working }: {
           </span>
         </summary>
         <div className="step-body">
+          {stopped && <p className="retry-note">Will retry automatically.</p>}
           {shownAbove && <p className="quiet">Details are in the decision above.</p>}
           {!shownAbove && a?.verdict && <p className="step-verdict">{a.verdict}</p>}
           {!a && (
@@ -354,7 +469,8 @@ function StepRow({ project, step, open, shownAbove, working }: {
               <ServerCheck attempt={a} />
               <Callouts callouts={a.callouts} />
               <Criteria step={step} attempt={a} />
-              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion />
+              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion
+                provenance={`Step ${step.label} · Attempt ${a.n}`} criteria={step.doneCriteria} />
             </>
           )}
           {step.attempts.length > 1 && (
@@ -366,7 +482,8 @@ function StepRow({ project, step, open, shownAbove, working }: {
                     <LazyDisclosure
                       summary={<>Attempt {x.n}: {x.verdict ?? "(no result)"}
                         {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}</>}>
-                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false} />
+                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false}
+                        provenance={`Step ${step.label} · Attempt ${x.n}`} criteria={step.doneCriteria} />
                     </LazyDisclosure>
                   </li>
                 ))}
@@ -399,14 +516,34 @@ function ServerCheck({ attempt }: { attempt: Attempt }) {
   );
 }
 
+/** Phone check row: the result and the size of the change on one line; with output, the row itself opens it ("View output"). */
+function CheckRow({ attempt }: { attempt: Attempt }) {
+  // The size of the change is on the server diff button below, so the row stays on one line.
+  const line = <CheckBadge attempt={attempt} withExit />;
+  if (!attempt.checkOutput?.trim()) return <p className="check-line">{line}</p>;
+  return (
+    <details className="server-check check-row">
+      <summary className="check-line">{line} <span className="more-link">View output</span></summary>
+      <p className="quiet"><span className="src src-server">From the server</span></p>
+      <pre className="agent-text">{attempt.checkOutput}</pre>
+    </details>
+  );
+}
+
 /** The owner's own change request that started this attempt; long ones collapse after 6 lines. Plain text. */
-function OwnerAsk({ text }: { text: string }) {
+function OwnerAsk({ text, max = 6, inline = false }: { text: string; max?: number; inline?: boolean }) {
   const lines = text.split("\n");
-  const rest = lines.slice(6).join("\n");
+  const rest = lines.slice(max).join("\n");
   return (
     <div className="you-asked">
-      <p className="you-asked-title">You asked:</p>
-      <pre className="agent-text">{lines.slice(0, 6).join("\n")}</pre>
+      {inline
+        ? <p className="agent-text you-asked-inline"><strong className="you-asked-title">You asked:</strong> {lines.slice(0, max).join("\n")}</p>
+        : (
+          <>
+            <p className="you-asked-title">You asked:</p>
+            <pre className="agent-text">{lines.slice(0, max).join("\n")}</pre>
+          </>
+        )}
       {rest.trim() && (
         <details>
           <summary>Show the rest of your request</summary>
@@ -429,14 +566,18 @@ function LazyDisclosure({ summary, className, children }: { summary: ReactNode; 
 }
 
 /** What one earlier attempt showed: what the agent said, how the check went, and its evidence. */
-function AttemptProof({ project, attempt, idPrefix, lead = true }: { project: string; attempt: Attempt; idPrefix: string; lead?: boolean }) {
+function AttemptProof({ project, attempt, idPrefix, lead = true, provenance, criteria }: {
+  project: string; attempt: Attempt; idPrefix: string; lead?: boolean;
+  /** Which step and attempt this is ("Step 2 of 3 · Attempt 1"); the viewer shows it, never the current attempt's label. */
+  provenance: string; criteria?: string[];
+}) {
   return (
     <div className="attempt-proof">
       {lead && attempt.verdict && <p className="step-verdict">{attempt.verdict}</p>}
       {lead && attempt.rejectNote && <p className="reject-note">Sent back: “{attempt.rejectNote}”</p>}
       <p className="check-line"><CheckBadge attempt={attempt} withExit /></p>
       <ServerCheck attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled provenance={provenance} criteria={criteria} />
     </div>
   );
 }
@@ -465,8 +606,87 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
   );
 }
 
+/** One callout's text; a long blocker is capped at six lines with Show all, never hidden. */
+function CalloutText({ level, text }: { level: string; text: string }) {
+  const [all, setAll] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  // Real overflow, not a character count: bigger text (200% zoom) or a narrow screen wraps a short blocker past six lines.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || all) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [all, text]);
+  const long = clipped || all;
+  return (
+    <>
+      <span ref={ref} className={all ? undefined : "clamp-6"}><strong>{level}</strong> {text}</span>
+      {long && <button type="button" className="link show-all" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show less" : "Show all"}</button>}
+    </>
+  );
+}
+
+/** Phone callouts that decide: blockers and cautions, always visible (never inside a disclosure). Plain text. */
+function FocusCallouts({ callouts }: { callouts: Callout[] }) {
+  const shown = callouts.filter((c) => c.level !== "NOTE").sort((a, b) => calloutOrder[a.level] - calloutOrder[b.level]);
+  if (shown.length === 0) return null;
+  return (
+    <ul className="callouts">
+      {shown.map((c, i) => (
+        <li key={i} className={`callout callout-${c.level.toLowerCase()}`}>
+          <CalloutText level={c.level} text={c.text} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Notes are folded, below the proof summary. */
+function FocusNotes({ callouts }: { callouts: Callout[] }) {
+  const notes = callouts.filter((c) => c.level === "NOTE");
+  if (notes.length === 0) return null;
+  return (
+    <details className="notes-fold">
+      <summary>{notes.length === 1 ? "1 note" : `${notes.length} notes`}</summary>
+      <ul className="callouts">
+        {notes.map((c, i) => <li key={i} className="callout callout-note"><strong>NOTE</strong> {c.text}</li>)}
+      </ul>
+    </details>
+  );
+}
+
+const evidenceWord: Record<string, string> = { image: "image", video: "video", diff: "diff", log: "log", markdown: "note" };
+
+/** The evidence as a few big buttons: "Agent image: Home with progress", "Server diff: 2 files, +10 −3". */
+function EvidenceStrip({ evidence, attempt, onOpen }: { evidence: Attempt["evidence"]; attempt: Attempt; onOpen: (e: Attempt["evidence"][number], trigger: HTMLElement) => void }) {
+  if (evidence.length === 0) return <p className="quiet no-evidence">No evidence attached.</p>;
+  return (
+    <ul className="ev-strip" aria-label="Evidence">
+      {evidence.map((e) => {
+        const who = e.source === "server" ? "Server" : "Agent";
+        const label = e.kind === "diff" && e.source === "server" && attempt.filesChanged !== null
+          ? `${attempt.filesChanged} ${attempt.filesChanged === 1 ? "file" : "files"}, +${attempt.linesAdded ?? 0} −${attempt.linesRemoved ?? 0}`
+          : e.caption;
+        return (
+          <li key={e.id}>
+            <button type="button" className="strip-item" onClick={(ev) => onOpen(e, ev.currentTarget)}>
+              <span>{who} {evidenceWord[e.kind] ?? e.kind}: {label}</span>
+              <span aria-hidden="true">›</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 /** Done criteria, each with the numbers of the evidence that supports it. */
 function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
+  const openEvidence = useContext(EvidenceOpener);
   return (
     <ul className="criteria">
       {step.doneCriteria.map((c, i) => {
@@ -477,7 +697,7 @@ function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
             {c}
             {refs.length > 0
               ? <span className="refs"> Evidence {refs.map((e) => (
-                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => showEvidence(`ev-s-${e.id}`)}>
+                  <button key={e.id} id={`ref-${e.id}`} type="button" className="link ev-ref" aria-label={`Show evidence ${e.seq}`} onClick={() => openEvidence(`ev-s-${e.id}`)}>
                     {e.seq}
                   </button>
                 )).reduce<ReactNode[]>((acc, x, j) => j ? [...acc, ", ", x] : [x], [])}</span>
@@ -489,85 +709,3 @@ function Criteria({ step, attempt }: { step: Step; attempt: Attempt }) {
   );
 }
 
-// Not an <a href="#…">: the app routes on the URL hash, so an anchor would navigate away.
-function showEvidence(elementId: string) {
-  const el = document.getElementById(elementId);
-  if (!el) return;
-  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
-  el.focus({ preventScroll: true });
-}
-
-function backToCriterion(evidenceId: number) {
-  const el = document.getElementById(`ref-${evidenceId}`);
-  if (!el) return;
-  el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
-  el.focus({ preventScroll: true });
-}
-
-/**
- * `idPrefix` keeps element ids unique where the same attempt's evidence can appear twice on a page
- * (ev-s = the decision, ev-s-cmp = Compare, ev-s-tl = timeline, ev-q = a question). `labelled` shows where each item
- * came from: the server (a diff) or the agent. Logs that only repeat the server check output are left out.
- */
-export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false }: {
-  project: string; evidence: Evidence[]; idPrefix: string; labelled?: boolean; backToCriterion?: boolean;
-}) {
-  const shown = evidence.filter((e) => !e.duplicatesCheckOutput);
-  if (shown.length === 0) return <p className="quiet">No evidence attached.</p>;
-  return (
-    <ol className="evidence-list">
-      {shown.map((e) => (
-        <li key={e.id} id={`${idPrefix}-${e.id}`} tabIndex={-1}>
-          {labelled && (
-            <span className={`src src-${e.source === "server" ? "server" : "agent"}`}>
-              {e.source === "server" ? "From the server" : "Attached by the agent"}
-            </span>
-          )}
-          <EvidenceItem project={project} e={e} />
-          {backable && e.criterionIndex !== null && (
-            <button type="button" className="link back-to-criterion" onClick={() => backToCriterion(e.id)}>Back to criterion</button>
-          )}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function EvidenceItem({ project, e }: { project: string; e: Evidence }) {
-  const url = api.artifactUrl(project, e.sha256);
-  const label = <span className="ev-caption"><span className="ev-n">{e.seq}</span> {e.caption}</span>;
-  if (e.kind === "image") {
-    return (
-      <figure>
-        <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={e.caption} loading="lazy" /></a>
-        <figcaption>{label}</figcaption>
-      </figure>
-    );
-  }
-  if (e.kind === "video") {
-    return (
-      <figure>
-        <video src={url} controls preload="metadata" />
-        <figcaption>{label}</figcaption>
-      </figure>
-    );
-  }
-  return <TextEvidence url={url} label={label} />;
-}
-
-/** Diffs, logs and notes: fetched when opened, shown as plain text. */
-function TextEvidence({ url, label }: { url: string; label: ReactNode }) {
-  const [text, setText] = useState<string | null>(null);
-  return (
-    <details
-      className="ev-text"
-      onToggle={(ev) => {
-        if ((ev.target as HTMLDetailsElement).open && text === null)
-          fetch(url, { credentials: "same-origin" }).then((r) => r.text()).then(setText).catch(() => setText("(could not load)"));
-      }}
-    >
-      <summary>{label}</summary>
-      <pre className="agent-text">{text ?? "Loading…"}</pre>
-    </details>
-  );
-}
