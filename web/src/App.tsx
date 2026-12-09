@@ -87,30 +87,52 @@ export function App() {
       setListFailed(false);
     }).catch((e: Error) => {
       if (activeProject.current !== project) return;
+      // A failure older than a read already applied (success or failure) says nothing about now.
+      if (mine < listApplied.current) return;
+      listApplied.current = mine;
       if (e instanceof ApiError && e.status === 401) setError(e.message);
       else setListFailed(true);
     });
   }, [project]);
 
-  // The stream says cards changed: look again soon (trailing 300 ms debounce, at most one read a second).
-  const soonTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const refreshSoon = useCallback(() => {
-    clearTimeout(soonTimer.current);
-    soonTimer.current = setTimeout(refresh, Math.max(300, 1000 - (Date.now() - lastListFetch.current)));
+  // Everything scheduled (poll, stream, lease) goes through `refreshVisible`: while the tab is hidden it only notes that a read
+  // was missed, and one read runs when the tab shows again.
+  const missed = useRef(false);
+  const refreshVisible = useCallback(() => {
+    if (document.visibilityState !== "visible") { missed.current = true; return; }
+    refresh();
   }, [refresh]);
-  useEffect(() => () => clearTimeout(soonTimer.current), [refreshSoon]);
+
+  // The stream says cards changed: look again soon. The first change sets the deadline (300 ms, at most one read a second)
+  // and later ones fold into that read, so a steady trickle of changes can't push the read back forever.
+  const soonTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const refreshSoon = useCallback(() => {
+    if (soonTimer.current !== undefined) return;
+    soonTimer.current = setTimeout(() => {
+      soonTimer.current = undefined;
+      refreshVisible();
+    }, Math.max(300, 1000 - (Date.now() - lastListFetch.current)));
+  }, [refreshVisible]);
+  useEffect(() => () => { clearTimeout(soonTimer.current); soonTimer.current = undefined; }, [refreshSoon]);
+  useEffect(() => {
+    const onShow = () => {
+      if (document.visibilityState === "visible" && missed.current) { missed.current = false; refreshSoon(); }
+    };
+    document.addEventListener("visibilitychange", onShow);
+    return () => document.removeEventListener("visibilitychange", onShow);
+  }, [refreshSoon]);
   const { subscribe } = live;
   useEffect(
     () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0) refreshSoon(); }),
     [subscribe, refreshSoon],
   );
 
-  // First read of a project; then a safety-net poll while the page is visible (60 s with a confirmed stream, else 10 s).
+  // First read of a project; then a safety-net poll (60 s with a confirmed stream, else 10 s).
   useEffect(() => { refresh(); }, [refresh]);
   useEffect(() => {
-    const t = setInterval(() => document.visibilityState === "visible" && refresh(), pollMs(liveStatus));
+    const t = setInterval(refreshVisible, pollMs(liveStatus));
     return () => clearInterval(t);
-  }, [refresh, liveStatus]);
+  }, [refreshVisible, liveStatus]);
 
   // The owner's queue, in the order Home shows it: what "Review next" on a ticket points into.
   const queue = rankForOwner((cardsFor === project ? cards : []).filter((c) => laneOf(c, columns) === "you"));
@@ -129,9 +151,9 @@ export function App() {
   }, [cards, cardsFor, project]);
   useEffect(() => {
     if (!earliestLease) return;
-    const t = setTimeout(refresh, Math.max(LEASE_FLOOR_MS, Date.parse(earliestLease) + LEASE_GRACE_MS - serverNow()));
+    const t = setTimeout(refreshVisible, Math.max(LEASE_FLOOR_MS, Date.parse(earliestLease) + LEASE_GRACE_MS - serverNow()));
     return () => clearTimeout(t);
-  }, [earliestLease, refresh]);
+  }, [earliestLease, refreshVisible]);
 
   // Cards that newly need the owner are announced (politely, together). Silent on the first read of a project, on reorders,
   // removals and lease renewals (the ids in the "you" lane didn't change), and for a card the owner just decided on this tab.
@@ -146,8 +168,11 @@ export function App() {
     const now = new Set(queueRef.current.map((c) => c.id));
     const base = baseline.current;
     const own = decidedHere.current;
+    // A card whose decision is being sent from this tab is held back: it stays out of the baseline, so if the send is refused
+    // and the card really did arrive it is announced then; if the decision is recorded it is `own` and never announced.
+    const sending = sendingHere.current;
     if (base && base.project === project) {
-      for (const c of queueRef.current) if (!base.ids.has(c.id) && !own.has(c.id)) pendingNew.current.set(c.id, c.title);
+      for (const c of queueRef.current) if (!base.ids.has(c.id) && !own.has(c.id) && !sending.has(c.id)) pendingNew.current.set(c.id, c.title);
       if (pendingNew.current.size > 0) {
         clearTimeout(announceTimer.current);
         announceTimer.current = setTimeout(() => {
@@ -165,11 +190,21 @@ export function App() {
       pendingNew.current.clear();
     }
     for (const [id, from] of own) if (from <= listApplied.current) own.delete(id);
+    for (const id of sending) now.delete(id);
     baseline.current = { project, ids: now };
   }, [cards, cardsFor, columns, project]);
   useEffect(() => () => { clearTimeout(announceTimer.current); clearTimeout(clearTimer.current); }, []);
-  // The owner's own decision on a card: the read that follows must not announce it.
+  // The owner's own decision on a card: held back from the moment the send starts (the stream or a poll can show the card's
+  // new place before the answer arrives); recorded = the reads that follow never announce it; refused or failed = released
+  // and reconciled, so a card that really did arrive is announced.
+  const sendingHere = useRef(new Set<string>());
+  const sendPhase = useCallback((id: string, phase: "start" | "failed") => {
+    if (phase === "start") { sendingHere.current.add(id); return; }
+    sendingHere.current.delete(id);
+    refresh();
+  }, [refresh]);
   const decided = useCallback((id: string) => {
+    sendingHere.current.delete(id);
     decidedHere.current.set(id, listStarted.current + 1);
     refresh();
   }, [refresh]);
@@ -215,7 +250,7 @@ export function App() {
                 response for the previous card can never be sent to or shown on this one. */}
             <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
               queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view}
-              onChanged={() => decided(route.card!)} onLayout={setLayout} />
+              onChanged={() => decided(route.card!)} onSend={(phase) => sendPhase(route.card!, phase)} onLayout={setLayout} />
           </div>
         )}
       </main>

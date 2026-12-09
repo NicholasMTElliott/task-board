@@ -44,9 +44,26 @@ test.describe("Elapsed time on working cards", () => {
     const tag = owner.locator(".lane-agents .row .tag");
     await expect(tag).toHaveText(/^Agent working · design · (9|10|11) min$/);
     const before = Number((await tag.innerText()).match(/(\d+) min/)![1]);
-    await owner.clock.runFor(125_000);
-    const after = Number((await tag.innerText()).match(/(\d+) min/)![1]);
-    expect(after).toBeGreaterThanOrEqual(before + 2);
+    // The fake browser clock jumps ahead but the server's real clock does not: a list read that finished during the jump would
+    // re-learn the server's time (from its Date header) and undo it. Hold the polls' reads, so the only thing that changes
+    // the text is the minute clock.
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let reads = 0;
+    await owner.route(/\/api\/projects\/[^/]+\/cards$/, async (route) => {
+      if (route.request().method() === "GET") { reads++; await held; }
+      await route.continue();
+    });
+    try {
+      await owner.clock.runFor(125_000);
+      const after = Number((await tag.innerText()).match(/(\d+) min/)![1]);
+      // The text is re-rendered on the minute boundaries of the server clock, so a 125 s jump shows at least one more minute
+      // (the last boundary is up to 60 s before the end), usually two.
+      expect(after).toBeGreaterThanOrEqual(before + 1);
+      expect(reads, "polls came due (and were held): no list read completed during the advance").toBeGreaterThan(0);
+    } finally {
+      release();
+    }
   });
 });
 

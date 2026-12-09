@@ -204,6 +204,7 @@ test.describe("Decision loading", () => {
   test("a decision on a card that moved since it was opened is refused and writes nothing", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await killLive(owner); // the stream would replace the stale form before the 409 path is reached
     await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");

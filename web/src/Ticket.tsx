@@ -7,7 +7,7 @@ import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
-import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
+import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt, focusLostWithTicket } from "./Focus";
 import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
 import { pollMs, useLive } from "./live";
 import { useMinuteClock } from "./useMinuteClock";
@@ -25,11 +25,13 @@ type Props = {
   /** "full" = the Full card view (`#/p/{p}/c/{id}/full`); unset = the card's own page, which is Focus on a phone for a decision. */
   view?: "full";
   onChanged: () => void;
+  /** The send lock was taken ("start") or the send ended without a recorded decision ("failed"); a recorded one calls `onChanged`. */
+  onSend?: (phase: "start" | "failed") => void;
   /** Told once the card and workflow have loaded, and again if `view` changes: "split" when this opening latched Focus on a wide screen (the app shows the inbox pane), else "page". */
   onLayout?: (layout: TicketLayout) => void;
 };
 
-export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged, onLayout }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged, onSend, onLayout }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const missingRef = useRef<HTMLAnchorElement>(null);
   // The stage chosen for a retry belongs to the failure it was chosen for (the column entry): a card that fails again starts unchosen.
@@ -65,22 +67,27 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const lock = useRef(false);
   const [locked, setLocked] = useState(false);
   const unlock = useCallback(() => { lock.current = false; setLocked(false); }, []);
+  const onSendRef = useRef(onSend);
+  onSendRef.current = onSend;
   const submitted = useCallback((): boolean => {
     if (lock.current) return false;
     lock.current = true;
     setLocked(true);
     epoch.current++;
     setRefusal("");
+    onSendRef.current?.("start"); // the app holds back announcing this card until the outcome is known
     return true;
   }, []);
   // After a decision the old form must not come back until a re-read has succeeded (a failed re-read keeps it hidden).
-  const [settling, setSettlingState] = useState(false);
-  // Mirror of `settling` readable from timers and callbacks without waiting for a render.
-  const settlingRef = useRef(false);
-  const setSettling = useCallback((v: boolean) => { settlingRef.current = v; setSettlingState(v); }, []);
-  // A background read (the poll) came due while a decision was being sent or settled: it runs once that ends.
+  const [settling, setSettling] = useState(false);
+  // The settle read is on its way. Distinct from `settling`: after a failed settle read the form stays hidden, but nothing is
+  // in flight, so later reads (poll, live, lease, retry) may run and recover.
+  const settleFlight = useRef(false);
+  const [settleBusy, setSettleBusy] = useState(false);
+  // A background read (the poll) came due while a decision was being sent or its settle read was in flight: it runs once that ends.
   const deferred = useRef(false);
   const [settleFailed, setSettleFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
   // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
   const [decisionCount, setDecisionCount] = useState(0);
   const fetchCard = useCallback(() => api.card(project, cardId), [project, cardId]);
@@ -100,8 +107,12 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
   // The server said there is no such card (not a network failure): that screen shows even when an older read is on hand.
   const missing = cardRes.res.status === "failed" && cardRes.res.code === 404;
+  // Focus goes to "Back to inbox" when the card was never there; when it vanished while the owner had it open, only if that
+  // update removed the control they were in (otherwise focus stays where it is).
+  const everLoaded = useRef(false);
+  if (detail) everLoaded.current = true;
   useEffect(() => {
-    if (missing) missingRef.current?.focus();
+    if (missing && (!everLoaded.current || focusLostWithTicket())) missingRef.current?.focus();
   }, [missing]);
 
   const { reload: reloadCard } = cardRes;
@@ -113,22 +124,36 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     const ok = (await Promise.all([reloadSteps(), reloadQuestions(), reloadCard()])).every(Boolean);
     if (ok) { setSettling(false); setSettleFailed(false); }
     return ok;
-  }, [reloadCard, reloadSteps, reloadQuestions, setSettling]);
+  }, [reloadCard, reloadSteps, reloadQuestions]);
 
-  // Background reads (the poll; later, live updates) never run while a decision is being sent or settled: they would race
-  // the send (showing "no longer needs you" before the receipt) or the settle read (a "couldn't refresh" that isn't one).
-  // One read runs when both have ended.
+  // Background reads (poll, live updates, lease timer) never run while a decision is being sent or its settle read is in
+  // flight: they would race the send (showing "no longer needs you" before the receipt) or the settle read (a "couldn't
+  // refresh" that isn't one). One read runs when both have ended. A settle read that FAILED is no longer in flight: later
+  // reads run, and the first one that succeeds shows the form again.
   const background = useCallback(() => {
-    if (lock.current || settlingRef.current) { deferred.current = true; return; }
+    if (lock.current || settleFlight.current) { deferred.current = true; return; }
     load();
   }, [load]);
   useEffect(() => {
-    if (!locked && !settling && deferred.current) { deferred.current = false; load(); }
-  }, [locked, settling, load]);
+    if (!locked && !settleBusy && deferred.current) { deferred.current = false; load(); }
+  }, [locked, settleBusy, load]);
+  // Everything scheduled (poll, stream, lease) goes through `backgroundVisible`: while the tab is hidden it only notes that a
+  // read was missed, and one read runs when the tab shows again.
+  const missed = useRef(false);
+  const backgroundVisible = useCallback(() => {
+    if (document.visibilityState !== "visible") { missed.current = true; return; }
+    background();
+  }, [background]);
+  // After a failed settle read the form stays hidden; keep trying every few seconds without the owner pressing Try again.
+  useEffect(() => {
+    if (!settling || !settleFailed || settleBusy) return;
+    const t = setTimeout(() => { backgroundVisible(); setRetryTick((n) => n + 1); }, 3_000);
+    return () => clearTimeout(t);
+  }, [settling, settleFailed, settleBusy, retryTick, backgroundVisible]);
 
   // A refused, failed or unconfirmed send keeps every decision locked until the card has been read again, so what is shown
   // is what the server holds before anything else can be sent (a failed re-read unlocks too: the banner says what happened).
-  const refused = (message: string) => { setRefusal(message); load().finally(unlock); };
+  const refused = (message: string) => { setRefusal(message); onSendRef.current?.("failed"); load().finally(unlock); };
 
   // The heading isn't rendered while the card loads (and, on a phone, while the workflow loads: the layout waits for it),
   // so focus is only recorded as done once the heading node exists.
@@ -148,18 +173,31 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    const t = setInterval(() => document.visibilityState === "visible" && background(), pollMs(liveStatus));
+    const t = setInterval(backgroundVisible, pollMs(liveStatus));
     return () => clearInterval(t);
-  }, [background, liveStatus]);
+  }, [backgroundVisible, liveStatus]);
 
-  // The stream says this card (or one it shows: a blocker, a child, the parent) changed: read again soon (trailing 250 ms
-  // debounce, at most one read a second). `background` waits out a send or a settle.
+  // The stream says this card (or one it shows: a blocker, a child, the parent) changed: read again soon. The first change
+  // sets the deadline (250 ms, at most one read a second) and later ones fold into that read, so a steady trickle of changes
+  // can't push the read back forever. `background` waits out a send or its settle read.
   const lastLive = useRef(0);
-  const soonTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const soonTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const loadSoon = useCallback(() => {
-    clearTimeout(soonTimer.current);
-    soonTimer.current = setTimeout(() => { lastLive.current = Date.now(); background(); }, Math.max(250, 1000 - (Date.now() - lastLive.current)));
-  }, [background]);
+    if (soonTimer.current !== undefined) return;
+    soonTimer.current = setTimeout(() => {
+      soonTimer.current = undefined;
+      lastLive.current = Date.now();
+      backgroundVisible();
+    }, Math.max(250, 1000 - (Date.now() - lastLive.current)));
+  }, [backgroundVisible]);
+  // The tab shows again after a read was missed while it was hidden: one read.
+  useEffect(() => {
+    const onShow = () => {
+      if (document.visibilityState === "visible" && missed.current) { missed.current = false; loadSoon(); }
+    };
+    document.addEventListener("visibilitychange", onShow);
+    return () => document.removeEventListener("visibilitychange", onShow);
+  }, [loadSoon]);
   const detailRef = useRef(detail);
   detailRef.current = detail;
   useEffect(() => {
@@ -171,7 +209,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       const shown = new Set<string>([...d.blockedBy.map((b) => b.id), ...d.children.map((c) => c.id), ...(d.parent ? [d.parent.id] : [])]);
       if (e.list.some((id) => shown.has(id))) loadSoon();
     });
-    return () => { off(); clearTimeout(soonTimer.current); };
+    return () => { off(); clearTimeout(soonTimer.current); soonTimer.current = undefined; };
   }, [subscribe, cardId, loadSoon]);
 
   // A lease that runs out changes nothing in the database, so nothing notifies: read again just after it ends
@@ -179,16 +217,18 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const leaseUntil = detail?.card.working?.until;
   useEffect(() => {
     if (!leaseUntil) return;
-    const t = setTimeout(background, Math.max(5_000, Date.parse(leaseUntil) + 2_000 - serverNow()));
+    const t = setTimeout(backgroundVisible, Math.max(5_000, Date.parse(leaseUntil) + 2_000 - serverNow()));
     return () => clearTimeout(t);
-  }, [leaseUntil, background]);
+  }, [leaseUntil, backgroundVisible]);
 
-  // Tell the app which page this opening latched (the inbox pane shows only for "split"), once it is known.
+  // Tell the app which page this opening latched (the inbox pane shows only for "split"), once it is known. A card that
+  // isn't there never latches Focus.
   const latchedSplit = useRef(false);
   useEffect(() => {
+    if (missing) { onLayout?.("page"); return; }
     if (!loaded || !layoutKnown) return;
     onLayout?.(focusLatch.current === true && latchedSplit.current && view !== "full" ? "split" : "page");
-  }, [loaded, layoutKnown, view, onLayout]);
+  }, [missing, loaded, layoutKnown, view, onLayout]);
 
   if (missing) {
     return (
@@ -251,7 +291,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     setDecisionCount((n) => n + 1);
     setSettling(true);
     setSettleFailed(false);
-    load().then((ok) => { if (!ok) setSettleFailed(true); });
+    settleFlight.current = true;
+    setSettleBusy(true);
+    load().then((ok) => { if (!ok) setSettleFailed(true); }).finally(() => { settleFlight.current = false; setSettleBusy(false); });
     onChanged();
   };
   const planDecision = card.column === "Contract Review" && steps?.contractStatus === "proposed" && steps.steps.length > 0;
@@ -368,6 +410,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       await api.move(project, cardId, to);
       decided(receiptFor(to, false));
     } catch (x) {
+      onSendRef.current?.("failed");
       unlock();
       setActionErr((x as Error).message);
     } finally {

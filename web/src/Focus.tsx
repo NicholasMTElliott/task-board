@@ -7,6 +7,24 @@ import type { CardSummary } from "./api";
 
 const cardLink = (project: string, id: string) => `#/p/${project}/c/${id}`;
 
+// Was focus inside the ticket, and has it since dropped to <body> without the owner moving it? A removed element may fire no
+// blur (or one after it is gone), so `inTicket` is cleared only when the element that lost focus is still on the page.
+let inTicket = false;
+if (typeof document !== "undefined") {
+  document.addEventListener("focusin", (e) => { inTicket = !!(e.target as Element | null)?.closest?.(".ticket"); });
+  document.addEventListener("focusout", (e) => {
+    const target = e.target as Node | null;
+    if (e.relatedTarget) return;
+    setTimeout(() => { if (target?.isConnected && (!document.activeElement || document.activeElement === document.body)) inTicket = false; }, 0);
+  });
+}
+
+/** True when focus was in the ticket and an update removed that element (focus is now on <body> or nowhere). */
+export function focusLostWithTicket(): boolean {
+  const active = document.activeElement;
+  return inTicket && (!active || active === document.body);
+}
+
 /** "‹ Inbox", the card's number and title (two lines at most), and "Card ›" for the full card. */
 export function FocusHeader({ project, card, headingRef, split, position }: {
   project: string; card: CardSummary; headingRef: RefObject<HTMLHeadingElement | null>;
@@ -89,12 +107,11 @@ export function NeedsAgain({ ask, onContinue }: { ask: string; onContinue: () =>
 
 /** The card moved on while the owner had it open (another tab, an agent, a worker took it). */
 export function NoLongerNeeds({ project, card, next }: { project: string; card: CardSummary; next: CardSummary | undefined }) {
-  // The decision the owner may have been in is gone from the page. When that left focus on <body>, the notice takes it
-  // (it is the one thing a live update may focus); focus anywhere else stays where it is.
+  // The decision the owner was in is gone from the page. Only when the update removed the focused control does the notice
+  // take focus; focus anywhere else stays where it is.
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
-    const active = document.activeElement;
-    if (!active || active === document.body) ref.current?.focus();
+    if (focusLostWithTicket()) ref.current?.focus();
   }, []);
   return (
     <section ref={ref} tabIndex={-1} className="focus-notice no-longer" aria-label="Status">

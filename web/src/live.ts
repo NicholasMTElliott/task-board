@@ -48,6 +48,7 @@ const WATCHDOG_FACTOR = 2.5;
 const MAX_FAILURES = 5;
 const BACKOFF_FIRST_MS = 30_000;
 const BACKOFF_MAX_MS = 300_000;
+const PROBE_TIMEOUT_MS = 10_000;
 
 const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
@@ -80,6 +81,9 @@ export function useLiveStream(project: string | undefined): LiveApi {
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
     let backoffTimer: ReturnType<typeof setTimeout> | undefined;
+    let quiet = 0;             // silent-stream restarts in a row (only a heartbeat or a change clears it, not a `hello`)
+    let probe: AbortController | undefined; // the status probe after giving up (open() waits for it)
+    let probeDeadline: ReturnType<typeof setTimeout> | undefined;
     const hidden = () => document.visibilityState === "hidden";
 
     // A hidden tab fetches nothing: it remembers that something changed and reconciles when it shows again.
@@ -96,40 +100,53 @@ export function useLiveStream(project: string | undefined): LiveApi {
     const armWatchdog = () => {
       clearTimeout(watchdog);
       watchdog = setTimeout(() => {
-        // The connection is open but silent: start over; the new `hello` reconciles.
+        // The connection is open but silent: start over; the new `hello` reconciles. Repeated silence goes through the same
+        // backoff as any other failure.
         closeStream();
+        quiet++;
+        if (quiet >= MAX_FAILURES) { void giveUp(); return; }
         setStatus("connecting");
         open();
       }, heartbeatMs * WATCHDOG_FACTOR);
     };
+    /** A real frame from a healthy server (heartbeat, change, reset, down): the stream is not silent. */
+    const heard = () => { quiet = 0; armWatchdog(); };
 
     const giveUp = async () => {
       closeStream();
       setStatus("down");
-      // The browser doesn't say why it stopped. Ask once: 404 = disabled or gone (stop for good), anything else = back off.
+      // The browser doesn't say why it stopped. Ask once, within 10 s: 404 = disabled or gone (stop for good), anything else
+      // (including no answer) = back off. The probe belongs to this effect: cleanup aborts it and open() waits for it.
+      const ctl = new AbortController();
+      probe = ctl;
+      probeDeadline = setTimeout(() => ctl.abort(), PROBE_TIMEOUT_MS);
+      let gone = false;
       try {
-        const ctl = new AbortController();
         const r = await fetch(url, { credentials: "same-origin", headers: { Accept: "text/event-stream" }, signal: ctl.signal });
-        ctl.abort();
-        if (r.status === 404) {
-          if (!stopped) setStatus("off");
-          stopped = true;
-          return;
-        }
-      } catch { /* network down: back off like any other failure */ }
+        gone = r.status === 404;
+      } catch { /* network down or no answer: back off like any other failure */ }
+      ctl.abort();
+      clearTimeout(probeDeadline);
+      if (probe === ctl) probe = undefined;
       if (stopped) return;
+      if (gone) {
+        stopped = true; // terminal: not reopened by a visibility change either
+        setStatus("off");
+        return;
+      }
       const delay = Math.min(BACKOFF_FIRST_MS * 2 ** backoffStep, BACKOFF_MAX_MS);
       backoffStep++;
       backoffTimer = setTimeout(() => {
         backoffTimer = undefined;
         failures = 0;
+        quiet = 0;
         setStatus("connecting");
         open();
       }, delay);
     };
 
     function open() {
-      if (stopped || es || hidden() || backoffTimer !== undefined) return;
+      if (stopped || es || hidden() || backoffTimer !== undefined || probe !== undefined) return;
       const source = new EventSource(url);
       es = source;
       armWatchdog();
@@ -152,19 +169,20 @@ export function useLiveStream(project: string | undefined): LiveApi {
         deliver({ type: "reset" }); // every hello reconciles fully: nothing is replayed
       });
       source.addEventListener("change", (ev) => {
-        armWatchdog();
+        heard();
         const d = json(ev);
         deliver({ type: "change", list: ids(d.list), detail: ids(d.detail) });
       });
       source.addEventListener("reset", () => {
-        armWatchdog();
+        heard();
         setStatus((s) => (s === "down" ? "live" : s)); // the server's listener is back
         deliver({ type: "reset" });
       });
-      source.addEventListener("down", () => { armWatchdog(); setStatus("down"); });
-      source.addEventListener("ping", armWatchdog);
+      source.addEventListener("down", () => { heard(); setStatus("down"); });
+      source.addEventListener("ping", heard);
       source.addEventListener("bye", () => { armWatchdog(); setStatus("connecting"); }); // the browser reconnects by itself
-      source.onerror = () => {        setStatus("connecting");
+      source.onerror = () => {
+        setStatus("connecting");
         failures++;
         if (source.readyState === EventSource.CLOSED || failures >= MAX_FAILURES) void giveUp();
       };
@@ -173,8 +191,9 @@ export function useLiveStream(project: string | undefined): LiveApi {
     const onVisibility = () => {
       if (hidden()) {
         hiddenTimer = setTimeout(() => {
+          if (stopped) return; // terminal "off" stays off
           closeStream();
-          setStatus("connecting");
+          if (backoffTimer === undefined && probe === undefined) setStatus("connecting");
         }, HIDDEN_CLOSE_MS);
         return;
       }
@@ -195,6 +214,8 @@ export function useLiveStream(project: string | undefined): LiveApi {
       document.removeEventListener("visibilitychange", onVisibility);
       clearTimeout(hiddenTimer);
       clearTimeout(backoffTimer);
+      clearTimeout(probeDeadline);
+      probe?.abort();
       closeStream();
     };
   }, [project]);

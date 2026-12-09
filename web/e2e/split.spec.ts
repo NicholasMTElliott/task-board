@@ -208,6 +208,9 @@ test.describe("Split and live updates", () => {
     await expect(open).toContainText("Greeter CLI");
     await expect(open).toContainText("now in Ready for Contract");
     await expect(open.locator('[aria-current="page"]')).toHaveCount(1);
+    // Exactly one current link in the whole pane: the pinned card is not also listed under Agents (it is queued for an agent now).
+    await expect(pane(owner).locator('[aria-current="page"]')).toHaveCount(1);
+    await expect(pane(owner).getByRole("region", { name: "Agents" }).getByRole("link", { name: /Greeter CLI/ })).toHaveCount(0);
     await expect(pane(owner).locator("ol > li")).toHaveCount(1);
     await expect(owner.locator(".split")).toHaveCount(1); // no layout flip
     await owner.screenshot({ path: "test-results/screens/ux3-after/ux3-split-no-longer.png" });

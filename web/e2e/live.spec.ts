@@ -1,4 +1,5 @@
-import { test, expect, projectUrl, killLiveListener } from "./fixtures";
+import type { Page } from "@playwright/test";
+import { test, expect, projectUrl, fullUrl, killLiveListener } from "./fixtures";
 import { axeBoth, killLive, liveState, msUntil, requestsTo, waitLive } from "./ux";
 
 // UX3 slices 3a and 3b: the live stream on the client. The e2e API runs with a 2 s heartbeat, 1 s reconnect and 500 ms retry
@@ -142,16 +143,16 @@ test.describe("Live stream: connection", () => {
     await owner.goto(projectUrl(seed));
     await waitLive(owner);
 
-    const reads: number[] = [];
-    owner.on("request", (r) => { if (r.method() === "GET" && LIST.test(r.url())) reads.push(Date.now()); });
+    await owner.waitForTimeout(1_200); // the `hello` reconcile has been read
     expect(await killLiveListener()).toBeGreaterThan(0);
     await expect(owner.locator("header.topbar")).toHaveAttribute("data-live", "down", { timeout: 5_000 });
     await seed.moveCard(id, "Designed");
+    // Only reads that start after the gap write committed count: they can only come from the listener's return (a poll is 10 s away).
+    const reads: number[] = [];
+    owner.on("request", (r) => { if (r.method() === "GET" && LIST.test(r.url())) reads.push(Date.now()); });
     await waitLive(owner, 8_000);
-    const liveAt = Date.now();
     await expect(owner.locator(".lane-you .decision", { hasText: "Arrives in the gap" })).toBeVisible({ timeout: 5_000 });
-    expect(reads.length, "a list read follows the listener's return").toBeGreaterThan(0);
-    expect(reads.some((t) => t <= liveAt + 1_000)).toBe(true);
+    expect(reads.length, "a list read started after the gap write, caused by the recovery").toBeGreaterThan(0);
   });
 
   test("the client's stream ends: connecting, then live on the second hello; a change in between shows", async ({ owner, seed }) => {
@@ -327,8 +328,17 @@ test.describe("Announcements and the failure note", () => {
     // The owner moves the card into a "you" column from its own page.
     await owner.locator("details.details > summary").click();
     await owner.getByLabel("Move to column").selectOption("Tested");
+    // The server commits the move, but the answer is held until the stream has made the list show the card among the ones that
+    // need the owner: the announcement must already be held back while the send is in flight.
+    await owner.route(/\/move$/, async (route) => {
+      const response = await route.fetch();
+      await owner.waitForResponse((r) => r.request().method() === "GET" && LIST.test(r.url()), { timeout: 8_000 });
+      await expect(owner.locator(".need-count")).toHaveText("3 need you"); // the list refreshed with the card in it
+      await owner.waitForTimeout(2_500); // longer than the announcement merge window
+      await route.fulfill({ response });
+    });
     await owner.getByRole("button", { name: "Move", exact: true }).click();
-    await expect(owner.locator(".receipt")).toBeVisible();
+    await expect(owner.locator(".receipt")).toBeVisible({ timeout: 15_000 });
     // A renewal and a reorder (the list changes, the ids that need the owner do not).
     await seed.renew(working);
     await seed.setPriority(low, "P0");
@@ -371,5 +381,164 @@ test.describe("Announcements and the failure note", () => {
     await owner.clock.runFor(31_000);
     await expect(note).toHaveText("Live updates off · checking every 10 s");
     expect(await note.evaluate((el) => !!el.closest("[aria-live], [role=status], [role=alert]"))).toBe(false);
+  });
+});
+
+/** Visibility override as the hidden-tab tests do it (the browser can't really hide a headless page). */
+const setVisibility = (page: Page, state: "hidden" | "visible") => page.evaluate((s) => {
+  Object.defineProperty(document, "visibilityState", { value: s, configurable: true });
+  document.dispatchEvent(new Event("visibilitychange"));
+}, state);
+
+test.describe("Live stream: review fixes", () => {
+  test("a steady trickle of changes still refreshes the list during the burst", async ({ owner, seed }) => {
+    await seed.card("First", "Tested");
+    await owner.goto(projectUrl(seed));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    let shownDuringBurst = 0;
+    for (let i = 0; i < 24; i++) { // a change every ~220 ms for about 5 s: a restarting debounce would never fire
+      await seed.card(`Burst ${i}`, "Tested");
+      await owner.waitForTimeout(150);
+      if (i === 17) shownDuringBurst = Number((await owner.locator(".need-count").innerText()).match(/^(\d+)/)?.[1] ?? 0);
+    }
+    expect(shownDuringBurst, "the list was refreshed while changes were still arriving").toBeGreaterThanOrEqual(5);
+  });
+
+  test("a child card appearing updates the open parent's page", async ({ owner, seed }) => {
+    const parent = await seed.card("A story", "Backlog", { type: "story" });
+    await owner.goto(fullUrl(seed, parent));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    const child = await seed.card("Fresh child", "Ready for Design", { parent });
+    await expect(owner.locator("#children-h + .run-list")).toContainText(`#${child}`, { timeout: 5_000 });
+  });
+
+  test("work scheduled before the tab hid does not run while hidden; showing it runs one read", async ({ owner, seed }) => {
+    await seed.card("Anything", "Tested");
+    await owner.addInitScript(() => {
+      const w = window as unknown as { __es: EventTarget[] };
+      w.__es = [];
+      class Fake extends EventTarget {
+        static CLOSED = 2;
+        readyState = 1;
+        onerror: (() => void) | null = null;
+        constructor() {
+          super();
+          w.__es.push(this);
+          setTimeout(() => {
+            const e = new Event("hello") as Event & { data: string };
+            e.data = JSON.stringify({ serverTime: new Date().toISOString(), live: true, heartbeat: 60 });
+            this.dispatchEvent(e);
+          }, 50);
+        }
+        close() { this.readyState = 2; }
+      }
+      (window as unknown as { EventSource: unknown }).EventSource = Fake;
+    });
+    await owner.goto(projectUrl(seed));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    const missedWhileHidden = await requestsTo(owner, LIST, async () => {
+      // A change arrives (the page schedules its read 300 ms out) and the tab hides in the same breath.
+      await owner.evaluate(() => {
+        const w = window as unknown as { __es: EventTarget[] };
+        const e = new Event("change") as Event & { data: string };
+        e.data = JSON.stringify({ list: ["1"], detail: [] });
+        w.__es[0].dispatchEvent(e);
+        Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await owner.waitForTimeout(1_500);
+    });
+    expect(missedWhileHidden).toBe(0);
+    const onShow = await requestsTo(owner, LIST, async () => {
+      await setVisibility(owner, "visible");
+      await owner.waitForTimeout(1_500);
+    });
+    expect(onShow, "one read once the tab shows again").toBe(1);
+  });
+
+  test("a poll that came due while hidden is made up when the tab shows again (stream off)", async ({ owner, seed }) => {
+    await seed.card("Anything", "Tested");
+    await killLive(owner);
+    await owner.clock.install();
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator(".need-count")).toHaveText("1 needs you");
+    await setVisibility(owner, "hidden");
+    const hidden = await requestsTo(owner, LIST, async () => { await owner.clock.runFor(10_500); });
+    expect(hidden).toBe(0);
+    await seed.card("Arrived meanwhile", "Tested");
+    const shown = await requestsTo(owner, LIST, async () => {
+      await setVisibility(owner, "visible");
+      await owner.clock.runFor(1_000);
+      await expect(owner.locator(".need-count")).toHaveText("2 need you");
+    });
+    expect(shown).toBe(1);
+  });
+
+  test("an older failed list read released after a newer success changes nothing", async ({ owner, seed }) => {
+    const a = await seed.card("First mover", "Ready for Design");
+    const b = await seed.card("Second mover", "Ready for Design");
+    await owner.goto(projectUrl(seed));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    let n = 0;
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    await owner.route(LIST, async (route) => {
+      if (route.request().method() === "GET" && ++n === 1) {
+        await held;
+        await route.fulfill({ status: 401, body: "signed out" }); // the older read fails after the newer one succeeded
+        return;
+      }
+      await route.continue();
+    });
+    await seed.moveCard(a, "Designed");
+    await expect.poll(() => n, { timeout: 5_000 }).toBe(1);
+    await seed.moveCard(b, "Designed");
+    await expect(owner.locator(".lane-you .decision", { hasText: "Second mover" })).toBeVisible({ timeout: 5_000 });
+    release();
+    await owner.waitForTimeout(800);
+    await expect(owner.locator(".banner.error")).toHaveCount(0);
+    await expect(owner.getByTestId("list-retry")).toBeHidden();
+  });
+
+  test("a stream the server says is not there ends 'off' for good, through visibility changes too", async ({ owner, seed }) => {
+    await seed.card("Anything", "Tested");
+    let n = 0;
+    await owner.route(/\/api\/projects\/[^/]+\/live$/, (route) => { n++; return route.fulfill({ status: 404, body: "" }); });
+    await owner.goto(projectUrl(seed));
+    await expect(owner.locator("header.topbar")).toHaveAttribute("data-live", "off", { timeout: 8_000 });
+    const seen = n;
+    await setVisibility(owner, "hidden");
+    await setVisibility(owner, "visible");
+    await owner.waitForTimeout(1_500);
+    expect(n).toBe(seen);
+    await expect(owner.locator("header.topbar")).toHaveAttribute("data-live", "off");
+  });
+
+  test("a card that vanishes moves focus only if the update removed the focused control", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await owner.goto(projectUrl(seed, id));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    // Focus elsewhere (the project picker): the card going away must not take it.
+    await owner.locator(".project-pick select").focus();
+    await seed.moveCard(id, "Ready for Contract");
+    await expect(owner.getByText(/This card no longer needs you/)).toBeVisible({ timeout: 5_000 });
+    await expect(owner.locator(".project-pick select")).toBeFocused();
+  });
+
+  test("a card deleted behind the owner's back: focus goes to Back to inbox only when it was in the decision", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await owner.goto(projectUrl(seed, id));
+    await waitLive(owner);
+    await owner.waitForTimeout(1_200);
+    await owner.locator(".project-pick select").focus();
+    await seed.reset();
+    await expect(owner.getByRole("heading", { name: new RegExp(`Card #${id} isn't on this board`) })).toBeVisible({ timeout: 6_000 });
+    await expect(owner.locator(".project-pick select")).toBeFocused();
+    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0); // a missing card never keeps the split
   });
 });

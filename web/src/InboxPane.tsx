@@ -25,8 +25,6 @@ export function InboxPane({ project, columns, cards, queue, openId }: InboxPaneP
   const now = useMinuteClock();
   const navRef = useRef<HTMLElement>(null);
   const list = cards ?? [];
-  const working = list.filter((c) => laneOf(c, columns) === "agents");
-  const queued = list.filter((c) => laneOf(c, columns) === "queued");
 
   // The open card stays under "Open" once it has left the owner's queue (decided here, or moved by a live update), until
   // the owner navigates to another card. A card that was never in the queue (a backlog card) is shown there too.
@@ -35,6 +33,9 @@ export function InboxPane({ project, columns, cards, queue, openId }: InboxPaneP
   const inQueue = queue.some((c) => c.id === openId);
   if (inQueue) seen.current.queued = true;
   const open = inQueue ? undefined : list.find((c) => c.id === openId);
+  // The pinned card is listed once, under "Open" (a card that moved to an agent stage must not be a second current link).
+  const working = list.filter((c) => laneOf(c, columns) === "agents" && c.id !== open?.id);
+  const queued = list.filter((c) => laneOf(c, columns) === "queued" && c.id !== open?.id);
   const reason = rankReason(queue);
 
   // The selected row comes into view when the selection changes; a live update never scrolls the list.

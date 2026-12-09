@@ -1,6 +1,6 @@
 import type { Route } from "@playwright/test";
 import { test, expect, projectUrl, fullUrl, axe, type QuestionSeed, type Seed } from "./fixtures";
-import { killLive } from "./ux";
+import { killLive, waitLive } from "./ux";
 
 // Fixes from the UX1 review: a stale page can't skip open questions, a card that left and came back refuses the old
 // decision, a failed refresh after a decision never brings the old form back, drafts survive a changed batch,
@@ -56,6 +56,7 @@ test.describe("Stale decisions", () => {
   test("a card that left the column and came back refuses the old approval; the new proof then works", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await killLive(owner); // the stream would refresh the revision before the stale approval is sent
     await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
@@ -94,9 +95,22 @@ test.describe("Decision states after a send", () => {
     await expect(owner.getByLabel("Note for the agent (optional)")).toHaveCount(0);
     expect(await axe(owner)).toEqual([]);
 
+    // The API comes back: the page recovers by itself (no Try again), because a failed settle read is no longer "in flight".
     await owner.unroute(detailUrl);
-    await decide.getByRole("button", { name: "Try again" }).click();
-    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0); // the card moved on
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0, { timeout: 8_000 }); // the card moved on
+    await expect(owner.getByRole("status")).toContainText("Design approved.");
+  });
+
+  test("with the stream live, a failed settle read still recovers on its own once the API is back", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await owner.goto(fullUrl(seed, id));
+    await waitLive(owner);
+    await owner.route(detailUrl, (route) => (route.request().method() === "GET" ? fail(route) : route.continue()));
+    await owner.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect(owner.getByRole("region", { name: "Decision" }).getByRole("alert")).toContainText("Couldn't refresh this card after your decision.");
+    await owner.unroute(detailUrl);
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0, { timeout: 8_000 });
     await expect(owner.getByRole("status")).toContainText("Design approved.");
   });
 
