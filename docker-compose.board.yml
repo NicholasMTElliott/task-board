@@ -1,0 +1,67 @@
+# Board server in Docker: API + UI and a Cloudflare tunnel. An overlay: always used together with docker-compose.yml,
+# through scripts/board.ps1 (which sets AIBOARD_HOME, AIBOARD_ARTIFACTS and AIBOARD_ALLOWED_HOSTS).
+#   docker compose -p task-board -f docker-compose.yml -f docker-compose.board.yml ...
+# Never run `config` without --quiet here: it prints the values of board.env.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/board-api/Dockerfile
+    image: aiboard-api:local
+    container_name: aiboard-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - "${AIBOARD_HOME:?run scripts/board.ps1}/board.env"
+    environment:  # wins over env_file for the same exact name; board.ps1 rejects any other key in board.env
+      ASPNETCORE_ENVIRONMENT: Production
+      DOTNET_ENVIRONMENT: Production
+      Urls: http://0.0.0.0:8080
+      AllowedHosts: ${AIBOARD_ALLOWED_HOSTS:?run scripts/board.ps1}
+      Database__ConnectionString: Host=postgres;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard
+      Artifacts__Root: /data/artifacts
+    volumes:
+      - ${AIBOARD_ARTIFACTS:?run scripts/board.ps1}:/data/artifacts:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    networks:
+      - default
+      - edge
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    container_name: aiboard-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN_FILE: /run/secrets/tunnel_token
+    secrets:
+      - tunnel_token
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    networks:
+      - edge
+
+networks:
+  edge: {}
+
+secrets:
+  tunnel_token:
+    file: "${AIBOARD_HOME:?run scripts/board.ps1}/cloudflare-tunnel.token"

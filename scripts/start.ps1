@@ -24,6 +24,11 @@
 .PARAMETER Smoke
   Scripted proof (port 5098, temp repo with a space in its path, stub agent): card Backlog -> Designed, then clean up.
   Refuses to run if the port is occupied. Exit 0 on PASS.
+.PARAMETER WorkerOnly
+  Start only the worker (plus Postgres, the worker build and project init). No UI build, no host API, no login link.
+  Pair it with scripts/board.ps1 (the board server in Docker), so no board server runs on the host.
+  Needs -Workspace; cannot be combined with -Smoke. If the aiboard-api container is running, migrations are skipped
+  (board.ps1 up applies them).
 #>
 [CmdletBinding()]
 param(
@@ -35,10 +40,12 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 5080,
     [switch]$NoBrowser,
-    [switch]$Smoke
+    [switch]$Smoke,
+    [switch]$WorkerOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
 $aiboardHome = Join-Path $HOME '.aiboard'
 $logDir = Join-Path $aiboardHome 'logs'
@@ -49,6 +56,9 @@ $exeSuffix = $IsWindows ? '.exe' : ''
 $workflow = Join-Path $root 'workflow.steps.json'
 # -WindowStyle exists only on Windows; Start-Process throws elsewhere.
 $hide = $IsWindows ? @{ WindowStyle = 'Hidden' } : @{}
+
+if ($WorkerOnly -and $Smoke) { Write-Host 'ERROR: -WorkerOnly cannot be combined with -Smoke (the smoke run needs the host API).' -ForegroundColor Red; exit 1 }
+if ($WorkerOnly -and -not $Workspace) { Write-Host 'ERROR: -WorkerOnly needs -Workspace (the repo the worker runs agents on).' -ForegroundColor Red; exit 1 }
 
 if ($Smoke) {
     $Port = 5098
@@ -197,13 +207,15 @@ if ($LASTEXITCODE -ne 0) { Stop-Script 'Docker is not running. Start Docker Desk
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue) -or -not ((dotnet --list-sdks) -match '^10\.')) {
     Stop-Script '.NET 10 SDK not found. Install: https://dotnet.microsoft.com/download/dotnet/10.0'
 }
-$nodeVersion = (Get-Command node -ErrorAction SilentlyContinue) ? (node --version) : $null
-$nodeOk = $false
-if ($nodeVersion -match '^v?(\d+)\.(\d+)') {
-    $nodeMajor = [int]$Matches[1]; $nodeMinor = [int]$Matches[2]
-    $nodeOk = ($nodeMajor -gt 22) -or ($nodeMajor -eq 22 -and $nodeMinor -ge 12)
+if (-not $WorkerOnly) {   # Node is only needed to build the UI
+    $nodeVersion = (Get-Command node -ErrorAction SilentlyContinue) ? (node --version) : $null
+    $nodeOk = $false
+    if ($nodeVersion -match '^v?(\d+)\.(\d+)') {
+        $nodeMajor = [int]$Matches[1]; $nodeMinor = [int]$Matches[2]
+        $nodeOk = ($nodeMajor -gt 22) -or ($nodeMajor -eq 22 -and $nodeMinor -ge 12)
+    }
+    if (-not $nodeOk) { Stop-Script 'Node 22.12 or newer not found. Install: https://nodejs.org/' }
 }
-if (-not $nodeOk) { Stop-Script 'Node 22.12 or newer not found. Install: https://nodejs.org/' }
 
 # ---------------------------------------------------------------------------------------------
 # Everything from here runs under one try/finally so cleanup happens on Ctrl+C and failures,
@@ -256,6 +268,11 @@ try {
     # 2. Database
     # -----------------------------------------------------------------------------------------
     Write-Step 'Starting Postgres and applying migrations'
+    $apiInDocker = (docker inspect aiboard-api --format '{{.State.Running}}' 2>$null) -eq 'true'
+    if ($apiInDocker -and -not $WorkerOnly) {
+        Write-Warning 'The board API is running in Docker (aiboard-api). Migrating now runs under a live API; prefer scripts/board.ps1 up, or stop it with scripts/board.ps1 down.'
+        $apiInDocker = $false
+    }
     Push-Location $root
     try {
         $out = docker compose up -d postgres 2>&1 | ForEach-Object { "$_" }
@@ -269,15 +286,16 @@ try {
             $out | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
             Stop-Script 'docker compose up failed.'
         }
-        Invoke-Native 'Migrations (docker compose run --rm migrate)' { docker compose run --rm migrate } | Out-Null
+        if ($apiInDocker) { Write-Host '    The board runs in Docker (aiboard-api): migrations are applied by scripts/board.ps1 up. Skipping them.' }
+        else { Invoke-Native 'Migrations (docker compose run --rm migrate)' { docker compose run --rm migrate } | Out-Null }
     }
     finally { Pop-Location }
 
     # -----------------------------------------------------------------------------------------
     # 3. Port ownership: decide reuse / stale / refuse under the per-port lock
     # -----------------------------------------------------------------------------------------
-    if (-not (Enter-PortLock 120)) { Stop-Script "Another start.ps1 holds port $Port. Wait for it or pass -Port." }
-    $ours = Get-OurApi
+    if (-not $WorkerOnly -and -not (Enter-PortLock 120)) { Stop-Script "Another start.ps1 holds port $Port. Wait for it or pass -Port." }
+    $ours = $WorkerOnly ? $null : (Get-OurApi)
     if ($Smoke -and ($ours -or (Test-Healthy))) {
         Stop-Script "Port $Port is occupied (a board is running there). -Smoke never reuses or stops a running board; stop it or use another port."
     }
@@ -296,7 +314,8 @@ try {
     }
 
     # 3b. UI  4. Build (a running API of ours is reused: rebuilding would fail on a locked executable on Windows)
-    if ($reuseApi) { Write-Step 'API already running: skipping the UI and API build' }
+    if ($WorkerOnly) { Write-Step 'Worker only: skipping the UI and API build' }
+    elseif ($reuseApi) { Write-Step 'API already running: skipping the UI and API build' }
     else {
         Write-Step 'Building the UI'
         Push-Location (Join-Path $root 'web')
@@ -311,12 +330,12 @@ try {
         finally { Pop-Location }
     }
 
-    Write-Step 'Building the API and the worker'
-    if (-not $reuseApi) { Invoke-Native 'dotnet build (API)' { dotnet build $apiDir -c Debug --nologo -v q } | Out-Null }
+    Write-Step ($WorkerOnly ? 'Building the worker' : 'Building the API and the worker')
+    if (-not $reuseApi -and -not $WorkerOnly) { Invoke-Native 'dotnet build (API)' { dotnet build $apiDir -c Debug --nologo -v q } | Out-Null }
     Invoke-Native 'dotnet build (worker)' { dotnet build $workerDir -c Debug --nologo -v q } | Out-Null
     $apiExe = Join-Path $apiDir "bin/Debug/net10.0/aiboard-api$exeSuffix"
     $workerExe = Join-Path $workerDir "bin/Debug/net10.0/aiboard$exeSuffix"
-    foreach ($f in $apiExe, $workerExe) { if (-not (Test-Path $f)) { Stop-Script "Build output missing: $f" } }
+    foreach ($f in @($(if (-not $WorkerOnly) { $apiExe }), $workerExe)) { if ($f -and -not (Test-Path $f)) { Stop-Script "Build output missing: $f" } }
 
     # -----------------------------------------------------------------------------------------
     # 5. Init
@@ -337,9 +356,14 @@ try {
     # -----------------------------------------------------------------------------------------
     # 6. API
     # -----------------------------------------------------------------------------------------
-    Write-Step 'Starting the API'
     $devKey = $null
-    if ($reuseApi) {
+    if ($WorkerOnly) {
+        Write-Step 'Worker only: no board server is started on this machine'
+        Write-Host '    Run scripts/board.ps1 up for the board (Docker).'
+    }
+    else { Write-Step 'Starting the API' }
+    if ($WorkerOnly) { }
+    elseif ($reuseApi) {
         $devKey = $ours.Key
         Assert-ApiLoopback $ours.Process
         Write-Host "    Board already running at $baseUrl (left running on exit)."
@@ -390,11 +414,13 @@ try {
     }
     Exit-PortLock
     $loginUrl = "$baseUrl/dev-login?key=$devKey"
-    Write-Host ''
-    if ($Smoke -or $env:CI) { Write-Host "Board: $baseUrl (login link not printed in smoke/CI)" -ForegroundColor Green }
-    else { Write-Host "Board: $loginUrl" -ForegroundColor Green }
-    Write-Host ''
-    if (-not $NoBrowser) { try { Start-Process $loginUrl } catch { } }
+    if (-not $WorkerOnly) {
+        Write-Host ''
+        if ($Smoke -or $env:CI) { Write-Host "Board: $baseUrl (login link not printed in smoke/CI)" -ForegroundColor Green }
+        else { Write-Host "Board: $loginUrl" -ForegroundColor Green }
+        Write-Host ''
+        if (-not $NoBrowser) { try { Start-Process $loginUrl } catch { } }
+    }
 
     # -----------------------------------------------------------------------------------------
     # 7. Worker
