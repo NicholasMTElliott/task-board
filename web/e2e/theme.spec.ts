@@ -1,4 +1,4 @@
-import { test, expect, projectUrl, axe, samplePng } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, samplePng } from "./fixtures";
 import { inFirstViewport, settled, tapTargets } from "./ux";
 
 test.describe("Theme and layout", () => {
@@ -75,6 +75,10 @@ test.describe("Theme and layout", () => {
       await owner.goto(projectUrl(seed, id) + "/full");
       await expect(owner.locator(".steps")).toBeVisible();
     } else {
+      // A desktop opens the split (checked for overflow above); this part is about the full card's layout.
+      await owner.goto(fullUrl(seed, id));
+      await settled(owner);
+      expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), "horizontal overflow on the full card").toBeLessThanOrEqual(0);
       // The first screen holds the question and the check result.
       await expect(decide.locator(".ask")).toBeInViewport();
       await expect(decide.locator(".check-line")).toBeInViewport();

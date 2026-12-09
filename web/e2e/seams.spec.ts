@@ -1,9 +1,9 @@
-import { test, expect, projectUrl, axe } from "./fixtures";
-import { forceSplit, killLive, liveState, settled, waitLive } from "./ux";
+import { test, expect, projectUrl, fullUrl, axe } from "./fixtures";
+import { killLive, liveState, waitLive } from "./ux";
 
-// UX3 batch A2: the seams the live stream and the split are built on. Nothing here depends on a stream: live status is
-// "off", the poll is 10 s, elapsed time shows on working cards, a decision defers background reads, and the split
-// layout is reachable only when a browser opts in.
+// UX3 batch A2: the seams the live stream is built on. Nothing here depends on a stream: live status is
+// "off", the poll is 10 s, elapsed time shows on working cards and a decision defers background reads.
+// (The split layout has its own spec, split.spec.ts.)
 
 test.describe("Elapsed time on working cards", () => {
   test("Home, the ticket head and a parent's child row say how long the worker has had the card", async ({ owner, seed }) => {
@@ -19,7 +19,7 @@ test.describe("Elapsed time on working cards", () => {
     await expect(owner.locator(".ticket-head .tag")).toHaveText(/^Agent working · design · 1 h [56] min$/);
     await expect(owner.locator(".working-note")).toContainText("has been working on this since");
 
-    await owner.goto(projectUrl(seed, parent));
+    await owner.goto(fullUrl(seed, parent)); // the child list is on the full card (a Backlog story opens as the split)
     await expect(owner.locator("#children-h + .run-list .tag")).toHaveText(/^Agent working · design · 1 h [56] min$/);
     expect(await axe(owner)).toEqual([]);
     await owner.emulateMedia({ colorScheme: "dark" });
@@ -114,61 +114,5 @@ test.describe("Background reads wait for a decision", () => {
     owner.on("request", (r) => { if (r.method() === "GET" && cardGets.test(r.url())) reads++; });
     await owner.clock.runFor(10_500);
     await expect.poll(() => reads).toBe(1);
-  });
-});
-
-test.describe("Split layout seam", () => {
-  test("off by default: a decision card is the same page at 1280 wide and shows no inbox pane", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter CLI", "Designed");
-    await owner.goto(projectUrl(seed, id));
-    await expect(owner.locator(".ticket")).toBeVisible();
-    await expect(owner.locator(".ticket-focus")).toHaveCount(0);
-    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0);
-  });
-
-  test("opted in: a decision card latches Focus on a wide screen and the app shows the (empty) inbox pane", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter CLI", "Designed");
-    await forceSplit(owner);
-    await owner.goto(projectUrl(seed, id));
-    await expect(owner.locator(".ticket-focus")).toBeVisible();
-    const pane = owner.getByRole("navigation", { name: "Inbox" });
-    await expect(pane).toBeAttached(); // empty: no size yet, so Playwright calls it hidden
-    await expect(pane).toBeEmpty();
-    await expect(owner.locator(".split")).toHaveCount(1);
-    await settled(owner);
-    expect(await axe(owner)).toEqual([]);
-  });
-
-  test("opted in: /full is the page, with no pane; a working card is the page too", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter CLI", "Designed");
-    const working = await seed.card("Being designed", "Ready for Design");
-    await seed.claim(working);
-    await forceSplit(owner);
-    await owner.goto(projectUrl(seed, id) + "/full");
-    await expect(owner.locator(".ticket")).toBeVisible();
-    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0);
-    await owner.goto(projectUrl(seed, working));
-    await expect(owner.locator(".ticket-head")).toBeVisible();
-    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0);
-  });
-
-  test("opted in: leaving the card drops the pane, and Home has none", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter CLI", "Designed");
-    await forceSplit(owner);
-    await owner.goto(projectUrl(seed, id));
-    await expect(owner.getByTestId("inbox-pane")).toBeAttached();
-    await owner.getByRole("link", { name: "Inbox" }).first().click();
-    await expect(owner.getByRole("heading", { name: "Waiting on you" })).toBeVisible();
-    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0);
-  });
-
-  test("opted in but narrower than 64rem: the page is the card's own page, no pane", async ({ owner, seed }) => {
-    const id = await seed.card("Greeter CLI", "Designed");
-    await forceSplit(owner);
-    await owner.setViewportSize({ width: 1023, height: 800 });
-    await owner.goto(projectUrl(seed, id));
-    await expect(owner.locator(".ticket")).toBeVisible();
-    await expect(owner.locator(".ticket-focus")).toHaveCount(0);
-    await expect(owner.getByTestId("inbox-pane")).toHaveCount(0);
   });
 });

@@ -1,5 +1,5 @@
 import type { Route } from "@playwright/test";
-import { test, expect, projectUrl, axe, type QuestionSeed, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, type QuestionSeed, type Seed } from "./fixtures";
 import { killLive } from "./ux";
 
 // Fixes from the UX1 review: a stale page can't skip open questions, a card that left and came back refuses the old
@@ -56,7 +56,7 @@ test.describe("Stale decisions", () => {
   test("a card that left the column and came back refuses the old approval; the new proof then works", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
 
@@ -82,7 +82,7 @@ test.describe("Decision states after a send", () => {
   test("a failed refresh after a decision keeps the receipt and never brings the old form back", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     await owner.getByLabel("Note for the agent (optional)").fill("Keep it small.");
 
     await owner.route(detailUrl, (route) => (route.request().method() === "GET" ? fail(route) : route.continue()));
@@ -119,7 +119,7 @@ test.describe("Decision states after a send", () => {
       await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
       await owner.emulateMedia({ colorScheme: scheme });
       await killLive(owner); await owner.clock.install();
-      await owner.goto(projectUrl(seed, id));
+      await owner.goto(fullUrl(seed, id)); // the full card has the note box open
       const note = owner.getByLabel("Note for the agent (optional)");
       await note.fill("Keep it small.");
 

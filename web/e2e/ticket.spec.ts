@@ -1,11 +1,11 @@
-import { test, expect, projectUrl, axe } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe } from "./fixtures";
 
 test.describe("Ticket: decide in one place", () => {
   test("answering questions needs an answer, then shows a receipt and moves the card", async ({ owner, seed }) => {
     const id = await seed.card("Clarify scope", "Design Questions");
     await seed.event(id, "step", "senior_engineer in Ready for Design (Cairns on HOST):\n## Agent Complete\nWhich database should this use?\nPostgres is already running.", { step: "create_design", state: "Ready for Design", outcome: "NEEDS_INFO" });
 
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the verdict line and the history are the full card's
     const decide = owner.getByRole("region", { name: "Decision" });
     // Verdict first: the agent's own words, routing boilerplate stripped.
     await expect(decide.locator(".verdict")).toHaveText("Which database should this use?");

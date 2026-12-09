@@ -1,4 +1,4 @@
-import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, type Seed } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { settled } from "./ux";
 
@@ -72,7 +72,7 @@ test.describe("Dependency note: one honest statement of what the card waits on",
     const blocker = await seed.card("Import DB", "Ready for Design");
     const id = await stepReviewCard(seed, "Import tool");
     await seed.depend(id, blocker);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the "Step 1 of 1" heading is the full card's step decision
     await expect(owner.getByRole("heading", { name: /Step 1 of 1/ })).toBeVisible();
     await expect(owner.locator(".dependency-note")).toHaveCount(1);
     await expect(owner.locator(".dependency-note li")).toContainText("is in Ready for Design: waiting for an agent");

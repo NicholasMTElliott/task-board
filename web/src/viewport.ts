@@ -22,22 +22,8 @@ export const matchesSplitLayout = () => typeof matchMedia === "function" && matc
 /** What a ticket tells the app about the page it latched: "split" = inbox pane + Focus decision, "page" = the card's own page. */
 export type TicketLayout = "split" | "page";
 
-/**
- * TEMPORARY seam (removed when the split ships, UX3 slice 5): the split is off unless this browser opts in with
- * `localStorage["aiboard:split"] = "on"`. The e2e harness sets it to audit which desktop tests assume the full card.
- */
-export const SPLIT_FLAG_KEY = "aiboard:split";
-
-export function splitSeamOn(): boolean {
-  try {
-    return localStorage.getItem(SPLIT_FLAG_KEY) === "on";
-  } catch {
-    return false;
-  }
-}
-
-/** Whether this screen gets the split. Read once when the ticket opens, like `useFocusLayout`. False until the seam is switched on. */
+/** Whether this screen gets the split. Read once when the ticket opens, like `useFocusLayout`. */
 export function useSplitLayout(): boolean {
-  const [wide] = useState(() => splitSeamOn() && matchesSplitLayout());
+  const [wide] = useState(matchesSplitLayout);
   return wide;
 }

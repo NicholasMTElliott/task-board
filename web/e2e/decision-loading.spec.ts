@@ -1,5 +1,5 @@
 import type { Page, Route } from "@playwright/test";
-import { test, expect, projectUrl, axe, samplePng, type QuestionSeed, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, samplePng, type QuestionSeed, type Seed } from "./fixtures";
 import { killLive } from "./ux";
 
 // The decision form must match the decision the card is waiting on. These tests break the
@@ -105,10 +105,10 @@ test.describe("Decision loading", () => {
     await seed.contract(id, "proposed");
     await seed.steps(id, [{ title: "Add greet function" }]);
     await owner.route(stepsUrl, fail);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.getByRole("alert")).toContainText("Couldn't load this decision");
-    await expect(owner.getByRole("textbox")).toHaveCount(1); // only the comment box
+    await expect(owner.getByRole("textbox")).toHaveCount(1); // only the comment box (the full card has one)
     await owner.unroute(stepsUrl);
     await decide.getByRole("button", { name: "Try again" }).click();
     await expect(decide.locator(".ask")).toHaveText("Approve this plan?");
@@ -158,7 +158,7 @@ test.describe("Decision loading", () => {
     const child = await seed.card("Child task", "Design Questions", { parent });
     const [qid] = await seed.question(child, [database], { returnColumn: "Ready for Design" });
     expect(qid).toBeGreaterThan(0);
-    await owner.goto(projectUrl(seed, child));
+    await owner.goto(fullUrl(seed, child)); // the parent link is in the full card's breadcrumb
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("radio", { name: /Postgres/ }).check();
     await decide.getByLabel("Add a note (optional)").fill("Separate schema please.");
@@ -204,7 +204,7 @@ test.describe("Decision loading", () => {
   test("a decision on a card that moved since it was opened is refused and writes nothing", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
 
@@ -219,7 +219,7 @@ test.describe("Decision loading", () => {
   test("approving with a note posts the note and moves the card together", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Keep it small.");
     await decide.getByRole("button", { name: "Approve, plan the steps" }).click();

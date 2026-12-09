@@ -344,10 +344,6 @@ export const test = base.extend<Fixtures>({
   // A signed-in owner: the dev-login cookie the API accepts only on loopback in Development.
   owner: async ({ page, context }, use) => {
     await context.addCookies([{ name: "aiboard_dev", value: DEV_KEY, domain: "127.0.0.1", path: "/", sameSite: "Strict", httpOnly: true }]);
-    // UX3 split audit: UX3_FORCE_SPLIT=1 opts every owner page into the split seam, so the failures list the desktop tests that assume the full card.
-    if (process.env.UX3_FORCE_SPLIT === "1") {
-      await context.addInitScript(() => { try { localStorage.setItem("aiboard:split", "on"); } catch { /* storage blocked */ } });
-    }
     await use(page);
   },
 });
@@ -355,6 +351,9 @@ export const test = base.extend<Fixtures>({
 export { expect };
 
 export const projectUrl = (s: Seed, card?: string) => `/#/p/${s.project}` + (card ? `/c/${card}` : "");
+
+/** The full card page for a card (`/full`). On a screen 64rem or wider a decision card opens as the split, so tests that assert full-card content (sections, history, timeline, the note box) open this. */
+export const fullUrl = (s: Seed, card: string) => `${projectUrl(s, card)}/full`;
 
 /** Accessibility scan (WCAG 2.1 AA, including colour contrast). Returns readable violations. */
 export async function axe(page: Page): Promise<string[]> {

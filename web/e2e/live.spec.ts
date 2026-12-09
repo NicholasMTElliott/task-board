@@ -1,5 +1,5 @@
 import { test, expect, projectUrl, killLiveListener } from "./fixtures";
-import { axeBoth, killLive, forceSplit, liveState, msUntil, requestsTo, waitLive } from "./ux";
+import { axeBoth, killLive, liveState, msUntil, requestsTo, waitLive } from "./ux";
 
 // UX3 slices 3a and 3b: the live stream on the client. The e2e API runs with a 2 s heartbeat, 1 s reconnect and 500 ms retry
 // (playwright.config.ts). Every "nothing happened" check has a positive control next to it; every live test waits for
@@ -53,6 +53,7 @@ test.describe("Live stream: refetch", () => {
     const other = await seed.card("Another card", "Ready for Design");
     await owner.goto(projectUrl(seed, id));
     await waitLive(owner);
+    await owner.getByText("Add note").click(); // the split's note is behind this disclosure
     const note = owner.getByLabel("Note for the agent (optional)");
     await note.fill("Please keep the greeting short");
     await note.evaluate((el) => { (el as HTMLElement & { __marker?: string }).__marker = "same-node"; });
@@ -64,7 +65,8 @@ test.describe("Live stream: refetch", () => {
     await seed.moveCard(other, "Designed");
     await detail;
     await list;
-    await expect(owner.getByText("A comment from another tab")).toBeVisible({ timeout: 5_000 });
+    // The new step result is now the proof for this decision (a comment is only on the full card, which the split doesn't show).
+    await expect(owner.getByText("Ran a check.")).toBeVisible({ timeout: 5_000 });
 
     await expect(note).toBeFocused();
     await expect(note).toHaveValue("Please keep the greeting short");
@@ -73,7 +75,6 @@ test.describe("Live stream: refetch", () => {
 
   test("a change while a decision is being sent never shows 'no longer needs you'", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await forceSplit(owner);
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".ticket-focus")).toBeVisible();
     await waitLive(owner);
@@ -104,7 +105,6 @@ test.describe("Live stream: refetch", () => {
 
   test("a live change during the settle read: no false 'couldn't refresh', one trailing read", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
-    await forceSplit(owner);
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".ticket-focus")).toBeVisible();
     await waitLive(owner);

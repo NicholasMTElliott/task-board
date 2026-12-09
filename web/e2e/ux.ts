@@ -120,11 +120,6 @@ export async function killLive(page: Page) {
   await page.addInitScript(() => { try { localStorage.setItem("aiboard:live", "off"); } catch { /* storage blocked */ } });
 }
 
-/** Opts this page into the split layout seam (temporary, UX3 slice 5 removes the flag). Used by the split audit. */
-export async function forceSplit(page: Page) {
-  await page.addInitScript(() => { try { localStorage.setItem("aiboard:split", "on"); } catch { /* storage blocked */ } });
-}
-
 /** The live status the top bar reports: off | connecting | live | down. */
 export async function liveState(page: Page): Promise<string | null> {
   return page.locator("header.topbar").getAttribute("data-live");

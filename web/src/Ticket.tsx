@@ -38,7 +38,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const headingFocused = useRef(false);
   // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
   const phone = useFocusLayout();
-  // A wide screen with the split switched on gets the same Focus tree (see viewport.ts: off unless opted in).
+  // A wide screen gets the same Focus tree beside the inbox pane (the split).
   const wide = useSplitLayout();
   const focusScreen = phone || wide;
   const focusLatch = useRef<boolean | null>(null);
@@ -220,6 +220,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
   const card = detail.card;
   const next = queue.find((c) => c.id !== card.id);
+  const queueIndex = queue.findIndex((c) => c.id === card.id);
   const lane = laneOf(card, columns);
   if (focusLatch.current === null) {
     focusLatch.current = focusScreen && (lane === "you" || lane === "backlog") && !card.working;
@@ -408,7 +409,8 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     const gone = decisionCount === 0 && !settling && lane !== "you" && lane !== "backlog";
     return (
       <article className="ticket ticket-focus">
-        <FocusHeader project={project} card={card} headingRef={headingRef} />
+        <FocusHeader project={project} card={card} headingRef={headingRef} split={latchedSplit.current}
+          position={queueIndex >= 0 ? { index: queueIndex + 1, total: queue.length } : undefined} />
 
         {loadErr && <p className="banner error" role="alert">Can't refresh: {loadErr}. Showing the last loaded version.</p>}
         {actionErr && !showDecide && <p className="error" role="alert">{actionErr}</p>}

@@ -1,4 +1,4 @@
-import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, type Seed } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { killLive, settled } from "./ux";
 
@@ -318,9 +318,9 @@ test.describe("Ticket head", () => {
   test("says the kind, priority and estimate when the card has them", async ({ owner, seed }) => {
     const rich = await seed.card("Rich card", "Tested", { priority: "P1", estimate: 3 });
     const plain = await seed.card("Plain card", "Tested");
-    await owner.goto(projectUrl(seed, rich));
+    await owner.goto(fullUrl(seed, rich)); // the head is the full card's (the split's header is the title and a kicker)
     await expect(owner.locator(".ticket-head .where")).toHaveText("Task · P1 · Estimate 3 · in Tested");
-    await owner.goto(projectUrl(seed, plain));
+    await owner.goto(fullUrl(seed, plain));
     await expect(owner.locator(".ticket-head .where")).toHaveText("Task in Tested");
   });
 });

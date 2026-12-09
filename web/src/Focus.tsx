@@ -8,9 +8,24 @@ import type { CardSummary } from "./api";
 const cardLink = (project: string, id: string) => `#/p/${project}/c/${id}`;
 
 /** "‹ Inbox", the card's number and title (two lines at most), and "Card ›" for the full card. */
-export function FocusHeader({ project, card, headingRef }: {
+export function FocusHeader({ project, card, headingRef, split, position }: {
   project: string; card: CardSummary; headingRef: RefObject<HTMLHeadingElement | null>;
+  /** Beside the inbox pane on a wide screen: the pane is the inbox, so "‹ Inbox" gives way to a kicker and "Exit focus". */
+  split?: boolean;
+  /** Where this card sits in the owner's queue ("Review 2 of 5"); unset when it isn't in the queue. */
+  position?: { index: number; total: number };
 }) {
+  if (split) {
+    return (
+      <header className="focus-head focus-head-split">
+        {position && <p className="focus-kicker">Review {position.index} of {position.total}</p>}
+        <h1 ref={headingRef} tabIndex={-1} title={card.title}>
+          <span className="ref">#{card.id}</span> {card.title}
+        </h1>
+        <a className="focus-exit" href={`${cardLink(project, card.id)}/full`}>Exit focus</a>
+      </header>
+    );
+  }
   return (
     <header className="focus-head">
       <a className="focus-back" href={`#/p/${project}`}><span aria-hidden="true">‹ </span>Inbox</a>
