@@ -170,7 +170,7 @@ React UI ──HTTPS──▶ C# API + scheduler ── Postgres + artifact stor
 |---|---|---|
 | Claude Code | Subscription login (`claude -p` still bills the plan as of 2026-12) | Concurrent-run cap you set (default 2); extra jobs queue visibly. Switch per harness: `subscription \| apiKey \| off` |
 | Codex CLI | ChatGPT login, one writable `auth.json` per worker | Runs serialized per login so token refreshes persist |
-| Qwen (local llama.cpp) | None | No internet. Two adapters today (`docker-opencode`, `docker-claude-qwen`); Phase 0 data picks which stays |
+| Qwen (local llama.cpp) | None | Runs through `docker-claude-qwen` (Claude Code pointed at llama.cpp, D16); `docker-opencode` is deprecated. Not yet isolated: `llm-net` has internet access (see §7) |
 | Google (`agy`) | Consumer login | Medium priority. Built only if container sign-in works |
 
 **Quota out**: the job waits and the reset time is shown. A substitution is always announced and needs your OK.
@@ -183,15 +183,17 @@ Each phase ends with proof you can watch or read in under a minute.
 
 ### Phase 0: Spikes (prove auth and sandbox)
 
-| # | Step | Proof |
-|---|---|---|
-| 0.1 | `claude -p` in a hardened container: `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN`, no `ANTHROPIC_API_KEY` | Plan usage page moves; API console shows $0 |
-| ~~0.2~~ | ~~Docker Sandboxes (`sbx`)~~ — dropped (D10) | — |
-| 0.3 | Codex with a writable per-worker `auth.json` | `auth.json` hash changes after a refresh; a fresh container runs without re-login |
-| 0.4 | Egress proxy | Claude and Codex each complete a run through it, and a log shows an exfiltration attempt denied |
-| 0.5 | Qwen4-35B-A3B through `docker-opencode` and `docker-claude-qwen` | Schema-pass rate per adapter |
-| 0.6 | `agy -p` headless, in a container | Pass/fail (allowed to slip) |
-| 0.7 | Two concurrent `claude -p` runs on one login (basis for D4) | Both complete; no auth or rate errors |
+Results: [spikes/phase0/README.md](../spikes/phase0/README.md).
+
+| # | Step | Proof | Status |
+|---|---|---|---|
+| 0.1 | `claude -p` in a hardened container: `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN`, no `ANTHROPIC_API_KEY` | Plan usage page moves; API console shows $0 | Done 2026-12-07 |
+| ~~0.2~~ | ~~Docker Sandboxes (`sbx`)~~ — dropped (D10) | — | Dropped |
+| 0.3 | Codex with a writable per-worker `auth.json` | `auth.json` hash changes after a refresh; a fresh container runs without re-login | Done 2026-12-07; refresh write-back re-check due ~2026-12-15 |
+| 0.4 | Egress proxy | Claude and Codex each complete a run through it, and a log shows an exfiltration attempt denied | Done 2026-12-07 |
+| 0.5 | Qwen4-35B-A3B through `docker-opencode` and `docker-claude-qwen` | Schema-pass rate per adapter | Done 2026-12-08: `docker-claude-qwen` chosen (D16) |
+| 0.6 | `agy -p` headless, in a container | Pass/fail (allowed to slip) | Not run; needs the owner's Google sign-in |
+| 0.7 | Two concurrent `claude -p` runs on one login (basis for D4) | Both complete; no auth or rate errors | Done 2026-12-07 |
 
 **Exit**: one pass/fail table per harness.
 
@@ -345,5 +347,7 @@ The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every 
 
 - Agent containers must not reach Postgres or the API. Today's Docker executors default to `NetworkMode=host`, and the dev DB uses `aiboard/aiboard`; a prompt-injected agent could write board rows directly. Fix with the Phase 3 internal network + egress proxy, and a non-default DB password.
 
-- Pick the local Qwen adapter after the Phase 0.5 data.
+- `llm-net` (the local-model network) is an ordinary Docker bridge with internet access, shared with ComfyUI, comfy-edit-chat and prompt-enhancer. A Qwen agent container can reach the internet and those services. Fix with the Phase 3 internal network + egress proxy.
+- Git refuses the bind-mounted `/workspace` ("dubious ownership") inside the agent images, and production sets no `safe.directory`, so an agent running `git` in its container fails. Add `safe.directory=/workspace` for agent containers.
+- Remove the deprecated `docker-opencode` executor, image and parser (D16). Known defects until then: it ignores `SchemaOverride` (no evaluator verdict), its stderr "404" heuristic fails runs, and `opencode run` is silent until done, so the 20-minute inactivity check can kill a working run.
 - Exact specialist-review shortlist (~8), chosen from usage data.

@@ -28,7 +28,7 @@ Agents execute work in isolated git worktrees.
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
 | [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify |
 | [docs/CodexSandbox.md](docs/CodexSandbox.md) | Codex CLI sandbox setup |
-| [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) | OpenCode + local Qwen sandbox setup |
+| [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) | OpenCode + local Qwen sandbox setup (deprecated, D16: use ClaudeQwenSandbox) |
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
@@ -347,9 +347,9 @@ A separate sandbox wraps the OpenAI Codex CLI for sandboxed use against a real c
 
 Auto-registered when Docker is detected. Provider key `docker-codex`. Migrate workflow roles from `codex` (host) to `docker-codex` to keep them usable without `--unsafe`.
 
-### Build the OpenCode sandbox image (optional, for local-LLM roles)
+### Build the OpenCode sandbox image (deprecated)
 
-A separate sandbox wraps the OpenCode CLI for use with a local llama.cpp server (e.g. Qwen3.6 served by the sibling `local-llm` compose project). Use it when you want to route low-stakes roles (gate checks, estimation, simple reviews) to a free local model. See [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) for the full setup, including role-suitability guidance.
+Deprecated by D16: use `docker-claude-qwen` (below) for local Qwen. A separate sandbox wraps the OpenCode CLI for use with a local llama.cpp server (e.g. Qwen3.6 served by the sibling `local-llm` compose project). Use it when you want to route low-stakes roles (gate checks, estimation, simple reviews) to a free local model. See [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) for the full setup, including role-suitability guidance.
 
 ```powershell
 .\scripts\build-opencode-sandbox.ps1

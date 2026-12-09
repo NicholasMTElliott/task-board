@@ -1,5 +1,7 @@
 # OpenCode Sandbox How-To
 
+> **Deprecated (D16, 2026-12-08).** Run local Qwen through `docker-claude-qwen` instead ([ClaudeQwenSandbox.md](ClaudeQwenSandbox.md)). In side-by-side runs on the same model, OpenCode made about ten times as many model requests, often hit the time limit, and ignored the evaluator's output schema. Don't give new roles to `docker-opencode`; it will be removed later. See [Decisions.md](Decisions.md).
+
 The OpenCode sandbox runs agent invocations inside an isolated Docker container (`aiboard-opencode-sandbox` image) against a **local** Anthropic-compatible llama.cpp server — typically Qwen3.6 served by the sibling `local-llm` compose project. This gives you a free, offline alternative to the Claude-based providers for low-stakes roles.
 
 It is **off by default** and entirely independent of the Docker/Claude sandbox. Follow this guide to enable it, verify it, and understand when it's safe to use.
