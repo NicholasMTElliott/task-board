@@ -67,6 +67,85 @@ jobs:
             web/test-results
           if-no-files-found: ignore
 
+  # The board server image (docker/board-api/Dockerfile) with the board overlay, API only (no tunnel, dummy settings).
+  board-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AIBOARD_ALLOWED_HOSTS: localhost;board.example.com
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - name: Dummy board settings (placeholders, not secrets)
+        run: |
+          mkdir -p "$RUNNER_TEMP/aiboard-home" "$RUNNER_TEMP/aiboard-artifacts"
+          {
+            echo 'CloudflareAccess__TeamDomain=example.cloudflareaccess.com'
+            echo 'CloudflareAccess__Audience=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+            echo 'CloudflareAccess__AllowedEmails__0=test@example.com'
+            echo 'CloudflareAccess__PublicOrigin=https://board.example.com'
+          } > "$RUNNER_TEMP/aiboard-home/board.env"
+          printf '%s' 'dummydummydummydummydummydummydummydummy' > "$RUNNER_TEMP/aiboard-home/cloudflare-tunnel.token"
+          echo "AIBOARD_HOME=$RUNNER_TEMP/aiboard-home" >> "$GITHUB_ENV"
+          echo "AIBOARD_ARTIFACTS=$RUNNER_TEMP/aiboard-artifacts" >> "$GITHUB_ENV"
+      - name: board.ps1 validates its settings files (no Docker needed)
+        shell: bash
+        run: |
+          set +e
+          TOKEN='dummydummydummydummydummydummydummydummy'
+          base="$RUNNER_TEMP/validate"; rm -rf "$base"; fail=0
+          good_env() {
+            echo 'CloudflareAccess__TeamDomain=example.cloudflareaccess.com'
+            echo 'CloudflareAccess__Audience=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+            echo 'CloudflareAccess__AllowedEmails__0=test@example.com'
+            echo "CloudflareAccess__PublicOrigin=${ORIGIN:-https://board.example.com}"
+          }
+          mk() { d="$base/$1"; mkdir -p "$d"; good_env > "$d/board.env"; printf '%s' "$TOKEN" > "$d/cloudflare-tunnel.token"; }
+          check() {  # name, expected exit code
+            out=$(pwsh -NoProfile -File scripts/board.ps1 up -ValidateOnly -ConfigDir "$base/$1" 2>&1); rc=$?
+            echo "$1: exit $rc (want $2)"
+            [ "$rc" = "$2" ] || fail=1
+            if echo "$out" | grep -q "$TOKEN"; then echo "$1: TOKEN APPEARED IN OUTPUT"; fail=1; fi
+          }
+          mk valid;        check valid 0
+          mk unknown-key;  echo 'Foo__Bar=1' >> "$base/unknown-key/board.env"; check unknown-key 1
+          mk lower-key;    echo 'aspnetcore_environment=Development' >> "$base/lower-key/board.env"; check lower-key 1
+          mk missing-key;  grep -v Audience "$base/missing-key/board.env" > "$base/mk.tmp"; mv "$base/mk.tmp" "$base/missing-key/board.env"; check missing-key 1
+          mk http-origin;  ORIGIN=http://board.example.com good_env > "$base/http-origin/board.env"; check http-origin 1
+          mk path-origin;  ORIGIN=https://board.example.com/app good_env > "$base/path-origin/board.env"; check path-origin 1
+          mk bom-token;    printf '\xef\xbb\xbf%s' "$TOKEN" > "$base/bom-token/cloudflare-tunnel.token"; check bom-token 1
+          mk utf16-token;  printf '%s' "$TOKEN" | iconv -f UTF-8 -t UTF-16LE > "$base/utf16-token/cloudflare-tunnel.token"; check utf16-token 1
+          mk blank-token;  printf '%40s\n' '' > "$base/blank-token/cloudflare-tunnel.token"; check blank-token 1
+          mk dir-token;    rm "$base/dir-token/cloudflare-tunnel.token"; mkdir "$base/dir-token/cloudflare-tunnel.token"; check dir-token 1
+          mk no-token;     rm "$base/no-token/cloudflare-tunnel.token"; check no-token 1
+          mk utf16-env;    good_env | iconv -f UTF-8 -t UTF-16 > "$base/utf16-env/board.env"; check utf16-env 1
+          exit $fail
+      - name: Build the image and start the API
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.board.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.board.yml up -d --build --wait --wait-timeout 120 api
+      - name: Assert the container is locked down and the board is closed to anonymous users
+        run: |
+          set -eu
+          ip=$(docker inspect aiboard-api --format '{{(index .NetworkSettings.Networks "task-board_default").IPAddress}}')
+          url="http://$ip:8080"
+          code() { curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' "$@"; }
+          [ "$(code "$url/healthz")" = 200 ]
+          curl -s -H 'Host: localhost' "$url/" | grep -q '<div id="root"'
+          [ "$(code "$url/api/me")" = 401 ]
+          [ "$(code -H 'Cookie: aiboard_dev=x' "$url/api/me")" = 401 ]
+          headers=$(curl -si -H 'Host: localhost' "$url/dev-login?key=x")
+          # `! cmd` is exempt from `set -e`, so the negative checks count matches instead.
+          [ "$(echo "$headers" | grep -ciE '^set-cookie: *aiboard_dev')" = 0 ]
+          [ "$(echo "$headers" | grep -cE '^HTTP/[0-9.]+ 302')" = 0 ]
+          [ "$(docker exec aiboard-api id -u)" != 0 ]
+          [ "$(docker logs aiboard-api 2>&1 | grep -ci 'dev login enabled')" = 0 ]
+          [ -z "$(docker port aiboard-api)" ]
+          [ "$(docker inspect aiboard-api --format '{{.HostConfig.ReadonlyRootfs}}')" = true ]
+          docker compose -f docker-compose.yml -f docker-compose.board.yml config --format json | jq -e '.services.cloudflared.networks | keys == ["edge"]'
+      - name: API log on failure
+        if: failure()
+        run: docker logs aiboard-api 2>&1 | tail -40
+
   quickstart-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30

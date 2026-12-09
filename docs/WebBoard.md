@@ -168,18 +168,55 @@ The worker doesn't poll on a timer. The database tells it the moment a card move
 
 The worker saves step evidence (screenshots, diffs, logs) and the API serves it, so both must use the same folder. By default both use `%LOCALAPPDATA%/aiboard/artifacts` (`~/.local/share/aiboard/artifacts` on Linux). To put it elsewhere, set `Artifacts:Root` to the same **absolute** path on both; a relative path is refused because each process would resolve it differently.
 
-## Publish it (Cloudflare)
+## Publish it (Cloudflare, board in Docker)
 
-1. Create an Access application for the hostname, and copy its **Audience (AUD) tag**.
-2. Set on the API:
-   - `CloudflareAccess:TeamDomain`, for example `myteam.cloudflareaccess.com`
-   - `CloudflareAccess:Audience`, the AUD tag
-   - `CloudflareAccess:AllowedEmails`, your sign-in email(s)
-   - `CloudflareAccess:PublicOrigin`, for example `https://board.example.com`
-   - `AllowedHosts`, adding the public hostname: `localhost;127.0.0.1;board.example.com`
-3. Point a tunnel route at `http://127.0.0.1:5080`.
+The board server, meaning Postgres, the migrations, the API with the built UI, and the tunnel, runs only in Docker (decision D20). Nothing of it runs on your machine directly. `scripts/board.ps1` is the one command. The worker still runs on the host for now (see "Run agents against it"); moving it into Docker belongs with the sandboxed worker pool in the roadmap.
 
-The API refuses to start in Production without the three `CloudflareAccess` settings, or without a readable workflow file (`WorkflowConfigPath`, relative to the API folder).
+### Why it is built this way
+
+- **One image, no secrets in it.** The API, the built React UI and both workflow files are baked into `aiboard-api:local` (`docker/board-api/Dockerfile`). Pinning the workflow files in the image means the live board does not change when you switch branches in your checkout.
+- **Locked down.** The API container runs in Production mode only (compose forces it), as a non-root user, on a read-only root filesystem, with all Linux capabilities dropped and no published port, so your machine's network doesn't expose it. Anything that can still reach it (other containers on its networks, and agent containers on the host network until Phase 3) needs a valid Access token and an allow-listed email, because the API checks both itself.
+- **Two networks.** The `cloudflared` container sits on a private `edge` network shared only with the API. It can't reach Postgres. The API sits on both `edge` and the default network.
+- **Secrets stay out of the repo.** They live in `%USERPROFILE%\.aiboard\`: `board.env` (the four Access settings) and `cloudflare-tunnel.token` (only the tunnel token, handed to the container as a compose secret file). `board.ps1` rejects any other key in `board.env`, so a stray `ASPNETCORE_ENVIRONMENT=Development` can't turn dev login on.
+- **Access is the front door; the API is the second lock.** Cloudflare Access (your email only) comes first. The API still validates the Access token and its own allow-list of emails.
+
+### One-time setup
+
+1. In the Cloudflare Zero Trust dashboard, create a **tunnel** and copy its token. Add a **public hostname** for it, for example `board.example.com`, with service `http://api:8080` (the API's name on the `edge` network).
+2. Create an **Access application** (self-hosted) for that hostname with one **Allow** policy that lists only your email. Copy its **Audience (AUD) tag** and your team domain (`<team>.cloudflareaccess.com`).
+3. Create `%USERPROFILE%\.aiboard\board.env` from `docker/board-api/board.env.example`. It holds exactly four keys: `CloudflareAccess__TeamDomain`, `CloudflareAccess__Audience`, `CloudflareAccess__AllowedEmails__0` (your email) and `CloudflareAccess__PublicOrigin` (`https://board.example.com`, no path).
+4. Write the tunnel token to `%USERPROFILE%\.aiboard\cloudflare-tunnel.token`, without a byte-order mark or trailing newline. This works in Windows PowerShell 5.1 and PowerShell 7 (`Set-Content -Encoding utf8NoBOM` exists only in 7, and `>` in 5.1 writes UTF-16):
+
+   ```powershell
+   [IO.File]::WriteAllText("$HOME\.aiboard\cloudflare-tunnel.token", '<paste the token>')
+   ```
+
+   Do not use `>` or `Out-File` in Windows PowerShell 5.1: they write UTF-16 and the tunnel rejects the file. `board.ps1` checks the size, byte-order mark, NUL bytes and file type before it starts anything, and tells you which rule failed. It never prints the token.
+5. Set Docker Desktop to **start at login**. The containers have restart policies, so the board comes back by itself after a reboot.
+
+### Run it
+
+```powershell
+pwsh scripts/board.ps1 up        # validate, build the image, stop the API, start Postgres, migrate, start the API, recreate the tunnel container
+pwsh scripts/board.ps1 status    # state, health, restarts, artifacts folder, last tunnel connection
+pwsh scripts/board.ps1 down      # stop the API and the tunnel; Postgres keeps running
+```
+
+`up` builds the new image first, so a failed build leaves the running board alone. It then starts Postgres if it isn't running, runs the database migrations while the API is stopped, because some migrations convert data and assume nothing else is writing. It refuses to run while a host worker is running (stop it first, or pass `-Force`). It finishes by waiting up to 60 seconds for the tunnel to log that it registered a connection. If it doesn't, it prints "Tunnel not connected" with the last log lines and exits 1, so a wrong token is never reported as success. The tunnel container keeps retrying after that; run `board.ps1 down` to stop it. `board.ps1 up -ValidateOnly` checks `board.env` and the token file without touching Docker. A bad token under a restart policy can look "running" for a moment, which is why `up` checks the log and `status` shows the restart count.
+
+Run the board from **one checkout**. The compose project is named `task-board` in every checkout, so they all share one database volume and one set of container names; `up` from two checkouts would fight over them, and `board.ps1` refuses if `aiboard-postgres` belongs to another compose project.
+
+Put the worker next to it without a host API: `pwsh scripts/start.ps1 -Workspace C:\code\your-repo -WorkerOnly`. It skips the UI build, the API and the login link, and leaves migrations to `board.ps1 up` while the board container runs. Evidence (screenshots, diffs) is written by the worker and read by the API: the API container mounts the artifacts folder read-only, and `board.ps1` prints which folder. If you set `Artifacts__Root` for the worker, set it in the shell you run `board.ps1` from as well, so both use the same folder.
+
+### Check it from your phone
+
+1. Open `https://board.example.com`. You should get Cloudflare's sign-in, then the board.
+2. Move a card on another device. It should appear within about two seconds (live updates pass through the tunnel).
+3. Try a different email. Access should refuse it.
+4. Restart Docker Desktop. The board should return without you doing anything.
+5. When the Access session expires, a reload shows Cloudflare's sign-in again; unsent drafts in the tab are kept.
+
+The API refuses to start in Production without the three `CloudflareAccess` settings, or without a readable workflow file. In the image the workflow is `/config/workflow.steps.json`. Docker `restart` can't heal that, so `up` fails visibly on the health check. Development and tests are unchanged: `start.ps1`, dev login, Playwright and CI use the API on `127.0.0.1`.
 
 ## Steps: plan, check, accept
 

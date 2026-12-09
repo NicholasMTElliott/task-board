@@ -1,7 +1,10 @@
+name: task-board  # one project (and one pgdata volume) for every checkout and worktree
+
 services:
   postgres:
     image: postgres:17
     container_name: aiboard-postgres
+    restart: unless-stopped  # the Docker board (docker-compose.board.yml) comes back after a reboot, so the database must too
     environment:
       POSTGRES_USER: aiboard
       POSTGRES_PASSWORD: aiboard

@@ -36,7 +36,7 @@ Source: owner ask (2026-12-09): "everything should be in docker, and have nothin
   - The UI builds to `../lambda/src/TaskBoard.Api/wwwroot` (`web/vite.config.ts:12`).
 - **Compose:**
   - The base file has no `name:`; the volume `pgdata` becomes `<folder>_pgdata`. The owner's data lives under project `task-board`.
-  - Postgres has no `restart:` policy.
+  - Postgres had no `restart:` policy.
   - `${X:?}` in any service, profiled or not, breaks every compose command when `X` is unset (reproduced, Compose v5.8.1).
 - **`cloudflared 2026.12.0`:**
   - Supports `--token-file` / `TUNNEL_TOKEN_FILE`.
@@ -68,14 +68,12 @@ Source: owner ask (2026-12-09): "everything should be in docker, and have nothin
 
 ### 2. Compose
 
-**Base `docker-compose.yml`:** add only a top-level `name: task-board`, so every checkout and worktree uses the same project and volume (`task-board_pgdata`). Nothing else changes.
+**Base `docker-compose.yml`:** add a top-level `name: task-board`, so every checkout and worktree uses the same project and volume (`task-board_pgdata`). Also add `restart: unless-stopped` on `postgres`, so the database comes back after a reboot along with the API and tunnel. It lives in the base file because if only the overlay had it, alternating `start.ps1` and `board.ps1` would recreate the container each time.
 
 **New `docker-compose.board.yml`** (an overlay, always used together with the base file; no profiles):
 
 ```yaml
 services:
-  postgres:
-    restart: unless-stopped          # the API and tunnel come back after a reboot, so the DB must too
   api:
     build: { context: ., dockerfile: docker/board-api/Dockerfile }
     image: aiboard-api:local
@@ -176,7 +174,7 @@ Every compose call uses `docker compose -p task-board -f docker-compose.yml -f d
 
 - `docs/WebBoard.md` → "Publish it (Cloudflare)": rewritten for the Docker path. Cover:
   - the dashboard steps: tunnel → public hostname `http://api:8080` → Access self-hosted app with an email-only Allow policy → AUD + team domain;
-  - how to write the token file in PowerShell 7: `Set-Content -NoNewline -Encoding utf8NoBOM`;
+  - how to write the token file: `[IO.File]::WriteAllText(path, token)` (works in Windows PowerShell 5.1 and 7; `utf8NoBOM` is 7-only);
   - `board.ps1 up`;
   - verifying from the phone;
   - "run the board from one checkout";
@@ -223,7 +221,7 @@ Every compose call uses `docker compose -p task-board -f docker-compose.yml -f d
 Fable review, 2026-12-09 ("sound design, fix H1–H4 and M1 first"):
 
 - **H1** `:?` guards break plain compose → the separate overlay file (§2).
-- **H2** Postgres restart → in the overlay; manual proof 5.
+- **H2** Postgres restart → in the base file (an overlay-only policy made alternating base and overlay `up` recreate the container); manual proof 5.
 - **H3** project name → `name: task-board`, `-p`, foreign-label refusal; workflows baked into the image.
 - **H4** migrate on every `up` → explicit stop → migrate → up; worker check; `-WorkerOnly` skips migrate.
 - **M1** `/dev-login` proof → the cookie, 302 and forged-cookie checks.

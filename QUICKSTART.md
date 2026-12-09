@@ -90,6 +90,17 @@ The project id comes from the folder name (`my-app`). Pick another with `-Projec
 
 The database is shared: many projects can live on one board. Run `start.ps1` once per project you want agents on. A second run for a different project reuses the running API.
 
+## Run the board in Docker (always on, reachable from your phone)
+
+`start.ps1` runs the API on your machine for development. For a board that stays up and that you can open from your phone, run it in Docker behind a Cloudflare Tunnel instead:
+
+```powershell
+pwsh scripts/board.ps1 up
+pwsh scripts/start.ps1 -Workspace C:\code\practice -WorkerOnly
+```
+
+The first command starts Postgres, the API with the UI and the tunnel, and checks the tunnel connected. The second starts only the worker, so no board server runs on your machine. One-time setup (tunnel, Access policy, two small files in `%USERPROFILE%\.aiboard\`) is in [docs/WebBoard.md](docs/WebBoard.md), "Publish it (Cloudflare, board in Docker)". `pwsh scripts/board.ps1 status` and `down` check and stop it.
+
 ## Stopping
 
 - **Ctrl+C once:** the worker finishes its current card, then the API stops (if this script started it).
@@ -107,6 +118,7 @@ The database is shared: many projects can live on one board. Run `start.ps1` onc
 | `-DevUser <email>` | Name shown for you on the board (default `owner@local`). |
 | `-NoBrowser` | Do not open the browser. |
 | `-Smoke` | Scripted check on port 5098 with a temporary repo; exits 0 if a card reaches Designed. CI runs this. |
+| `-WorkerOnly` | Only the worker (needs `-Workspace`, not with `-Smoke`): no UI build, no host API. Pair with `scripts/board.ps1 up`. |
 
 The dev-login link is for local use only. Postgres uses the password `aiboard` and is reachable only from this machine.
 
