@@ -1,5 +1,6 @@
 import type { Route } from "@playwright/test";
-import { test, expect, projectUrl, axe, type QuestionSeed, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, type QuestionSeed, type Seed } from "./fixtures";
+import { killLive, waitLive } from "./ux";
 
 // Fixes from the UX1 review: a stale page can't skip open questions, a card that left and came back refuses the old
 // decision, a failed refresh after a decision never brings the old form back, drafts survive a changed batch,
@@ -55,7 +56,8 @@ test.describe("Stale decisions", () => {
   test("a card that left the column and came back refuses the old approval; the new proof then works", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await killLive(owner); // the stream would refresh the revision before the stale approval is sent
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Note for the agent (optional)").fill("Looks right.");
 
@@ -81,7 +83,7 @@ test.describe("Decision states after a send", () => {
   test("a failed refresh after a decision keeps the receipt and never brings the old form back", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     await owner.getByLabel("Note for the agent (optional)").fill("Keep it small.");
 
     await owner.route(detailUrl, (route) => (route.request().method() === "GET" ? fail(route) : route.continue()));
@@ -93,9 +95,22 @@ test.describe("Decision states after a send", () => {
     await expect(owner.getByLabel("Note for the agent (optional)")).toHaveCount(0);
     expect(await axe(owner)).toEqual([]);
 
+    // The API comes back: the page recovers by itself (no Try again), because a failed settle read is no longer "in flight".
     await owner.unroute(detailUrl);
-    await decide.getByRole("button", { name: "Try again" }).click();
-    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0); // the card moved on
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0, { timeout: 8_000 }); // the card moved on
+    await expect(owner.getByRole("status")).toContainText("Design approved.");
+  });
+
+  test("with the stream live, a failed settle read still recovers on its own once the API is back", async ({ owner, seed }) => {
+    const id = await seed.card("Greeter CLI", "Designed");
+    await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await owner.goto(fullUrl(seed, id));
+    await waitLive(owner);
+    await owner.route(detailUrl, (route) => (route.request().method() === "GET" ? fail(route) : route.continue()));
+    await owner.getByRole("button", { name: "Approve, plan the steps" }).click();
+    await expect(owner.getByRole("region", { name: "Decision" }).getByRole("alert")).toContainText("Couldn't refresh this card after your decision.");
+    await owner.unroute(detailUrl);
+    await expect(owner.getByRole("region", { name: "Decision" })).toHaveCount(0, { timeout: 8_000 });
     await expect(owner.getByRole("status")).toContainText("Design approved.");
   });
 
@@ -117,8 +132,8 @@ test.describe("Decision states after a send", () => {
       const id = await seed.card("Greeter CLI", "Designed");
       await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
       await owner.emulateMedia({ colorScheme: scheme });
-      await owner.clock.install();
-      await owner.goto(projectUrl(seed, id));
+      await killLive(owner); await owner.clock.install();
+      await owner.goto(fullUrl(seed, id)); // the full card has the note box open
       const note = owner.getByLabel("Note for the agent (optional)");
       await note.fill("Keep it small.");
 
@@ -143,7 +158,7 @@ test.describe("Decision states after a send", () => {
     const id = await seed.card("Greeting feature", "Contract Review");
     await seed.contract(id, "proposed");
     await seed.steps(id, [{ title: "Add greet function" }]);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await expect(owner.getByRole("button", { name: "Approve plan" })).toBeEnabled();
     await owner.route(questionsUrl, fail);
@@ -158,7 +173,7 @@ test.describe("Question drafts", () => {
   test("sending one batch keeps the notes of an earlier withdrawn batch until dismissed", async ({ owner, seed }) => {
     const id = await seed.card("Import tool", "Design Questions");
     const [a] = await seed.question(id, [database], { returnColumn: "Design Questions" });
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("radio", { name: /SQLite file/ }).check();
@@ -200,7 +215,7 @@ test.describe("Question drafts", () => {
 test.describe("Review next", () => {
   test("a slow older list poll can't bring back an old target", async ({ owner, seed }) => {
     const { id, first, second } = await stageQueue(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await owner.getByRole("button", { name: "Accept step 2" }).click();
     const next = owner.getByRole("link", { name: /^Review next:/ });
@@ -235,7 +250,7 @@ test.describe("Review next", () => {
 
   test("a second decision with the same receipt text focuses Review next again", async ({ owner, seed }) => {
     const id = await seed.card("Approve the importer", "Tested");
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await owner.getByRole("button", { name: "Approve and merge" }).click();
     await expect(owner.getByRole("status")).toContainText("Approved. Merge queued");

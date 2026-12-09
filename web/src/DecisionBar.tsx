@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import "./decisionbar.css";
+import { matchesFocusLayout } from "./viewport";
 
 // The end of every decision: one group of actions, secondary first and the main action last, with a status line that
 // says why they are off. Also the Composer, where the owner writes what to change beside the proof they are judging,
@@ -181,7 +182,9 @@ export function DecisionBar({ children, blockReason, status, gate }: {
   const statusId = useId();
   const sticky = !!gate?.sticky;
   const review = sticky && gate!.mode === "review";
-  const typing = useTyping(sticky);
+  // The bar steps aside for a soft keyboard, which only a phone-sized screen has; beside the inbox pane it stays visible.
+  const [phone] = useState(matchesFocusLayout);
+  const typing = useTyping(sticky && phone);
   useBarHeight(ref, sticky, review ? undefined : gate?.onBarHeight);
   const blocked = blockReason !== undefined;
   // While the soft keyboard is up the bar steps aside but keeps its space, so the page does not shift under a tap.

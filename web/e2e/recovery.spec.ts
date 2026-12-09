@@ -1,5 +1,5 @@
 import { test, expect, projectUrl, apiBase, type Seed } from "./fixtures";
-import { axeBoth, tapTargets } from "./ux";
+import { axeBoth, killLive, tapTargets } from "./ux";
 import { foldError, foldRepeats } from "../src/board";
 
 // UX2 slice 8 (recovery) and slice 9 (status, receipts, Done): a failed run is read cause-first and retried from a stage;
@@ -97,6 +97,7 @@ test.describe("Error card: retry from a stage", () => {
 
   test("a card that moved meanwhile is refused (409) and the retry destination is not applied @phone", async ({ owner, seed }) => {
     const id = await failedCard(seed);
+    await killLive(owner); // the stream would replace the stale form before the 409 path is reached
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.getByRole("button", { name: "Retry from Ready for Design" })).toBeVisible();
@@ -126,7 +127,8 @@ test.describe("A card that isn't there", () => {
     expect(await axeBoth(owner)).toEqual([]);
     await owner.screenshot({ path: "test-results/screens/ux2-card-missing.png" });
     await back.click();
-    await expect(owner.getByRole("heading", { level: 1 })).toBeVisible();
+    // Home has no h1 (an empty board: only lane headings); the old level-1 check passed only while the missing-card heading was still on screen.
+    await expect(owner.getByRole("heading", { name: "Waiting on you" })).toBeVisible();
     expect(owner.url()).not.toContain("/c/");
   });
 

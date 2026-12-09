@@ -1,4 +1,7 @@
-import { test, expect, projectUrl, axe, samplePng, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, samplePng, type Seed } from "./fixtures";
+
+// The plan and step reviews below assert the full card (the timeline, the evidence list, the change size): a decision card
+// opens as the split on a wide screen, so those tests open `/full`. The split's own checks are in split.spec.ts.
 
 const diff = "diff --git a/src/greet.ts b/src/greet.ts\n+export const greet = () => 'hi';\n";
 
@@ -44,7 +47,7 @@ test.describe("Plan review (contract)", () => {
       { title: "Document greeting", check: null },
     ]);
 
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".ask")).toHaveText("Approve this plan?");
     // Step 2 is marked and step 3 has no check: two steps stop for the owner, not one.
@@ -115,7 +118,8 @@ test.describe("Plan review (contract)", () => {
       route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "The board is busy." }) }));
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
-    await decide.getByLabel("Every step").check();
+    // click, not check(): the refusal can revert the radio before check() verifies it changed.
+    await decide.getByLabel("Every step").click();
     await expect(decide.getByRole("alert")).toContainText("Could not change when you check steps: The board is busy.");
     await expect(decide.getByLabel("Only planned stops")).toBeChecked();
     await expect(decide.locator(".stop-count")).toContainText("You review 1 of 2 steps");
@@ -150,7 +154,7 @@ test.describe("Plan review (contract)", () => {
     const id = await seed.card("Greeting feature", "Contract Review");
     await seed.contract(id, "proposed");
     await seed.steps(id, [{ title: "Do everything at once" }]);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("button", { name: "Request changes" }).click();
     await decide.getByLabel("What to change").fill("Split this into smaller steps");
@@ -164,7 +168,7 @@ test.describe("Plan review (contract)", () => {
 test.describe("Step review", () => {
   test("leads with the verdict, the server check, blockers first, and evidence tied to criteria", async ({ owner, seed }) => {
     const { id } = await stageStepReview(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
 
     await expect(decide.locator(".verdict")).toHaveText("Greeting now shows at the top of home.");
@@ -229,7 +233,7 @@ test.describe("Step review", () => {
 
   test("a retry says which attempt it is and what the owner asked for", async ({ owner, seed }) => {
     const { id } = await stageStepReview(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".step-pos")).toHaveText("Step 2 of 3 · Attempt 2");
     await expect(decide.locator(".you-asked")).toContainText("You asked:");
@@ -241,7 +245,7 @@ test.describe("Step review", () => {
     const [s] = await seed.steps(id, [{ title: "Do it", status: "presented" }]);
     const note = Array.from({ length: 9 }, (_, i) => `line ${i + 1}`).join("\n");
     await seed.attempt(s, { status: "presented", verdict: "Done.", ownerNote: note });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const ask = owner.locator(".you-asked");
     await expect(ask.locator("> pre")).toHaveText(note.split("\n").slice(0, 6).join("\n"));
     await expect(ask.locator("details pre")).toBeHidden();
@@ -252,7 +256,7 @@ test.describe("Step review", () => {
   test("the server check output opens from the keyboard and is not repeated in the evidence", async ({ owner, seed }) => {
     const { id, a2 } = await stageStepReview(seed);
     await seed.evidence(a2, "log", "Server check: dotnet test → PASS", "Passed! 12 tests", "text/plain");
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
 
     const out = decide.locator(".server-check");
@@ -273,7 +277,7 @@ test.describe("Step review", () => {
   test("an agent log that only borrows the server caption is labelled as the agent's", async ({ owner, seed }) => {
     const { id, a2 } = await stageStepReview(seed);
     await seed.evidence(a2, "log", "Server check: dotnet test → PASS", "all green, trust me", "text/plain");
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const spoof = owner.getByRole("region", { name: "Decision" }).locator(".evidence-list > li", { hasText: "Server check: dotnet test" });
     await expect(spoof).toHaveCount(1);
     await expect(spoof).toContainText("Attached by the agent");
@@ -282,7 +286,7 @@ test.describe("Step review", () => {
 
   test("compare with the previous attempt shows its note, check and evidence, loaded only when opened", async ({ owner, seed }) => {
     const { id } = await stageStepReview(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".evidence-list img")).toHaveCount(1);
 
@@ -299,7 +303,7 @@ test.describe("Step review", () => {
 
   test("Back to criterion returns focus to the criterion's evidence button", async ({ owner, seed }) => {
     const { id } = await stageStepReview(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     const show = decide.getByRole("button", { name: "Show evidence 1" });
     await show.focus();
@@ -392,7 +396,7 @@ test.describe("Step review", () => {
 
   test("timeline shows position, auto-accepts, earlier attempts, and remembers the approval mode", async ({ owner, seed }) => {
     const { id } = await stageStepReview(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     await expect(owner.getByRole("heading", { name: "Plan: Step 2 of 3" })).toBeVisible();
     const rows = owner.locator(".steps > li");

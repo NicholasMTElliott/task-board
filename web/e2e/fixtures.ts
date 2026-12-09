@@ -134,12 +134,32 @@ export class Seed {
    * A worker's claim on the card, the way PgCardClaims writes it: lease NOW()+secondsLeft (negative = expired),
    * claimed_column = the card's current column. The card shows as working only while the lease is live.
    */
-  async claim(cardId: string, o: { by?: string; secondsLeft?: number } = {}) {
+  async claim(cardId: string, o: { by?: string; secondsLeft?: number; minutesAgo?: number } = {}) {
     await this.db.query(
       `UPDATE board_card SET claim_token = 'e2e', claim_expires_utc = NOW() + make_interval(secs => $2),
-         claimed_by = $3, claimed_at_utc = NOW() - interval '1 minute', claimed_column = column_name WHERE card_id = $1`,
-      [cardId, o.secondsLeft ?? 120, o.by ?? "Cairns on HOST"],
+         claimed_by = $3, claimed_at_utc = NOW() - make_interval(mins => $4), claimed_column = column_name WHERE card_id = $1`,
+      [cardId, o.secondsLeft ?? 120, o.by ?? "Cairns on HOST", o.minutesAgo ?? 1],
     );
+  }
+
+  /** A worker's lease renewal: only `claim_expires_utc` moves. The board shows nothing new, so nothing may be announced or refetched for it. */
+  async renew(cardId: string) {
+    await this.db.query("UPDATE board_card SET claim_expires_utc = NOW() + interval '2 minutes' WHERE card_id = $1", [cardId]);
+  }
+
+  /**
+   * Listens on the board's UI channel (`aiboard_ui`, V39) for this seed's project only. Returns the payloads seen so far
+   * (`{project} {card} {L|D}`) and a stop function. Other projects' changes (other tests, a dev board) are ignored.
+   */
+  async ui(): Promise<{ payloads: string[]; stop: () => Promise<void> }> {
+    const client = new pg.Client({ connectionString: DB });
+    await client.connect();
+    const payloads: string[] = [];
+    client.on("notification", (m) => {
+      if (m.payload?.startsWith(this.project + " ")) payloads.push(m.payload);
+    });
+    await client.query("LISTEN aiboard_ui");
+    return { payloads, stop: () => client.end() };
   }
 
   async column(cardId: string): Promise<string> {
@@ -149,6 +169,11 @@ export class Seed {
   /** Another tab or an agent moves the card behind the page's back. */
   async moveCard(cardId: string, column: string) {
     await this.db.query("UPDATE board_card SET column_name = $2 WHERE card_id = $1", [cardId, column]);
+  }
+
+  /** Changes a card's priority behind the page's back (reorders the inbox; no card starts or stops needing the owner). */
+  async setPriority(cardId: string, priority: string) {
+    await this.db.query("UPDATE board_card SET priority = $2 WHERE card_id = $1", [cardId, priority]);
   }
 
   async contract(cardId: string, status: "proposed" | "approved" | "rejected" | null) {
@@ -290,6 +315,24 @@ export function samplePng(width = 160, height = 90, rgb: [number, number, number
   ]);
 }
 
+/**
+ * Ends the e2e API's LISTEN connection (the one named by `AIBOARD_E2E_LISTENER`, see playwright.config.ts) so a test can watch
+ * the live stream go down and come back. Matches that exact application name only: never a dev API's or another run's listener.
+ * Returns how many backends it ended.
+ */
+export async function killLiveListener(): Promise<number> {
+  const name = process.env.AIBOARD_E2E_LISTENER;
+  if (!name) throw new Error("AIBOARD_E2E_LISTENER is not set; the e2e API's listener can't be told apart from another one.");
+  const db = new pg.Client({ connectionString: DB });
+  await db.connect();
+  try {
+    const r = await db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [name]);
+    return r.rowCount ?? 0;
+  } finally {
+    await db.end();
+  }
+}
+
 type Fixtures = { seed: Seed; owner: Page };
 
 export const test = base.extend<Fixtures>({
@@ -308,6 +351,9 @@ export const test = base.extend<Fixtures>({
 export { expect };
 
 export const projectUrl = (s: Seed, card?: string) => `/#/p/${s.project}` + (card ? `/c/${card}` : "");
+
+/** The full card page for a card (`/full`). On a screen 64rem or wider a decision card opens as the split, so tests that assert full-card content (sections, history, timeline, the note box) open this. */
+export const fullUrl = (s: Seed, card: string) => `${projectUrl(s, card)}/full`;
 
 /** Accessibility scan (WCAG 2.1 AA, including colour contrast). Returns readable violations. */
 export async function axe(page: Page): Promise<string[]> {

@@ -8,6 +8,11 @@
 .need-count { text-decoration: none; color: var(--muted); }
 .need-count.has { color: var(--on-you); background: var(--you); padding: 0.2rem 0.7rem; border-radius: 999px; font-weight: 700; }
 .user { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
+.live-offline { margin-left: auto; color: var(--muted); font-size: var(--step--1); }
+.live-offline + .user { margin-left: 0; }
+/* The note for a failed list read; empty (so gone) when the last read worked. */
+.list-retry:empty { display: none; }
+.list-retry { color: var(--muted); font-size: var(--step--1); margin: -1rem 0 1rem; }
 @media (max-width: 40rem) {
   /* One row while it fits: picker (takes what is left, text cut with an ellipsis), count, + Card, Account. Large text wraps instead of crushing the picker. */
   .topbar { flex-wrap: wrap; gap: 0.25rem 0.5rem; padding: 0.5rem 0; margin-bottom: 1rem; position: relative; }

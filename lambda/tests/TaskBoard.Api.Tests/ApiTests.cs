@@ -62,9 +62,16 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     /// <summary>A workflow file to use instead of the repo's workflow.steps.json.</summary>
     public string? WorkflowPath { get; init; }
 
+    /// <summary>Extra configuration (e.g. <c>LiveUpdates:CoalesceMs</c>).</summary>
+    public Dictionary<string, string> Settings { get; init; } = [];
+    /// <summary>Replaces the host's <see cref="TimeProvider"/> (live stream timers).</summary>
+    public TimeProvider? Time { get; init; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment(HostEnvironment);
+        foreach (var (k, v) in Settings) builder.UseSetting(k, v);
+        if (Time is { } time) builder.ConfigureTestServices(s => s.AddSingleton(time));
         builder.UseSetting("CloudflareAccess:TeamDomain", Team);
         builder.UseSetting("CloudflareAccess:Audience", Aud);
         if (DevUser is not null) builder.UseSetting("CloudflareAccess:DevUser", DevUser);

@@ -1,6 +1,8 @@
 // Typed client for the aiboard API (lambda/src/TaskBoard.Api). Auth is the Cloudflare Access
 // cookie/header added by the edge; in local dev the API's DevUser stands in.
 
+import { noteServerDate } from "./serverTime";
+
 export type Project = { id: string; name: string };
 export type Column = { name: string; gateType: string; pipelineOrder: number };
 export type CardSummary = {
@@ -147,6 +149,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 }
 
 async function settle<T>(res: Response): Promise<T> {
+  noteServerDate(res.headers.get("date"));
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
     try {

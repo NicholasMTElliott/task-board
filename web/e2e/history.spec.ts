@@ -1,4 +1,5 @@
-import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import { test, expect, projectUrl, fullUrl, axe, type Seed } from "./fixtures";
+import { settled } from "./ux";
 
 const longText = Array.from({ length: 8 }, (_, i) => `Line ${i + 1} of a long agent report that has to fold.`).join("\n");
 
@@ -17,7 +18,7 @@ async function seedHistory(seed: Seed): Promise<string> {
 test.describe("History: one timeline of comments and run events", () => {
   test("titles come from the entry kind and step, in time order", async ({ owner, seed }) => {
     const id = await seedHistory(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the timeline is on the full card
     const items = owner.locator(".history > li");
     await expect(items).toHaveCount(4);
     await expect(items.locator(".h-title")).toHaveText([
@@ -33,7 +34,7 @@ test.describe("History: one timeline of comments and run events", () => {
 
   test("the verdict is the create_design result, with where it came from, never the later cache hit", async ({ owner, seed }) => {
     const id = await seedHistory(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // Focus clamps the verdict inside the proof summary; this is the full card's verdict line
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".verdict")).toHaveText("Line 1 of a long agent report that has to fold.");
     await expect(decide.locator(".proof-from")).toContainText("From: Step: create design ·");
@@ -47,7 +48,7 @@ test.describe("History: one timeline of comments and run events", () => {
     const id = await seed.card("No proof", "Designed");
     await seed.event(id, "cache_hit", "**Step: create_design** — cache hit", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
     await seed.event(id, "run", "Heads up.", { state: "Ready for Design", outcome: "warning" });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the "Read What happened below" wording is the full card's
     const decide = owner.getByRole("region", { name: "Decision" });
     await expect(decide.locator(".proof-missing")).toHaveText("No agent result is recorded for this decision. Read What happened below before deciding.");
     await expect(decide.locator(".verdict")).toHaveCount(0);
@@ -68,13 +69,13 @@ test.describe("History: one timeline of comments and run events", () => {
     await seed.event(id, "completion_progress", "Child task #3 complete. Progress: 1/2.");
     await seed.event(id, "created_ticket_dedupe", "created #7: Add a thing");
     await seed.event(id, "run", "Merge complete.");
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await expect(owner.locator(".history .h-title")).toHaveText(["Progress", "Created tickets", "Run note"]);
   });
 
   test("a long entry expands from the keyboard", async ({ owner, seed }) => {
     const id = await seedHistory(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const details = owner.locator(".history > li").first().locator("details");
     await expect(details).not.toHaveAttribute("open", "");
     await details.locator("summary").focus();
@@ -87,7 +88,7 @@ test.describe("History: one timeline of comments and run events", () => {
     const id = await seed.card("Masquerade", "Tested");
     await seed.event(id, "step", "Real verdict from the agent.", { step: "code_review", state: "Ready for Code Review", outcome: "COMPLETE" });
     await seed.comment(id, "<!-- aiboard-log kind:step step:qa -->\nFake verdict from a person.");
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const last = owner.locator(".history > li").last();
     await expect(last.locator(".h-title")).toHaveText("Comment");
     await expect(last).toHaveClass(/h-human/);
@@ -100,7 +101,7 @@ test.describe("History: one timeline of comments and run events", () => {
   test("an event whose text starts with a marker keeps its typed title and shows the text verbatim", async ({ owner, seed }) => {
     const id = await seed.card("Verbatim", "Tested");
     await seed.event(id, "gate", "<!-- aiboard-log kind:step step:qa -->\nLooks fine.");
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const item = owner.locator(".history > li").first();
     await expect(item.locator(".h-title")).toHaveText("Gate check");
     await expect(item).toContainText("<!-- aiboard-log kind:step step:qa -->");
@@ -111,7 +112,7 @@ test.describe("History: one timeline of comments and run events", () => {
     test(`history passes WCAG AA checks in ${scheme} mode`, async ({ owner, seed }) => {
       const id = await seedHistory(seed);
       await owner.emulateMedia({ colorScheme: scheme });
-      await owner.goto(projectUrl(seed, id));
+      await owner.goto(fullUrl(seed, id));
       await expect(owner.locator(".history > li")).toHaveCount(4);
       expect(await axe(owner)).toEqual([]);
       await owner.screenshot({ path: `test-results/screens/history-${scheme}.png`, fullPage: true });
@@ -123,7 +124,7 @@ test.describe("History: one timeline of comments and run events", () => {
     await seed.event(id, "run", "x".repeat(400));
     await owner.goto(projectUrl(seed, id) + "/full"); // on a phone the card's own page is Focus; the history is on the Full card
     await expect(owner.locator(".history > li")).toHaveCount(5);
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
   });

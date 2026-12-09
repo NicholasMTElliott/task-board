@@ -1,4 +1,5 @@
 import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import { killLive } from "./ux";
 
 // After a decision on the ticket page the receipt stays, "Review next" is focused, and nothing
 // moves the owner on by itself.
@@ -82,7 +83,7 @@ test.describe("Receipt and Review next", () => {
 
   test("a poll keeps focus on the same link and updates its target in place", async ({ owner, seed }) => {
     const { id, first } = await stageQueue(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await owner.getByRole("button", { name: "Accept step 2" }).click();
     const next = owner.getByRole("link", { name: /^Review next:/ });

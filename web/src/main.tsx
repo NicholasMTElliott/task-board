@@ -6,6 +6,7 @@ import "./styles.css";
 import { App } from "./App";
 import { EvidenceViewerProvider } from "./EvidenceViewer";
 
+// The live stream is per project, so App opens it and provides it (LiveScope).
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <EvidenceViewerProvider>

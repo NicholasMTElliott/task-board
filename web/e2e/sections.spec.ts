@@ -1,5 +1,7 @@
-import { test, expect, projectUrl, axe, DEV_USER_NAME } from "./fixtures";
-import { axeBoth, tapTargets } from "./ux";
+import { test, expect, projectUrl, fullUrl, axe, DEV_USER_NAME } from "./fixtures";
+
+// The card sections live on the full card; a decision card opens as the split on a wide screen, so these tests open `/full`.
+import { axeBoth, settled, tapTargets } from "./ux";
 
 // B5: card sections. What agents wrote (the design, reviews) shows above the decision and the
 // owner can edit it. Section text is untrusted agent output: plain text, never markup.
@@ -13,7 +15,7 @@ test.describe("Card sections", () => {
     await seed.section(id, "design", DESIGN);
     await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
 
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const panel = owner.getByRole("region", { name: "Card sections" });
     await expect(panel).toBeVisible();
     await expect(panel.locator("details.section")).toHaveCount(2);
@@ -34,7 +36,7 @@ test.describe("Card sections", () => {
 
   test("a card with no sections has no Card sections heading", async ({ owner, seed }) => {
     const id = await seed.card("Fresh", "Designed", { body: "Just a brief." });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await expect(owner.getByRole("heading", { level: 1 })).toContainText("Fresh");
     await expect(owner.getByRole("heading", { name: "Card sections" })).toHaveCount(0);
     await expect(owner.locator(".sections")).toHaveCount(0);
@@ -44,7 +46,7 @@ test.describe("Card sections", () => {
   test("edit and save shows the new text as edited by you, and the row says owner", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     await owner.getByRole("button", { name: "Edit Design" }).click();
     const box = owner.getByRole("textbox", { name: "Edit Design" });
@@ -65,7 +67,7 @@ test.describe("Card sections", () => {
   test("a section changed behind your back shows the latest next to your draft; saving needs a second look", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My careful rewrite.");
@@ -99,7 +101,7 @@ test.describe("Card sections", () => {
   test("Discard my draft drops the draft and keeps the latest text", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("Mine.");
     await seed.changeSection(id, "design", "Theirs.");
@@ -113,7 +115,7 @@ test.describe("Card sections", () => {
   test("an unsaved edit survives a reload; opening the editor alone stores nothing", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.getByRole("button", { name: "Edit Design" }).click();
     expect(await owner.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith("aiboard:s:")))).toEqual([]);
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("Half-written rewrite.");
@@ -132,7 +134,7 @@ test.describe("Card sections", () => {
   test("a draft restored after the section changed opens the compare", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("Kept draft.");
     await seed.changeSection(id, "design", "Changed while away.");
@@ -145,7 +147,7 @@ test.describe("Card sections", () => {
   test("empty text is refused with a message in an alert and nothing changes", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("   ");
@@ -162,7 +164,7 @@ test.describe("Card sections", () => {
     const id = await seed.card("Greeter CLI", "Ready for Design");
     await seed.section(id, "design", DESIGN);
     await seed.claim(id);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     await expect(owner.locator(".working-note")).toBeVisible();
     await owner.getByText("Design", { exact: true }).click(); // only the Designed stage opens the design by itself
@@ -174,7 +176,7 @@ test.describe("Card sections", () => {
   test("a worker taking the card after the editor opened refuses the save with the working message", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("Mine.");
     await seed.claim(id);
@@ -186,7 +188,7 @@ test.describe("Card sections", () => {
   test("keyboard: Tab to Edit, Enter, type, Tab to Save, Enter; focus returns to Edit", async ({ owner, seed }) => {
     const id = await seed.card("Greeter CLI", "Designed");
     await seed.section(id, "design", DESIGN);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     const edit = owner.getByRole("button", { name: "Edit Design" });
     await expect(edit).toBeVisible();
 
@@ -213,7 +215,7 @@ test.describe("Card sections", () => {
     ].join("\n");
     const id = await seed.card("Injection", "Designed");
     await seed.section(id, "design", nasty);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
 
     const text = owner.locator("details.section .section-text");
     for (const line of nasty.split("\n")) await expect(text).toContainText(line);
@@ -237,7 +239,7 @@ test.describe("Card sections", () => {
       await seed.section(id, "review_related_tickets", "No related tickets.");
       await seed.section(id, "design", DESIGN, { kind: "owner", by: "someone@example.com" });
       await seed.event(id, "step", "Design: add a CLI.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
-      await owner.goto(projectUrl(seed, id));
+      await owner.goto(fullUrl(seed, id));
       await expect(owner.locator(".section-meta").last()).toContainText("Edited by someone@example.com");
       expect(await axe(owner)).toEqual([]);
       await owner.screenshot({ path: `test-results/screens/sections-${scheme}.png`, fullPage: true });
@@ -260,7 +262,7 @@ test.describe("Card sections", () => {
     await seed.section(id, "design", long);
     await owner.goto(projectUrl(seed, id) + "/full"); // the sections live on the Full card (Focus has none)
     await expect(owner.locator(".section-text")).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 
     await owner.getByRole("button", { name: "Edit Design" }).click();

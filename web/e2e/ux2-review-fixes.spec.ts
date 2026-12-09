@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
-import { test, expect, projectUrl, samplePng, Seed } from "./fixtures";
-import { axeBoth } from "./ux";
+import { test, expect, projectUrl, fullUrl, samplePng, Seed } from "./fixtures";
+import { axeBoth, killLive } from "./ux";
 
 // Fixes from the whole-branch review of UX2: the unsaved-edit guard across layouts, one send at a time, decisions that
 // don't inherit a draft or a revealed bar, receipts on the Full card, section conflict recovery, viewer history,
@@ -123,7 +123,7 @@ test.describe("One decision is sent once", () => {
 test.describe("A decision doesn't inherit another's draft", () => {
   test("a note typed for one decision isn't offered to the next one after a poll moves the card", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the full card has the note box open
     await owner.reload();
     const note = owner.getByLabel("Note for the agent (optional)");
     await expect(note).toBeVisible();
@@ -155,7 +155,7 @@ test.describe("A decision doesn't inherit another's draft", () => {
 
   test("a send that never answers is given up after 30 s, the card is re-read, and the owner can try again", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await owner.reload();
     const decide = "**/api/projects/*/cards/*/decide";
@@ -235,7 +235,7 @@ test.describe("The receipt and the Full card @phone @phone-only", () => {
 test.describe("Section conflict recovery", () => {
   test("the compare opens when the card read works even if the questions read fails", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id)); // the sections are on the full card
     await owner.reload();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My rewrite.");
@@ -247,7 +247,7 @@ test.describe("Section conflict recovery", () => {
 
   test("a failed card read says so and offers Try again; it never resends the stale hash unseen", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.reload();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My rewrite.");
@@ -270,7 +270,7 @@ test.describe("Section conflict recovery", () => {
         return set.call(this, k, v);
       };
     });
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.reload();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     const box = owner.getByRole("textbox", { name: "Edit Design" });
@@ -305,7 +305,7 @@ test.describe("Section conflict recovery", () => {
 
   test("after a failed comparison read an open compare can't be saved until it is read again", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.reload();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill("My rewrite.");
@@ -326,7 +326,7 @@ test.describe("Section conflict recovery", () => {
 
   test("a trailing newline alone is not an unsaved edit", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.goto(projectUrl(seed, id));
+    await owner.goto(fullUrl(seed, id));
     await owner.reload();
     await owner.getByRole("button", { name: "Edit Design" }).click();
     await owner.getByRole("textbox", { name: "Edit Design" }).fill(DESIGN + "\n");
