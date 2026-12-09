@@ -290,6 +290,24 @@ The 390-wide phone matches within 5 px (step review: 170, 435, 484, 786). Every 
 
 **Status: Done 2026-12-08** (UX2 tests green: API 126; web e2e 331 = desktop 179, phone 76, phone-390 76). Manual checks still open: real soft keyboard (Android Chrome, iOS Safari), the Access round trip with a restored draft, the iPhone safe areas in landscape, pinch zoom in the viewer. Next: UX3 (live push, split inbox and focus on desktop), then Phase 3.
 
+### Stage UX3: Live push and the desktop split inbox + Focus (D15)
+
+From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox, two reading modes", §5 live stream). Plan: [plans/UX3-live-push-desktop-split.md](plans/UX3-live-push-desktop-split.md). Detail: [WebBoard.md](WebBoard.md) (Live updates, Wide screens).
+
+| # | Slice | Proof |
+|---|---|---|
+| 0 | **Harness, live audit, split audit.** `networkidle` waits replaced, kill switch `aiboard:live=off`, `Seed.renew/ui`, `waitLive`, `requestsTo`, `msUntil`, listener name for the e2e API. **Done.** | 57 desktop tests listed as assuming the full card under a forced split. |
+| 1 | **UI notifications in Postgres.** V39 notifies `aiboard_ui` with `{project} {card} {L\|D}` and never content; lease renewals are silent; the worker's `aiboard_board` is untouched. **Done.** | `BoardUiNotifyTests` (one test per table write, renewal, no-op update, rollback). |
+| 2 | **API live stream.** `LiveHub` + `GET /api/projects/{p}/live` (SSE): hello, 250 ms coalescing, ping, reset, down, bye at token expiry, age and shutdown; 204 near expiry. **Done.** | `LiveStreamTests`. |
+| 3 | **Client stream, refetch, deferral, announcements.** One stream per visible tab, watchdog, retry cap, 60 s / 10 s poll, no refetch during a send or settle, superseded-is-success, "N more cards need you" in a polite region, a quiet failure note. **Done.** | A card moved behind the page shows in **861 ms median, 1,356 ms worst** over five moves (target under 2 s; polling fallback 10 s); `requestsTo` = 0 after a lease renewal. |
+| 4 | **Elapsed time on working cards.** "Agent working · design · 12 min" from the server clock, once a minute, never in a live region. **Done.** | `unit-elapsed`, `seams.spec`. |
+| 5 | **Desktop split inbox + Focus.** At 64 rem and wider a decision card opens as the inbox pane (Needs you in rank order, Agents, Skip to decision, `aria-current`, a card that leaves the queue pinned under Open) beside the phone Focus decision; Exit focus and `/full` for the full card; narrowing hides the pane without swapping the page. **Done.** | `split.spec.ts` (16 tests, stable over 3 repeats); axe light and dark at 1280; screenshots at 1280 and 1440 in `web/test-results/screens/ux3-after/`. |
+| 6 | **Docs.** WebBoard, this stage, memory bank, README index. **Done.** | This section. |
+
+**Desktop tests moved to the full card.** Under the split a decision card at 1280 px is the Focus tree, so 50 desktop tests that assert full-card content (sections, the timeline, history, the open note box, the evidence list, the ticket head, the parent link) now open `/full` through `fullUrl(seed, id)`, and one live test opens the note box first. Their assertions are unchanged. (The slice 0 audit listed 57; the rest already pass in the Focus tree.) The five placeholder "split seam" tests were replaced by `split.spec.ts`.
+
+**Status: Done 2026-12-09** (UX3 tests green: API 149; web e2e 431 = desktop 241, phone 95, phone-390 95). Manual checks still open: SSE through the real Cloudflare Tunnel (move latency, a 10-minute idle stream, Access session expiry mid-stream, then reload), two windows on one project, and a screen reader pass (NVDA, VoiceOver) over the split, Skip to decision, `aria-current`, one announcement for a new card and silence on renewals. The owner defaults (split at 64 rem, phone Focus behaviours except the bar while typing, announce new cards) are built as defaults and not yet recorded as a decision (D17).
+
 ### Phase 3: Safe by default
 
 - Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first).
