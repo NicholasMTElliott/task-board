@@ -19,8 +19,10 @@ const BarContext = createContext<BarCtx>({});
  * A decision button. While the decision is blocked it is aria-disabled with a click guard instead of `disabled`, so the
  * reason is announced and the button stays in the tab order; while a request is in flight it is really disabled.
  */
-export function BarButton({ primary, busy, blockReason, onClick, children, buttonRef }: {
+export function BarButton({ primary, busy, blockReason, describedBy, onClick, children, buttonRef }: {
   primary?: boolean; busy?: boolean; blockReason?: string; onClick: () => void; children: ReactNode;
+  /** The id of the element that states `blockReason`, when the bar's own status line doesn't (a reason local to this button). */
+  describedBy?: string;
   buttonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const ctx = useContext(BarContext);
@@ -29,7 +31,7 @@ export function BarButton({ primary, busy, blockReason, onClick, children, butto
   return (
     <button
       ref={buttonRef} type="button" className={primary ? "primary" : undefined} data-primary={primary ? "" : undefined}
-      disabled={busy} aria-disabled={blocked || undefined} aria-describedby={blocked ? ctx.statusId : undefined}
+      disabled={busy} aria-disabled={blocked || undefined} aria-describedby={blocked ? (blockReason !== undefined && describedBy ? describedBy : ctx.statusId) : undefined}
       onClick={() => { if (!blocked) onClick(); }}
     >
       {children}

@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import "./home.css";
 import { api, type CardSummary, type Column } from "./api";
 import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
 import { parseHash } from "./route";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
+
+// Which lane disclosures the owner opened, kept for the session: Back from a ticket remounts Home, and the scroll position
+// it restores belongs to the page as it was (with the lists open).
+const openLanes = new Set<string>();
+const laneToggle = (key: string) => ({
+  open: openLanes.has(key) || undefined,
+  onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => { if (e.currentTarget.open) openLanes.add(key); else openLanes.delete(key); },
+});
 
 export function Home({ project, columns, cards, onChanged }: Props) {
   // Both the inbox and the New card page (#/p/{p}/new) render here: App re-renders on every hash change, and the
@@ -71,7 +79,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
         <h2 id="backlog-h">Backlog</h2>
         <NewCard project={project} onCreated={created} />
         {backlog.length > BACKLOG_SHOWN ? (
-          <details className="backlog-more">
+          <details className="backlog-more" {...laneToggle(`${project}:backlog`)}>
             <summary>Backlog cards ({backlog.length})</summary>
             <ul className="run-list">
               {backlog.map((c) => <Row key={c.id} project={project} card={c} lane="backlog" />)}
@@ -85,7 +93,7 @@ export function Home({ project, columns, cards, onChanged }: Props) {
       </section>
 
       {done.length > 0 && (
-        <details className="lane-done">
+        <details className="lane-done" {...laneToggle(`${project}:done`)}>
           <summary>Done ({done.length})</summary>
           <ul className="run-list">
             {done.map((c) => <Row key={c.id} project={project} card={c} lane="done" />)}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { Action, Chunk } from "./board";
 import { clock, consequenceFor } from "./board";
 import { BarButton, DecisionBar, useBarGate } from "./DecisionBar";
@@ -41,6 +41,14 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
   // The phone's note: a field behind "Add note" with Done / Cancel; Cancel puts back what was there when it opened.
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteBefore, setNoteBefore] = useState("");
+  const noteArea = useRef<HTMLTextAreaElement>(null);
+  const noteSummary = useRef<HTMLElement>(null);
+  const noteFocus = useRef<"field" | "summary" | null>(null);
+  useEffect(() => {
+    if (noteFocus.current === "field") noteArea.current?.focus();
+    else if (noteFocus.current === "summary") noteSummary.current?.focus();
+    noteFocus.current = null;
+  }, [noteOpen]);
   const ordered = [...actions.filter((a) => !a.primary), ...actions.filter((a) => a.primary)];
   const primary = actions.find((a) => a.primary);
   const buttons = ordered.map((a) => (
@@ -50,20 +58,25 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
   ));
 
   // Error cards: Retry from the chosen stage is the main action; "Park in backlog" stays beside it.
+  const retryReasonId = useId();
   const retryButton = retry && (
     <BarButton key="retry" primary busy={busy} blockReason={retry.value ? undefined : "Choose a stage to retry from first."}
-      onClick={() => onMove(retry.value, false)}>
+      describedBy={retryReasonId} onClick={() => onMove(retry.value, false)}>
       {retry.value ? `Retry from ${retry.value}` : "Retry"}
     </BarButton>
   );
   const retryPicker = retry && (
-    <label className="retry-stage">
-      Choose retry stage
-      <select value={retry.value} onChange={(e) => retry.onChange(e.target.value)}>
-        <option value="">{retry.stages.length ? "Not chosen" : "No stage available"}</option>
-        {retry.stages.map((s) => <option key={s} value={s}>{s}</option>)}
-      </select>
-    </label>
+    <div className="retry-stage">
+      <label>
+        Choose retry stage
+        <select value={retry.value} onChange={(e) => retry.onChange(e.target.value)}>
+          <option value="">{retry.stages.length ? "Not chosen" : "No stage available"}</option>
+          {retry.stages.map((s) => <option key={s} value={s}>{s}</option>)}
+        </select>
+      </label>
+      {/* What Retry's disabled state refers to (its aria-describedby points here). */}
+      {!retry.value && <p id={retryReasonId} className="retry-reason quiet">Choose a stage to retry from first.</p>}
+    </div>
   );
   const errorText = retry && headline ? <ErrorText text={headline.text} /> : null;
 
@@ -144,18 +157,20 @@ export function GenericDecision({ verdict, headline, gateChunks, missingProof, h
         : (
           <details className="add-note focus-extra" open={noteOpen}>
             {/* Controlled by this state alone (the native toggle is cancelled), so Done and Cancel can close it without racing the toggle event. */}
-            <summary onClick={(e) => {
+            <summary ref={noteSummary} onClick={(e) => {
               e.preventDefault();
               if (!noteOpen) setNoteBefore(note);
+              // Opening puts the cursor in the field; closing puts focus back on this summary, which stays on screen.
+              noteFocus.current = noteOpen ? "summary" : "field";
               setNoteOpen(!noteOpen);
             }}>{note.trim() ? "Edit note" : "Add note"}{note.trim() && !noteOpen ? " (kept)" : ""}</summary>
             <label className="note">
               Note for the agent (optional)
-              <textarea value={note} onChange={(e) => onNote(e.target.value)} rows={4} />
+              <textarea ref={noteArea} value={note} onChange={(e) => onNote(e.target.value)} rows={4} />
             </label>
             <div className="actions">
-              <button type="button" onClick={() => { onNote(noteBefore); setNoteOpen(false); }}>Cancel</button>
-              <button type="button" className="note-done" onClick={() => setNoteOpen(false)}>Done</button>
+              <button type="button" onClick={() => { onNote(noteBefore); noteFocus.current = "summary"; setNoteOpen(false); }}>Cancel</button>
+              <button type="button" className="note-done" onClick={() => { noteFocus.current = "summary"; setNoteOpen(false); }}>Done</button>
             </div>
           </details>
         )}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import "./evidence-viewer.css";
 import { api } from "./api";
+import { matchesFocusLayout } from "./viewport";
 import { EvidenceOpener, EvidenceViewerContext, describeEvidence, lookupEvidence, showEvidence, type ViewItem } from "./Evidence";
 
 // Full-screen evidence viewer. Evidence opens in a <dialog> on the same card, with where it came from, instead of a
@@ -9,9 +10,10 @@ import { EvidenceOpener, EvidenceViewerContext, describeEvidence, lookupEvidence
 // Everything shown is plain text or a file served by the artifact endpoint (images/video inline, the rest text/plain).
 
 const MAX_CHARS = 300_000;
-const phone = () => matchMedia("(max-width: 40rem)").matches;
+const phone = matchesFocusLayout;
 
-type Open = { item: ViewItem; trigger: HTMLElement | null; scrollY: number; context: string | null; criterion: string | null };
+/** `hash` = the route it opened on; `vid` = its history entry, so Forward can tell its own entry from a stale one. */
+type Open = { item: ViewItem; trigger: HTMLElement | null; scrollY: number; context: string | null; criterion: string | null; hash: string; vid: number };
 
 export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<Open | null>(null);
@@ -19,6 +21,8 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   viewRef.current = view;
   // Focus and scroll go back only once the dialog is gone from the page (a modal dialog keeps everything behind it inert).
   const pending = useRef<Open | null>(null);
+  const lastClosed = useRef<Open | null>(null);
+  const seq = useRef(0);
   useEffect(() => {
     if (!view && pending.current) {
       restore(pending.current);
@@ -29,8 +33,13 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   const open = useCallback((item: ViewItem, trigger: HTMLElement | null) => {
     if (viewRef.current) return;
     const { context, criterion } = describeEvidence(item);
-    history.pushState({ viewer: true }, "");
-    setView({ item, trigger: trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null), scrollY: scrollY, context, criterion });
+    const vid = ++seq.current;
+    history.pushState({ viewer: true, vid }, "");
+    lastClosed.current = null;
+    setView({
+      item, trigger: trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null),
+      scrollY: scrollY, context, criterion, hash: location.hash, vid,
+    });
   }, []);
 
   // "Show evidence N": the viewer on phones, the scroll-and-focus on a wide screen where the list is already inline.
@@ -41,12 +50,22 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   }, [open]);
 
   // Back (or Android Back) closes the viewer. Idempotent: a second popstate with nothing open does nothing.
+  // Forward into the entry of a viewer that was closed reopens that viewer; a viewer entry that is no longer ours (another
+  // page, or another viewer since) is stepped back over, so Back never lands on a blank stop.
   useEffect(() => {
     const onPop = () => {
       const v = viewRef.current;
-      if (!v) return;
-      pending.current = v;
-      setView(null);
+      if (v) {
+        pending.current = v;
+        lastClosed.current = v;
+        setView(null);
+        return;
+      }
+      const state = history.state as { viewer?: boolean; vid?: number } | null;
+      if (!state?.viewer) return;
+      const last = lastClosed.current;
+      if (last && last.vid === state.vid && last.hash === location.hash) setView(last);
+      else history.back();
     };
     addEventListener("popstate", onPop);
     return () => {
@@ -60,6 +79,7 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
     if (history.state?.viewer) history.back();
     else if (viewRef.current) {
       pending.current = viewRef.current;
+      lastClosed.current = viewRef.current;
       setView(null);
     }
   }, []);
@@ -74,7 +94,9 @@ export function EvidenceViewerProvider({ children }: { children: ReactNode }) {
   );
 }
 
+/** Focus and scroll go back only on the route the viewer opened on (a Back past it lands somewhere else). */
 function restore(v: Open) {
+  if (v.hash !== location.hash) return;
   if (v.trigger && v.trigger.isConnected) v.trigger.focus({ preventScroll: true });
   if (Math.abs(scrollY - v.scrollY) > 1) scrollTo(0, v.scrollY);
 }

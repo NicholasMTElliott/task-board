@@ -1,4 +1,4 @@
-import { useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import "./steps.css";
 import { api, type Attempt, type Callout, type Step, type StepsInfo } from "./api";
 import { BarButton, Composer, DecisionBar, RequestChangesButtons, useBarGate, useComposer } from "./DecisionBar";
@@ -116,8 +116,10 @@ function ApprovalModeControl({ mode, setMode, visibleLegend }: {
 
 // ── plan (contract) decision ─────────────────────────────────────────
 
-export function ContractDecision({ project, cardId, info, blockReason, compact = false, onSubmit, onDone, onFailed, onModeChanged }: {
-  project: string; cardId: string; info: StepsInfo; onSubmit: () => void; onDone: (receipt: string) => void;
+export function ContractDecision({ project, cardId, info, blockReason, compact = false, locked = false, onSubmit, onDone, onFailed, onModeChanged }: {
+  project: string; cardId: string; info: StepsInfo; onSubmit: () => boolean; onDone: (receipt: string) => void;
+  /** A decision for this card is being sent (maybe from the other layout): nothing here can be sent until it ends. */
+  locked?: boolean;
   /** Phone Focus layout: ask, proof summary, folded detail, then the bar. */
   compact?: boolean;
   /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
@@ -127,7 +129,8 @@ export function ContractDecision({ project, cardId, info, blockReason, compact =
   onModeChanged: () => void;
 }) {
   const [note, setNote, clearNote] = useNoteDraft(project, cardId, "plan");
-  const [busy, setBusy] = useState(false);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
   const { mode, setMode, err: modeErr } = useApprovalMode(project, cardId, info.approvalMode, onModeChanged);
   const stops = planStops(info.steps, mode);
@@ -139,9 +142,9 @@ export function ContractDecision({ project, cardId, info, blockReason, compact =
       setErr("Say what to change first.");
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       if (approve) await api.approveContract(project, cardId, info.steps.map((s) => s.id));
       else await api.rejectContract(project, cardId, note.trim());
@@ -249,8 +252,10 @@ function PlanSteps({ steps, stops }: { steps: Step[]; stops: PlanStops }) {
 
 // ── step decision ────────────────────────────────────────────────────
 
-export function StepDecision({ project, cardId, step, attempt, heading, blockReason, compact = false, onSubmit, onDone, onFailed }: {
-  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => void; onDone: (receipt: string) => void;
+export function StepDecision({ project, cardId, step, attempt, heading, blockReason, compact = false, locked = false, onSubmit, onDone, onFailed }: {
+  project: string; cardId: string; step: Step; attempt: Attempt; heading: string; onSubmit: () => boolean; onDone: (receipt: string) => void;
+  /** A decision for this card is being sent (maybe from the other layout): nothing here can be sent until it ends. */
+  locked?: boolean;
   /** Phone Focus layout: ask, proof summary, evidence strip, folded detail, then the bar. */
   compact?: boolean;
   /** Why sending waits (e.g. open questions couldn't be checked); what is typed stays. Unset = not blocked. */
@@ -258,8 +263,11 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
   onFailed: (message: string) => void;
 }) {
   const previous = step.attempts.find((a) => a.n === attempt.n - 1) ?? null;
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}`);
-  const [busy, setBusy] = useState(false);
+  const previousLabel = previous ? heading.replace(/Attempt \d+$/, `Attempt ${previous.n}`) : "";
+  // The note belongs to this attempt: a new attempt of the step (or another decision) starts empty; the earlier text stays in the tab.
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, `step-${step.id}-a${attempt.id}`);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
   const failed = attempt.status === "failed";
   const gate = useBarGate(compact);
@@ -273,9 +281,9 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
       setErr(failed ? "Tell the agent what to do differently." : "Say what to change first.");
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       if (accept) await api.acceptAttempt(project, attempt.id);
       else await api.rejectAttempt(project, attempt.id, note.trim());
@@ -302,7 +310,7 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
     // The strip knows its items, so the viewer opens from the item itself (the list behind the fold isn't mounted to be looked up).
     const open = (e: Attempt["evidence"][number], trigger: HTMLElement) => {
       const id = `ev-s-${e.id}`;
-      if (viewer) viewer({ elementId: id, project, evidence: e, provenance: heading }, trigger);
+      if (viewer) viewer({ elementId: id, project, evidence: e, provenance: heading, criterion: e.criterionIndex !== null ? step.doneCriteria[e.criterionIndex] ?? null : null }, trigger);
       else if (openEvidence === showEvidence) {
         setExtrasOpen(true);
         setTimeout(() => openEvidence(id), 0);
@@ -328,11 +336,11 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
           </summary>
           <Criteria step={step} attempt={attempt} />
           {/* Mounted when opened, so the images behind a closed fold aren't fetched. */}
-          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} />}
+          {extrasOpen && <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} criteria={step.doneCriteria} />}
         </details>
         {previous && (
           <LazyDisclosure className="compare focus-extra" summary={`Compare with previous attempt (${previous.n})`}>
-            <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+            <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" provenance={previousLabel} criteria={step.doneCriteria} />
           </LazyDisclosure>
         )}
         {/* A failed attempt can only be answered: its field is always open, with the main action inside it. */}
@@ -364,10 +372,10 @@ export function StepDecision({ project, cardId, step, attempt, heading, blockRea
       <ServerCheck attempt={attempt} />
       <Callouts callouts={attempt.callouts} />
       <Criteria step={step} attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix="ev-s" labelled backToCriterion provenance={heading} criteria={step.doneCriteria} />
       {previous && (
         <LazyDisclosure className="compare" summary={`Compare with previous attempt (${previous.n})`}>
-          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" />
+          <AttemptProof project={project} attempt={previous} idPrefix="ev-s-cmp" provenance={previousLabel} criteria={step.doneCriteria} />
         </LazyDisclosure>
       )}
       {/* A failed attempt can only be answered, so its box is always there; otherwise it opens on "Request changes". */}
@@ -453,7 +461,8 @@ function StepRow({ project, step, open, shownAbove, working }: {
               <ServerCheck attempt={a} />
               <Callouts callouts={a.callouts} />
               <Criteria step={step} attempt={a} />
-              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion />
+              <EvidenceList project={project} evidence={a.evidence} idPrefix="ev-s" labelled backToCriterion
+                provenance={`Step ${step.label} · Attempt ${a.n}`} criteria={step.doneCriteria} />
             </>
           )}
           {step.attempts.length > 1 && (
@@ -465,7 +474,8 @@ function StepRow({ project, step, open, shownAbove, working }: {
                     <LazyDisclosure
                       summary={<>Attempt {x.n}: {x.verdict ?? "(no result)"}
                         {x.rejectNote && <span className="reject-note"> Sent back: “{x.rejectNote}”</span>}</>}>
-                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false} />
+                      <AttemptProof project={project} attempt={x} idPrefix="ev-s-tl" lead={false}
+                        provenance={`Step ${step.label} · Attempt ${x.n}`} criteria={step.doneCriteria} />
                     </LazyDisclosure>
                   </li>
                 ))}
@@ -548,14 +558,18 @@ function LazyDisclosure({ summary, className, children }: { summary: ReactNode; 
 }
 
 /** What one earlier attempt showed: what the agent said, how the check went, and its evidence. */
-function AttemptProof({ project, attempt, idPrefix, lead = true }: { project: string; attempt: Attempt; idPrefix: string; lead?: boolean }) {
+function AttemptProof({ project, attempt, idPrefix, lead = true, provenance, criteria }: {
+  project: string; attempt: Attempt; idPrefix: string; lead?: boolean;
+  /** Which step and attempt this is ("Step 2 of 3 · Attempt 1"); the viewer shows it, never the current attempt's label. */
+  provenance: string; criteria?: string[];
+}) {
   return (
     <div className="attempt-proof">
       {lead && attempt.verdict && <p className="step-verdict">{attempt.verdict}</p>}
       {lead && attempt.rejectNote && <p className="reject-note">Sent back: “{attempt.rejectNote}”</p>}
       <p className="check-line"><CheckBadge attempt={attempt} withExit /></p>
       <ServerCheck attempt={attempt} />
-      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled />
+      <EvidenceList project={project} evidence={attempt.evidence} idPrefix={idPrefix} labelled provenance={provenance} criteria={criteria} />
     </div>
   );
 }
@@ -587,10 +601,22 @@ function Callouts({ callouts }: { callouts: Callout[] }) {
 /** One callout's text; a long blocker is capped at six lines with Show all, never hidden. */
 function CalloutText({ level, text }: { level: string; text: string }) {
   const [all, setAll] = useState(false);
-  const long = text.length > 300 || text.split("\n").length > 6;
+  const [clipped, setClipped] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  // Real overflow, not a character count: bigger text (200% zoom) or a narrow screen wraps a short blocker past six lines.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || all) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [all, text]);
+  const long = clipped || all;
   return (
     <>
-      <span className={all ? undefined : "clamp-6"}><strong>{level}</strong> {text}</span>
+      <span ref={ref} className={all ? undefined : "clamp-6"}><strong>{level}</strong> {text}</span>
       {long && <button type="button" className="link show-all" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show less" : "Show all"}</button>}
     </>
   );

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./sections.css";
 import { ApiError, api, type Section } from "./api";
-import { clearSectionDraft, readSectionDraft, writeSectionDraft } from "./drafts";
+import { clearSectionDraft, readSectionDraft, sameText, writeSectionDraft } from "./drafts";
 import { SectionConflict, type LatestSection } from "./SectionConflict";
 
 // Card sections: what agents wrote about a card (the design, reviews). The brief is separate and
@@ -32,11 +32,19 @@ type Props = {
  * editor is dirty (use it as the block reason of generic, plan and step decisions); `goToEdit` is for the
  * "Go to your edit" button.
  */
-export function useDirtySections(sections: Section[] | undefined) {
-  const [dirtyKeys, setDirtyKeys] = useState<string[]>([]);
+export function useDirtySections(project: string, cardId: string, sections: Section[] | undefined) {
+  // Editors on screen report here; a draft kept in the tab counts too, so the guard survives an editor that isn't mounted
+  // (Focus has no sections, the Full card's editors unmount when the owner leaves it) and a reload (read at render, so
+  // decisions never show enabled before the draft is known).
+  const [live, setLive] = useState<string[]>([]);
   const onDirtyChange = useCallback((key: string, dirty: boolean) => {
-    setDirtyKeys((cur) => (dirty ? (cur.includes(key) ? cur : [...cur, key]) : cur.includes(key) ? cur.filter((k) => k !== key) : cur));
+    setLive((cur) => (dirty ? (cur.includes(key) ? cur : [...cur, key]) : cur.includes(key) ? cur.filter((k) => k !== key) : cur));
   }, []);
+  const dirtyKeys = (sections ?? []).map((s) => s.key).filter((k) => {
+    if (live.includes(k)) return true;
+    const d = readSectionDraft(project, cardId, k);
+    return !!d && !sameText(d.text, d.baseContent);
+  });
   const names = dirtyKeys.map((k) => sections?.find((s) => s.key === k)?.title ?? k);
   const reason = dirtyKeys.length === 0
     ? undefined
@@ -57,11 +65,13 @@ export function goToSectionEdit(key: string | undefined) {
 }
 
 /** "Save or discard your edit to Design first…" with the button that jumps to it. Renders nothing without a reason. */
-export function DirtyEditNotice({ reason, onGo }: { reason: string | undefined; onGo: () => void }) {
+export function DirtyEditNotice({ reason, onGo, href }: { reason: string | undefined; onGo: () => void; href?: string }) {
   if (!reason) return null;
   return (
     <p className="dirty-notice" id="dirty-edit-reason">
-      {reason} <button type="button" onClick={onGo}>Go to your edit</button>
+      {reason}{" "}
+      {/* Focus has no editors: the link opens the Full card, where the draft reopens. */}
+      {href ? <a className="button" href={href}>Go to your edit</a> : <button type="button" onClick={onGo}>Go to your edit</button>}
     </p>
   );
 }
@@ -92,7 +102,7 @@ type Editor = { editing: boolean; draft: string; baseText: string; baseHash: str
 /** A draft kept from before a reload reopens the editor; one whose section changed since opens the compare. */
 function initialEditor(project: string, cardId: string, section: Section): Editor {
   const stored = readSectionDraft(project, cardId, section.key);
-  if (stored && stored.text !== stored.baseContent) {
+  if (stored && !sameText(stored.text, stored.baseContent)) {
     return {
       editing: true, draft: stored.text, baseText: stored.baseContent, baseHash: stored.baseHash, restored: true,
       conflict: stored.baseHash !== section.contentHash ? latestOf(section) : null,
@@ -127,17 +137,27 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
   latest.current = section;
 
   // Dirty = the editor is open and its text differs from what it opened with (same trailing-newline rule as startEdit).
-  const dirty = editing && draft !== baseText;
+  const dirty = editing && !sameText(draft, baseText);
   useEffect(() => {
     onDirtyChange?.(key, dirty);
     return () => onDirtyChange?.(key, false);
   }, [key, dirty, onDirtyChange]);
 
   // Keep the draft while it differs; nothing is stored for an editor that was only opened. Unmounting keeps it (reload).
+  // A write that fails (storage blocked or full) also drops an older stored draft, so a reload can't bring back stale text
+  // as "restored", and the editor says the edit won't survive one.
+  const [unkept, setUnkept] = useState(false);
+  const [retryRead, setRetryRead] = useState<{ message: string; sentHash: string } | null>(null);
   useEffect(() => {
     if (!editing) return;
-    if (draft !== baseText) writeSectionDraft(project, cardId, key, { text: draft, baseHash, baseContent: baseText });
-    else clearSectionDraft(project, cardId, key);
+    if (!sameText(draft, baseText)) {
+      const kept = writeSectionDraft(project, cardId, key, { text: draft, baseHash, baseContent: baseText });
+      if (!kept) clearSectionDraft(project, cardId, key);
+      setUnkept(!kept);
+    } else {
+      clearSectionDraft(project, cardId, key);
+      setUnkept(false);
+    }
   }, [editing, draft, baseText, baseHash, project, cardId, key]);
 
   // After leaving the editor, focus goes back to the button that opened it.
@@ -175,6 +195,7 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
     setRestored(false);
     setNotice("");
     setErr("");
+    setRetryRead(null);
     setEditing(false);
   };
 
@@ -198,13 +219,22 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
   // The server said 409. If the saved text changed, show it next to the draft; if not (an agent started working,
   // or the re-read failed) the server's own message stands and Save tries again.
   const afterRefusal = async (message: string, sentHash: string) => {
+    // `reload` is the card-only read: what decides the compare is whether THIS read worked, not unrelated ones.
     const read = await reload().then((ok) => ok !== false, () => false);
     for (let i = 0; read && i < 12 && latest.current.contentHash === sentHash; i++) await sleep(25);
     const now = latest.current;
-    if (!read || now.contentHash === sentHash) {
+    if (!read) {
+      // Nothing was compared: saying so (and offering to read again) beats letting Save resend a stale hash unseen.
+      setErr(`${message} Couldn't read the latest text to compare.`);
+      setRetryRead({ message, sentHash });
+      return;
+    }
+    setRetryRead(null);
+    if (now.contentHash === sentHash) {
       setErr(message);
       return;
     }
+    setErr("");
     focusConflict.current = true;
     setNotice("This section was saved by someone else while you were editing. Compare it with your draft below.");
     setConflict(latestOf(now));
@@ -224,6 +254,7 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
       {editing ? (
         <div className="section-edit">
           {restored && <p className="quiet">Your unsaved edit is restored.</p>}
+          {unkept && <p className="error" role="status">This edit can't be kept if you reload: the browser's storage is full or blocked. Save it, or copy it.</p>}
           {conflict && (
             <div className="conflict" ref={conflictHead} tabIndex={-1}>
               {notice
@@ -238,6 +269,9 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
             <textarea value={draft} onChange={(e) => setDraft(e.target.value)} rows={12} autoFocus={focusEditor.current} />
           </label>
           {err && <p className="error" role="alert">{err}</p>}
+          {retryRead && !conflict && (
+            <p><button type="button" disabled={busy} onClick={() => { setBusy(true); afterRefusal(retryRead.message, retryRead.sentHash).finally(() => setBusy(false)); }}>Try again</button></p>
+          )}
           <div className="actions">
             {conflict
               ? (

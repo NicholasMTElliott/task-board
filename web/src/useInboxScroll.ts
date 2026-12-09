@@ -13,7 +13,8 @@ import type { Route } from "./route";
 
 const isHome = (r: Route) => !r.card && !r.isNew;
 
-export function useInboxScroll(route: Route): void {
+/** `homeReady`: the Home list of the route's project is rendered (not the loading placeholder). */
+export function useInboxScroll(route: Route, homeReady: boolean): void {
   const positions = useRef(new Map<number, number>());
   const current = useRef<number | undefined>(undefined); // index of the entry on screen
   const y = useRef(0); // its latest scroll position
@@ -50,10 +51,15 @@ export function useInboxScroll(route: Route): void {
       current.current = (history.state as { idx: number }).idx;
     }
     if (pending.current !== null) {
-      if (isHome(route)) scrollTo(0, pending.current);
-      else scrollTo(0, 0);
-      pending.current = null;
+      if (!isHome(route)) {
+        scrollTo(0, 0);
+        pending.current = null;
+      } else if (homeReady) {
+        // Only once this project's list is on screen: on the loading placeholder there is nothing to scroll to.
+        scrollTo(0, pending.current);
+        pending.current = null;
+      }
     }
     y.current = scrollY;
-  }, [route]);
+  }, [route, homeReady]);
 }

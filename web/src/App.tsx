@@ -9,7 +9,6 @@ import { useInboxScroll } from "./useInboxScroll";
 
 export function App() {
   const [route, setRoute] = useState<Route>(parseHash);
-  useInboxScroll(route);
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [columns, setColumns] = useState<Column[]>([]);
   const [cards, setCards] = useState<CardSummary[]>([]);
@@ -41,6 +40,7 @@ export function App() {
   }, []);
 
   const project = route.project ?? projects?.[0]?.id;
+  useInboxScroll(route, !!project && cardsFor === project);
 
   // A list response older than the newest one already applied is dropped: a slow poll must not bring back an old queue
   // (and with it an old "Review next" target).

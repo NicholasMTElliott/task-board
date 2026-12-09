@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import "./evidence.css";
 import { api, type Evidence } from "./api";
+import { matchesFocusLayout } from "./viewport";
 
 // Evidence lists (images, video, diffs, logs) for steps and questions. Agent text is untrusted:
 // everything renders as plain text; files come from the artifact endpoint, which serves only
@@ -30,7 +31,7 @@ function backToCriterion(evidenceId: number) {
 export const EvidenceOpener = createContext<(elementId: string) => void>(showEvidence);
 
 /** One evidence item as the viewer needs it. `provenance` is optional text such as "Step 2 of 3 · Attempt 2"; without it the viewer reads the page. */
-export type ViewItem = { elementId: string; project: string; evidence: Evidence; provenance?: string };
+export type ViewItem = { elementId: string; project: string; evidence: Evidence; provenance?: string; criterion?: string | null };
 
 /** Opens the full-screen viewer. null (no provider) = images open in a new tab as before. `trigger` gets focus back on close. */
 export const EvidenceViewerContext = createContext<((item: ViewItem, trigger: HTMLElement | null) => void) | null>(null);
@@ -39,18 +40,12 @@ export const EvidenceViewerContext = createContext<((item: ViewItem, trigger: HT
 const registry = new Map<string, ViewItem>();
 export const lookupEvidence = (elementId: string) => registry.get(elementId);
 
-/** Where an item came from, read from the page when it opens: the question's header or the step position, and the criterion it backs. */
+/**
+ * Where an item came from and the criterion it backs, as the caller stated them (`provenance`, `criterion`). A caller that
+ * didn't says nothing: guessing from the page would label an earlier attempt's image with the current attempt.
+ */
 export function describeEvidence(item: ViewItem): { context: string | null; criterion: string | null } {
-  const el = document.getElementById(item.elementId);
-  let context = item.provenance ?? null;
-  if (!context && item.elementId.startsWith("ev-q")) {
-    const header = el?.closest("fieldset.question")?.querySelector(".q-header")?.textContent?.trim();
-    context = header ? `Question: ${header}` : "Question";
-  }
-  if (!context && item.elementId.startsWith("ev-s")) context = document.querySelector(".decide .step-pos")?.textContent?.trim() || null;
-  const li = document.getElementById(`ref-${item.evidence.id}`)?.closest("li");
-  const criterion = li?.firstChild?.textContent?.trim() || null;
-  return { context, criterion };
+  return { context: item.provenance ?? null, criterion: item.criterion ?? null };
 }
 
 /**
@@ -58,10 +53,12 @@ export function describeEvidence(item: ViewItem): { context: string | null; crit
  * (ev-s = the decision, ev-s-cmp = Compare, ev-s-tl = timeline, ev-q = a question). `labelled` shows where each item
  * came from: the server (a diff) or the agent. Logs that only repeat the server check output are left out.
  */
-export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false, provenance }: {
+export function EvidenceList({ project, evidence, idPrefix, labelled = false, backToCriterion: backable = false, provenance, criteria }: {
   project: string; evidence: Evidence[]; idPrefix: string; labelled?: boolean; backToCriterion?: boolean;
-  /** Shown in the viewer as where this evidence came from ("Step 2 of 3 · Attempt 2"). */
+  /** Shown in the viewer as where this evidence came from ("Step 2 of 3 · Attempt 2", "Question: Database"). */
   provenance?: string;
+  /** The done-criteria these items back, by `criterionIndex`; the viewer shows the one an item supports. */
+  criteria?: string[];
 }) {
   const shown = evidence.filter((e) => !e.duplicatesCheckOutput);
   if (shown.length === 0) return <p className="quiet">No evidence attached.</p>;
@@ -74,7 +71,8 @@ export function EvidenceList({ project, evidence, idPrefix, labelled = false, ba
               {e.source === "server" ? "From the server" : "Attached by the agent"}
             </span>
           )}
-          <EvidenceItem project={project} e={e} elementId={`${idPrefix}-${e.id}`} provenance={provenance} />
+          <EvidenceItem project={project} e={e} elementId={`${idPrefix}-${e.id}`} provenance={provenance}
+            criterion={e.criterionIndex !== null ? criteria?.[e.criterionIndex] ?? null : null} />
           {backable && e.criterionIndex !== null && (
             <button type="button" className="link back-to-criterion" onClick={() => backToCriterion(e.id)}>Back to criterion</button>
           )}
@@ -84,13 +82,15 @@ export function EvidenceList({ project, evidence, idPrefix, labelled = false, ba
   );
 }
 
-function EvidenceItem({ project, e, elementId, provenance }: { project: string; e: Evidence; elementId: string; provenance?: string }) {
+function EvidenceItem({ project, e, elementId, provenance, criterion }: {
+  project: string; e: Evidence; elementId: string; provenance?: string; criterion?: string | null;
+}) {
   const url = api.artifactUrl(project, e.sha256);
   const open = useContext(EvidenceViewerContext);
   useEffect(() => {
-    registry.set(elementId, { elementId, project, evidence: e, provenance });
+    registry.set(elementId, { elementId, project, evidence: e, provenance, criterion });
     return () => { if (registry.get(elementId)?.evidence === e) registry.delete(elementId); };
-  }, [elementId, project, e, provenance]);
+  }, [elementId, project, e, provenance, criterion]);
   const label = <span className="ev-caption"><span className="ev-n">{e.seq}</span> {e.caption}</span>;
   if (e.kind === "image") {
     return (
@@ -100,7 +100,7 @@ function EvidenceItem({ project, e, elementId, provenance }: { project: string; 
           onClick={(ev) => {
             if (!open) return; // no viewer: the browser opens the file in a new tab
             ev.preventDefault();
-            open({ elementId, project, evidence: e, provenance }, ev.currentTarget);
+            open({ elementId, project, evidence: e, provenance, criterion }, ev.currentTarget);
           }}
         ><img src={url} alt={e.caption} loading="lazy" /></a>
         <figcaption>{label}</figcaption>
@@ -113,6 +113,14 @@ function EvidenceItem({ project, e, elementId, provenance }: { project: string; 
         <video src={url} controls preload="metadata" />
         <figcaption>{label}</figcaption>
       </figure>
+    );
+  }
+  // On a phone (the Focus policy) diffs, logs and notes open in the viewer like images; wide screens keep them inline.
+  if (open && matchesFocusLayout()) {
+    return (
+      <button type="button" className="ev-text-open" onClick={(ev) => open({ elementId, project, evidence: e, provenance, criterion }, ev.currentTarget)}>
+        {label}
+      </button>
     );
   }
   return <TextEvidence url={url} label={label} />;

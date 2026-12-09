@@ -45,10 +45,23 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const [busy, setBusy] = useState(false);
   // Bumped when the owner submits a decision: responses to requests made before it are dropped.
   const epoch = useRef(0);
-  const [note, setNote, clearNote] = useNoteDraft(project, cardId, "generic");
+  // The note belongs to the decision it was written for (this column, entered at this time): when a poll shows another
+  // decision the field starts empty; the earlier text stays in the tab under its own key.
   // A server refusal (the card or plan changed under the owner) stays visible even if its form is replaced.
   const [refusal, setRefusal] = useState("");
-  const submitted = useCallback(() => { epoch.current++; setRefusal(""); }, []);
+  // One decision is sent at a time, whichever layout or form it came from: the lock is taken synchronously (a second tap, or
+  // a form that remounted after Details / Full card, can't send again) and given back when the send ends either way.
+  const lock = useRef(false);
+  const [locked, setLocked] = useState(false);
+  const unlock = useCallback(() => { lock.current = false; setLocked(false); }, []);
+  const submitted = useCallback((): boolean => {
+    if (lock.current) return false;
+    lock.current = true;
+    setLocked(true);
+    epoch.current++;
+    setRefusal("");
+    return true;
+  }, []);
   // After a decision the old form must not come back until a re-read has succeeded (a failed re-read keeps it hidden).
   const [settling, setSettling] = useState(false);
   const [settleFailed, setSettleFailed] = useState(false);
@@ -65,7 +78,8 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const questions = dataOf(questionsRes.res);
   const drafts = useQuestionDrafts(project, cardId, questions);
   // Section editors with unsaved text (a draft restored after a reload counts). Approving, planning and step decisions wait on it.
-  const dirty = useDirtySections(detail?.sections);
+  const dirty = useDirtySections(project, cardId, detail?.sections);
+  const [note, setNote, clearNote] = useNoteDraft(project, cardId, detail ? `generic-${detail.card.column}-${detail.card.waitingSince ?? ""}` : "generic");
 
   // The server said there is no such card (not a network failure): that screen shows even when an older read is on hand.
   const missing = cardRes.res.status === "failed" && cardRes.res.code === 404;
@@ -84,16 +98,18 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     return ok;
   }, [reloadCard, reloadSteps, reloadQuestions]);
 
-  const refused = (message: string) => { setRefusal(message); load(); };
+  const refused = (message: string) => { unlock(); setRefusal(message); load(); };
 
-  // The heading isn't rendered while the card loads, so focus waits for the first successful load.
+  // The heading isn't rendered while the card loads (and, on a phone, while the workflow loads: the layout waits for it),
+  // so focus is only recorded as done once the heading node exists.
   const loaded = detail !== undefined;
+  const layoutKnown = !phone || columns.length > 0;
   useEffect(() => {
-    if (focusHeading && loaded && !headingFocused.current) {
+    if (focusHeading && loaded && layoutKnown && !headingFocused.current && headingRef.current) {
       headingFocused.current = true;
-      headingRef.current?.focus();
+      headingRef.current.focus();
     }
-  }, [focusHeading, loaded]);
+  }, [focusHeading, loaded, layoutKnown]);
 
   // A decision was recorded: keep the receipt and put focus on what to do next.
   useEffect(() => {
@@ -158,6 +174,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const decided = (text: string) => {
     // New epoch: only reads that start now count, so a poll that began before the decision committed can't end the wait.
     epoch.current++;
+    unlock();
     setReceipt(text);
     setDecisionCount((n) => n + 1);
     setSettling(true);
@@ -200,7 +217,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       decision = (
         <>
           {questionsRes.res.status === "failed" && <RefreshBanner what="answers" onRetry={retry} />}
-          <QuestionsDecision project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} onSubmit={submitted} onDone={decided} onFailed={refused} />
+          <QuestionsDecision key={questions.map((q) => q.id).join("-")} project={project} cardId={cardId} questions={questions} drafts={drafts} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} />
         </>
       );
     } else if (lane === "you" && planOrStepColumn) {
@@ -215,15 +232,15 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
         );
         if (planDecision) {
           againAsk = "Approve this plan?";
-          decision = <>{banner}<ContractDecision project={project} cardId={cardId} info={steps} blockReason={blockReason} compact={focus} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
+          decision = <>{banner}<ContractDecision key={`plan-${steps.steps.map((s) => s.id).join("-")}`} project={project} cardId={cardId} info={steps} blockReason={blockReason} compact={focus} locked={locked} onSubmit={submitted} onDone={decided} onFailed={refused} onModeChanged={reloadSteps} /></>;
         } else if (stepDecision) {
           stepShown = true;
           againAsk = `Check step ${stepNow!.label}.`;
           decision = (
             <>
               {banner}
-              <StepDecision key={stepNow!.id} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
-                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason} compact={focus}
+              <StepDecision key={`${stepNow!.id}-${attemptNow!.id}`} project={project} cardId={cardId} step={stepNow!} attempt={attemptNow!}
+                heading={stepHeading(steps.steps, stepNow!, attemptNow!)} blockReason={blockReason} compact={focus} locked={locked}
                 onSubmit={submitted} onDone={decided} onFailed={refused} />
             </>
           );
@@ -252,9 +269,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       setActionErr("Write your answer first.");
       return;
     }
+    if (!submitted()) return;
     setBusy(true);
     setActionErr("");
-    submitted();
     try {
       // The note and the move are one request: either both happen or neither, and it is refused
       // if the card left the column the owner was looking at.
@@ -272,13 +289,14 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
   // Manual "Move to…" only moves; it never posts the decision note.
   const manualMove = async (to: string) => {
+    if (!submitted()) return;
     setBusy(true);
     setActionErr("");
-    submitted();
     try {
       await api.move(project, cardId, to);
       decided(receiptFor(to, false));
     } catch (x) {
+      unlock();
       setActionErr((x as Error).message);
     } finally {
       setBusy(false);
@@ -295,18 +313,21 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     ? { stages, value: retryTo ?? failedStage(headline, stages), onChange: setRetryTo }
     : undefined;
   const genericNode = showDecide && (
-    <GenericDecision verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
-      ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy} blockReason={blockReason}
+    // Keyed by the decision it is for, so a revealed bar or an open note never carries over to the next decision.
+    <GenericDecision key={`${card.column}-${card.waitingSince ?? ""}`} verdict={verdict} headline={headline} gateChunks={gateChunks} missingProof={missingProof} hasHistory={chunks.length > 0}
+      ask={ask} answering={answering} note={note} onNote={setNote} actionErr={actionErr} busy={busy || locked} blockReason={blockReason}
       actions={actionsFor(card, columns)} onMove={move} compact={focus} readMore={readMore} retry={retryPlan}
       brief={focus && card.column === "Backlog" && detail.body ? detail.body : undefined} />
   );
   const dismissReceipt = () => { setReceipt(""); headingRef.current?.focus(); };
+  // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue. Same on a
+  // phone's Full card (reached from the receipt's Details), so a live bar never sits under a receipt.
+  const again = phone && !!receipt && !settling && againAsk !== "";
+  const fullHref = `#/p/${project}/c/${cardId}/full`;
 
   if (focus) {
-    // The card needs the owner again after their decision: the receipt stays, and no bar shows until they continue.
-    const again = !!receipt && !settling && againAsk !== "";
-    // The card moved on behind the owner's back (an agent took it, or another tab moved it).
-    const gone = !receipt && !settling && lane !== "you" && lane !== "backlog";
+    // The card moved on behind the owner's back (an agent took it, or another tab moved it); never after the owner's own decision.
+    const gone = decisionCount === 0 && !settling && lane !== "you" && lane !== "backlog";
     return (
       <article className="ticket ticket-focus">
         <FocusHeader project={project} card={card} headingRef={headingRef} />
@@ -326,6 +347,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
         {!again && !gone && (
           <>
             {dependencyNote}
+            {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} href={fullHref} />}
             {decision}
             {genericNode}
           </>
@@ -376,15 +398,17 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       {!decision && !showDecide && dependencyNote}
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
-        working={!!card.working} user={user} reload={load} onDirtyChange={dirty.onDirtyChange} />
+        working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} />
 
       {(decision || showDecide) && dependencyNote}
 
-      {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} />}
+      {again && <NeedsAgain ask={againAsk} onContinue={dismissReceipt} />}
 
-      {decision}
+      {!again && (stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} />}
 
-      {genericNode}
+      {!again && decision}
+
+      {!again && genericNode}
 
       {detail.children.length > 0 && (
         <section aria-labelledby="children-h">

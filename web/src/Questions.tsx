@@ -9,14 +9,17 @@ import type { Draft, QuestionDrafts } from "./drafts";
 // options with pros, cons and what happens next. The owner can always type their own answer.
 // All agent text renders as plain text.
 
-export function QuestionsDecision({ project, cardId, questions, drafts, compact = false, onSubmit, onDone, onFailed }: {
+export function QuestionsDecision({ project, cardId, questions, drafts, compact = false, locked = false, onSubmit, onDone, onFailed }: {
   project: string; cardId: string; questions: Question[]; drafts: QuestionDrafts;
   /** Phone Focus layout: the bar is pinned to the bottom of the screen. */
   compact?: boolean;
-  /** Called when a send starts: the page drops responses to requests made before it. */
-  onSubmit: () => void; onDone: (receipt: string) => void; onFailed: (message: string) => void;
+  /** A decision for this card is being sent (maybe from the other layout). */
+  locked?: boolean;
+  /** Called when a send starts: the page drops responses to requests made before it. false = another send holds the card; do nothing. */
+  onSubmit: () => boolean; onDone: (receipt: string) => void; onFailed: (message: string) => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [sending, setBusy] = useState(false);
+  const busy = sending || locked;
   const [err, setErr] = useState("");
 
   const draft = (q: Question): Draft => drafts.get(q);
@@ -42,9 +45,9 @@ export function QuestionsDecision({ project, cardId, questions, drafts, compact 
       jump(missing[0]);
       return;
     }
+    if (!onSubmit()) return;
     setBusy(true);
     setErr("");
-    onSubmit();
     try {
       const answers: Answer[] = questions.map((q) => ({
         questionId: q.id, selected: draft(q).selected, text: draft(q).text.trim() || null,
@@ -135,7 +138,7 @@ function QuestionBlock({ project, q, d, frozen, onChange, fieldsetRef }: {
       </legend>
       {q.context && <p className="q-context">{q.context}</p>}
       {q.evidence.length > 0 && (
-        <EvidenceList project={project} idPrefix="ev-q" evidence={q.evidence.map((e, i) => ({
+        <EvidenceList project={project} idPrefix="ev-q" provenance={q.header ? `Question: ${q.header}` : "Question"} evidence={q.evidence.map((e, i) => ({
           id: q.id * 100 + i, seq: i + 1, kind: e.kind, caption: e.caption, criterionIndex: null,
           sha256: e.sha256, contentType: e.contentType, bytes: e.bytes,
         }))} />

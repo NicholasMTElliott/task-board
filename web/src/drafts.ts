@@ -116,15 +116,22 @@ export function useQuestionDrafts(project: string, cardId: string, questions: Qu
 /** One note (step or plan send-back note, generic decision note) kept per card. */
 export function useNoteDraft(project: string, cardId: string, kind: string): [string, (v: string) => void, () => void] {
   const key = noteKey(project, cardId, kind);
-  const [value, setValue] = useState(() => store.get(key) ?? "");
+  // The note belongs to `kind`: when it changes (the decision became another one) the field shows what was kept for that
+  // decision, not the old one's text, which stays stored under its own key.
+  const [held, setHeld] = useState(() => ({ key, value: store.get(key) ?? "" }));
+  let value = held.value;
+  if (held.key !== key) {
+    value = store.get(key) ?? "";
+    setHeld({ key, value });
+  }
   const set = useCallback((v: string) => {
-    setValue(v);
+    setHeld({ key, value: v });
     if (v) store.set(key, v);
     else store.remove(key);
   }, [key]);
   const clear = useCallback(() => {
     store.remove(key);
-    setValue("");
+    setHeld({ key, value: "" });
   }, [key]);
   return [value, set, clear];
 }
@@ -146,6 +153,9 @@ export function readSectionDraft(project: string, cardId: string, key: string): 
   } catch { /* ignore a corrupt entry */ }
   return null;
 }
+
+/** One trailing newline is not a difference: a draft and its base are compared after the same normalisation everywhere. */
+export const sameText = (a: string, b: string) => a.replace(/\n$/, "") === b.replace(/\n$/, "");
 
 /** True when the draft was stored. */
 export function writeSectionDraft(project: string, cardId: string, key: string, draft: SectionDraft): boolean {
