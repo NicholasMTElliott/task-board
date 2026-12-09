@@ -171,6 +171,11 @@ export class Seed {
     await this.db.query("UPDATE board_card SET column_name = $2 WHERE card_id = $1", [cardId, column]);
   }
 
+  /** Changes a card's priority behind the page's back (reorders the inbox; no card starts or stops needing the owner). */
+  async setPriority(cardId: string, priority: string) {
+    await this.db.query("UPDATE board_card SET priority = $2 WHERE card_id = $1", [cardId, priority]);
+  }
+
   async contract(cardId: string, status: "proposed" | "approved" | "rejected" | null) {
     await this.db.query("UPDATE board_card SET contract_status = $2 WHERE card_id = $1", [cardId, status]);
   }

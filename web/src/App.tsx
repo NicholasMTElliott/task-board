@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type CardSummary, type Column, type Project } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, type CardSummary, type Column, type Project } from "./api";
 import { Home } from "./Home";
 import { Ticket } from "./Ticket";
 import { TopBar } from "./TopBar";
@@ -7,11 +7,20 @@ import { laneOf, rankForOwner } from "./board";
 import { go, parseHash, type Route } from "./route";
 import { useInboxScroll } from "./useInboxScroll";
 import { InboxPane } from "./InboxPane";
-import { pollMs, useLive } from "./live";
+import { LiveScope, pollMs, useLiveStream } from "./live";
+import { serverNow } from "./serverTime";
 import type { TicketLayout } from "./viewport";
 
+/** How long a lease must be gone before the page looks again (the DB doesn't change when a lease runs out, so nothing notifies). */
+const LEASE_GRACE_MS = 2_000;
+const LEASE_FLOOR_MS = 5_000;
+/** New cards that need the owner are announced together after this long. */
+const ANNOUNCE_MERGE_MS = 2_000;
+const ANNOUNCE_CLEAR_MS = 8_000;
+/** Not live for this long: the top bar says so. */
+const OFFLINE_NOTE_MS = 30_000;
+
 export function App() {
-  const { status: liveStatus } = useLive();
   // What the open ticket latched. The inbox pane shows only for "split"; it stays while the next ticket is loading
   // (no flicker between two split cards) and goes when a ticket reports "page" or the route leaves the ticket.
   const [layout, setLayout] = useState<TicketLayout>("page");
@@ -47,6 +56,8 @@ export function App() {
   }, []);
 
   const project = route.project ?? projects?.[0]?.id;
+  const live = useLiveStream(project);
+  const liveStatus = live.status;
   useEffect(() => {
     if (!route.card) setLayout("page");
   }, [route.card]);
@@ -60,21 +71,43 @@ export function App() {
   // answer can't replace the list under a page that is being restored.
   const activeProject = useRef(project);
   activeProject.current = project;
+  // A failed list read shows a note that clears on the next success; being signed out is the one failure that won't clear itself.
+  const [listFailed, setListFailed] = useState(false);
+  const lastListFetch = useRef(0);
   const refresh = useCallback(() => {
     if (!project) return;
     const mine = ++listStarted.current;
+    lastListFetch.current = Date.now();
     api.cards(project).then((cs) => {
       if (activeProject.current !== project) return;
       if (mine < listApplied.current) return;
       listApplied.current = mine;
       setCards(cs);
       setCardsFor(project);
-    }).catch((e) => setError(e.message));
+      setListFailed(false);
+    }).catch((e: Error) => {
+      if (activeProject.current !== project) return;
+      if (e instanceof ApiError && e.status === 401) setError(e.message);
+      else setListFailed(true);
+    });
   }, [project]);
 
-  // Poll while the page is visible so agent progress shows up without a reload.
+  // The stream says cards changed: look again soon (trailing 300 ms debounce, at most one read a second).
+  const soonTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const refreshSoon = useCallback(() => {
+    clearTimeout(soonTimer.current);
+    soonTimer.current = setTimeout(refresh, Math.max(300, 1000 - (Date.now() - lastListFetch.current)));
+  }, [refresh]);
+  useEffect(() => () => clearTimeout(soonTimer.current), [refreshSoon]);
+  const { subscribe } = live;
+  useEffect(
+    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0) refreshSoon(); }),
+    [subscribe, refreshSoon],
+  );
+
+  // First read of a project; then a safety-net poll while the page is visible (60 s with a confirmed stream, else 10 s).
+  useEffect(() => { refresh(); }, [refresh]);
   useEffect(() => {
-    refresh();
     const t = setInterval(() => document.visibilityState === "visible" && refresh(), pollMs(liveStatus));
     return () => clearInterval(t);
   }, [refresh, liveStatus]);
@@ -82,10 +115,81 @@ export function App() {
   // The owner's queue, in the order Home shows it: what "Review next" on a ticket points into.
   const queue = rankForOwner((cardsFor === project ? cards : []).filter((c) => laneOf(c, columns) === "you"));
   const needYou = queue.length;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+
+  // A lease that runs out changes nothing in the database, so nothing notifies: look again just after the earliest one ends
+  // (never sooner than 5 s from now; once per distinct end time).
+  const earliestLease = useMemo(() => {
+    let min: string | null = null;
+    for (const c of cardsFor === project ? cards : []) {
+      if (c.working && (min === null || Date.parse(c.working.until) < Date.parse(min))) min = c.working.until;
+    }
+    return min;
+  }, [cards, cardsFor, project]);
+  useEffect(() => {
+    if (!earliestLease) return;
+    const t = setTimeout(refresh, Math.max(LEASE_FLOOR_MS, Date.parse(earliestLease) + LEASE_GRACE_MS - serverNow()));
+    return () => clearTimeout(t);
+  }, [earliestLease, refresh]);
+
+  // Cards that newly need the owner are announced (politely, together). Silent on the first read of a project, on reorders,
+  // removals and lease renewals (the ids in the "you" lane didn't change), and for a card the owner just decided on this tab.
+  const [announcement, setAnnouncement] = useState("");
+  const baseline = useRef<{ project: string; ids: Set<string> } | null>(null);
+  const decidedHere = useRef(new Map<string, number>()); // card id -> first list read that started after the decision
+  const pendingNew = useRef(new Map<string, string>());
+  const announceTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const clearTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => {
+    if (!project || cardsFor !== project || columns.length === 0) return;
+    const now = new Set(queueRef.current.map((c) => c.id));
+    const base = baseline.current;
+    const own = decidedHere.current;
+    if (base && base.project === project) {
+      for (const c of queueRef.current) if (!base.ids.has(c.id) && !own.has(c.id)) pendingNew.current.set(c.id, c.title);
+      if (pendingNew.current.size > 0) {
+        clearTimeout(announceTimer.current);
+        announceTimer.current = setTimeout(() => {
+          // Whatever is still waiting on the owner when the merge window ends.
+          const still = new Set(queueRef.current.map((c) => c.id));
+          const items = [...pendingNew.current].filter(([id]) => still.has(id));
+          pendingNew.current.clear();
+          if (items.length === 0) return;
+          setAnnouncement(items.length === 1 ? `1 more card needs you: #${items[0][0]} ${items[0][1]}.` : `${items.length} more cards need you.`);
+          clearTimeout(clearTimer.current);
+          clearTimer.current = setTimeout(() => setAnnouncement(""), ANNOUNCE_CLEAR_MS);
+        }, ANNOUNCE_MERGE_MS);
+      }
+    } else {
+      pendingNew.current.clear();
+    }
+    for (const [id, from] of own) if (from <= listApplied.current) own.delete(id);
+    baseline.current = { project, ids: now };
+  }, [cards, cardsFor, columns, project]);
+  useEffect(() => () => { clearTimeout(announceTimer.current); clearTimeout(clearTimer.current); }, []);
+  // The owner's own decision on a card: the read that follows must not announce it.
+  const decided = useCallback((id: string) => {
+    decidedHere.current.set(id, listStarted.current + 1);
+    refresh();
+  }, [refresh]);
+
+  // Not live for a while: say so quietly, in the top bar.
+  const [offline, setOffline] = useState(false);
+  useEffect(() => {
+    if (liveStatus === "live") { setOffline(false); return; }
+    const t = setTimeout(() => setOffline(true), OFFLINE_NOTE_MS);
+    return () => clearTimeout(t);
+  }, [liveStatus]);
 
   return (
+    <LiveScope value={live}>
     <div className="shell">
-      <TopBar live={liveStatus} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
+      <TopBar live={liveStatus} liveOffNote={offline} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
+
+      {/* Polite, merged, never a status role: existing status locators can't match it. */}
+      <div className="visually-hidden" aria-live="polite" aria-atomic="true" data-testid="live-announcer">{announcement}</div>
+      <div className="list-retry" aria-live="polite" data-testid="list-retry">{listFailed ? "Can't reach the board. Retrying…" : null}</div>
 
       {error && (
         <p className="banner error" role="alert">
@@ -111,11 +215,12 @@ export function App() {
                 response for the previous card can never be sent to or shown on this one. */}
             <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
               queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view}
-              onChanged={refresh} onLayout={setLayout} />
+              onChanged={() => decided(route.card!)} onLayout={setLayout} />
           </div>
         )}
       </main>
     </div>
+    </LiveScope>
   );
 }
 

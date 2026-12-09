@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import "./focus.css";
 import type { CardSummary } from "./api";
 
@@ -74,8 +74,15 @@ export function NeedsAgain({ ask, onContinue }: { ask: string; onContinue: () =>
 
 /** The card moved on while the owner had it open (another tab, an agent, a worker took it). */
 export function NoLongerNeeds({ project, card, next }: { project: string; card: CardSummary; next: CardSummary | undefined }) {
+  // The decision the owner may have been in is gone from the page. When that left focus on <body>, the notice takes it
+  // (it is the one thing a live update may focus); focus anywhere else stays where it is.
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (!active || active === document.body) ref.current?.focus();
+  }, []);
   return (
-    <section className="focus-notice no-longer" aria-label="Status">
+    <section ref={ref} tabIndex={-1} className="focus-notice no-longer" aria-label="Status">
       <p>This card no longer needs you: it's in {card.column}.</p>
       <p className="receipt-next">
         <a className="inbox-link" href={`${cardLink(project, card.id)}/full`}>Full card</a>

@@ -80,7 +80,7 @@ public static class LiveApi
         {
             await res.StartAsync(ct);
             await WriteAsync(res, $"retry: {o.RetryMs}\n\n", ct);
-            await WriteAsync(res, Frame("hello", JsonSerializer.Serialize(new { serverTime = time.GetUtcNow().ToString("O"), live = hub.Listening })), ct);
+            await WriteAsync(res, Frame("hello", JsonSerializer.Serialize(new { serverTime = time.GetUtcNow().ToString("O"), live = hub.Listening, heartbeat = (int)heartbeat.TotalSeconds })), ct);
             var nextPing = time.GetUtcNow() + heartbeat;
 
             while (true)

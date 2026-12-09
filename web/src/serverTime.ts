@@ -12,6 +12,12 @@ export function noteServerDate(header: string | null) {
   if (!Number.isNaN(server)) skewMs = server + 500 - Date.now();
 }
 
+/** Record the server's clock from an ISO time with millisecond precision (the live stream's `hello`). Ignores an unreadable value. */
+export function noteServerTime(iso: string) {
+  const server = Date.parse(iso);
+  if (!Number.isNaN(server)) skewMs = server - Date.now();
+}
+
 /** Now, in server time (ms since epoch). */
 export const serverNow = () => Date.now() + skewMs;
 

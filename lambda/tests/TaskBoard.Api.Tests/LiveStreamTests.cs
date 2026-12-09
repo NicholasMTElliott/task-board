@@ -120,7 +120,7 @@ public class LiveStreamTests
     [Fact]
     public async Task Headers_AndHelloFirst()
     {
-        await using var f = new ApiFactory { Settings = { ["LiveUpdates:RetryMs"] = "1234" } };
+        await using var f = new ApiFactory { Settings = { ["LiveUpdates:RetryMs"] = "1234", ["LiveUpdates:HeartbeatSeconds"] = "7" } };
         await WithAsync(f, async db =>
         {
             await using var sse = await OpenAsync(f, db.Project);
@@ -131,6 +131,7 @@ public class LiveStreamTests
             var hello = await sse.ExpectAsync("hello");
             Assert.True(hello.Data.GetProperty("live").GetBoolean());
             Assert.True(DateTimeOffset.TryParse(hello.Data.GetProperty("serverTime").GetString(), out _));
+            Assert.Equal(7, hello.Data.GetProperty("heartbeat").GetInt32()); // the client's watchdog is 2.5 x this
         });
     }
 

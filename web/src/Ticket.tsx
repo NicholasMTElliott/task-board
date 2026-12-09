@@ -11,6 +11,7 @@ import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
 import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
 import { pollMs, useLive } from "./live";
 import { useMinuteClock } from "./useMinuteClock";
+import { serverNow } from "./serverTime";
 import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
@@ -42,7 +43,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const focusScreen = phone || wide;
   const focusLatch = useRef<boolean | null>(null);
   const now = useMinuteClock();
-  const { status: liveStatus } = useLive();
+  const { status: liveStatus, subscribe } = useLive();
   // Moving between Focus and the Full card puts focus on the new page's heading.
   const shownView = useRef(view);
   useEffect(() => {
@@ -150,6 +151,37 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     const t = setInterval(() => document.visibilityState === "visible" && background(), pollMs(liveStatus));
     return () => clearInterval(t);
   }, [background, liveStatus]);
+
+  // The stream says this card (or one it shows: a blocker, a child, the parent) changed: read again soon (trailing 250 ms
+  // debounce, at most one read a second). `background` waits out a send or a settle.
+  const lastLive = useRef(0);
+  const soonTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const loadSoon = useCallback(() => {
+    clearTimeout(soonTimer.current);
+    soonTimer.current = setTimeout(() => { lastLive.current = Date.now(); background(); }, Math.max(250, 1000 - (Date.now() - lastLive.current)));
+  }, [background]);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  useEffect(() => {
+    const off = subscribe((e) => {
+      if (e.type === "reset") return loadSoon();
+      if (e.list.includes(cardId) || e.detail.includes(cardId)) return loadSoon();
+      const d = detailRef.current;
+      if (!d) return;
+      const shown = new Set<string>([...d.blockedBy.map((b) => b.id), ...d.children.map((c) => c.id), ...(d.parent ? [d.parent.id] : [])]);
+      if (e.list.some((id) => shown.has(id))) loadSoon();
+    });
+    return () => { off(); clearTimeout(soonTimer.current); };
+  }, [subscribe, cardId, loadSoon]);
+
+  // A lease that runs out changes nothing in the database, so nothing notifies: read again just after it ends
+  // (never sooner than 5 s from now; once per distinct end time).
+  const leaseUntil = detail?.card.working?.until;
+  useEffect(() => {
+    if (!leaseUntil) return;
+    const t = setTimeout(background, Math.max(5_000, Date.parse(leaseUntil) + 2_000 - serverNow()));
+    return () => clearTimeout(t);
+  }, [leaseUntil, background]);
 
   // Tell the app which page this opening latched (the inbox pane shows only for "split"), once it is known.
   const latchedSplit = useRef(false);

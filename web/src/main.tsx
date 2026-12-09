@@ -5,14 +5,12 @@ import "@fontsource/atkinson-hyperlegible/700.css";
 import "./styles.css";
 import { App } from "./App";
 import { EvidenceViewerProvider } from "./EvidenceViewer";
-import { LiveProvider } from "./live";
 
+// The live stream is per project, so App opens it and provides it (LiveScope).
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <LiveProvider>
-      <EvidenceViewerProvider>
-        <App />
-      </EvidenceViewerProvider>
-    </LiveProvider>
+    <EvidenceViewerProvider>
+      <App />
+    </EvidenceViewerProvider>
   </StrictMode>,
 );

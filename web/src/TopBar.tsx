@@ -21,12 +21,15 @@ function usePhone() {
  * On a phone it is one row: the picker (shortened to fit), the count, "+ Card" (the New card page) and an Account
  * disclosure that holds the email; the wordmark is left out (the count links to the inbox).
  */
-export function TopBar({ projects, project, needYou, user, live }: {
+export function TopBar({ projects, project, needYou, user, live, liveOffNote }: {
   projects: Project[] | null; project: string | undefined; needYou: number | null; user: string;
   /** Live-update status, exposed as `data-live` for tests; nothing is shown. */
   live: LiveStatus;
+  /** Not live for a while: say so quietly (on a phone inside the Account panel, where there is room). Plain text, never a live region. */
+  liveOffNote?: boolean;
 }) {
   const phone = usePhone();
+  const offNote = liveOffNote ? <span className="live-offline" data-testid="live-offline">Live updates off · checking every 10 s</span> : null;
   return (
     <header className="topbar" data-live={live}>
       {!phone && <a className="wordmark" href="#/">aiboard</a>}
@@ -50,10 +53,10 @@ export function TopBar({ projects, project, needYou, user, live }: {
         ? (
           <details className="account">
             <summary>Account</summary>
-            <p className="account-panel">{user}</p>
+            <p className="account-panel">{user}{offNote && <><br />{offNote}</>}</p>
           </details>
         )
-        : <span className="user">{user}</span>}
+        : <>{offNote}<span className="user">{user}</span></>}
     </header>
   );
 }

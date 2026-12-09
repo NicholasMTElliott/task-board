@@ -1,5 +1,5 @@
 import { test, expect, projectUrl, axe } from "./fixtures";
-import { forceSplit, killLive, liveState, settled } from "./ux";
+import { forceSplit, killLive, liveState, settled, waitLive } from "./ux";
 
 // UX3 batch A2: the seams the live stream and the split are built on. Nothing here depends on a stream: live status is
 // "off", the poll is 10 s, elapsed time shows on working cards, a decision defers background reads, and the split
@@ -64,11 +64,11 @@ test.describe("Live status seam", () => {
     await expect(owner.locator(".need-count")).toHaveText("2 need you");
   });
 
-  test("the kill switch is optional: without it the status is off too (no stream yet)", async ({ owner, seed }) => {
+  test("without the kill switch the stream opens and the status becomes live", async ({ owner, seed }) => {
     await seed.card("First", "Tested");
     await owner.goto(projectUrl(seed));
     await expect(owner.locator(".need-count")).toBeVisible();
-    expect(await liveState(owner)).toBe("off");
+    await waitLive(owner);
   });
 });
 
