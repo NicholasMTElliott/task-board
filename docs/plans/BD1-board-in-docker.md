@@ -214,7 +214,7 @@ Every compose call uses `docker compose -p task-board -f docker-compose.yml -f d
 
 ## Decision to record
 
-- **D20:** Board server components (Postgres, migrations, API + UI, tunnel) run only in Docker; nothing of the board server runs on the host. The worker moves into Docker with Phase 3/4 (no Docker socket; broker). Agents for specific projects may get host exceptions, each as its own decision. Development and tests keep the host API on loopback with dev-login. (D18/D19 are in PR #126.)
+- **D20:** Board server components (Postgres, migrations, API + UI, tunnel) run only in Docker; nothing of the board server runs on the host. The worker moves into Docker with Phase 3/4 (no Docker socket; broker). Agents for specific projects may get host exceptions, each as its own decision. Development and tests keep the host API on loopback with dev-login.
 
 ## Review amendments
 

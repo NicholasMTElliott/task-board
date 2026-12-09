@@ -312,6 +312,8 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 
 - Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first).
 - Remove the `--unsafe` host executors, the Docker socket mount, and host networking.
+- Model gateway as the only route to model providers, and a built-in tool allowlist per role (D18; [plan](plans/P3-research-and-tool-services.md) P3-a, P3-b). Subscription auth only on a single-user setup (D19, P3-c).
+- Then two Phase 3b tracks from the same plan: a read-only research agent (web reader, untrusted research section, Research Review gate), and Tripo through the host broker with credit approvals.
 
 **Exit**: a red-team card showing an injected prompt trying exfiltration, the Docker socket, and a host path, with all three denied.
 
