@@ -8,7 +8,9 @@ import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt } from "./Focus";
-import { useFocusLayout } from "./viewport";
+import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
+import { pollMs, useLive } from "./live";
+import { useMinuteClock } from "./useMinuteClock";
 import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
@@ -22,9 +24,11 @@ type Props = {
   /** "full" = the Full card view (`#/p/{p}/c/{id}/full`); unset = the card's own page, which is Focus on a phone for a decision. */
   view?: "full";
   onChanged: () => void;
+  /** Told once the card and workflow have loaded, and again if `view` changes: "split" when this opening latched Focus on a wide screen (the app shows the inbox pane), else "page". */
+  onLayout?: (layout: TicketLayout) => void;
 };
 
-export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged }: Props) {
+export function Ticket({ project, cardId, columns, user, queue, cards, focusHeading, view, onChanged, onLayout }: Props) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const missingRef = useRef<HTMLAnchorElement>(null);
   // The stage chosen for a retry belongs to the failure it was chosen for (the column entry): a card that fails again starts unchosen.
@@ -33,7 +37,12 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const headingFocused = useRef(false);
   // Focus layout (phone, a card that is a decision): decided once, when the card and the workflow have loaded.
   const phone = useFocusLayout();
+  // A wide screen with the split switched on gets the same Focus tree (see viewport.ts: off unless opted in).
+  const wide = useSplitLayout();
+  const focusScreen = phone || wide;
   const focusLatch = useRef<boolean | null>(null);
+  const now = useMinuteClock();
+  const { status: liveStatus } = useLive();
   // Moving between Focus and the Full card puts focus on the new page's heading.
   const shownView = useRef(view);
   useEffect(() => {
@@ -64,7 +73,12 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     return true;
   }, []);
   // After a decision the old form must not come back until a re-read has succeeded (a failed re-read keeps it hidden).
-  const [settling, setSettling] = useState(false);
+  const [settling, setSettlingState] = useState(false);
+  // Mirror of `settling` readable from timers and callbacks without waiting for a render.
+  const settlingRef = useRef(false);
+  const setSettling = useCallback((v: boolean) => { settlingRef.current = v; setSettlingState(v); }, []);
+  // A background read (the poll) came due while a decision was being sent or settled: it runs once that ends.
+  const deferred = useRef(false);
   const [settleFailed, setSettleFailed] = useState(false);
   // Counts recorded decisions. Focus moves to "Review next" once per decision, even when the receipt text repeats.
   const [decisionCount, setDecisionCount] = useState(0);
@@ -98,7 +112,18 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     const ok = (await Promise.all([reloadSteps(), reloadQuestions(), reloadCard()])).every(Boolean);
     if (ok) { setSettling(false); setSettleFailed(false); }
     return ok;
-  }, [reloadCard, reloadSteps, reloadQuestions]);
+  }, [reloadCard, reloadSteps, reloadQuestions, setSettling]);
+
+  // Background reads (the poll; later, live updates) never run while a decision is being sent or settled: they would race
+  // the send (showing "no longer needs you" before the receipt) or the settle read (a "couldn't refresh" that isn't one).
+  // One read runs when both have ended.
+  const background = useCallback(() => {
+    if (lock.current || settlingRef.current) { deferred.current = true; return; }
+    load();
+  }, [load]);
+  useEffect(() => {
+    if (!locked && !settling && deferred.current) { deferred.current = false; load(); }
+  }, [locked, settling, load]);
 
   // A refused, failed or unconfirmed send keeps every decision locked until the card has been read again, so what is shown
   // is what the server holds before anything else can be sent (a failed re-read unlocks too: the banner says what happened).
@@ -107,7 +132,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   // The heading isn't rendered while the card loads (and, on a phone, while the workflow loads: the layout waits for it),
   // so focus is only recorded as done once the heading node exists.
   const loaded = detail !== undefined;
-  const layoutKnown = !phone || columns.length > 0;
+  const layoutKnown = !focusScreen || columns.length > 0;
   useEffect(() => {
     if (focusHeading && loaded && layoutKnown && !headingFocused.current && headingRef.current) {
       headingFocused.current = true;
@@ -120,11 +145,18 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     if (decisionCount > 0) nextRef.current?.focus();
   }, [decisionCount]);
 
+  useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    load();
-    const t = setInterval(() => document.visibilityState === "visible" && load(), 10_000);
+    const t = setInterval(() => document.visibilityState === "visible" && background(), pollMs(liveStatus));
     return () => clearInterval(t);
-  }, [load]);
+  }, [background, liveStatus]);
+
+  // Tell the app which page this opening latched (the inbox pane shows only for "split"), once it is known.
+  const latchedSplit = useRef(false);
+  useEffect(() => {
+    if (!loaded || !layoutKnown) return;
+    onLayout?.(focusLatch.current === true && latchedSplit.current && view !== "full" ? "split" : "page");
+  }, [loaded, layoutKnown, view, onLayout]);
 
   if (missing) {
     return (
@@ -151,13 +183,16 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       : <p className="quiet">Loading…</p>;
   }
   // The layout is chosen from the workflow too (lanes come from its columns), so a phone waits for both.
-  if (phone && focusLatch.current === null && columns.length === 0) return <p className="quiet">Loading…</p>;
+  if (focusScreen && focusLatch.current === null && columns.length === 0) return <p className="quiet">Loading…</p>;
   const loadErr = cardRes.res.status === "failed" ? cardRes.res.error : "";
 
   const card = detail.card;
   const next = queue.find((c) => c.id !== card.id);
   const lane = laneOf(card, columns);
-  if (focusLatch.current === null) focusLatch.current = phone && (lane === "you" || lane === "backlog") && !card.working;
+  if (focusLatch.current === null) {
+    focusLatch.current = focusScreen && (lane === "you" || lane === "backlog") && !card.working;
+    latchedSplit.current = focusLatch.current && !phone;
+  }
   const focus = focusLatch.current === true && view !== "full";
   const ask = lane === "you" || lane === "backlog" ? askFor(card, columns) : "";
   const chunks = detail.history.map(toChunk);
@@ -378,7 +413,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       </nav>
 
       <header className="ticket-head">
-        <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : laneText[lane]}</span>
+        <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : laneText[lane]}</span>
         <h1 ref={headingRef} tabIndex={-1}>
           <span className="ref">#{card.id}</span> {card.title}
         </h1>
@@ -435,7 +470,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
                     <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
                     {known && childLane && (
                       <span className="row-meta">
-                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known) : laneText[childLane]}</span>
+                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known, now) : laneText[childLane]}</span>
                         <span className="row-kind">in {known.column}</span>
                       </span>
                     )}

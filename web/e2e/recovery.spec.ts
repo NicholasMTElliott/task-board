@@ -126,7 +126,8 @@ test.describe("A card that isn't there", () => {
     expect(await axeBoth(owner)).toEqual([]);
     await owner.screenshot({ path: "test-results/screens/ux2-card-missing.png" });
     await back.click();
-    await expect(owner.getByRole("heading", { level: 1 })).toBeVisible();
+    // Home has no h1 (an empty board: only lane headings); the old level-1 check passed only while the missing-card heading was still on screen.
+    await expect(owner.getByRole("heading", { name: "Waiting on you" })).toBeVisible();
     expect(owner.url()).not.toContain("/c/");
   });
 

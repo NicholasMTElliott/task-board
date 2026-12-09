@@ -2,6 +2,7 @@
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
 import type { CardSummary, Column, HistoryEntry, MergeReceipt } from "./api";
+import { serverNow } from "./serverTime";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
 
@@ -51,8 +52,27 @@ export function stageName(column: string): string {
   return column;
 }
 
-/** Tag text for a card an agent is running, e.g. "Agent working · design". */
-export const workingTag = (card: CardSummary) => `Agent working · ${stageName(card.column)}`;
+/**
+ * How long a worker has had the card: "under a minute", "12 min", "2 h 5 min", "3 d". `sinceMs`/`nowMs` are epoch ms in
+ * server time (see serverTime.ts). Clamped at zero. This is elapsed time, never an estimate of what is left.
+ */
+export function elapsed(sinceMs: number, nowMs: number): string {
+  const minutes = Math.max(0, Math.floor((nowMs - sinceMs) / 60_000));
+  if (minutes < 1) return "under a minute";
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 24 * 60) {
+    const m = minutes % 60;
+    return `${Math.floor(minutes / 60)} h${m ? ` ${m} min` : ""}`;
+  }
+  return `${Math.floor(minutes / 1440)} d`;
+}
+
+/** Tag text for a card an agent is running, e.g. "Agent working · design · 12 min". Without a claim time it is the stage only. */
+export function workingTag(card: CardSummary, nowMs: number = serverNow()): string {
+  const base = `Agent working · ${stageName(card.column)}`;
+  const since = card.working ? Date.parse(card.working.since) : NaN;
+  return Number.isNaN(since) ? base : `${base} · ${elapsed(since, nowMs)}`;
+}
 
 /** Plain-language question the owner answers for a card in their lane. */
 export function askFor(card: CardSummary, columns: Column[] = []): string {

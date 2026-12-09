@@ -3,6 +3,7 @@ import "./home.css";
 import { api, type CardSummary, type Column } from "./api";
 import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
 import { parseHash } from "./route";
+import { useMinuteClock } from "./useMinuteClock";
 
 type Props = { project: string; columns: Column[]; cards: CardSummary[]; onChanged: () => void };
 
@@ -128,6 +129,7 @@ function Waiting({ card }: { card: CardSummary }) {
 const BACKLOG_SHOWN = 5;
 
 function Row({ project, card, lane }: { project: string; card: CardSummary; lane: Lane }) {
+  const now = useMinuteClock();
   return (
     <li>
       <a className="row" href={`#/p/${project}/c/${card.id}`}>
@@ -135,7 +137,7 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
           <span className="ref">#{card.id}</span> {card.title}
         </span>
         <span className="row-meta">
-          <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card) : lane === "other" ? card.column : laneText[lane]}</span>
+          <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : lane === "other" ? card.column : laneText[lane]}</span>
           <Priority card={card} />
           {/* One flex child, so "Task · waiting 3 h" reads as one phrase and the row gap doesn't split it. */}
           <span>

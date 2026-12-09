@@ -1,0 +1,12 @@
+/* The inbox pane beside an open decision (UX3). Only rendered when the open ticket reports the "split" layout. */
+.split {
+  display: grid; grid-template-columns: 20rem minmax(0, 1fr); gap: 1.5rem; align-items: start;
+}
+.inbox-pane {
+  position: sticky; top: 0; max-height: 100dvh; overflow-y: auto;
+}
+/* A window narrowed below the split width after the page was opened: one column, the pane out of the way. */
+@media (max-width: 63.99rem) {
+  .split { display: block; }
+  .inbox-pane { display: none; }
+}

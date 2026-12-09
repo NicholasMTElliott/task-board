@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { test, expect, projectUrl, samplePng, Seed } from "./fixtures";
-import { axeBoth } from "./ux";
+import { axeBoth, killLive } from "./ux";
 
 // Fixes from the whole-branch review of UX2: the unsaved-edit guard across layouts, one send at a time, decisions that
 // don't inherit a draft or a revealed bar, receipts on the Full card, section conflict recovery, viewer history,
@@ -155,7 +155,7 @@ test.describe("A decision doesn't inherit another's draft", () => {
 
   test("a send that never answers is given up after 30 s, the card is re-read, and the owner can try again", async ({ owner, seed }) => {
     const id = await designed(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     await owner.reload();
     const decide = "**/api/projects/*/cards/*/decide";

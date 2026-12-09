@@ -5,7 +5,7 @@ import AxeBuilder from "@axe-core/playwright";
 // viewport arithmetic, so "fits the first screen" and "big enough to tap" mean one thing everywhere.
 
 /** Fonts and images loaded: layout positions measured before this are not final. */
-async function settled(page: Page) {
+export async function settled(page: Page) {
   await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.images].map((i) => (i.complete ? null : new Promise((r) => { i.onload = i.onerror = () => r(null); }))));
@@ -111,4 +111,43 @@ export async function axeBoth(page: Page): Promise<string[]> {
   }
   await page.emulateMedia({ colorScheme: "light" });
   return out;
+}
+
+// ── UX3 live-update helpers (slice 0) ───────────────────────────────────────────────────────────
+
+/** Switches the live stream off in this page (the kill switch): the 10 s poll is all that updates it. For specs that drive the poll with a fake clock. */
+export async function killLive(page: Page) {
+  await page.addInitScript(() => { try { localStorage.setItem("aiboard:live", "off"); } catch { /* storage blocked */ } });
+}
+
+/** Opts this page into the split layout seam (temporary, UX3 slice 5 removes the flag). Used by the split audit. */
+export async function forceSplit(page: Page) {
+  await page.addInitScript(() => { try { localStorage.setItem("aiboard:split", "on"); } catch { /* storage blocked */ } });
+}
+
+/** The live status the top bar reports: off | connecting | live | down. */
+export async function liveState(page: Page): Promise<string | null> {
+  return page.locator("header.topbar").getAttribute("data-live");
+}
+
+/** Waits until the page's live stream is confirmed (a `hello` arrived). Call before every write a live test waits to see. */
+export async function waitLive(page: Page, timeout = 10_000) {
+  await expect(page.locator("header.topbar")).toHaveAttribute("data-live", "live", { timeout });
+}
+
+/** How many requests matching `pattern` the page makes while `during` runs. */
+export async function requestsTo(page: Page, pattern: RegExp, during: () => Promise<void>): Promise<number> {
+  let n = 0;
+  const on = (r: { url(): string }) => { if (pattern.test(r.url())) n++; };
+  page.on("request", on);
+  try { await during(); } finally { page.off("request", on); }
+  return n;
+}
+
+/** Runs `write`, then reports how many ms pass until `locator` is visible (the write-to-screen time). Throws if it never shows within `timeout`. */
+export async function msUntil(page: Page, locator: Locator, write: () => Promise<void>, timeout = 15_000): Promise<number> {
+  const start = Date.now();
+  await write();
+  await expect(locator).toBeVisible({ timeout });
+  return Date.now() - start;
 }

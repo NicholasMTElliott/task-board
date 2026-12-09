@@ -1,4 +1,5 @@
 import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
+import { settled } from "./ux";
 
 const longText = Array.from({ length: 8 }, (_, i) => `Line ${i + 1} of a long agent report that has to fold.`).join("\n");
 
@@ -123,7 +124,7 @@ test.describe("History: one timeline of comments and run events", () => {
     await seed.event(id, "run", "x".repeat(400));
     await owner.goto(projectUrl(seed, id) + "/full"); // on a phone the card's own page is Focus; the history is on the Full card
     await expect(owner.locator(".history > li")).toHaveCount(5);
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
   });

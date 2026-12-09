@@ -12,6 +12,11 @@ export const DEV_KEY = "e2e-dev-key";
 export const DEV_USER = "owner@example.com";
 export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
 
+// The API's live-update listener gets a name no other process has (this run's), so a test can end exactly that connection.
+// Set on process.env first: Playwright workers load this file again and must see the same name as the API.
+process.env.AIBOARD_E2E_LISTENER ??= `aiboard-api-live-e2e-${Math.random().toString(16).slice(2, 10)}`;
+export const LISTENER = process.env.AIBOARD_E2E_LISTENER;
+
 export default defineConfig({
   testDir: "./e2e",
   // Playwright empties its output dir at the start of every run. Keep that to traces and failure
@@ -44,6 +49,11 @@ export default defineConfig({
       CloudflareAccess__DevKey: DEV_KEY,
       WorkflowConfigPath: "../../../workflow.steps.json",
       Artifacts__Root: ARTIFACTS,
+      // Live updates (UX3 slice 2): short timers so reconnect and heartbeat paths run in seconds. Ignored until the API reads them.
+      LiveUpdates__HeartbeatSeconds: "2",
+      LiveUpdates__ReconnectSeconds: "1",
+      LiveUpdates__RetryMs: "500",
+      LiveUpdates__ListenerName: LISTENER,
     },
   },
 });

@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { test, expect, projectUrl, samplePng, type Seed } from "./fixtures";
-import { axeBoth, inFirstViewport, tapTargets, zoomText } from "./ux";
+import { axeBoth, inFirstViewport, settled, tapTargets, zoomText } from "./ux";
 
 // UX2 slice 2: every control a thumb has to hit is at least 44 px on a phone (48 for the main action), the viewport
 // reaches under the notch, and nothing scrolls sideways at 200% text. Runs at 390 (phone-390) and 412 (phone) wide.
@@ -173,7 +173,7 @@ test.describe("Touch targets and safe areas @phone-only", () => {
     for (const url of [projectUrl(seed), projectUrl(seed, id), projectUrl(seed, qc)]) {
       await open(owner, url);
       await zoomText(owner, 2);
-      await owner.waitForLoadState("networkidle");
+      await settled(owner);
       expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), `overflow at 200% on ${url}`).toBeLessThanOrEqual(0);
       await expectBigEnough(owner, `200% text on ${url}`);
     }

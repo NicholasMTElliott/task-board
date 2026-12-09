@@ -67,7 +67,18 @@ Sources: [the 2026-12-08 UX review](../reviews/2026-12-08-ux-review.md) (§2 row
 ### Slice 0: Harness, live audit and baseline (S)
 - Before shots at 1280 and 1440: Home, Designed, Step Review, Error, a working card. Saved to `test-results/screens/ux3-before/` (gitignored).
 - **Split audit.** Force the Focus latch on at desktop width with a temporary flag. List every desktop test that opens a decision card and asserts full-card content (sections, timeline, history, crumbs, "Note for the agent (optional)"). Record the list in this plan, as UX2 A4 did. Those tests will open `/full` in slice 5.
-- **Live audit:**
+- **Split audit result (A2, run with `UX3_FORCE_SPLIT=1`, 9 s test timeout; 57 of 181 desktop tests fail, 124 pass).** These open `/full` in slice 5 (or, for the decision-flow ones, need a look at whether the Focus tree already covers them). The audit is rerunnable: `UX3_FORCE_SPLIT=1 npx playwright test --project=desktop --timeout=9000 --grep-invert "seams|Split layout|UX3|unit-"`.
+  - `decision-loading` (4): 103 plan-review retry, 156 draft survives the parent link, 204 moved-card refusal, 219 approve with a note.
+  - `dependency` (1): 71 note beside a step decision.
+  - `history` (9): 19, 35, 47, 67, 76, 87, 101, and the axe light and dark pair at 112 (all assert the timeline).
+  - `home` (1): 318 ticket head kind, priority, estimate.
+  - `question-progress` (1): 96. `questions` (2): 43, 66. `ticket` (2): 4, 24.
+  - `review-fixes` (5): 56, 82, 117 light and dark, 182.
+  - `sections` (12): every test that edits or inspects the section panel (10, 44, 65, 99, 113, 132, 145, 174, 186, 207, 234 light and dark). Sections live only on the full card.
+  - `steps` (10): 38, 149 (plan review), 165, 230, 239, 252, 273, 283, 300, 393 (step review and timeline).
+  - `theme` (1): 40. `ux2-review-fixes` (9): 124, 141, 178, 196, 236, 248, 264, 306, 327.
+  - Most are full-card assertions (sections, timeline, history, crumbs, "Note for the agent (optional)"). The decision-flow ones (`questions`, `ticket`, `review-fixes`, `ux2-review-fixes`, `decision-loading`) mostly look for desktop-layout labels the Focus tree words differently; check each when migrating.
+- **Live audit (done in A2: `networkidle` replaced by `settled(page)` in 9 places, `killLive(owner)` before each `clock.install` in `decision-loading`, `review-fixes`, `receipt`, `ux2-review-fixes`, `home`):**
   - Replace the nine `networkidle` waits with explicit waits on the element or response they were waiting for.
   - Client kill switch: `LiveProvider` reads `localStorage["aiboard:live"] === "off"` and never opens a stream. That gives status `off` and today's 10 s poll. The fake-clock specs (the 25 `clock.*` calls) set it in `addInitScript`, so they keep testing the poll path. Live specs leave it unset.
   - The new announcer and connection notes use `aria-live="polite"` without `role="status"`, plus `data-testid` (`live-announcer`, `live-offline`, `list-retry`). They can't match the 43 `getByRole("status")` locators. Where an existing locator is ambiguous on a page, scope it to its container (`.receipt`, `.home`).
