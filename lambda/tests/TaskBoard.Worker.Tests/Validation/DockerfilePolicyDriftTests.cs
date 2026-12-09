@@ -39,7 +39,6 @@ public class DockerfilePolicyDriftTests
     {
         yield return new object[] { CliKey.Claude, "docker/agent-sandbox/Dockerfile", "CLAUDE_CLI_VERSION" };
         yield return new object[] { CliKey.Codex, "docker/codex-sandbox/Dockerfile", "CODEX_CLI_VERSION" };
-        yield return new object[] { CliKey.OpenCode, "docker/opencode-sandbox/Dockerfile", "OPENCODE_CLI_VERSION" };
     }
 
     [Theory]

@@ -49,7 +49,7 @@ public class RoleInvokerTests
             fallbacks: new List<RoleFallback>
             {
                 new("docker-codex", Model: "gpt-5.5"),
-                new("docker-opencode", Model: "qwen3.6-35b-a3b"),
+                new("docker-claude-qwen", Model: "qwen3.6-35b-a3b"),
             });
 
         var attempts = RoleInvoker.BuildAttempts(role, primaryProviderParams: null);
@@ -59,7 +59,7 @@ public class RoleInvokerTests
             (attempts[0].Index, attempts[0].Provider, attempts[0].Model));
         Assert.Equal((1, "docker-codex", "gpt-5.5"),
             (attempts[1].Index, attempts[1].Provider, attempts[1].Model));
-        Assert.Equal((2, "docker-opencode", "qwen3.6-35b-a3b"),
+        Assert.Equal((2, "docker-claude-qwen", "qwen3.6-35b-a3b"),
             (attempts[2].Index, attempts[2].Provider, attempts[2].Model));
     }
 

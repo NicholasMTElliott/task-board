@@ -12,8 +12,7 @@ docker/overlays/
 ├── .dockerignore             # build-context empty (no COPY in Dockerfile)
 ├── build-claude-dotnet.ps1   # → aiboard-agent-sandbox:dotnet
 ├── build-codex-dotnet.ps1    # → aiboard-codex-sandbox:dotnet
-├── build-opencode-dotnet.ps1 # → aiboard-opencode-sandbox:dotnet
-└── build-all-dotnet.ps1      # convenience wrapper for all three
+└── build-all-dotnet.ps1      # convenience wrapper for both
 ```
 
 ## Operator workflow
@@ -22,7 +21,6 @@ docker/overlays/
 # 1. Build the upstream sandboxes (or pull updates from a fresh aiboard install)
 ./scripts/build-sandbox.ps1
 ./scripts/build-codex-sandbox.ps1
-./scripts/build-opencode-sandbox.ps1
 
 # 2. Build the dotnet overlays on top
 ./docker/overlays/build-all-dotnet.ps1
@@ -30,7 +28,6 @@ docker/overlays/
 # 3. Verify (each prints `dotnet --version`)
 docker run --rm aiboard-agent-sandbox:dotnet      dotnet --version
 docker run --rm aiboard-codex-sandbox:dotnet      dotnet --version
-docker run --rm aiboard-opencode-sandbox:dotnet   dotnet --version
 ```
 
 ## Wiring

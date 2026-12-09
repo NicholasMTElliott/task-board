@@ -230,6 +230,22 @@ public abstract class DockerMountBuilderBase
         return string.Join('/', segments);
     }
 
+    /// <summary>
+    /// Adds the git environment every agent container needs: <c>GIT_OPTIONAL_LOCKS=0</c> (the base
+    /// <c>.git</c> is read-only) and a <c>safe.directory</c> entry for <see cref="WorkspaceMountPoint"/>
+    /// via <c>GIT_CONFIG_COUNT</c>/<c>GIT_CONFIG_KEY_0</c>/<c>GIT_CONFIG_VALUE_0</c>. Without the latter
+    /// git refuses the bind-mounted workspace ("detected dubious ownership"). Needs no image rebuild.
+    /// Note: setting <c>GIT_CONFIG_COUNT</c> overrides any indexed git config an overlay image sets via
+    /// env, so overlay images must not set <c>GIT_CONFIG_COUNT</c>.
+    /// </summary>
+    protected static void AddGitEnvironment(IDictionary<string, string> env)
+    {
+        env["GIT_OPTIONAL_LOCKS"] = "0";
+        env["GIT_CONFIG_COUNT"] = "1";
+        env["GIT_CONFIG_KEY_0"] = "safe.directory";
+        env["GIT_CONFIG_VALUE_0"] = WorkspaceMountPoint;
+    }
+
     protected static async Task<string> WriteTempFileAsync(string content, CancellationToken ct)
     {
         var tempPath = Path.Combine(

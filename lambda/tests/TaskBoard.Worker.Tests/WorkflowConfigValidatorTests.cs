@@ -624,12 +624,102 @@ public class WorkflowConfigValidatorTests
             Fallbacks: new List<RoleFallback>
             {
                 new("docker-codex", Model: "gpt-5.5"),
-                new("docker-opencode", Model: "qwen3.6-35b-a3b"),
+                new("docker-claude-qwen", Model: "qwen3.6-35b-a3b"),
             });
 
         var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
 
         Assert.DoesNotContain(errors, e => e.Contains("fallback"));
+    }
+
+    private const string RemovedOpenCodeMessage =
+        "`docker-opencode` was removed (D16). Use `docker-claude-qwen` for local Qwen.";
+
+    [Fact]
+    public void Role_ProviderDockerOpenCode_ReportsRemovedMessage()
+    {
+        var role = new WorkflowRole(
+            "claude-opus-4-6", "prompt", new List<string> { "Design" },
+            Provider: "docker-opencode");
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.Contains(RemovedOpenCodeMessage, errors);
+    }
+
+    [Fact]
+    public void Role_FallbackDockerOpenCode_ReportsRemovedMessageOnce()
+    {
+        var role = new WorkflowRole(
+            "claude-opus-4-6", "prompt", new List<string> { "Design" },
+            Provider: "docker-claude-cli",
+            Fallbacks: new List<RoleFallback> { new("docker-opencode") });
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.Single(errors, e => e == RemovedOpenCodeMessage);
+        Assert.DoesNotContain(errors, e => e.Contains("unknown provider"));
+    }
+
+    [Fact]
+    public void Step_CandidateDockerOpenCode_ReportsRemovedMessage()
+    {
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Design"] = new WorkflowState(
+                    "Design", null, "agent_run",
+                    null, new Dictionary<string, TransitionTarget>(),
+                    Steps: new List<WorkflowStep>
+                    {
+                        new("design", "senior_engineer", TaskPrompt: "do it",
+                            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-opencode")]),
+                    }),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("claude-opus-4-6", "prompt", new List<string> { "Design" },
+                    Provider: "docker-claude-cli"),
+            });
+
+        var errors = WorkflowConfigValidator.Validate(config);
+
+        Assert.Contains(RemovedOpenCodeMessage, errors);
+    }
+
+    private static WorkflowConfig ConfigWithSlots(List<SlotConfig> slots) =>
+        new(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Design"] = new WorkflowState(
+                    "Design", null, "agent_run",
+                    null, new Dictionary<string, TransitionTarget>(),
+                    Steps: new List<WorkflowStep>
+                    {
+                        new("design", "senior_engineer", TaskPrompt: "do it", Slots: slots),
+                    }),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("claude-opus-4-6", "prompt", new List<string> { "Design" },
+                    Provider: "docker-claude-cli"),
+            });
+
+    [Fact]
+    public void Step_ExplicitSlotWithDockerOpenCode_ReportsRemovedMessage()
+    {
+        var errors = WorkflowConfigValidator.Validate(
+            ConfigWithSlots([new SlotConfig([new CandidateOverride("docker-opencode")])]));
+
+        Assert.Contains(RemovedOpenCodeMessage, errors);
+    }
+
+    [Fact]
+    public void Step_SlotWithNullCandidates_ReportsNoCandidatesWithoutThrowing()
+    {
+        var errors = WorkflowConfigValidator.Validate(ConfigWithSlots([new SlotConfig(null!)]));
+
+        Assert.Contains(errors, e => e.Contains("has no candidates"));
     }
 
     [Fact]
@@ -2203,7 +2293,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             Candidates:
             [
                 new CandidateOverride("docker-claude-cli"),
-                new CandidateOverride("docker-opencode"),
+                new CandidateOverride("docker-claude-qwen"),
             ]);
 
         var errors = WorkflowConfigValidator.Validate(MakeCandidateConfig(step));
@@ -2285,7 +2375,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             Name: "create_design",
             Role: "senior_engineer",
             TaskPromptFile: "prompts/states/design.md",
-            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-opencode")],
+            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-claude-qwen")],
             Evaluator: new EvaluatorConfig("evaluator", TaskPrompt: "evaluate"));
 
         var errors = WorkflowConfigValidator.Validate(MakeCandidateConfig(step, gitBehavior: "discard"));
@@ -2301,7 +2391,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             Name: "implement",
             Role: "implementer",
             TaskPromptFile: "prompts/states/impl.md",
-            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-opencode")],
+            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-claude-qwen")],
             Evaluator: new EvaluatorConfig("ghost_judge", TaskPrompt: "evaluate"));
 
         var errors = WorkflowConfigValidator.Validate(MakeCandidateConfig(step));
@@ -2318,7 +2408,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             Name: "implement",
             Role: "implementer",
             TaskPromptFile: "prompts/states/impl.md",
-            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-opencode")],
+            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-claude-qwen")],
             Evaluator: new EvaluatorConfig("evaluator"));
 
         var errors = WorkflowConfigValidator.Validate(MakeCandidateConfig(step));
@@ -2337,7 +2427,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             Candidates:
             [
                 new CandidateOverride("docker-claude-cli"),
-                new CandidateOverride("docker-opencode", Model: "qwen3.6-35b-a3b"),
+                new CandidateOverride("docker-claude-qwen", Model: "qwen3.6-35b-a3b"),
             ],
             Evaluator: new EvaluatorConfig(
                 "evaluator",

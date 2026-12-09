@@ -17,7 +17,7 @@ public interface IContainerReaper
 /// <summary>
 /// After a takeover (the previous holder's lease ran out) the old worker's containers may still be running
 /// against the card's worktree. This removes them: agent runs (<c>{prefix}-{hash}-{card}-…</c> for each
-/// configured <c>ContainerNamePrefix</c>), the OpenCode structurer (<c>{prefix}-struct-…</c>), step checks
+/// configured <c>ContainerNamePrefix</c>), step checks
 /// (<c>aiboard-chk-…</c>) and the session container (<c>aiboard-{hash}-{card}</c>). Operator support
 /// containers (<c>aiboard-postgres</c>, <c>aiboard-grafana</c>) never match. Only containers created before
 /// the new holder's claim are removed, by container id.

@@ -58,45 +58,11 @@ public static class CliFailureHintDetector
     };
 
     /// <summary>
-    /// OpenCode / llama.cpp signatures. Distinct from Codex because the backend
-    /// is a local llama.cpp server on the llm-net network, not the OpenAI API —
-    /// errors cluster around unreachable host, missing network, and invalid
-    /// config rather than auth / quota.
-    /// </summary>
-    public static readonly IReadOnlyList<(string Pattern, string Category, string Hint)>
-        OpenCodeSignatures = new (string, string, string)[]
-    {
-        ("network llm-net not found", "Network",
-            "Docker network 'llm-net' does not exist. Start the local-llm compose project first: `cd ../local-llm && docker compose up -d`."),
-        ("could not resolve host", "Network",
-            "Sandbox could not resolve the llama-server hostname. Verify the sandbox is attached to llm-net and that the local-llm stack is up."),
-        ("connection refused", "Network",
-            "llama-server refused the connection. Check `docker ps` for the llama-server container and that it is listening on the configured port."),
-        ("no route to host", "Network",
-            "No route to llama-server. Likely a network-mode misconfiguration (llm-net not attached) or llama-server is not running."),
-        ("provider not found", "Config",
-            "OpenCode config references an unknown provider key. Check /home/agent/.config/opencode/opencode.json inside the sandbox image."),
-        ("model not found", "Model",
-            "llama-server does not have the requested model loaded. Verify OPENCODE_MODEL_NAME matches the model alias in local-llm's docker-compose.yml."),
-        ("context length", "Model",
-            "Prompt exceeded llama-server's configured --ctx-size. Either trim the prompt or increase --ctx-size in local-llm."),
-        ("502", "Network",
-            "llama-server proxy returned 502 (upstream unreachable). The proxy is up but llama-backend isn't responding — check `docker compose -f ../local-llm/docker-compose.yml ps` and the llama-backend container's logs."),
-        ("404", "Path",
-            "llama-server returned 404. A 404 means the proxy AND backend are running (otherwise you'd see ENOTFOUND or 502) — the SDK hit a real path mismatch. The OpenCode→proxy URL config (`/v1/chat/completions`) is correct per local-llm's wire contract, so this is most likely an SDK probe call to a path llama.cpp doesn't expose: `/v1/embeddings` (no embedding model loaded), `/v1/models/{id}` for a virtual `-think` alias the proxy doesn't rewrite in URL paths, or a readiness endpoint. To find the offending path: `docker logs llm-proxy 2>&1 | grep -E '\"HTTP/1\\.1\" 4'`."),
-        ("401", "Auth",
-            "llama-server returned 401. It should accept any token — verify the baked opencode.json is sending an Authorization header."),
-        ("timed out", "Network",
-            "Request to llama-server timed out. Either the model is cold-loading a large context (normal on first request) or llama-server is stuck."),
-    };
-
-    /// <summary>
-    /// Claude-CLI-targeting-Qwen signatures. Same backend (local llama.cpp on
-    /// the llm-net network) as OpenCode, but the failure modes surface
-    /// differently because the client is Claude CLI talking the Anthropic
-    /// Messages wire format. References to environment variables and config
-    /// paths are Anthropic-style (<c>ANTHROPIC_BASE_URL</c>,
-    /// <c>~/.claude/settings.json</c>) rather than OpenCode-style.
+    /// Claude-CLI-targeting-Qwen signatures. Backend is a local llama.cpp
+    /// server on the llm-net network; the client is Claude CLI talking the
+    /// Anthropic Messages wire format. References to environment variables and
+    /// config paths are Anthropic-style (<c>ANTHROPIC_BASE_URL</c>,
+    /// <c>~/.claude/settings.json</c>).
     /// </summary>
     public static readonly IReadOnlyList<(string Pattern, string Category, string Hint)>
         ClaudeQwenSignatures = new (string, string, string)[]

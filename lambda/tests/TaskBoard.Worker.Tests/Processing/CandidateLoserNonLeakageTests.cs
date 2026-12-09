@@ -84,7 +84,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
             ["docker-claude-cli"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, "Approach A",
                 section: new SectionUpdate(SectionUpdateStrategy.Replace, Cand0Section)),
-            ["docker-opencode"] = new ScriptedExecutor(
+            ["docker-claude-qwen"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, "Approach B",
                 section: new SectionUpdate(SectionUpdateStrategy.Replace, Cand1Section)),
             ["docker-codex"] = new ScriptedExecutor(
@@ -115,7 +115,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
 
         var request = NewCandidateRequest(
             stepName: "create_design",
-            providers: ["docker-claude-cli", "docker-opencode", "docker-codex"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen", "docker-codex"]);
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
@@ -292,7 +292,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
             ["docker-claude-cli"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, LoserDetail,
                 section: new SectionUpdate(SectionUpdateStrategy.Replace, LoserSection)),
-            ["docker-opencode"] = new ScriptedExecutor(
+            ["docker-claude-qwen"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, WinnerDetail,
                 section: new SectionUpdate(SectionUpdateStrategy.Replace, WinnerSection)),
             // claude-cli serves both the evaluator (during Design) and the
@@ -552,7 +552,7 @@ public class CandidateLoserNonLeakageTests : IDisposable
                                     Candidates:
                                     [
                                         new("docker-claude-cli"),
-                                        new("docker-opencode"),
+                                        new("docker-claude-qwen"),
                                     ],
                                     Evaluator: new EvaluatorConfig(
                                         Role: "evaluator",

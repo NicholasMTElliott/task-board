@@ -33,7 +33,7 @@ public sealed record StepResultRecord(
     int? SessionExecMs = null,
     /// <summary>
     /// Provider key the executor ran under (e.g. <c>claude-cli</c>,
-    /// <c>docker-claude-cli</c>, <c>docker-opencode</c>, <c>codex</c>, <c>stub</c>).
+    /// <c>docker-claude-cli</c>, <c>docker-claude-qwen</c>, <c>codex</c>, <c>stub</c>).
     /// Always populated for new rows so per-(role, provider) metrics can attribute
     /// runs without joining back to the workflow config.
     /// </summary>
@@ -98,8 +98,7 @@ public sealed record StepResultRecord(
     /// </summary>
     bool? FastPathHit = null,
     /// <summary>
-    /// True only on DockerOpenCode rows where the no-think structurer fallback
-    /// recovered the Agent Contract JSON from the agent's narrative. Null otherwise.
+    /// Legacy column (structurer fallback); no executor sets it. Null.
     /// </summary>
     bool? StructurerFallbackUsed = null,
     /// <summary>

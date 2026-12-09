@@ -299,19 +299,28 @@ public sealed record WorkflowConfig(
             {
                 foreach (var step in state.Steps)
                 {
-                    if (step.Candidates is { Count: > 0 })
+                    // Legacy shape (step.Candidates) and slot shape (step.Slots[].Candidates).
+                    AddCandidateProviders(step.Candidates, providers);
+                    if (step.Slots is { Count: > 0 })
                     {
-                        foreach (var c in step.Candidates)
-                        {
-                            if (!string.IsNullOrWhiteSpace(c.Provider))
-                                providers.Add(c.Provider);
-                        }
+                        foreach (var slot in step.Slots)
+                            AddCandidateProviders(slot?.Candidates, providers);
                     }
                 }
             }
         }
 
         return providers;
+    }
+
+    private static void AddCandidateProviders(List<CandidateOverride>? candidates, HashSet<string> sink)
+    {
+        if (candidates is not { Count: > 0 }) return;
+        foreach (var c in candidates)
+        {
+            if (c is not null && !string.IsNullOrWhiteSpace(c.Provider))
+                sink.Add(c.Provider);
+        }
     }
 
     /// <summary>

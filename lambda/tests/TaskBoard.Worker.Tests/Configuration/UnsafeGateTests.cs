@@ -194,7 +194,7 @@ public class UnsafeGateTests
     public void ProductionMode_OnlySandboxedProviders_Allows()
     {
         var config = ConfigWithProviders(
-            "docker-claude-cli", "docker-codex", "docker-opencode", "docker-claude-qwen");
+            "docker-claude-cli", "docker-codex", "docker-claude-qwen");
 
         var result = UnsafeGate.Evaluate(
             config, unsafeMode: false, agentExecutorMode: null);
@@ -263,7 +263,7 @@ public class UnsafeGateTests
     [Fact]
     public void OtherDockerModes_DoNotRedirectClaudeCli()
     {
-        // docker-opencode and docker-claude-qwen don't alias claude-cli; only
+        // docker-claude-qwen doesn't alias claude-cli; only
         // docker-claude-cli does. A workflow referencing claude-cli under
         // docker-claude-qwen mode would fail at resolver time anyway, so the
         // gate should fire and surface the misconfiguration early.
@@ -271,13 +271,10 @@ public class UnsafeGateTests
 
         var resultQwen = UnsafeGate.Evaluate(
             config, unsafeMode: false, agentExecutorMode: "docker-claude-qwen");
-        var resultOpenCode = UnsafeGate.Evaluate(
-            config, unsafeMode: false, agentExecutorMode: "docker-opencode");
         var resultDockerCodex = UnsafeGate.Evaluate(
             config, unsafeMode: false, agentExecutorMode: "docker-codex");
 
         Assert.False(resultQwen.Allow);
-        Assert.False(resultOpenCode.Allow);
         Assert.False(resultDockerCodex.Allow);
     }
 }

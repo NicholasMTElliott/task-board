@@ -90,7 +90,6 @@ public class StartupConfigValidatorTests
     [InlineData("claude-cli")]
     [InlineData("docker-claude-cli")]
     [InlineData("docker-codex")]
-    [InlineData("docker-opencode")]
     [InlineData("docker-claude-qwen")]
     [InlineData("codex")]
     public void KnownAgentExecutorValues_DoNotWarn(string executor)
@@ -157,8 +156,60 @@ public class StartupConfigValidatorTests
             f.Severity == StartupConfigValidator.Severity.Error
             && f.Key == "Docker");
         Assert.Contains("deprecated", error.Message);
-        // Hint must call out the per-executor split for OpenCode/ClaudeQwen.
-        Assert.Contains("docker-opencode", error.Message);
+        // Hint must call out the per-executor split for ClaudeQwen.
+        Assert.Contains("docker-claude-qwen", error.Message);
+    }
+
+    // ── Removed: docker-opencode (D16) ───────────────────────────────────────
+
+    [Fact]
+    public void RemovedDockerOpenCodeExecutor_ProducesMigrationError()
+    {
+        var findings = StartupConfigValidator.Validate(Build(
+            ("AgentExecutor", "docker-opencode")));
+
+        var error = Assert.Single(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "AgentExecutor");
+        Assert.Contains("`docker-opencode` was removed (D16). Use `docker-claude-qwen` for local Qwen.", error.Message);
+    }
+
+    [Fact]
+    public void RemovedDockerOpenCodeSection_ProducesMigrationError()
+    {
+        var findings = StartupConfigValidator.Validate(Build(
+            ("DockerAgents:OpenCode:TimeoutSeconds", "3600")));
+
+        var error = Assert.Single(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "DockerAgents:OpenCode");
+        Assert.Contains("was removed (D16)", error.Message);
+    }
+
+    [Theory]
+    [InlineData("""{ "DockerAgents": { "OpenCode": {} } }""")]
+    [InlineData("""{ "DockerAgents": { "opencode": { "ImageName": "" } } }""")]
+    public void RemovedDockerOpenCodeSection_EmptyOrBlank_StillProducesError(string json)
+    {
+        var config = new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json)))
+            .Build();
+
+        var findings = StartupConfigValidator.Validate(config);
+
+        Assert.Contains(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == "DockerAgents:OpenCode");
+    }
+
+    [Fact]
+    public void RemovedDockerOpenCodeResourcePoolBinding_ProducesMigrationError()
+    {
+        var findings = StartupConfigValidator.Validate(Build(
+            ("ResourcePool:Pools:local-llm:MaxConcurrent", "1"),
+            ("ResourcePool:ProviderResources:docker-opencode:0", "local-llm")));
+
+        var error = Assert.Single(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error
+            && f.Key == "ResourcePool:ProviderResources:docker-opencode");
+        Assert.Contains("was removed (D16)", error.Message);
         Assert.Contains("docker-claude-qwen", error.Message);
     }
 
@@ -222,7 +273,7 @@ public class StartupConfigValidatorTests
     [InlineData("DockerAgents:Claude:ContainerUser", "root")]
     [InlineData("DockerAgents:ClaudeQwen:ContainerUser", "0")]
     [InlineData("DockerAgents:Codex:ContainerUser", "0:0")]
-    [InlineData("DockerAgents:OpenCode:ContainerUser", "ROOT")]
+    [InlineData("DockerAgents:Codex:ContainerUser", "ROOT")]
     public void DockerContainerUserRoot_ProducesError(string key, string value)
     {
         var findings = StartupConfigValidator.Validate(Build((key, value)));
@@ -249,7 +300,7 @@ public class StartupConfigValidatorTests
     [Theory]
     [InlineData("DockerAgents:Claude:PerformanceVolumes:0", "../node_modules")]
     [InlineData("DockerAgents:Codex:PerformanceVolumes:0", "/absolute")]
-    [InlineData("DockerAgents:OpenCode:PerformanceVolumes:0", ".git")]
+    [InlineData("DockerAgents:Claude:PerformanceVolumes:0", ".git")]
     [InlineData("DockerAgents:ClaudeQwen:PerformanceVolumes:0", "C:/cache")]
     public void DockerPerformanceVolumesUnsafePath_ProducesError(string key, string value)
     {
@@ -277,7 +328,7 @@ public class StartupConfigValidatorTests
     public void LegacyDockerConfig_LegacyDockerWithDockerAgents_FailsStartup()
     {
         // The exact legacy Docker setup that was the trigger for promoting these to errors:
-        // legacy Docker.ImageName + DockerAgents:Claude/OpenCode/ClaudeQwen all set,
+        // legacy Docker.ImageName + DockerAgents:Claude/ClaudeQwen all set,
         // AgentExecutor=docker-claude-cli.
         // Pre-fix: one warning that scrolled away in polling startup.
         // Post-fix: blocking error with migration hint covering all three executors.
@@ -285,7 +336,6 @@ public class StartupConfigValidatorTests
             ("AgentExecutor", "docker-claude-cli"),
             ("Docker:ImageName", "aiboard-agent-sandbox:godot"),
             ("DockerAgents:Claude:TimeoutSeconds", "1800"),
-            ("DockerAgents:OpenCode:TimeoutSeconds", "3600"),
             ("DockerAgents:ClaudeQwen:TimeoutSeconds", "3600")));
 
         Assert.False(StartupConfigValidator.LogAndMaybeExit(

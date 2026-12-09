@@ -75,7 +75,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "Approach A short summary", cand0Body),
-            ["docker-opencode"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "Approach B short summary", cand1Body),
+            ["docker-claude-qwen"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "Approach B short summary", cand1Body),
             ["claude-cli"]        = capturingEvaluator,  // evaluator role default provider
         };
 
@@ -83,7 +83,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var request = NewRequest(
             stepName: "create_design",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             gitBehavior: "discard");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
@@ -243,14 +243,14 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         {
             ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "A",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "A body" }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
+            ["docker-claude-qwen"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "B body" }),
             ["claude-cli"]        = capturingEvaluator,
         };
 
         var executor = BuildExecutor(byProvider);
         var request = NewRequest("create_design",
-            ["docker-claude-cli", "docker-opencode"], gitBehavior: "discard");
+            ["docker-claude-cli", "docker-claude-qwen"], gitBehavior: "discard");
 
         await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
@@ -277,7 +277,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         {
             ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "A",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "A body" }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
+            ["docker-claude-qwen"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "B body" }),
             ["docker-codex"]      = capturingEvaluator,
         };
@@ -285,7 +285,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         var executor = BuildExecutor(byProvider);
         var request = BuildRequest(
             "create_design",
-            ["docker-claude-cli", "docker-opencode"],
+            ["docker-claude-cli", "docker-claude-qwen"],
             "discard",
             TestCardTitle,
             evaluatorProvider: "docker-codex");
@@ -321,14 +321,14 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         {
             ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "A",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "A body" }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
+            ["docker-claude-qwen"]   = new ScriptedWriter(AgentOutcome.COMPLETE, "B",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "B body" }),
             ["claude-cli"]        = capturingEvaluator,
         };
 
         var executor = BuildExecutor(byProvider);
         var request = NewRequest("create_design",
-            ["docker-claude-cli", "docker-opencode"], gitBehavior: "discard");
+            ["docker-claude-cli", "docker-claude-qwen"], gitBehavior: "discard");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
@@ -364,13 +364,13 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "A", "A body"),
-            ["docker-opencode"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "B", "B body"),
+            ["docker-claude-qwen"]   = new ScriptedSectionWriter(AgentOutcome.COMPLETE, "B", "B body"),
             ["claude-cli"]        = capturingEvaluator,
         };
 
         var executor = BuildExecutor(byProvider);
         var request = NewRequest("create_design",
-            ["docker-claude-cli", "docker-opencode"], gitBehavior: "discard");
+            ["docker-claude-cli", "docker-claude-qwen"], gitBehavior: "discard");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
@@ -399,7 +399,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
             ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE,
                 "no decomposition",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "# Card 1\nNo split.\n" }),
-            ["docker-opencode"]   = new ScriptedWriter(AgentOutcome.COMPLETE,
+            ["docker-claude-qwen"]   = new ScriptedWriter(AgentOutcome.COMPLETE,
                 "split into subtasks",
                 new Dictionary<string, string>
                 {
@@ -413,7 +413,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var request = NewRequest(
             stepName: "generate_tasks",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             gitBehavior: "discard");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
@@ -459,11 +459,11 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
                 "Claude impl",
                 fileName: "claude_impl.txt",
                 fileContent: "MARKER_CLAUDE_DIFF\n"),
-            ["docker-opencode"]   = new TrackedFileWriter(
+            ["docker-claude-qwen"]   = new TrackedFileWriter(
                 AgentOutcome.COMPLETE,
-                "OpenCode impl",
-                fileName: "opencode_impl.txt",
-                fileContent: "MARKER_OPENCODE_DIFF\n"),
+                "Qwen impl",
+                fileName: "qwen_impl.txt",
+                fileContent: "MARKER_QWEN_DIFF\n"),
             ["claude-cli"]        = capturingEvaluator,  // evaluator role default provider
         };
 
@@ -471,7 +471,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             gitBehavior: "commit_and_push");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
@@ -487,13 +487,13 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         // header line `+++ b/{file}` is what `git diff <baseRef>` produces for
         // a new file vs. that base; if the bug is back, those lines are absent.
         Assert.Contains("claude_impl.txt", prompt);
-        Assert.Contains("opencode_impl.txt", prompt);
+        Assert.Contains("qwen_impl.txt", prompt);
 
         // Each candidate's actual file content appears in its diff (the
         // strongest signal that the diff isn't empty). Without the fix, the
         // diff section between ```diff fences is just whitespace.
         Assert.Contains("MARKER_CLAUDE_DIFF", prompt);
-        Assert.Contains("MARKER_OPENCODE_DIFF", prompt);
+        Assert.Contains("MARKER_QWEN_DIFF", prompt);
 
         // Per-candidate partitioning: candidate 0's section must contain
         // ONLY its own marker, candidate 1's section must contain ONLY its
@@ -505,8 +505,8 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         var cand0Section = ExtractCandidateSection(prompt, candidateIndex: 0);
         var cand1Section = ExtractCandidateSection(prompt, candidateIndex: 1);
         Assert.Contains("MARKER_CLAUDE_DIFF", cand0Section);
-        Assert.DoesNotContain("MARKER_OPENCODE_DIFF", cand0Section);
-        Assert.Contains("MARKER_OPENCODE_DIFF", cand1Section);
+        Assert.DoesNotContain("MARKER_QWEN_DIFF", cand0Section);
+        Assert.Contains("MARKER_QWEN_DIFF", cand1Section);
         Assert.DoesNotContain("MARKER_CLAUDE_DIFF", cand1Section);
     }
 

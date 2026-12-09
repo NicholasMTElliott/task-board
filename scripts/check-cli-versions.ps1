@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
     Polls the npm registry for the latest published version of each CLI we
-    sandbox (Claude, Codex, OpenCode) and compares against the version pinned
+    sandbox (Claude, Codex) and compares against the version pinned
     in our Dockerfiles. Prints a punch list of CLIs with a newer release than
     we've validated.
 
 .DESCRIPTION
     Three pieces of context carry the source-of-truth for CLI versions:
 
-      1. docker/{agent,codex,opencode}-sandbox/Dockerfile — the ARG default
+      1. docker/{agent,codex}-sandbox/Dockerfile — the ARG default
          that gets baked into the image when the build script runs without
          an explicit -*CliVersion override.
       2. lambda/src/TaskBoard.Worker/Validation/CliVersionPolicy.cs — the
@@ -70,14 +70,6 @@ $clis = @(
         Dockerfile     = Join-Path $repoRoot 'docker/codex-sandbox/Dockerfile'
         DockerfileArg  = 'CODEX_CLI_VERSION'
         BuildScript    = Join-Path $repoRoot 'scripts/build-codex-sandbox.ps1'
-    }
-    @{
-        Key            = 'opencode'
-        DisplayName    = 'OpenCode CLI'
-        NpmPackage     = 'opencode-ai'
-        Dockerfile     = Join-Path $repoRoot 'docker/opencode-sandbox/Dockerfile'
-        DockerfileArg  = 'OPENCODE_CLI_VERSION'
-        BuildScript    = Join-Path $repoRoot 'scripts/build-opencode-sandbox.ps1'
     }
 )
 

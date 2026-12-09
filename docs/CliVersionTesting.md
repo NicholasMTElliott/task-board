@@ -1,6 +1,6 @@
 # CLI Version Testing
 
-aiboard's runtime depends on three external CLIs: **Codex** (`codex exec --json`), **Claude Code** (`claude --output-format stream-json`), and **OpenCode** (free-form stdout). Each CLI is on its own release cadence, and a wire-shape change in any of them can silently break our parsers — that's exactly what happened with Codex CLI 0.125.0, which dropped top-level `structured_output` events in favour of `agent_message` items inside `item.completed` events.
+aiboard's runtime depends on two external CLIs: **Codex** (`codex exec --json`) and **Claude Code** (`claude --output-format stream-json`). Each CLI is on its own release cadence, and a wire-shape change in any of them can silently break our parsers — that's exactly what happened with Codex CLI 0.125.0, which dropped top-level `structured_output` events in favour of `agent_message` items inside `item.completed` events.
 
 This document describes the **four** layers of defence we maintain against that class of breakage and how to extend them when a new CLI version drops.
 
@@ -18,7 +18,7 @@ Located at [lambda/src/TaskBoard.Worker/Validation/CliVersionPolicy.cs](../lambd
 
 - `MinSupported` — oldest CLI version this build's parser handles. Below this, the runtime errors at startup ("upgrade the CLI before continuing") and the operator must upgrade to proceed.
 - `MaxKnown` — newest CLI version we've captured a stdout fixture for. Above this, the runtime warns loudly at startup ("you're on uncharted ground; capture a fixture if it works"). The run still proceeds.
-- Both `null` means the policy is unpinned; the runtime logs the version at Info but enforces nothing. Used for CLIs (currently Claude and OpenCode) where we haven't yet committed to a tested range.
+- Both `null` means the policy is unpinned; the runtime logs the version at Info but enforces nothing. Used for CLIs (currently Claude) where we haven't yet committed to a tested range.
 
 Consumed by both `CliVersionStartupCheck` (runtime) and `*ParserCorpusTests.EveryFixtureVersion_IsAcknowledgedByPolicy` (regression guard against fixture/policy drift).
 
@@ -26,13 +26,13 @@ Consumed by both `CliVersionStartupCheck` (runtime) and `*ParserCorpusTests.Ever
 
 Each shipped CLI version we've ever tested against has a stdout fixture under [lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/{cli}/{version}/](../lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/). The fixture is a real (or realistic) capture of the CLI's stdout for one structured-output scenario.
 
-Test classes [`CodexParserCorpusTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/CodexParserCorpusTests.cs), [`ClaudeParserCorpusTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/ClaudeParserCorpusTests.cs), and [`OpenCodeParserCorpusTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/OpenCodeParserCorpusTests.cs) auto-discover every fixture file via `CliFixtureLoader.EnumerateFixtures(cli)` and run a `[Theory]` case per file. Each case loads the fixture, runs the parser, and asserts a structured outcome was extracted.
+Test classes [`CodexParserCorpusTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/CodexParserCorpusTests.cs) and [`ClaudeParserCorpusTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/ClaudeParserCorpusTests.cs) auto-discover every fixture file via `CliFixtureLoader.EnumerateFixtures(cli)` and run a `[Theory]` case per file. Each case loads the fixture, runs the parser, and asserts a structured outcome was extracted.
 
 **The whole point**: when a future CLI version changes the wire shape, capture a sample of its stdout into a new `{version}/` directory. If parser-corpus tests pass, you have permanent regression coverage for that shape. If they fail, fix the parser first and add the new fixture to pin the new shape.
 
 ### 3. Dockerfile pin guard — sandboxed-CLI build-time enforcement
 
-Each sandbox Dockerfile (`docker/{agent,codex,opencode}-sandbox/Dockerfile`) pins the CLI it bakes via an `ARG ${X}_CLI_VERSION=<concrete-version>` default. The PowerShell build wrappers under `scripts/build-{X}-sandbox.ps1` mirror the same defaults. A unit test, [`DockerfilePolicyDriftTests`](../lambda/tests/TaskBoard.Worker.Tests/Validation/DockerfilePolicyDriftTests.cs), reads each Dockerfile's `ARG` default and asserts:
+Each sandbox Dockerfile (`docker/{agent,codex}-sandbox/Dockerfile`) pins the CLI it bakes via an `ARG ${X}_CLI_VERSION=<concrete-version>` default. The PowerShell build wrappers under `scripts/build-{X}-sandbox.ps1` mirror the same defaults. A unit test, [`DockerfilePolicyDriftTests`](../lambda/tests/TaskBoard.Worker.Tests/Validation/DockerfilePolicyDriftTests.cs), reads each Dockerfile's `ARG` default and asserts:
 
 - The pin is a concrete SemVer (not `latest` — bleeding-edge defaults bit us repeatedly).
 - The pin is **≤** `CliVersionPolicy.KnownGood[<cli>].MaxKnown`. Drifting ahead means a Dockerfile is shipping a CLI version we haven't captured a fixture for. CI fails on drift.
@@ -50,13 +50,11 @@ Skip-by-default. Enable with:
 AIBOARD_TEST_LIVE_CLI=1 dotnet test --filter "FullyQualifiedName~LiveTests"
 ```
 
-OpenCode does not have a live test because it runs inside the docker-opencode sandbox image against a local llama.cpp server; the prerequisites (Docker daemon + `llm-net` network + a running `llama-server`) are heavy enough that the existing [`scripts/smoke-opencode.ps1`](../scripts/smoke-opencode.ps1) is the better entry point.
-
 ---
 
 ## Workflow: a new CLI version dropped
 
-When you upgrade Codex / Claude / OpenCode, follow this sequence.
+When you upgrade Codex / Claude, follow this sequence.
 
 ### Step 1: Capture a stdout fixture
 
@@ -84,8 +82,6 @@ echo "Respond with outcome=COMPLETE and detail='captured-fixture'." | \
   > lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/claude/{NEW_VERSION}/stream-json-complete.ndjson
 ```
 
-**OpenCode CLI**: capture stdout from a manual `opencode run` invocation against your local llama-server. Filename should describe the parser strategy exercised (`fenced-json`, `whole-document`, `trailing-json`).
-
 ### Step 2: Run the parser-corpus tests
 
 ```bash
@@ -112,13 +108,12 @@ Bump `MaxKnown` whenever you've validated a new version with the parser-corpus t
 
 ### Step 4: Bump the Dockerfile and build-script defaults
 
-For sandboxed CLIs (Codex, Claude, OpenCode — currently all of them), bump the `ARG` default in the matching Dockerfile and the corresponding `[string]$XCliVersion = "..."` default in the build script. The values must agree with `CliVersionPolicy.KnownGood[<cli>].MaxKnown`; `DockerfilePolicyDriftTests` will fail if they drift apart.
+For sandboxed CLIs (Codex, Claude — currently all of them), bump the `ARG` default in the matching Dockerfile and the corresponding `[string]$XCliVersion = "..."` default in the build script. The values must agree with `CliVersionPolicy.KnownGood[<cli>].MaxKnown`; `DockerfilePolicyDriftTests` will fail if they drift apart.
 
 | CLI       | Dockerfile                                 | Build script                            |
 |-----------|---------------------------------------------|-----------------------------------------|
 | Claude    | `docker/agent-sandbox/Dockerfile`          | `scripts/build-sandbox.ps1`             |
 | Codex     | `docker/codex-sandbox/Dockerfile`          | `scripts/build-codex-sandbox.ps1`       |
-| OpenCode  | `docker/opencode-sandbox/Dockerfile`       | `scripts/build-opencode-sandbox.ps1`    |
 
 After bumping, rebuild the image (`scripts/build-{X}-sandbox.ps1`). The `aiboard-{X}-sandbox:latest` tag now bakes the new version. Run the live smoke test (next step) to confirm end-to-end.
 

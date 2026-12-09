@@ -1,27 +1,23 @@
 # Claude-CLI-on-Qwen Sandbox How-To
 
-This sandbox runs the **Claude CLI** inside Docker but redirects it to the **local llama.cpp proxy** (typically Qwen3.6 served by the sibling [`local-llm`](../../local-llm/) project) instead of `api.anthropic.com`. It's the third Qwen-target executor in the system, sitting alongside the OpenCode sandbox so the two can be A/B'd through the candidate-evaluation feature.
+This sandbox runs the **Claude CLI** inside Docker but redirects it to the **local llama.cpp proxy** (typically Qwen3.6 served by the sibling [`local-llm`](../../local-llm/) project) instead of `api.anthropic.com`. It is the only local-Qwen executor in the system.
 
-It is **off by default** and entirely independent of the other two Docker executors. Follow this guide to enable it, verify it, and understand when to choose it over OpenCode.
+It is **off by default** and independent of the other Docker executors. Follow this guide to enable it and verify it.
 
 ---
 
-## Why this exists alongside `docker-opencode`
+## How it works
 
-We have two executors that target the same local Qwen server:
+| | `docker-claude-qwen` |
+|---|---|
+| CLI | Claude CLI (`claude`) |
+| Image | `aiboard-agent-sandbox:latest` (reuses the existing Claude sandbox) |
+| Schema enforcement | **Server-side** via the Claude CLI's `--json-schema` → tool-call mechanism, forwarded by the proxy and constrained by llama.cpp's `qwen3_coder` jinja template |
+| Wire format | Anthropic Messages (`/v1/messages`) |
+| Setup overhead | Synthetic `~/.claude/settings.json` + redirect env vars |
+| Failure modes | Schema rejected at the wire; CLI errors with a clear message |
 
-| | `docker-opencode` | `docker-claude-qwen` |
-|---|---|---|
-| CLI | OpenCode (`opencode-ai`) | Claude CLI (`claude`) |
-| Image | `aiboard-opencode-sandbox:latest` | `aiboard-agent-sandbox:latest` (reuses the existing Claude sandbox) |
-| Schema enforcement | Prompt-engineered + client-side parser + retry loop | **Server-side** via the Claude CLI's `--json-schema` → tool-call mechanism, forwarded by the proxy and constrained by llama.cpp's `qwen3_coder` jinja template |
-| Wire format | OpenAI-compatible (`/v1/chat/completions`) | Anthropic Messages (`/v1/messages`) |
-| Setup overhead | Synthetic `opencode.json` from env vars | Synthetic `~/.claude/settings.json` + redirect env vars |
-| Failure modes | Output won't parse; retry loop kicks in | Schema rejected at the wire; CLI errors with a clear message |
-
-Both are workable. `docker-claude-qwen` is the better choice when you specifically need wire-enforced schema reliability (the candidate-evaluation evaluator is the headline case). `docker-opencode` is the lighter-weight choice for free-form coding loops.
-
-The candidate-evaluation feature ([docs/CandidateEvaluation.md](CandidateEvaluation.md)) is the data-driven path to deciding which one wins per role over time.
+It is the right choice when you need wire-enforced schema reliability (the candidate-evaluation evaluator is the headline case). The candidate-evaluation feature ([docs/CandidateEvaluation.md](CandidateEvaluation.md)) is the data-driven path to deciding, per role, whether Qwen is close enough to Claude.
 
 ---
 
@@ -99,7 +95,7 @@ The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cach
 | `MountHostDockerSocket` | `false` | When true, bind-mounts the host Docker daemon socket into the sandbox. Use with a project overlay that installs Docker CLI / Compose when this executor must run Docker-backed verification commands. Grants host-Docker control. |
 | `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
 | `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |
-| `ProviderBaseUrl` | `http://llama-server:8080` | **No `/v1` suffix** — Claude CLI's Anthropic Messages adapter appends `/v1/messages` itself. (Compare with the OpenCode default which DOES include `/v1` because OpenAI-compat appends `/chat/completions`.) |
+| `ProviderBaseUrl` | `http://llama-server:8080` | **No `/v1` suffix** — Claude CLI's Anthropic Messages adapter appends `/v1/messages` itself. |
 | `AuthToken` | `local` | llama.cpp accepts any non-empty token; this is a local dummy. |
 | `ModelName` | `qwen3.6-35b-a3b` | **Default** model when the workflow role doesn't pin one. Per-role `model` overrides this. |
 | `MaxBudgetUsd` | `50.00` | Per-call cost ceiling forwarded as `--max-budget-usd`. Generous since Qwen is free; the flag is still set so we exercise the same code path as real-Anthropic runs. |
@@ -140,20 +136,19 @@ The temp dir is mounted RW at `/home/agent/.claude` and cleaned up when the moun
 }
 ```
 
-The `model` field selects between the two Qwen variants; the proxy's `-think` alias rewrites the request to enable reasoning without changing the underlying weights or endpoint. Same per-call mechanism as `docker-opencode`.
-
+The `model` field selects between the two Qwen variants; the proxy's `-think` alias rewrites the request to enable reasoning without changing the underlying weights or endpoint.
 ---
 
-## 4. A/B test against `docker-opencode`
+## 4. A/B test against Claude
 
-The reason both executors exist is so the candidate-evaluation feature can pit them against each other on the same task. Configure a step with two candidates:
+The candidate-evaluation feature can pit Qwen against Claude on the same task. Configure a step with two candidates:
 
 ```json
 {
   "name": "implement",
   "role": "implementer",
   "candidates": [
-    { "provider": "docker-opencode",   "model": "qwen3.6-35b-a3b" },
+    { "provider": "docker-claude-cli",  "model": "claude-sonnet-4-6" },
     { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b" }
   ],
   "evaluator": {
@@ -168,13 +163,12 @@ The evaluator picks a winner per run; per-(role, provider) win rate, average qua
 
 See [docs/CandidateEvaluation.md](CandidateEvaluation.md) for the full mechanics.
 
-**A note on shared local LLM capacity**: candidate execution is fully parallel for all providers via one `Task.WhenAll`. Because `docker-opencode` and `docker-claude-qwen` can target the same `llama-server`, protect that backend with the named-resource pool instead of relying on provider ordering:
+**A note on shared local LLM capacity**: candidate execution is fully parallel for all providers via one `Task.WhenAll`. Because several `docker-claude-qwen` candidates can target the same `llama-server`, protect that backend with the named-resource pool instead of relying on provider ordering:
 
 ```json
 "ResourcePool": {
   "Pools": { "local-llm": { "MaxConcurrent": 1 } },
   "ProviderResources": {
-    "docker-opencode": ["local-llm"],
     "docker-claude-qwen": ["local-llm"]
   }
 }

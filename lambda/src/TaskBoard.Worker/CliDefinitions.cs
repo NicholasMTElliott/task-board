@@ -205,7 +205,7 @@ internal static class CliDefinitions
             ("--state <stateId>",         "Override state key for agent mode dispatch (bypasses filter-based resolution)", null),
             ("--config <path>",           "Additional JSON config file to layer in",           null),
             ("--prompt-root <path>",      "Base directory for prompt file resolution",         "exe directory"),
-            ("--agent-executor <name>",   "Agent executor: stub, docker-claude-cli, docker-codex, docker-opencode, docker-claude-qwen", "stub"),
+            ("--agent-executor <name>",   "Agent executor: stub, docker-claude-cli, docker-codex, docker-claude-qwen", "stub"),
             ("--workflow-config <path>",  "Path to workflow JSON file",                        "workflow.json (.aiboard/ or exe dir)"),
             ("--project <slug>",          "Board project (sets DbBoard:Project): lowercase letters, digits, dashes", null),
             ("--force",                   "init: replace a different project already recorded in <workspace>/.aiboard/appsettings.json", "off"),

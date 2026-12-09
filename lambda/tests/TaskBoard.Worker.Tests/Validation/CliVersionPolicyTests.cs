@@ -123,7 +123,6 @@ public class CliVersionPolicyTests
         {
             CliKey.Codex,
             CliKey.Claude,
-            CliKey.OpenCode,
         };
         foreach (var key in registeredKeys)
         {

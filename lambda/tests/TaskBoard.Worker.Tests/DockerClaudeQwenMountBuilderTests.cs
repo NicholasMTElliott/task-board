@@ -183,6 +183,19 @@ public class DockerClaudeQwenMountBuilderTests : IDisposable
     }
 
     [Fact]
+    public async Task BuildAsync_Always_SetsGitSafeDirectoryForWorkspace()
+    {
+        await using var ctx = await Builder.BuildAsync(
+            _tempDir,
+            new DockerClaudeQwenAgentOptions(),
+            cancellationToken: CancellationToken.None);
+
+        Assert.Equal("1", ctx.EnvironmentVariables["GIT_CONFIG_COUNT"]);
+        Assert.Equal("safe.directory", ctx.EnvironmentVariables["GIT_CONFIG_KEY_0"]);
+        Assert.Equal("/workspace", ctx.EnvironmentVariables["GIT_CONFIG_VALUE_0"]);
+    }
+
+    [Fact]
     public async Task BuildAsync_EnvVars_PreserveGitOptionalLocks()
     {
         // The base-class GIT_OPTIONAL_LOCKS=0 must survive when the Qwen

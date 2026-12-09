@@ -26,8 +26,8 @@ public sealed class DockerCodexAgentOptions : DockerAgentOptionsBase
         // `aiboard-` marker that orphaned-container detection filters on.
         ContainerNamePrefix = "aiboard-cdx";
         // host network: Codex needs outbound HTTPS to api.openai.com /
-        // chat.openai.com. Different from docker-opencode and
-        // docker-claude-qwen which use the local-llm `llm-net` bridge.
+        // chat.openai.com. Different from
+        // docker-claude-qwen which uses the local-llm `llm-net` bridge.
     }
 
     /// <summary>

@@ -48,12 +48,6 @@ public static class CliVersionPolicy
             // mount. MinSupported left null until we capture fixtures from earlier
             // versions we want to keep working with.
             [CliKey.Claude] = new(MinSupported: null, MaxKnown: new SemVer(2, 1, 126)),
-
-            // OpenCode CLI 1.14.26 is the version baked into docker/opencode-sandbox/Dockerfile.
-            // OpenCode runs only inside the sandbox image, so this check effectively
-            // pins the image. Operators upgrade by rebuilding the image — the runtime
-            // check fires from inside the container at first use.
-            [CliKey.OpenCode] = new(MinSupported: null, MaxKnown: new SemVer(1, 14, 26)),
         };
 
     /// <summary>
@@ -100,7 +94,6 @@ public static class CliKey
 {
     public const string Codex = "codex";
     public const string Claude = "claude";
-    public const string OpenCode = "opencode";
 }
 
 public sealed record CliVersionRange(SemVer? MinSupported, SemVer? MaxKnown);

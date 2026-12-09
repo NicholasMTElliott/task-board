@@ -103,7 +103,7 @@ public sealed class DockerCodexAgentExecutor(
             // wastes its turn searching for the file via Glob and times
             // out. Translating to the container-side path
             // (/workspace/.aiboard/tasks/42-comments.md) avoids that.
-            // Same fix applied to DockerClaude / DockerOpenCode.
+            // Same fix applied to DockerClaude.
             var taskFilePath = Processing.TaskFileManager.GetTaskFilePath(
                 context.WorkspacePath, context.TargetCardId, context.TargetCardTitle);
             var containerTaskFilePath = mountContext?.TranslatePath(taskFilePath) ?? taskFilePath;
