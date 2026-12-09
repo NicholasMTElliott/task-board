@@ -6,8 +6,15 @@ import { TopBar } from "./TopBar";
 import { laneOf, rankForOwner } from "./board";
 import { go, parseHash, type Route } from "./route";
 import { useInboxScroll } from "./useInboxScroll";
+import { InboxPane } from "./InboxPane";
+import { pollMs, useLive } from "./live";
+import type { TicketLayout } from "./viewport";
 
 export function App() {
+  const { status: liveStatus } = useLive();
+  // What the open ticket latched. The inbox pane shows only for "split"; it stays while the next ticket is loading
+  // (no flicker between two split cards) and goes when a ticket reports "page" or the route leaves the ticket.
+  const [layout, setLayout] = useState<TicketLayout>("page");
   const [route, setRoute] = useState<Route>(parseHash);
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [columns, setColumns] = useState<Column[]>([]);
@@ -40,6 +47,9 @@ export function App() {
   }, []);
 
   const project = route.project ?? projects?.[0]?.id;
+  useEffect(() => {
+    if (!route.card) setLayout("page");
+  }, [route.card]);
   useInboxScroll(route, !!project && cardsFor === project);
 
   // A list response older than the newest one already applied is dropped: a slow poll must not bring back an old queue
@@ -65,9 +75,9 @@ export function App() {
   // Poll while the page is visible so agent progress shows up without a reload.
   useEffect(() => {
     refresh();
-    const t = setInterval(() => document.visibilityState === "visible" && refresh(), 10_000);
+    const t = setInterval(() => document.visibilityState === "visible" && refresh(), pollMs(liveStatus));
     return () => clearInterval(t);
-  }, [refresh]);
+  }, [refresh, liveStatus]);
 
   // The owner's queue, in the order Home shows it: what "Review next" on a ticket points into.
   const queue = rankForOwner((cardsFor === project ? cards : []).filter((c) => laneOf(c, columns) === "you"));
@@ -75,7 +85,7 @@ export function App() {
 
   return (
     <div className="shell">
-      <TopBar projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
+      <TopBar live={liveStatus} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
 
       {error && (
         <p className="banner error" role="alert">
@@ -91,10 +101,18 @@ export function App() {
           <Home project={project} columns={columns} cards={cards} onChanged={refresh} />
         )}
         {project && route.card && (
-          // Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
-          // response for the previous card can never be sent to or shown on this one.
-          <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
-            queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view} onChanged={refresh} />
+          // The wrapper is always there, so the ticket's place in the tree is the same with or without the pane and it
+          // never remounts when the pane appears.
+          <div className={layout === "split" ? "split" : undefined}>
+            {layout === "split" && (
+              <InboxPane project={project} columns={columns} cards={cardsFor === project ? cards : undefined} queue={queue} openId={route.card} />
+            )}
+            {/* Keyed by card: going from one ticket to another starts fresh, so a draft note or a late
+                response for the previous card can never be sent to or shown on this one. */}
+            <Ticket key={`${project}/${route.card}`} project={project} cardId={route.card} columns={columns} user={user}
+              queue={queue} cards={cardsFor === project ? cards : undefined} focusHeading={navigated.current} view={route.view}
+              onChanged={refresh} onLayout={setLayout} />
+          </div>
         )}
       </main>
     </div>

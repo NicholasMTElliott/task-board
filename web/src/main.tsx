@@ -5,11 +5,14 @@ import "@fontsource/atkinson-hyperlegible/700.css";
 import "./styles.css";
 import { App } from "./App";
 import { EvidenceViewerProvider } from "./EvidenceViewer";
+import { LiveProvider } from "./live";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <EvidenceViewerProvider>
-      <App />
-    </EvidenceViewerProvider>
+    <LiveProvider>
+      <EvidenceViewerProvider>
+        <App />
+      </EvidenceViewerProvider>
+    </LiveProvider>
   </StrictMode>,
 );

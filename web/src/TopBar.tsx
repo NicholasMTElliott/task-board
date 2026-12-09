@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import "./topbar.css";
 import type { Project } from "./api";
 import { go } from "./route";
+import type { LiveStatus } from "./live";
 
 const PHONE = "(max-width: 40rem)";
 function usePhone() {
@@ -20,12 +21,14 @@ function usePhone() {
  * On a phone it is one row: the picker (shortened to fit), the count, "+ Card" (the New card page) and an Account
  * disclosure that holds the email; the wordmark is left out (the count links to the inbox).
  */
-export function TopBar({ projects, project, needYou, user }: {
+export function TopBar({ projects, project, needYou, user, live }: {
   projects: Project[] | null; project: string | undefined; needYou: number | null; user: string;
+  /** Live-update status, exposed as `data-live` for tests; nothing is shown. */
+  live: LiveStatus;
 }) {
   const phone = usePhone();
   return (
-    <header className="topbar">
+    <header className="topbar" data-live={live}>
       {!phone && <a className="wordmark" href="#/">aiboard</a>}
       {projects && projects.length > 0 && (
         <label className="project-pick">
