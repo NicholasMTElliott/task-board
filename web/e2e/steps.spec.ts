@@ -118,7 +118,8 @@ test.describe("Plan review (contract)", () => {
       route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "The board is busy." }) }));
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
-    await decide.getByLabel("Every step").check();
+    // click, not check(): the refusal can revert the radio before check() verifies it changed.
+    await decide.getByLabel("Every step").click();
     await expect(decide.getByRole("alert")).toContainText("Could not change when you check steps: The board is busy.");
     await expect(decide.getByLabel("Only planned stops")).toBeChecked();
     await expect(decide.locator(".stop-count")).toContainText("You review 1 of 2 steps");
