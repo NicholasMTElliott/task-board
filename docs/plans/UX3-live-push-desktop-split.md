@@ -275,7 +275,7 @@ Sources: [the 2026-12-08 UX review](../reviews/2026-12-08-ux-review.md) (§2 row
 - Before/after shots at 1280: Home with elapsed, Designed split, receipt with Review next, no-longer-needs, empty inbox, narrowed to 640, light and dark.
 - Test counts: `dotnet test` (API: baseline 126 + about 28 new), `npm run test:e2e` per project (desktop baseline 179 + about 25 new; phone and phone-390 unchanged at 76 each), all with `AIBOARD_TEST_REQUIRE_DB=1`.
 
-## Owner defaults (default, owner may override)
+## Owner defaults (confirmed 2026-12-09 as D17)
 1. **Split by default at 64rem (1024 px) and wider, for every decision card.** Exit focus is per card (`/full`), not a saved preference. Narrowing after opening hides the pane (slice 5).
 2. **The split uses the phone Focus behaviours** (sticky bar, minimised restored note), except that the bar stays visible while typing on wide screens. Evidence keeps the desktop policy (inline video and text, keyed on the media query). The full page keeps UX2 A10.
 3. **Announce new cards that need the owner:** id-based, polite, naming the card, in a node existing tests can't match (`aria-live` with a test id, no `role="status"`).
