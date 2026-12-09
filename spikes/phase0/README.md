@@ -9,7 +9,7 @@ Each spike folder has a `run.ps1` and writes `results.md`.
 | 0.2 | Docker Sandboxes (`sbx`) on Win 11 Home | ✖ dropped (D10) | — |
 | 0.3 | Codex writable per-worker `auth.json` | ✅ run + fresh container on same volume, no re-login; refresh write-back re-check ~2026-12-15 | [codex/results.md](codex/results.md) |
 | 0.4 | Egress proxy allowlist | ✅ proxy layer (7/7); agent runs pass: Claude → api.anthropic.com only; Codex → chatgpt.com, auth.openai.com | [egress/results.md](egress/results.md) |
-| 0.5 | Qwen4-35B-A3B via `docker-opencode` / `docker-claude-qwen` | ✅ both 5/5 valid + right outcome (small sample; not decisive) | [qwen/results.md](qwen/results.md) |
+| 0.5 | Qwen4-35B-A3B via `docker-opencode` / `docker-claude-qwen` | ✅ both 5/5 on the first 5-task run (not decisive). 0.5b smoke runs on 7 realistic tasks: `docker-claude-qwen` 5/7, `docker-opencode` 3/7 with ~10× the model requests, 600 s timeouts and 404-heuristic failures. Owner chose `docker-claude-qwen` (D16); the scored run was cancelled. | [qwen/results.md](qwen/results.md) |
 | 0.6 | `agy -p` headless in container | ⏳ (may slip) | — |
 | 0.7 | Two concurrent `claude -p` on one login | ✅ both exit 0, no auth/rate errors | [claude/results.md](claude/results.md) |
 
