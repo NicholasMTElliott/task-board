@@ -137,9 +137,10 @@ Research state: one `agent_run` step with `"section": "research", "untrusted": t
 
 | # | Slice | Proof | Size |
 |---|---|---|---|
-| 3b.0 | **Spikes.** (1) Claude through `model-gw`: a per-run dummy `CLAUDE_CODE_OAUTH_TOKEN` in the container, the gateway replaces only `Authorization`. Unknowns: local token-shape checks, non-inference calls ignoring `ANTHROPIC_BASE_URL`, server-side checks, terms (decision 9). (2) Codex the same (refresh write-back less likely to work). (3) **Bypass test:** from a Bash role, nested `claude -p` with WebSearch, `codex exec --search`, and a raw request carrying a server tool or `mcp_servers` are all denied at the gateway. (4) MCP tool names `web_search`/`web_fetch`, the env-header token, `--disallowedTools` argument form. (5) Tripo hosts from a proxy log of a free `--dry-run` / `--delight-preview`. | `results.md` each. (1) passes a full streamed step run, and a 429 still surfaces as a rate limit; `env` + a file search in the container find no real token. | M |
+| 3b.0 | **Spikes.** (1) Claude through `model-gw`: a per-run dummy `CLAUDE_CODE_OAUTH_TOKEN` in the container, the gateway replaces only `Authorization`. Unknowns: local token-shape checks, non-inference calls ignoring `ANTHROPIC_BASE_URL`, server-side checks. (2) Codex the same (refresh write-back less likely to work). (3) **Bypass test:** from a Bash role, nested `claude -p` with WebSearch, `codex exec --search`, and a raw request carrying a server tool or `mcp_servers` are all denied at the gateway. (4) MCP tool names `web_search`/`web_fetch`, the env-header token, `--disallowedTools` argument form. (5) Tripo hosts from a proxy log of a free `--dry-run` / `--delight-preview`. | `results.md` each. (1) passes a full streamed step run, and a 429 still surfaces as a rate limit; `env` + a file search in the container find no real token. | M |
 | P3-a | **Tool allowlist per role** + validator; Codex `web_search="disabled"` (closes today's live-search gap). | Validator rejects a role without `builtInTools`; Codex config shows disabled. Not fully closed until P3-b. | S |
 | P3-b | **`model-gw` sole route**, endpoint allowlist, body inspection, per-run token, provider domains off the proxy. | The 3b.0(3) bypass test, now permanent. Phase 3 exit test also: resolving an outside name from an agent container fails (Docker's embedded DNS behaviour varies by version). | M |
+| P3-c | **Subscription = single user (D19).** Any harness on `subscription` auth → the API refuses to start unless exactly one person can sign in (one `CloudflareAccess:AllowedEmails` entry; dev login is that same person). `apiKey` on every harness lifts the limit. | Startup test: subscription + two allowed emails fails with a message naming D19; one email starts; two emails with API keys start. | S |
 
 **Research track**
 
@@ -162,12 +163,12 @@ Last: `docs/ToolServices.md` (new, README index), Roadmap rows, Decisions, memor
 ## Risks
 
 - Research can still leak through URLs, timing and request counts: accepted, logged, kept small (§3).
-- `model-gw` may not work for a subscription token (3b.0), or may be outside the provider's terms (decision 9). Then that harness keeps a provider tunnel; that is recorded as a Decision, not hidden.
+- `model-gw` may not work for a subscription token (3b.0). Then that harness keeps a provider tunnel; that is recorded as a Decision, not hidden. Terms: D19 (single user only; P3-c).
 - The gateway has to keep up with new harness features, which call new endpoints or body fields; the endpoint allowlist fails closed, and harness upgrades re-run the 3b.0 tests (`CliVersionPolicy`).
 - Tripo UI drift breaks scripts (already true); the broker reports it as a card error.
 - Broker scope creep: every action is a pinned script with typed argv. A "run this command" action is refused in review.
 
-## Owner decisions (with recommendations)
+## Owner decisions (decided 2026-12-09: 1–8 as recommended = D18; 9 = D19)
 
 1. **How research reaches the web:** the web reader service, with provenance (fetch only URLs seen in results, fetched pages or the brief).
 2. **Search backend:** a search API key in the reader; hosted search off. Hosted search can't truly be off for Bash roles until `model-gw` inspects bodies (P3-b).
@@ -177,7 +178,7 @@ Last: `docs/ToolServices.md` (new, README index), Roadmap rows, Decisions, memor
 6. **robots.txt:** honour it; reads are cached per run and don't count against the fetch budget.
 7. **Spend:** the budget is approved with the contract; over budget asks once (Approve once / Skip); the service floor is a hard stop. No "raise budget" in v1.
 8. **Roadmap:** the tool allowlist and `model-gw` (or an explicit accepted-risk Decision per harness) move into Phase 3 core. Research and Tripo follow as Phase 3b tracks.
-9. **Terms (new):** is routing the Claude subscription token, or the ChatGPT login, through our own header-replacing gateway within Anthropic's and OpenAI's terms? Check before building P3-b. If not, choose per harness: API-key billing for Bash roles, or an accepted-risk Decision.
+9. **Terms (D19):** routing a subscription login through our own gateway is allowed while the subscriber is the only person using that setup. Subscription auth is for the owner's testing. A setup where more than one person can use the board must use API keys for every harness. Enforced by P3-c.
 
 ## Review amendments
 
@@ -202,4 +203,4 @@ Fable review, 2026-12-08 ("sound with changes"). Where each finding landed:
 - **12** Timing and count channels accepted → Bottom line, §3, Risks.
 - **3b.0** Gateway billing facts and spike order, unknowns, pass tests → Facts, 3b.0(1)(2).
 - **Cuts:** per-service networks, multi-level budgets, caller-IP check, HEAD, PDF and the generalised placement config are gone.
-- **Decisions:** updated 1–8; decision 9 (terms) is new.
+- **Decisions:** updated 1–8; decision 9 (terms) is new. Owner answers 2026-12-09: D18, D19 (adds P3-c).
