@@ -33,11 +33,10 @@ public sealed record AgentResult(
     IReadOnlyList<EvaluatorScore>? Scores = null,
     // Usage and timing data captured by the executor, surfaced through to step_result.
     // All nullable because not every executor / model / wire format reports them
-    // (Codex omits cost; OpenCode against local llama.cpp omits everything except
+    // (Codex omits cost; local llama.cpp may omit everything except
     // possibly token counts via the proxy; the stub executor reports nothing).
     UsageInfo? Usage = null,
-    // True only when the DockerOpenCode no-think structurer fallback recovered the
-    // result from prose narrative on a -think model run. Null otherwise.
+    // Legacy flag (structurer fallback); no executor sets it. Null.
     bool? StructurerFallbackUsed = null,
     // Rerun redesign: section_update is the agent's structured directive for
     // writing the step's card section. The orchestrator

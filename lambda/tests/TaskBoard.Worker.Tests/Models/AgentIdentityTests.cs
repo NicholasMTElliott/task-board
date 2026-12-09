@@ -86,7 +86,7 @@ public class AgentIdentityTests
     public void ResolveGivenName_DifferentProviderModelProducesDifferentNames()
     {
         var name1 = AgentIdentity.ResolveGivenName("docker-claude-cli", "claude-opus-4-6");
-        var name2 = AgentIdentity.ResolveGivenName("docker-opencode", "qwen3.6-35b-a3b-think");
+        var name2 = AgentIdentity.ResolveGivenName("docker-claude-qwen", "qwen3.6-35b-a3b-think");
 
         // Different inputs should (statistically) produce different names.
         // This will occasionally fail for specific inputs that hash to the same bucket;
@@ -110,7 +110,7 @@ public class AgentIdentityTests
     [Fact]
     public void ResolveGivenName_ResultIsFromPool()
     {
-        var providers = new[] { "docker-claude-cli", "docker-codex", "docker-opencode", "stub" };
+        var providers = new[] { "docker-claude-cli", "docker-codex", "docker-claude-qwen", "stub" };
         var models = new[] { "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001", null };
 
         foreach (var p in providers)

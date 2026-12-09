@@ -7,8 +7,7 @@ namespace TaskBoard.Worker.Clients;
 /// <c>docker-claude-qwen</c>.
 /// </summary>
 /// <remarks>
-/// Sits next to <see cref="DockerClaudeAgentOptions"/> (real Anthropic) and
-/// <see cref="DockerOpenCodeAgentOptions"/> (OpenCode → Qwen) so all three can
+/// Sits next to <see cref="DockerClaudeAgentOptions"/> (real Anthropic) so both can
 /// be registered simultaneously and pitted against each other through the
 /// candidate-evaluation feature.
 ///
@@ -33,12 +32,11 @@ public sealed class DockerClaudeQwenAgentOptions : DockerAgentOptionsBase
         NetworkMode = "llm-net";
         // Distinct prefix so the orphan-detection log can tell at a glance
         // whether a leftover container came from real-Anthropic, Qwen-target
-        // Claude, or OpenCode runs. Still starts with `aiboard-` so the
+        // Claude runs. Still starts with `aiboard-` so the
         // existing prefix filter still catches it.
         ContainerNamePrefix = "aiboard-cq";
         // TimeoutSeconds / InactivityTimeoutSeconds inherit from the base
-        // (7200 / 1200). Same rationale as DockerOpenCodeAgentOptions — the
-        // inactivity timer catches stuck runs, the hard cap is the outer bound.
+        // (7200 / 1200). The inactivity timer catches stuck runs, the hard cap is the outer bound.
     }
 
     /// <summary>

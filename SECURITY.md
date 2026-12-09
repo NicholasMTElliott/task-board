@@ -21,6 +21,6 @@ Do not disclose the issue publicly until a fix is shipped and a maintainer confi
 
 Agents run inside Docker containers by default. Host CLI executors require an explicit `--unsafe` flag. The base `.git` directory is mounted read-only in containers, and the orchestrator owns all git writes.
 
-For details, see `docs/DockerSandbox.md`, `docs/CodexSandbox.md`, `docs/OpenCodeSandbox.md`, `docs/ClaudeQwenSandbox.md`, and `Agent.md`.
+For details, see `docs/DockerSandbox.md`, `docs/CodexSandbox.md`, `docs/ClaudeQwenSandbox.md`, and `Agent.md`.
 
 This project executes AI-generated code locally. Use it only against repositories the operator controls.

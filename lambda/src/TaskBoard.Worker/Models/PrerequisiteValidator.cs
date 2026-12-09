@@ -131,9 +131,9 @@ public static class PrerequisiteValidator
     }
 
     /// <summary>
-    /// The four agent-run session-container prefixes used by the Docker
+    /// The agent-run session-container prefixes used by the Docker
     /// executors (per <c>DockerClaudeAgentOptions</c>, <c>DockerCodexAgentOptions</c>,
-    /// <c>DockerClaudeQwenAgentOptions</c>, <c>DockerOpenCodeAgentOptions</c>'s
+    /// <c>DockerClaudeQwenAgentOptions</c>'s
     /// <c>ContainerNamePrefix</c>). Operator-managed support containers
     /// (<c>aiboard-grafana</c>, <c>aiboard-postgres</c> from docker-compose, any
     /// future <c>aiboard-*</c> services) are intentionally excluded — they are
@@ -145,7 +145,6 @@ public static class PrerequisiteValidator
         "aiboard-run-", // Claude / DockerClaude
         "aiboard-cdx-", // DockerCodex
         "aiboard-cq-",  // DockerClaudeQwen
-        "aiboard-oc-",  // DockerOpenCode
         "aiboard-chk-", // StepCheckRunner (Phase 2 step checks)
     ];
 

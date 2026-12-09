@@ -25,8 +25,7 @@ public sealed class ValidationRunner(
 
         // Pass 3: docker images for every docker-* provider referenced by the
         // workflow (roles AND candidate overrides). Catches the "workflow loads
-        // fine but runtime fails on missing image" case (the reported v0.0.15 with
-        // docker-opencode candidates and no aiboard-opencode-sandbox built).
+        // fine but runtime fails on missing image" case.
         try
         {
             var providers = config.GetAllReferencedProviders();
@@ -37,7 +36,6 @@ public sealed class ValidationRunner(
                 var hint = c.ProviderKey switch
                 {
                     "docker-claude-cli"  => "build via scripts/build-sandbox.ps1",
-                    "docker-opencode"    => "build via scripts/build-opencode-sandbox.ps1",
                     "docker-claude-qwen" => "build via scripts/build-sandbox.ps1 (reuses the Claude image)",
                     _ => null,
                 };

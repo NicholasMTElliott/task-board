@@ -28,7 +28,6 @@ Agents execute work in isolated git worktrees.
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
 | [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify |
 | [docs/CodexSandbox.md](docs/CodexSandbox.md) | Codex CLI sandbox setup |
-| [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) | OpenCode + local Qwen sandbox setup (deprecated, D16: use ClaudeQwenSandbox) |
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
@@ -277,7 +276,7 @@ See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkt
 |-------|------------|
 | Board | Postgres-backed web board: React UI, ASP.NET Core API, `DbTaskBoardClient` behind `ITaskBoardClient` |
 | Orchestrator | C# / .NET 10 |
-| Agent executors | Six implementations behind `IAgentExecutor` — sandboxed by default (`docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`) plus host CLI variants (`claude-cli`, `codex`) gated behind `--unsafe`. See [Agent.md §7](Agent.md) for the full provider table, or per-sandbox how-tos: [docs/DockerSandbox.md](docs/DockerSandbox.md), [docs/CodexSandbox.md](docs/CodexSandbox.md), [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md), [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) |
+| Agent executors | Five implementations behind `IAgentExecutor` — sandboxed by default (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) plus host CLI variants (`claude-cli`, `codex`) gated behind `--unsafe`. See [Agent.md §7](Agent.md) for the full provider table, or per-sandbox how-tos: [docs/DockerSandbox.md](docs/DockerSandbox.md), [docs/CodexSandbox.md](docs/CodexSandbox.md), [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) |
 | Multi-agent candidate evaluation | `CandidateExecutor` — opt-in per step. Runs N agents in parallel against the same task, an evaluator picks a winner, the winner's branch is promoted, and per-(role, provider) win-rate + quality-score + cost / token / structurer-fallback / evaluator-reliability / re-run-fast-path-hit metrics accumulate. See [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) |
 | Named-resource concurrency pool | `IResourcePool` / `ResourcePool` — opt-in via `ResourcePool` config section. Operators declare named resources (e.g. a single shared local llama.cpp server) with concurrency caps, and tag providers that need them. Wired around every executor invocation site so cross-provider candidates can't stomp on a shared backend. See [Agent.md §10.3](Agent.md). |
 | Agent sandbox image (Claude) | `docker/agent-sandbox/Dockerfile` — node:22-slim + Claude CLI + git + ripgrep; `aiboard-agent-sandbox:latest` |
@@ -347,19 +346,9 @@ A separate sandbox wraps the OpenAI Codex CLI for sandboxed use against a real c
 
 Auto-registered when Docker is detected. Provider key `docker-codex`. Migrate workflow roles from `codex` (host) to `docker-codex` to keep them usable without `--unsafe`.
 
-### Build the OpenCode sandbox image (deprecated)
-
-Deprecated by D16: use `docker-claude-qwen` (below) for local Qwen. A separate sandbox wraps the OpenCode CLI for use with a local llama.cpp server (e.g. Qwen3.6 served by the sibling `local-llm` compose project). Use it when you want to route low-stakes roles (gate checks, estimation, simple reviews) to a free local model. See [docs/OpenCodeSandbox.md](docs/OpenCodeSandbox.md) for the full setup, including role-suitability guidance.
-
-```powershell
-.\scripts\build-opencode-sandbox.ps1
-```
-
-Requires the `llm-net` Docker network (owned by the `local-llm` project) before any role routes to it. Enable at runtime with `AgentExecutor=docker-opencode`.
-
 ### Use the Claude CLI against the local Qwen server (optional, for schema-enforced local runs)
 
-The third executor, `docker-claude-qwen`, runs the regular Claude CLI in the same `aiboard-agent-sandbox` image but redirected to the local llama.cpp proxy via `ANTHROPIC_BASE_URL`. Headline benefit: server-side `--json-schema` enforcement — the proxy translates the schema to a tool-call constraint that llama.cpp enforces during generation. Useful when output reliability matters (e.g. the candidate-evaluation evaluator). See [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md).
+The local-Qwen executor, `docker-claude-qwen`, runs the regular Claude CLI in the same `aiboard-agent-sandbox` image but redirected to the local llama.cpp proxy via `ANTHROPIC_BASE_URL`. Headline benefit: server-side `--json-schema` enforcement — the proxy translates the schema to a tool-call constraint that llama.cpp enforces during generation. Useful when output reliability matters (e.g. the candidate-evaluation evaluator). See [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md).
 
 ```powershell
 $env:AgentExecutor = "docker-claude-qwen"
@@ -369,8 +358,7 @@ $env:AgentExecutor = "docker-claude-qwen"
 
 If your project's agent work needs a runtime that the upstream sandbox doesn't ship (a game engine, a JVM, a specific compiler, etc.), don't fork the upstream `Dockerfile`. Overlay it: a tiny `FROM aiboard-X-sandbox:latest` Dockerfile in your project repo, retag, and point `DockerAgents:*:ImageName` at the new tag. See [docs/ProjectOverlays.md](docs/ProjectOverlays.md) for the pattern, build-script template, and a worked Godot example.
 
-No separate image build needed — reuses the Claude sandbox built above. Pair with `docker-opencode` in a candidate group to A/B them on real workloads.
-
+No separate image build needed — reuses the Claude sandbox built above.
 ### Run an agent on a card
 
 ```powershell
@@ -399,7 +387,7 @@ Press **Ctrl+C twice** to force quit immediately (the card stays in its column; 
 
 ## Safety Model
 
-- **Sandboxed by default.** Only Docker-based providers (`docker-claude-cli`, `docker-codex`, `docker-opencode`, `docker-claude-qwen`) are usable out of the box. The agent runs inside a container with a read-only base `.git` and no host filesystem access beyond the worktree.
+- **Sandboxed by default.** Only Docker-based providers (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) are usable out of the box. The agent runs inside a container with a read-only base `.git` and no host filesystem access beyond the worktree.
 - **Host CLI agents require `--unsafe`.** The `claude-cli` and `codex` providers run on the host with full credentials and filesystem access; workflows that reference them refuse to start unless you pass `--unsafe` (or set `Unsafe: true` in config). Migrate to `docker-claude-cli` / `docker-codex` to keep working without the flag.
 - Agents cannot transition state directly -- the orchestrator validates all transitions.
 - Manual approval gates block progression until a human moves the card.

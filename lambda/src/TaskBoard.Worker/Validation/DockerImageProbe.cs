@@ -9,7 +9,6 @@ namespace TaskBoard.Worker.Validation;
 /// </summary>
 public sealed class DockerImageProbe(
     IOptions<DockerClaudeAgentOptions> claudeOpts,
-    IOptions<DockerOpenCodeAgentOptions> openCodeOpts,
     IOptions<DockerClaudeQwenAgentOptions> claudeQwenOpts,
     IOptions<DockerCodexAgentOptions> codexOpts) : IDockerImageProbe
 {
@@ -21,7 +20,6 @@ public sealed class DockerImageProbe(
         var providerToImage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"]  = claudeOpts.Value.ImageName,
-            ["docker-opencode"]    = openCodeOpts.Value.ImageName,
             ["docker-claude-qwen"] = claudeQwenOpts.Value.ImageName,
             ["docker-codex"]       = codexOpts.Value.ImageName,
         };

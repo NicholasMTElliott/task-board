@@ -9,9 +9,9 @@ namespace TaskBoard.Worker.Processing;
 /// can't both hammer the same backend simultaneously.
 /// </summary>
 /// <remarks>
-/// Use case: <c>docker-opencode</c> and <c>docker-claude-qwen</c> both run
+/// Use case: <c>docker-claude-qwen</c> candidates run
 /// against the same local llama.cpp server on <c>llm-net</c>. Candidates run
-/// fully in parallel by default, so without serialisation both providers hit
+/// fully in parallel by default, so without serialisation they all hit
 /// the proxy at once — the second request blocks for minutes waiting for the
 /// first to finish, and the inactivity timer fires before any tokens stream
 /// back. Declare a <c>local-llm</c> resource with <c>MaxConcurrent = 1</c> and
@@ -38,7 +38,7 @@ public sealed class ResourcePoolOptions
     /// <summary>Resource name → max-concurrent slot count.</summary>
     public Dictionary<string, ResourcePoolDefinition> Pools { get; init; } = new();
 
-    /// <summary>Provider key (e.g. "docker-opencode") → list of resource names it needs.</summary>
+    /// <summary>Provider key (e.g. "docker-claude-qwen") → list of resource names it needs.</summary>
     public Dictionary<string, List<string>> ProviderResources { get; init; } = new();
 }
 

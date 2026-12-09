@@ -403,22 +403,20 @@ public class PrerequisiteValidatorTests
     [Fact]
     public void FilterOrphanContainerNames_IncludesAllRunSessionPrefixes()
     {
-        // The four agent-run session-container prefixes per
+        // The agent-run session-container prefixes per
         // DockerClaudeAgentOptions / DockerCodexAgentOptions /
-        // DockerClaudeQwenAgentOptions / DockerOpenCodeAgentOptions.
+        // DockerClaudeQwenAgentOptions.
         const string rawOutput =
             "aiboard-run-fc50577a-4-abc\n" +
             "aiboard-cdx-fc50577a-4-def\n" +
-            "aiboard-cq-fc50577a-4-ghi\n" +
-            "aiboard-oc-fc50577a-4-jkl\n";
+            "aiboard-cq-fc50577a-4-ghi\n";
 
         var result = PrerequisiteValidator.FilterOrphanContainerNames(rawOutput);
 
-        Assert.Equal(4, result.Count);
+        Assert.Equal(3, result.Count);
         Assert.Contains("aiboard-run-fc50577a-4-abc", result);
         Assert.Contains("aiboard-cdx-fc50577a-4-def", result);
         Assert.Contains("aiboard-cq-fc50577a-4-ghi", result);
-        Assert.Contains("aiboard-oc-fc50577a-4-jkl", result);
     }
 
     [Fact]

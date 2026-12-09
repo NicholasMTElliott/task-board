@@ -47,7 +47,6 @@ PollingRunner / AgentRunner (the orchestrator)
         ├─► AgentExecutorResolver.Resolve(role.Provider)    (pick the right executor)
         │   ├─► DockerClaudeAgentExecutor                   (docker-claude-cli)
         │   ├─► DockerCodexAgentExecutor                    (docker-codex)
-        │   ├─► DockerOpenCodeAgentExecutor                 (docker-opencode → local Qwen)
         │   ├─► DockerClaudeQwenAgentExecutor               (docker-claude-qwen → local Qwen)
         │   ├─► ClaudeAgentExecutor                         (claude-cli, host — REQUIRES --unsafe)
         │   ├─► CodexAgentExecutor                          (codex, host — REQUIRES --unsafe)
@@ -88,8 +87,7 @@ Field semantics:
 - `requestedSteps[]` — only meaningful from a `gate_checker` agent. Names of optional specialist-reviewer steps the gate wants to run (must match `optionalSteps[].name` for that state).
 - `estimate` — only meaningful from the `estimator` role. An integer matching one of the values in `workflow.json → estimation.scale`. Persisted to `agent_run.estimate` and (via a `setField` transition action) written to the board's `Estimate` field.
 
-The schema is enforced server-side when the executor supports it: Claude CLI's `--json-schema` flag or Codex's `--output-schema` (both reject malformed output at the wire). OpenCode prompt-engineers the schema and validates client-side.
-
+The schema is enforced server-side when the executor supports it: Claude CLI's `--json-schema` flag or Codex's `--output-schema` (both reject malformed output at the wire).
 **Outcome values are also normalized** — historical `SUCCESS` → `COMPLETE`, `QUESTIONS` → `NEEDS_INFO` for backward compat with older agent outputs.
 
 ---
@@ -178,28 +176,6 @@ Most operators will only edit a small subset of keys. A complete annotated examp
       "AdditionalMounts": {},                    // operator-supplied static mounts
       "PerformanceVolumes": [],                  // opt-in named-volume overlays for hot dependency/cache dirs
       "PerformanceVolumeOwner": "agent:agent"    // owner applied on first volume init; empty disables chown
-    },
-
-    // Required when AgentExecutor=docker-opencode OR a role uses provider=docker-opencode
-    "OpenCode": {                                // section: DockerAgents:OpenCode
-      "ImageName": "aiboard-opencode-sandbox:latest",
-      "NetworkMode": "llm-net",                  // must attach to local-llm's bridge network
-      "MountHostDockerSocket": false,
-      "ContainerNamePrefix": "aiboard-oc",
-      "ProviderBaseUrl": "http://llama-server:8080/v1",  // /v1 suffix REQUIRED
-      "AuthToken": "local",                      // dummy; llama.cpp validates nothing
-      "ModelName": "qwen3.6-35b-a3b",            // default; per-role model overrides this
-      "TimeoutSeconds": 7200,
-      "InactivityTimeoutSeconds": 1200,
-      "MaxRetriesOnMalformedOutput": 2,
-      "EnableStructurer": true,                  // v0.0.22+: one-shot no-think structurer fallback on parse failure
-      "StructurerModelName": "qwen3.6-35b-a3b",  // structurer always uses no-think (mechanical extraction)
-      "StructurerTimeoutSeconds": 180,
-      "PromptMountPoint": "/mnt/aiboard/prompts",
-      "CliArguments": ["run"],
-      "RateLimitPatterns": [],                   // operator-extensible stderr substrings
-      "PerformanceVolumes": [],
-      "PerformanceVolumeOwner": "agent:agent"
     },
 
     // Required when AgentExecutor=docker-claude-qwen OR a role uses provider=docker-claude-qwen
@@ -340,7 +316,6 @@ Direct agent mode (`--mode agent --card-id N`) does not apply filters; use the `
 
   // === Optional: parallel candidate group (multi-agent A/B + evaluator) ===
   "candidates": [
-    { "provider": "docker-opencode",    "model": "qwen3.6-35b-a3b" },
     { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b" },
     { "provider": "docker-claude-cli",  "model": "claude-sonnet-4-6" }
   ],
@@ -453,7 +428,7 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
 }
 ```
 
-The `provider` field is what makes per-role executor selection work — you can have an `implementer` role on `docker-opencode` (free local Qwen) and a `senior_engineer` role on `claude-cli` (paid Anthropic) in the same workflow.
+The `provider` field is what makes per-role executor selection work — you can have an `implementer` role on `docker-claude-qwen` (free local Qwen) and a `senior_engineer` role on `claude-cli` (paid Anthropic) in the same workflow.
 
 ### 6.7 Estimation block
 
@@ -507,7 +482,7 @@ Priority is the card's `priority` column. In `--mode polling`, the runner scans 
 
 ## 7. Agent executors — what's available and when to use which
 
-There are **six real executors** plus a stub. All implement `IAgentExecutor`; some additionally implement `ISessionableAgentExecutor` for container reuse across steps. Provider keys are matched case-insensitively.
+There are **five real executors** plus a stub. All implement `IAgentExecutor`; some additionally implement `ISessionableAgentExecutor` for container reuse across steps. Provider keys are matched case-insensitively.
 
 **Sandboxed by default.** As of this version, the Docker-wrapped executors are the default. The host CLI executors (`claude-cli`, `codex`) are gated behind a `--unsafe` CLI flag (or `Unsafe: true` in config) because they bypass the container filesystem boundary and run with full host credentials. Workflows referencing them refuse to start without `--unsafe`. Migrate `claude-cli` → `docker-claude-cli` and `codex` → `docker-codex` to keep working without the flag.
 
@@ -515,8 +490,7 @@ There are **six real executors** plus a stub. All implement `IAgentExecutor`; so
 |---|---|---|---|---|---|---|
 | `docker-claude-cli` | `DockerClaudeAgentExecutor` | Claude CLI inside Docker | Server-side via `--json-schema` | Anthropic pricing | yes | Default Claude path. `.git` mounted RO so agents can't push. Supports session reuse across steps for a card. |
 | `docker-codex` | `DockerCodexAgentExecutor` | OpenAI Codex CLI inside Docker | Server-side via `--output-schema` | OpenAI pricing | yes | Default Codex path. Defaults to `--yolo` since Docker provides the filesystem sandbox — fast and autonomous. See [docs/CodexSandbox.md](docs/CodexSandbox.md). |
-| `docker-opencode` | `DockerOpenCodeAgentExecutor` | OpenCode CLI in Docker → local llama.cpp proxy | Prompt-engineered + client-side parser + bounded retry | $0 (local) | yes | Free, low-stakes roles on a local Qwen3.6 server. |
-| `docker-claude-qwen` | `DockerClaudeQwenAgentExecutor` | Claude CLI in Docker → same local llama.cpp proxy | Server-side via `--json-schema` → tool-call → llama.cpp grammar | $0 (local) | yes | Free with **wire-enforced** schema. Same llama-server as `docker-opencode` but via Anthropic Messages format. |
+| `docker-claude-qwen` | `DockerClaudeQwenAgentExecutor` | Claude CLI in Docker → same local llama.cpp proxy | Server-side via `--json-schema` → tool-call → llama.cpp grammar | $0 (local) | yes | Free with **wire-enforced** schema. Uses the `local-llm` llama-server via the Anthropic Messages format. |
 | `claude-cli` | `ClaudeAgentExecutor` | Claude CLI subprocess on the host | Server-side via `--json-schema` | Anthropic pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev where you trust the agent and don't want a Docker dependency. |
 | `codex` | `CodexAgentExecutor` | OpenAI Codex CLI subprocess on the host | Server-side via `--output-schema` | OpenAI pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev. The defensive diagnostics path is shared with `docker-codex`, so prefer the Docker variant for sandbox parity. |
 | `stub` | `StubAgentExecutor` | Fake agent responses | n/a | $0 | yes (no agent runs) | Tests / dev. Set `AgentExecutor=stub` to map every provider key to the stub. The board is still the Postgres board. |
@@ -526,7 +500,6 @@ There are **six real executors** plus a stub. All implement `IAgentExecutor`; so
 - `AgentExecutor` env var = `stub` → all keys map to stub. The `--unsafe` gate is bypassed in stub mode (no real CLI runs, so there's nothing to sandbox), so existing test workflows referencing `claude-cli` or `codex` keep working without `--unsafe`.
 - `AgentExecutor` = `docker-claude-cli` → fail-fast if Docker isn't running; transparently routes `claude-cli` workflow roles through Docker. Workflows referencing `claude-cli` in this mode do NOT need `--unsafe` because the actual execution is sandboxed via the redirect. (Workflows referencing `codex` still need `--unsafe` — there's no `docker-claude-cli` redirect for codex.)
 - `AgentExecutor` = `docker-codex` → fail-fast if Docker isn't running; **distinct** key, no aliasing
-- `AgentExecutor` = `docker-opencode` → fail-fast if Docker isn't running; **distinct** key, no aliasing
 - `AgentExecutor` = `docker-claude-qwen` → fail-fast if Docker isn't running; **distinct** key, no aliasing
 - `AgentExecutor` unset (or any other value) → production auto-detect: every Docker-wrapped executor whose CLI is available is registered. Host CLIs (`claude-cli`, `codex`) are auto-registered only when `--unsafe` is also passed.
 
@@ -536,8 +509,8 @@ The full unsafe-gate logic lives in `UnsafeGate.Evaluate`; the source repo's `Un
 
 ```json
 "roles": {
-  "gate_checker":   { "model": "qwen3.6-35b-a3b",       "provider": "docker-opencode",   ... },
-  "estimator":      { "model": "qwen3.6-35b-a3b",       "provider": "docker-opencode",   ... },
+  "gate_checker":   { "model": "qwen3.6-35b-a3b",       "provider": "docker-claude-qwen",... },
+  "estimator":      { "model": "qwen3.6-35b-a3b",       "provider": "docker-claude-qwen",... },
   "implementer":    { "model": "claude-sonnet-4-6",     "provider": "docker-claude-cli", ... },
   "senior_engineer":{ "model": "claude-opus-4-6",       "provider": "claude-cli",        ... },
   "evaluator":      { "model": "qwen3.6-35b-a3b-think", "provider": "docker-claude-qwen",... }
@@ -580,9 +553,9 @@ Workflow roles using `provider=codex` should pin one of `sandbox` / `yolo` / `fu
 
 **Cross-provider candidates:** if a step's role has `provider: claude-cli` (so its `model` is e.g. `claude-opus-4-6`) but a candidate sets `provider: codex` without overriding `model`, the runtime now suppresses `--model` rather than passing the Anthropic name to Codex CLI (which would error). Pin `model` on the candidate to a value from the table above to silence the validator's audit warning.
 
-### 8.3 Local Qwen3.6 (via `docker-opencode` or `docker-claude-qwen`)
+### 8.3 Local Qwen3.6 (via `docker-claude-qwen`)
 
-Both executors target the same llama.cpp proxy (`local-llm` sibling project) via two virtual model aliases:
+The executor targets the llama.cpp proxy (`local-llm` sibling project) via two virtual model aliases:
 
 | Model alias | Mode | Wall time per turn | Use for |
 |---|---|---|---|
@@ -594,7 +567,7 @@ Both executors target the same llama.cpp proxy (`local-llm` sibling project) via
 **Honest caveats** (from the `local-llm/Qwen-3.6.md` model card):
 - Below Claude Opus on architecture reasoning (SWE-Bench 73.4% vs 80.8%). Don't use for irreversible architectural calls without human review.
 - First request after `docker compose up` or long idle takes 30–120s (cold prefix cache). Defaults are `TimeoutSeconds: 7200` hard cap plus `InactivityTimeoutSeconds: 1200` stuck detection.
-- Single concurrent slot — `local-llm`'s `llama-server` runs `--parallel 1`. Use the `local-llm` resource pool (§10.3) when multiple providers can hit it concurrently.
+- Single concurrent slot — `local-llm`'s `llama-server` runs `--parallel 1`. Use the `local-llm` resource pool (§10.3) when multiple candidates can hit it concurrently.
 - Occasional hallucinated identifiers in the `-think` mode. Verify before code-gen acts on names.
 
 ---
@@ -621,8 +594,8 @@ Both executors target the same llama.cpp proxy (`local-llm` sibling project) via
 
 **Adapt for cost / local routing**: swap `provider` values per the §7 table. Common patterns:
 
-- All-local (free, slower, less reliable on synthesis): all roles → `docker-opencode`, with `senior_engineer` and `qa` on `qwen3.6-35b-a3b-think`, the rest on `qwen3.6-35b-a3b`.
-- Hybrid (recommended starter): cheap roles (gate_checker, estimator, code_reviewer) → `docker-opencode` or `docker-claude-qwen`; design + QA + specialist reviews → `claude-cli` (Anthropic).
+- All-local (free, slower, less reliable on synthesis): all roles → `docker-claude-qwen`, with `senior_engineer` and `qa` on `qwen3.6-35b-a3b-think`, the rest on `qwen3.6-35b-a3b`.
+- Hybrid (recommended starter): cheap roles (gate_checker, estimator, code_reviewer) → `docker-claude-qwen`; design + QA + specialist reviews → `claude-cli` (Anthropic).
 - A/B mode: turn one or two steps into candidate groups (see §10) so `v_provider_role_metrics` accumulates head-to-head data for routing decisions.
 
 ---
@@ -631,7 +604,7 @@ Both executors target the same llama.cpp proxy (`local-llm` sibling project) via
 
 Opt-in per step. Lets you race N agents on the same task, have an evaluator pick a winner, promote the winner's branch, and accumulate per-(role, provider) win-rate metrics.
 
-**Concurrency model**: every candidate in a slot runs **fully in parallel**, regardless of provider. Wall-clock time is bounded by the slowest *single* candidate, not by the sum or by per-provider group totals. So `[claude×2, opencode×1, codex×2]` runs all five concurrently — if each candidate is ~3 minutes, total wall-clock is ~3 minutes.
+**Concurrency model**: every candidate in a slot runs **fully in parallel**, regardless of provider. Wall-clock time is bounded by the slowest *single* candidate, not by the sum or by per-provider group totals. So `[claude×2, qwen×1, codex×2]` runs all five concurrently — if each candidate is ~3 minutes, total wall-clock is ~3 minutes.
 
 Genuine concurrency caps (a single shared local llama.cpp server backing multiple Qwen-target providers) are expressed declaratively via the **resource pool** — see §10.3 for `ResourcePool` config. Account-level rate limits (Anthropic, OpenAI) are handled by the per-candidate retry loop, which converts a 429 to an ERROR-with-rate-limit-flag for slot/chain-level fallback. Earlier versions of aiboard grouped candidates by provider and serialised same-provider candidates within each group; that grouping was removed in v0.0.24 because it cost wall-clock without preventing real failures.
 
@@ -644,7 +617,6 @@ Genuine concurrency caps (a single shared local llama.cpp server backing multipl
   "taskPromptFile": "prompts/states/ready_for_implementation.md",
   "candidates": [
     { "provider": "docker-claude-cli",  "model": "claude-sonnet-4-6" },
-    { "provider": "docker-opencode",    "model": "qwen3.6-35b-a3b" },
     { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b" }
   ],
   "evaluator": {
@@ -697,7 +669,6 @@ If your step is `gitBehavior: discard`, do NOT route the evaluator to `code_revi
 role            | provider           | total_runs | wins | win_rate_percent | avg_quality_score
 implementer     | docker-claude-cli  | 30         | 18   | 60.0             | 8.2
 implementer     | docker-claude-qwen | 30         | 9    | 30.0             | 7.4
-implementer     | docker-opencode    | 30         | 3    | 10.0             | 6.1
 ```
 
 See `docs/CandidateEvaluation.md` for the full mechanics.
@@ -732,7 +703,7 @@ The single `candidates[]` + `evaluator` shape (above) is now also available as a
     {
       // Slot 1: free local Qwen as fallback. Single candidate -> no evaluator needed.
       "candidates": [
-        { "provider": "docker-opencode", "model": "qwen3.6-35b-a3b", "retries": 3 }
+        { "provider": "docker-claude-qwen", "model": "qwen3.6-35b-a3b", "retries": 3 }
       ]
     }
   ]
@@ -759,7 +730,7 @@ The single `candidates[]` + `evaluator` shape (above) is now also available as a
    "slots": [
      { "candidates": [{ "provider": "codex", "retries": 1 }] },
      { "candidates": [{ "provider": "docker-claude-cli", "retries": 0 }] },
-     { "candidates": [{ "provider": "docker-opencode", "retries": 3 }] }
+     { "candidates": [{ "provider": "docker-claude-qwen", "retries": 3 }] }
    ]
    ```
    Try `codex` (with one retry on transient failure). On terminal failure, try Claude. On Claude failure, try local Qwen with up to 3 retries.
@@ -805,9 +776,9 @@ The runtime detects unchanged completed steps mechanically before invoking the a
 
 ### 10.3 Named-resource concurrency pool
 
-Candidates within a slot run fully in parallel (§10.1), which is great for wall-clock but a problem when two providers share an external bottleneck. The most common case: `docker-opencode` and `docker-claude-qwen` both target the same local llama.cpp server, and `local-llm`'s `llama-server` runs `--parallel 1`. Without serialization, two concurrent Qwen-target candidates hammer the proxy at once; the second waits minutes for a slot, and the inactivity timer fires before any tokens stream back.
+Candidates within a slot run fully in parallel (§10.1), which is great for wall-clock but a problem when two providers share an external bottleneck. The most common case: several `docker-claude-qwen` candidates target the same local llama.cpp server, and `local-llm`'s `llama-server` runs `--parallel 1`. Without serialization, two concurrent Qwen-target candidates hammer the proxy at once; the second waits minutes for a slot, and the inactivity timer fires before any tokens stream back.
 
-**This is required, not optional, when both Qwen-target providers are present in the same candidate slot.** Declare resources with concurrency caps in `appsettings.json` and tag the providers that need them:
+**This is required, not optional, when more than one Qwen-target candidate is present in the same candidate slot.** Declare resources with concurrency caps in `appsettings.json` and tag the providers that need them:
 
 ```json
 "ResourcePool": {
@@ -815,7 +786,6 @@ Candidates within a slot run fully in parallel (§10.1), which is great for wall
     "local-llm": { "MaxConcurrent": 1 }
   },
   "ProviderResources": {
-    "docker-opencode": ["local-llm"],
     "docker-claude-qwen": ["local-llm"]
   }
 }
@@ -841,10 +811,10 @@ Both Claude (`stream-json` final result event) and Codex (`turn.completed`) repo
 ── Provider × Role Metrics (candidate runs) ─────────────
   Role           Provider             Runs  Wins   Win%  AvgScore  AvgDur     Cost$    InTok   OutTok  Struct%
   implementer    docker-claude-cli      12    9   75.0%      8.20    4.2m   $0.4128    18.2k     2.4k       —
-  implementer    docker-opencode        12    3   25.0%      6.80    3.8m         —    42.1k     5.1k    18.2%
+  implementer    docker-claude-qwen     12    3   25.0%      6.80    3.8m         —    42.1k     5.1k       —
 ```
 
-Local-LLM rows (e.g. `docker-opencode`, `docker-claude-qwen`) have null cost (no monetary cost) but populated tokens, which is the **headline signal for context-fill pressure** on Qwen-target steps. The `Struct%` column is the rate at which the DockerOpenCode no-think structurer fallback recovered a result from prose narrative — high values flag a thinking model struggling with the structured-output contract.
+Local-LLM rows (e.g. `docker-claude-qwen`) have null cost (no monetary cost) but populated tokens, which is the **headline signal for context-fill pressure** on Qwen-target steps. The `Struct%` column is historical (structurer fallback, no longer produced): the view yields 0.0% for new groups, and old OpenCode groups may still show nonzero values.
 
 Two new sections supplement this:
 
@@ -872,7 +842,7 @@ Facts that hold regardless:
   ```
 
   Add a matching `!.aiboard/<name>.json` line for a renamed workflow file.
-- Build sandbox images only for the `docker-*` executors you use: `.\scripts\build-sandbox.ps1` (Claude, Claude-Qwen), `.\scripts\build-codex-sandbox.ps1`, `.\scripts\build-opencode-sandbox.ps1`. Qwen-target executors also need the sibling `local-llm` project and its `llm-net` network. Project tooling goes in an overlay image: [docs/ProjectOverlays.md](docs/ProjectOverlays.md).
+- Build sandbox images only for the `docker-*` executors you use: `.\scripts\build-sandbox.ps1` (Claude, Claude-Qwen) and `.\scripts\build-codex-sandbox.ps1`. The Qwen-target executor also needs the sibling `local-llm` project and its `llm-net` network. Project tooling goes in an overlay image: [docs/ProjectOverlays.md](docs/ProjectOverlays.md).
 - Check wiring read-only with `aiboard --mode validation`. Fix every Error before running an agent.
 - Run one card with `aiboard --mode agent --card-id <id> --workspace .`, or poll with `aiboard --mode polling --workspace .`.
 - Refine routing with `aiboard --mode metrics --since 7d`. If a role's win rate drops, change its `provider` in the workflow file.
@@ -910,9 +880,8 @@ Facts that hold regardless:
 | Flyway migration aborts with "cannot change name of view column" | A `CREATE OR REPLACE VIEW` is reordering columns. | Add `DROP VIEW IF EXISTS <name>;` immediately before it. |
 | Card shows "Agent working" but nothing runs | The worker died while holding the card. | Nothing to do: the lease ends within 2 minutes and the card runs again from the same column. The board refuses manual moves of a working card until then. |
 | `ApplicationException: rate limited` then retry | Rate limit detected from CLI stderr or stdout (`AgentCli`). | Wait — `PollingRunner` backs off 30 min. |
-| Qwen first request takes 60+ seconds | Cold prefix cache. Normal. | Defaults are `TimeoutSeconds: 7200` hard cap and `InactivityTimeoutSeconds: 1200` stuck detection in DockerAgents:OpenCode / DockerAgents:ClaudeQwen. |
-| Two concurrent candidates against Qwen are slow / time out | `local-llm` server is `--parallel 1`. Concurrent calls bust the prefix cache; the second waits and may hit the inactivity timer. | Configure the `local-llm` resource pool (§10.3) and tag both `docker-opencode` and `docker-claude-qwen` to it. With `MaxConcurrent: 1`, the second candidate waits cleanly on the semaphore. **Required** for any project that pairs both Qwen-target providers in a candidate slot. |
-| OpenCode keeps returning ERROR with raw stdout | Model isn't producing parseable JSON; bounded retry exhausted. **Check the structurer ran** — startup logs `Docker/OpenCode invoking structurer for card N` on first parse failure (v0.0.22+). If the structurer also failed, look for `falling through to retry loop` followed by `OpenCode CLI produced no parseable Agent Contract JSON after N attempts`. | Check `CliFailureHintDetector.OpenCodeSignatures` matches in logs. May indicate model misconfiguration or upstream rate-limit on the proxy. If the agent's narrative looks correct but doesn't end with JSON, the structurer should be recovering it — verify `EnableStructurer: true` in `DockerAgents:OpenCode`. |
+| Qwen first request takes 60+ seconds | Cold prefix cache. Normal. | Defaults are `TimeoutSeconds: 7200` hard cap and `InactivityTimeoutSeconds: 1200` stuck detection in DockerAgents:ClaudeQwen. |
+| Two concurrent candidates against Qwen are slow / time out | `local-llm` server is `--parallel 1`. Concurrent calls bust the prefix cache; the second waits and may hit the inactivity timer. | Configure the `local-llm` resource pool (§10.3) and tag `docker-claude-qwen` to it. With `MaxConcurrent: 1`, the second candidate waits cleanly on the semaphore. **Required** for any project that runs several Qwen candidates in one slot. |
 | `Schema validation` stderr from Claude / Codex | Schema mismatch between the CLI version and what `AgentSchemas.OutcomeSchema` expects. | Update the CLI image; check schema SHA in startup logs. |
 
 ---
@@ -922,8 +891,7 @@ Facts that hold regardless:
 After reading this file, target reads based on the work:
 
 - `docs/DockerSandbox.md` — real-Anthropic Docker sandbox how-to (build image, mount layout)
-- `docs/OpenCodeSandbox.md` — OpenCode → local Qwen, including dual-model setup
-- `docs/ClaudeQwenSandbox.md` — Claude CLI → local Qwen, including A/B framing vs OpenCode
+- `docs/ClaudeQwenSandbox.md` — Claude CLI → local Qwen, including dual-model setup
 - `docs/CandidateEvaluation.md` — multi-agent candidate evaluation in depth
 - `docs/CardTypesAndGeneration.md` — label-based vs field-based card type discrimination + `setFields`
 - `docs/WebBoard.md` — the web board, API, step loop and running it locally

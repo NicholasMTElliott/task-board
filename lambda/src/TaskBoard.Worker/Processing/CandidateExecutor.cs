@@ -142,7 +142,7 @@ public sealed class CandidateExecutor(
         // the sum or any provider-group total.
         //
         // Concurrency caps that genuinely matter (e.g. a single shared local
-        // llama.cpp server handling docker-opencode + docker-claude-qwen) are
+        // llama.cpp server handling docker-claude-qwen) are
         // expressed via the ResourcePool — declare a named pool with a slot
         // count and tag the providers that need it. Account-level rate limits
         // (Anthropic, OpenAI) are best handled via the per-candidate retry
@@ -580,7 +580,7 @@ public sealed class CandidateExecutor(
                 // Each candidate runs as its own short-lived process. Do NOT attempt
                 // session reuse — sessions assume a single canonical worktree mount.
                 // Acquire any named resources this provider needs (e.g. local-llm
-                // for docker-opencode + docker-claude-qwen sharing a single
+                // for docker-claude-qwen and its single
                 // llama.cpp server) so concurrent same-resource candidates from
                 // different providers don't pile up on the same backend.
                 // Success or failure, a Claude token the candidate left in its worktree stops the card
@@ -1748,7 +1748,7 @@ public sealed class CandidateExecutor(
     private static IEnumerable<string> EnumerateJsonObjects(string text)
     {
         // Look for fenced JSON blocks first, then fall back to any balanced
-        // top-level {...} region. Mirrors OpenCodeOutputParser's approach.
+        // top-level {...} region.
         var fenced = ExtractFencedJson(text);
         if (fenced is not null) yield return fenced;
 

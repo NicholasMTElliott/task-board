@@ -10,8 +10,7 @@ namespace TaskBoard.Worker.Clients;
 /// <c>docker-claude-qwen</c>.
 /// </summary>
 /// <remarks>
-/// Sits alongside <see cref="DockerClaudeAgentExecutor"/> (real Anthropic) and
-/// <see cref="DockerOpenCodeAgentExecutor"/> (OpenCode → Qwen). The three are
+/// Sits alongside <see cref="DockerClaudeAgentExecutor"/> (real Anthropic). The two are
 /// deliberately separate so the candidate-evaluation feature can A/B them on
 /// the same task and accumulate per-(role, provider) win rates.
 ///

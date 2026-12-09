@@ -83,7 +83,7 @@ Set `provider` on each role you want to route through the sandboxed Codex:
 }
 ```
 
-This is the recommended pattern — different roles can use different providers (e.g. `senior_engineer` on `docker-claude-cli`, `implementer` on `docker-codex`, `gate_checker` on `docker-opencode`).
+This is the recommended pattern — different roles can use different providers (e.g. `senior_engineer` on `docker-claude-cli`, `implementer` on `docker-codex`, `gate_checker` on `docker-claude-qwen`).
 
 ### Whole-workflow default
 
@@ -140,7 +140,7 @@ Both patterns above support per-step `providerParams` to override the executor's
 | Key | Default | Notes |
 |---|---|---|
 | `ImageName` | `aiboard-codex-sandbox:latest` | Override to use a tag-pinned build |
-| `NetworkMode` | `host` | Codex needs outbound HTTPS to api.openai.com. Differs from `docker-opencode` / `docker-claude-qwen` which target `llm-net` |
+| `NetworkMode` | `host` | Codex needs outbound HTTPS to api.openai.com. Differs from `docker-claude-qwen` which targets `llm-net` |
 | `MountHostDockerSocket` | `false` | When true, bind-mounts the host Docker daemon socket into the sandbox. Use with a project overlay that installs Docker CLI / Compose when Codex must run Docker-backed verification commands. Grants host-Docker control. |
 | `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
 | `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |

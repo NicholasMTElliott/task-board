@@ -28,7 +28,7 @@ public class ResourcePoolTests
         // Provider not in the map → no waiting, no semaphores held.
         using var pool = BuildPool(
             pools: new() { ["local-llm"] = 1 },
-            providerResources: new() { ["docker-opencode"] = ["local-llm"] });
+            providerResources: new() { ["docker-claude-qwen"] = ["local-llm"] });
 
         // Use a totally unrelated provider key — pool should pass through.
         await using var lease = await pool.AcquireAsync("claude-cli", default);
@@ -38,18 +38,17 @@ public class ResourcePoolTests
     [Fact]
     public async Task AcquireAsync_SerializesSameResourceAcrossDifferentProviders()
     {
-        // The headline use case: docker-opencode and docker-claude-qwen both
-        // need the local-llm resource. Cap of 1 ⇒ second AcquireAsync blocks
-        // until the first lease is disposed.
+        // Two providers that need the same local-llm resource. Cap of 1 ⇒
+        // second AcquireAsync blocks until the first lease is disposed.
         using var pool = BuildPool(
             pools: new() { ["local-llm"] = 1 },
             providerResources: new()
             {
-                ["docker-opencode"] = ["local-llm"],
+                ["docker-codex"] = ["local-llm"],
                 ["docker-claude-qwen"] = ["local-llm"],
             });
 
-        var firstLease = await pool.AcquireAsync("docker-opencode", default);
+        var firstLease = await pool.AcquireAsync("docker-codex", default);
 
         // Second acquire should be blocked. Use a cancellation token to prove it.
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
@@ -71,11 +70,11 @@ public class ResourcePoolTests
             pools: new() { ["local-llm"] = 1, ["other-thing"] = 1 },
             providerResources: new()
             {
-                ["docker-opencode"] = ["local-llm"],
+                ["docker-claude-qwen"] = ["local-llm"],
                 ["docker-anything-else"] = ["other-thing"],
             });
 
-        await using var first = await pool.AcquireAsync("docker-opencode", default);
+        await using var first = await pool.AcquireAsync("docker-claude-qwen", default);
         // This must not block — different resource.
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
         await using var second = await pool.AcquireAsync("docker-anything-else", cts.Token);
@@ -91,11 +90,11 @@ public class ResourcePoolTests
             pools: new() { ["local-llm"] = 1 },
             providerResources: new()
             {
-                ["docker-opencode"] = ["local-llm", "typo-resource-name"],
+                ["docker-claude-qwen"] = ["local-llm", "typo-resource-name"],
             });
 
         // Should acquire only local-llm; typo-resource-name silently dropped.
-        await using var lease = await pool.AcquireAsync("docker-opencode", default);
+        await using var lease = await pool.AcquireAsync("docker-claude-qwen", default);
         Assert.NotNull(lease);
     }
 

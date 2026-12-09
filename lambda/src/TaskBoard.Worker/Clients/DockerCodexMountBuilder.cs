@@ -88,6 +88,7 @@ public sealed class DockerCodexMountBuilder(ILogger<DockerCodexMountBuilder> log
             ["HOME"] = ParentOfCredentialMount(
                 options.CredentialMountPoint ?? DefaultCredentialMountPoint),
         };
+        AddGitEnvironment(envVars);
 
         // Stable per-host installation_id passed via env var; the sandbox
         // entrypoint writes it into ~/.codex/installation_id at container

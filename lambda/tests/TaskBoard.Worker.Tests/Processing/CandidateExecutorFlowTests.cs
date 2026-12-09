@@ -72,7 +72,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // at candidate 1's commit.
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.COMPLETE, "Claude implementation: tweaked X"),
-            ("docker-opencode",   AgentOutcome.COMPLETE, "Qwen implementation: tweaked Y"),
+            ("docker-claude-qwen",   AgentOutcome.COMPLETE, "Qwen implementation: tweaked Y"),
             evaluatorOutcome: AgentOutcome.COMPLETE,
             evaluatorDetail: """
                 Both work; Qwen is cleaner.
@@ -86,7 +86,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -127,7 +127,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // rows must NOT carry this field — it's evaluator-specific.
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.COMPLETE, "Claude impl"),
-            ("docker-opencode",   AgentOutcome.COMPLETE, "Qwen impl"),
+            ("docker-claude-qwen",   AgentOutcome.COMPLETE, "Qwen impl"),
             evaluatorOutcome: AgentOutcome.COMPLETE,
             evaluatorDetail: """
                 ```json
@@ -140,7 +140,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         await candidateExecutor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
@@ -181,7 +181,7 @@ public class CandidateExecutorFlowTests : IDisposable
         {
             ["docker-claude-cli"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, "Claude impl", section: loserSection),
-            ["docker-opencode"]   = new ScriptedExecutor(
+            ["docker-claude-qwen"]   = new ScriptedExecutor(
                 AgentOutcome.COMPLETE, "Qwen impl", section: winnerSection),
             ["claude-cli"] = new ScriptedExecutor(
                 AgentOutcome.COMPLETE,
@@ -204,7 +204,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "create_design",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -303,7 +303,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // regressed; a break in HappyPath means promotion regressed.
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.COMPLETE, "Claude impl"),
-            ("docker-opencode",   AgentOutcome.COMPLETE, "Qwen impl"),
+            ("docker-claude-qwen",   AgentOutcome.COMPLETE, "Qwen impl"),
             evaluatorOutcome: AgentOutcome.COMPLETE,
             evaluatorDetail: """
                 ```json
@@ -316,7 +316,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -353,13 +353,13 @@ public class CandidateExecutorFlowTests : IDisposable
     {
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.ERROR, "broke during build"),
-            ("docker-opencode",   AgentOutcome.ERROR, "model returned garbage"),
+            ("docker-claude-qwen",   AgentOutcome.ERROR, "model returned garbage"),
             evaluatorOutcome: AgentOutcome.COMPLETE,  // never invoked
             evaluatorDetail: "(should not appear)");
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -384,7 +384,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // NEEDS_INFO candidate the slot propagates that question to the user.
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.COMPLETE, "Implemented the obvious path."),
-            ("docker-opencode",   AgentOutcome.NEEDS_INFO, "Critical API ambiguity needs resolution."),
+            ("docker-claude-qwen",   AgentOutcome.NEEDS_INFO, "Critical API ambiguity needs resolution."),
             evaluatorOutcome: AgentOutcome.COMPLETE,
             evaluatorDetail: """
                 Candidate 1 wins because the ambiguity is real.
@@ -398,7 +398,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -417,7 +417,7 @@ public class CandidateExecutorFlowTests : IDisposable
     {
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.NEEDS_INFO, "Question A, with partial design."),
-            ("docker-opencode",   AgentOutcome.NEEDS_INFO, "Question B, with better risk analysis."),
+            ("docker-claude-qwen",   AgentOutcome.NEEDS_INFO, "Question B, with better risk analysis."),
             evaluatorOutcome: AgentOutcome.COMPLETE,
             evaluatorDetail: """
                 Candidate 1 wins; its question is the actionable blocker.
@@ -431,7 +431,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -464,7 +464,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Claude implementation"),
-            ["docker-opencode"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
+            ["docker-claude-qwen"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
             ["claude-cli"] = new ThrowingExecutor(new InvalidOperationException(
                 "Claude CLI exited with code 1. Stdout: init only")),
             ["docker-codex"] = fallbackEvaluator,
@@ -478,7 +478,7 @@ public class CandidateExecutorFlowTests : IDisposable
             cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             evaluatorRole: EvaluatorRoleWithCodexFallback());
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
@@ -519,7 +519,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Claude implementation"),
-            ["docker-opencode"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
+            ["docker-claude-qwen"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
             ["claude-cli"] = primaryEvaluator,
             ["docker-codex"] = fallbackEvaluator,
         };
@@ -532,7 +532,7 @@ public class CandidateExecutorFlowTests : IDisposable
             cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             evaluatorRole: EvaluatorRoleWithCodexFallback());
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
@@ -567,7 +567,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Claude implementation"),
-            ["docker-opencode"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
+            ["docker-claude-qwen"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
             ["claude-cli"] = primaryEvaluator,
             ["docker-codex"] = fallbackEvaluator,
         };
@@ -580,7 +580,7 @@ public class CandidateExecutorFlowTests : IDisposable
             cardEvents: _events);
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             evaluatorRole: EvaluatorRoleWithCodexFallback());
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
@@ -599,13 +599,13 @@ public class CandidateExecutorFlowTests : IDisposable
     {
         var candidateExecutor = BuildExecutor(
             ("docker-claude-cli", AgentOutcome.COMPLETE, "works"),
-            ("docker-opencode",   AgentOutcome.COMPLETE, "also works"),
+            ("docker-claude-qwen",   AgentOutcome.COMPLETE, "also works"),
             evaluatorOutcome: AgentOutcome.NEEDS_INFO,
             evaluatorDetail: "Need clarification on the spec.");
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -655,7 +655,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Approach A — monolith.", cand0Writes),
-            ["docker-opencode"]   = new ScriptedExecutor(AgentOutcome.COMPLETE, "Approach B — microservices.", cand1Writes),
+            ["docker-claude-qwen"]   = new ScriptedExecutor(AgentOutcome.COMPLETE, "Approach B — microservices.", cand1Writes),
             ["claude-cli"]        = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 """
                 Microservices wins on long-term flexibility.
@@ -675,7 +675,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "create_design",
-            providers: ["docker-claude-cli", "docker-opencode"],
+            providers: ["docker-claude-cli", "docker-claude-qwen"],
             gitBehavior: "discard");
 
         var result = await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
@@ -714,7 +714,7 @@ public class CandidateExecutorFlowTests : IDisposable
     [Fact]
     public async Task AllCandidates_RunInParallel_RegardlessOfProvider()
     {
-        // Three candidates: docker-claude-cli×2, docker-opencode×1.
+        // Three candidates: docker-claude-cli×2, docker-claude-qwen×1.
         // Each candidate sleeps 250ms before returning COMPLETE. Expected timing:
         // every candidate starts before any of them finishes (full parallelism).
         // The pre-fix shape grouped by provider key and serialised same-provider
@@ -728,7 +728,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "claude-ok"),
-            ["docker-opencode"]   = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "opencode-ok"),
+            ["docker-claude-qwen"]   = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-ok"),
             ["claude-cli"]        = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 """
                 {"outcome":"COMPLETE","winner_index":0,"scores":[
@@ -749,7 +749,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-claude-cli", "docker-claude-cli", "docker-opencode"]);
+            providers: ["docker-claude-cli", "docker-claude-cli", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -762,13 +762,13 @@ public class CandidateExecutorFlowTests : IDisposable
         Assert.Equal(3, candidateRecords.Count);
         var claude0 = candidateRecords[0];
         var claude1 = candidateRecords[1];
-        var opencode = candidateRecords[2];
+        var qwen = candidateRecords[2];
 
         // Full parallelism: every candidate starts before the first one finishes.
         // Reference point is min(completed) — the fastest candidate to finish.
         // Every other candidate must have started BEFORE that point, otherwise
         // someone was waiting in line.
-        var earliestCompletion = new[] { claude0.CompletedAtUtc, claude1.CompletedAtUtc, opencode.CompletedAtUtc }.Min();
+        var earliestCompletion = new[] { claude0.CompletedAtUtc, claude1.CompletedAtUtc, qwen.CompletedAtUtc }.Min();
 
         Assert.True(
             claude0.StartedAtUtc < earliestCompletion,
@@ -777,8 +777,8 @@ public class CandidateExecutorFlowTests : IDisposable
             claude1.StartedAtUtc < earliestCompletion,
             $"Candidate 1 (claude) should start before any candidate finishes — same-provider parallelism is now expected. earliestCompletion={earliestCompletion:O}, claude1.StartedAtUtc={claude1.StartedAtUtc:O}");
         Assert.True(
-            opencode.StartedAtUtc < earliestCompletion,
-            $"Candidate 2 (opencode) should start before any candidate finishes. earliestCompletion={earliestCompletion:O}, opencode.StartedAtUtc={opencode.StartedAtUtc:O}");
+            qwen.StartedAtUtc < earliestCompletion,
+            $"Candidate 2 (qwen) should start before any candidate finishes. earliestCompletion={earliestCompletion:O}, qwen.StartedAtUtc={qwen.StartedAtUtc:O}");
     }
 
     // ── V22: ResourcePool serialization across providers ─────────────────────
@@ -786,8 +786,8 @@ public class CandidateExecutorFlowTests : IDisposable
     [Fact]
     public async Task ResourcePool_SharedResource_SerializesAcrossProviders()
     {
-        // V22: docker-opencode and docker-claude-qwen both target a single
-        // local llama.cpp server. Without the resource pool, the parallel-by-
+        // V22: two providers can target a single shared backend (e.g. the
+        // local llama.cpp server). Without the resource pool, the parallel-by-
         // provider path lets them hit the proxy concurrently — the second waits
         // minutes for a slot, the inactivity timer fires, and the candidate
         // looks like a timeout. With the pool tagging both providers to a
@@ -797,7 +797,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-opencode"]    = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-1"),
+            ["docker-codex"]       = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-1"),
             ["docker-claude-qwen"] = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-2"),
             ["claude-cli"]         = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 """
@@ -813,7 +813,7 @@ public class CandidateExecutorFlowTests : IDisposable
             Pools = { ["local-llm"] = new ResourcePoolDefinition { MaxConcurrent = 1 } },
             ProviderResources =
             {
-                ["docker-opencode"] = ["local-llm"],
+                ["docker-codex"] = ["local-llm"],
                 ["docker-claude-qwen"] = ["local-llm"],
             },
         };
@@ -831,7 +831,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var request = NewRequest(
             stepName: "implement",
-            providers: ["docker-opencode", "docker-claude-qwen"]);
+            providers: ["docker-codex", "docker-claude-qwen"]);
 
         var result = await candidateExecutor.ExecuteCandidateGroupAsync(
             request, CancellationToken.None);
@@ -907,7 +907,7 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = capturingExecutor,
-            ["docker-opencode"]   = capturingExecutor,
+            ["docker-claude-qwen"]   = capturingExecutor,
             ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 "Both fine.\n```json\n{\"outcome\":\"COMPLETE\",\"winner_index\":0," +
                 "\"scores\":[{\"index\":0,\"score\":8,\"reasoning\":\"\"}," +
@@ -937,7 +937,7 @@ public class CandidateExecutorFlowTests : IDisposable
                 TaskPrompt: "Implement the thing.",
                 Candidates: [
                     new CandidateOverride("docker-claude-cli"),
-                    new CandidateOverride("docker-opencode"),
+                    new CandidateOverride("docker-claude-qwen"),
                 ],
                 Evaluator: new EvaluatorConfig(
                     Role: "evaluator",
@@ -1015,10 +1015,12 @@ public class CandidateExecutorFlowTests : IDisposable
 
     // ── Cross-provider init-file mirroring (AgentInitFileResolver) ─────────
 
-    [Fact]
-    public async Task Candidate_OpenCodeProvider_AgentsMirroredFromClaude_ExistsAtCallTime()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public async Task Candidate_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {
-        // Project repo has CLAUDE.md only. An OpenCode candidate runs against
+        // Project repo has CLAUDE.md only. A Codex candidate runs against
         // a worktree branched off canonical HEAD; AgentInitFileResolver should
         // surface AGENTS.md (link or copy) in the candidate worktree before
         // the executor runs.
@@ -1033,7 +1035,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // wire a scripted COMPLETE so the candidate-group flow can complete.
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-opencode"] = capturingExecutor,
+            [codexKey] = capturingExecutor,
             ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 "OK.\n```json\n{\"outcome\":\"COMPLETE\",\"winner_index\":0," +
                 "\"scores\":[{\"index\":0,\"score\":8,\"reasoning\":\"\"}]}\n```"),
@@ -1043,19 +1045,21 @@ public class CandidateExecutorFlowTests : IDisposable
             _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
             cardEvents: _events);
 
-        var request = NewRequest("implement", ["docker-opencode"]);
+        var request = NewRequest("implement", [codexKey]);
         await executor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
 
         var snap = Assert.Single(snapshots);
         Assert.True(snap.AgentsExistedAtCallTime,
-            $"AGENTS.md should exist at {snap.Context.WorkspacePath} when the OpenCode candidate runs");
+            $"AGENTS.md should exist at {snap.Context.WorkspacePath} when the Codex candidate runs");
     }
 
-    [Fact]
-    public async Task Evaluator_OpenCodeProvider_AgentsMirroredFromClaude_ExistsAtCallTime()
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("docker-codex")]
+    public async Task Evaluator_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {
         // Canonical worktree has CLAUDE.md only. An evaluator wired to
-        // docker-opencode should see AGENTS.md mirrored at the canonical
+        // codex should see AGENTS.md mirrored at the canonical
         // worktree by the time RunEvaluatorAsync calls the executor.
         File.WriteAllText(Path.Combine(_canonicalWorktree, "CLAUDE.md"), "# Project context\nClaude rules.\n");
         RunGitSync(_canonicalWorktree, "add", "CLAUDE.md");
@@ -1077,14 +1081,14 @@ public class CandidateExecutorFlowTests : IDisposable
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = candidateExecutor,
-            ["docker-opencode"]   = evaluatorExecutor,
+            [codexKey]            = evaluatorExecutor,
         };
         var executor = new CandidateExecutor(
             _git, new MapResolver(byProvider),
             _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance,
             cardEvents: _events);
 
-        // Two-candidate group with an evaluator wired to docker-opencode.
+        // Two-candidate group with an evaluator wired to codex.
         var systemPromptFile = Path.Combine(_repoRoot, "system.md");
         File.WriteAllText(systemPromptFile, "# eval prompt");
         var request = new CandidateGroupRequest(
@@ -1117,7 +1121,7 @@ public class CandidateExecutorFlowTests : IDisposable
                     SystemPrompt: "you are an evaluator",
                     Sections: [],
                     SystemPromptFile: null,
-                    Provider: "docker-opencode"),
+                    Provider: codexKey),
             },
             StateProviderParams: null,
             TaskPrompt: "Do it.",
@@ -1132,7 +1136,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
         var snap = Assert.Single(evaluatorSnapshots);
         Assert.True(snap.AgentsExistedAtCallTime,
-            $"AGENTS.md should exist at {canonicalAgentsPath} when the OpenCode evaluator runs");
+            $"AGENTS.md should exist at {canonicalAgentsPath} when the Codex evaluator runs");
 
         // Regression: the mirror must NOT survive past the evaluator's
         // execution. If it does, the orchestrator's `git add . && git commit`
@@ -1146,7 +1150,7 @@ public class CandidateExecutorFlowTests : IDisposable
 
     /// <summary>
     /// Executor that records the candidate's AgentExecutionContext along with
-    /// whether AGENTS.md (the OpenCode-expected init file) existed in the
+    /// whether AGENTS.md (the Codex-expected init file) existed in the
     /// candidate's workspace at the moment of the call.
     /// </summary>
     private sealed class InitFileCapturingExecutor(
@@ -1254,12 +1258,12 @@ public class CandidateExecutorFlowTests : IDisposable
         var resolver = new MapResolver(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = unusable,
-            ["docker-opencode"] = leaking,
+            ["docker-claude-qwen"] = leaking,
             ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "evaluator"),
         });
         var executor = new CandidateExecutor(_git, resolver, _runStore, _boardClient,
             NullLogger<CandidateExecutor>.Instance, cardEvents: _events);
-        var request = NewRequest("implement", ["docker-claude-cli", "docker-opencode"]);
+        var request = NewRequest("implement", ["docker-claude-cli", "docker-claude-qwen"]);
 
         var ex = await Assert.ThrowsAsync<SecretLeakException>(
             () => executor.ExecuteCandidateGroupAsync(request, CancellationToken.None));

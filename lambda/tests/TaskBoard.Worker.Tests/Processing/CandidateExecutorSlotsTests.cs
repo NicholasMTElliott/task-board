@@ -433,7 +433,7 @@ public class CandidateExecutorSlotsTests : IDisposable
     [Fact]
     public async Task SingleSlot_OneCandidateRateLimited_OneSucceeds_SlotWonNotRateLimited()
     {
-        // Mixed within a single slot: claude rate-limits, opencode succeeds.
+        // Mixed within a single slot: claude rate-limits, qwen succeeds.
         // Pre-fix, claude's RateLimitException would propagate out of
         // Task.WhenAll and abort the whole slot. Post-fix, it's converted to
         // ERROR with the rate-limit flag, the evaluator sees one COMPLETE
@@ -447,7 +447,7 @@ public class CandidateExecutorSlotsTests : IDisposable
         var executor = BuildExecutor(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["docker-claude-cli"] = rateLimited,
-            ["docker-opencode"]   = succeeds,
+            ["docker-claude-qwen"]   = succeeds,
             ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 "qwen wins.\n```json\n{\"outcome\":\"COMPLETE\",\"winner_index\":1," +
                 "\"scores\":[{\"index\":0,\"score\":2,\"reasoning\":\"rate-limited\"}," +
@@ -457,7 +457,7 @@ public class CandidateExecutorSlotsTests : IDisposable
         var slot = new SlotConfig(
             Candidates: [
                 new CandidateOverride("docker-claude-cli", Retries: 0),
-                new CandidateOverride("docker-opencode",   Retries: 0),
+                new CandidateOverride("docker-claude-qwen",   Retries: 0),
             ],
             Evaluator: new EvaluatorConfig(
                 Role: "evaluator",
