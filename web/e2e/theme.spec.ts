@@ -1,5 +1,5 @@
 import { test, expect, projectUrl, axe, samplePng } from "./fixtures";
-import { inFirstViewport, tapTargets } from "./ux";
+import { inFirstViewport, settled, tapTargets } from "./ux";
 
 test.describe("Theme and layout", () => {
   test("dark mode follows the OS and keeps AA contrast", async ({ owner, seed }) => {
@@ -49,7 +49,7 @@ test.describe("Theme and layout", () => {
 
     for (const url of [projectUrl(seed), projectUrl(seed, id)]) {
       await owner.goto(url);
-      await owner.waitForLoadState("networkidle");
+      await settled(owner);
       const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(overflow, `horizontal overflow on ${url}`).toBeLessThanOrEqual(0);
     }
@@ -110,7 +110,7 @@ test.describe("Theme and layout", () => {
     for (const url of [projectUrl(seed), projectUrl(seed, id)]) {
       await owner.goto(url);
       await owner.evaluate(() => { document.documentElement.style.fontSize = "200%"; }); // CSSOM: the CSP forbids <style> tags
-      await owner.waitForLoadState("networkidle");
+      await settled(owner);
       const overflow = await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(overflow, `horizontal overflow at 200% on ${url}`).toBeLessThanOrEqual(0);
     }

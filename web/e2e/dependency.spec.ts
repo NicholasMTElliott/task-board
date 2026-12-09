@@ -1,5 +1,6 @@
 import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { settled } from "./ux";
 
 /** The e2e API runs workflow.steps.json, which has no dependencyPolicy: the worker does not wait for prerequisites. */
 
@@ -132,7 +133,7 @@ test.describe("Dependency note: one honest statement of what the card waits on",
     await seed.depend(id, blocker);
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".dependency-note")).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   });
 });

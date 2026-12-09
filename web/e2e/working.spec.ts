@@ -1,4 +1,5 @@
 import { test, expect, projectUrl, axe } from "./fixtures";
+import { settled } from "./ux";
 
 // B4: a card stays in its stage while a worker runs it. The claim is the "working" flag, so two
 // cards in the same column can look different, and an expired claim stops looking busy.
@@ -13,7 +14,7 @@ test.describe("Working cards", () => {
     const rows = owner.locator(".lane-agents .row");
     await expect(rows).toHaveCount(2);
     await expect(rows.nth(0)).toContainText("Being designed");
-    await expect(rows.nth(0).locator(".tag")).toHaveText("Agent working · design");
+    await expect(rows.nth(0).locator(".tag")).toHaveText(/^Agent working · design/);
     await expect(rows.nth(1)).toContainText("Waiting its turn");
     await expect(rows.nth(1).locator(".tag")).toHaveText("Queued for an agent");
     expect(queued).not.toBe(working);
@@ -35,7 +36,7 @@ test.describe("Working cards", () => {
     await seed.claim(id, { by: "Logan on HOST" });
 
     await owner.goto(projectUrl(seed, id));
-    await expect(owner.locator(".ticket-head .tag")).toHaveText("Agent working · design");
+    await expect(owner.locator(".ticket-head .tag")).toHaveText(/^Agent working · design/);
     const note = owner.locator(".working-note");
     await expect(note).toContainText("Logan on HOST has been working on this since");
     await expect(note).toContainText("it runs again after");
@@ -109,12 +110,12 @@ test.describe("Working cards", () => {
     await seed.claim(id, { by: "Cairns Fairbanks-Wetherington on A-VERY-LONG-MACHINE-NAME" });
     await owner.goto(projectUrl(seed));
     await expect(owner.locator(".lane-agents .tag")).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".working-note")).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   });
 });

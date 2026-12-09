@@ -1,5 +1,5 @@
 import { test, expect, projectUrl, axe, DEV_USER_NAME } from "./fixtures";
-import { axeBoth, tapTargets } from "./ux";
+import { axeBoth, settled, tapTargets } from "./ux";
 
 // B5: card sections. What agents wrote (the design, reviews) shows above the decision and the
 // owner can edit it. Section text is untrusted agent output: plain text, never markup.
@@ -260,7 +260,7 @@ test.describe("Card sections", () => {
     await seed.section(id, "design", long);
     await owner.goto(projectUrl(seed, id) + "/full"); // the sections live on the Full card (Focus has none)
     await expect(owner.locator(".section-text")).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 
     await owner.getByRole("button", { name: "Edit Design" }).click();

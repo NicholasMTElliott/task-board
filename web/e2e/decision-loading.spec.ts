@@ -1,5 +1,6 @@
 import type { Page, Route } from "@playwright/test";
 import { test, expect, projectUrl, axe, samplePng, type QuestionSeed, type Seed } from "./fixtures";
+import { killLive } from "./ux";
 
 // The decision form must match the decision the card is waiting on. These tests break the
 // network under the page (fail, delay, replay old answers) and check the owner never sees a
@@ -28,7 +29,7 @@ async function stageQuestions(seed: Seed) {
 test.describe("Decision loading", () => {
   test("a failed refresh keeps the questions and typed answers; the generic form never appears", async ({ owner, seed }) => {
     const { id } = await stageQuestions(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByLabel("Or type your own answer").fill("Keep it in memory for now.");
@@ -117,7 +118,7 @@ test.describe("Decision loading", () => {
     const id = await seed.card("Greeting feature", "Contract Review");
     await seed.contract(id, "proposed");
     await seed.steps(id, [{ title: "Add greet function" }]);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("button", { name: "Request changes" }).click();
@@ -130,7 +131,7 @@ test.describe("Decision loading", () => {
 
   test("when the agent replaces its questions the new ones show, with the earlier notes kept as text", async ({ owner, seed }) => {
     const { id } = await stageQuestions(seed);
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
     await owner.goto(projectUrl(seed, id));
     const decide = owner.getByRole("region", { name: "Decision" });
     await decide.getByRole("radio", { name: /SQLite file/ }).check();
@@ -239,7 +240,7 @@ test.describe("Decision loading", () => {
     // The card stays in a column the owner answers in, so a form could legitimately reappear.
     const id = await seed.card("Import tool", "Design Questions");
     await seed.question(id, [database], { returnColumn: "Design Questions" });
-    await owner.clock.install();
+    await killLive(owner); await owner.clock.install();
 
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));

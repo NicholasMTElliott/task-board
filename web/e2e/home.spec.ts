@@ -1,5 +1,6 @@
 import { test, expect, projectUrl, axe, type Seed } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { killLive, settled } from "./ux";
 
 test.describe("Home: bottom line first", () => {
   test("ranks what needs the owner: failures, questions, step reviews, then approvals by priority", async ({ owner, seed }) => {
@@ -25,7 +26,7 @@ test.describe("Home: bottom line first", () => {
     await expect(items.nth(2)).toContainText("A step is ready for you to check.");
 
     await expect(owner.locator(".need-count")).toHaveText("5 need you");
-    await expect(owner.locator(".lane-agents .row", { hasText: "Being built" }).locator(".tag")).toHaveText("Agent working · steps");
+    await expect(owner.locator(".lane-agents .row", { hasText: "Being built" }).locator(".tag")).toHaveText(/^Agent working · steps/);
     await expect(owner.locator(".lane-backlog")).toContainText("Someday");
   });
 
@@ -80,7 +81,7 @@ test.describe("Home: inbox ranking and the reason line", () => {
   async function open(owner: Page, seed: Seed) {
     // Before the first navigation, so the page's own "now" is the fixed one.
     if (faked.has(owner)) await owner.reload(); // same URL, new cards: re-read them
-    else { await owner.clock.install({ time: NOW }); faked.add(owner); }
+    else { await killLive(owner); await owner.clock.install({ time: NOW }); faked.add(owner); }
     await owner.goto(projectUrl(seed));
     await expect(owner.locator(".decision-list")).toBeVisible();
   }
@@ -211,7 +212,7 @@ test.describe("Home: inbox ranking and the reason line", () => {
     await seed.waiting(await seed.card("Second", "Tested", { priority: "P2" }), ago(3 * HOUR));
     await open(owner, seed);
     await expect(reason(owner)).toBeVisible();
-    await owner.waitForLoadState("networkidle");
+    await settled(owner);
     expect(await owner.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
     await owner.screenshot({ path: "test-results/screens/ux1-home-ranking-phone.png", fullPage: true });
   });
