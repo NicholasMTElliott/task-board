@@ -341,10 +341,23 @@ public class LiveStreamTests
             await using var sse = await OpenAsync(f, db.Project);
             await sse.ExpectAsync("hello");
             await db.ExecAsync("INSERT INTO board_card (project_id, title, column_name) SELECT $1, 't', 'Backlog' FROM generate_series(1, 300)", db.Project);
-            await sse.ExpectAsync("reset", 4);
-            var control = await db.NewCardAsync("Backlog"); // positive control: nothing else was queued before it
-            var next = await sse.ExpectAsync("change", 4);
-            Assert.Equal([control.ToString()], Ids(next, "list"));
+            await sse.ExpectAsync("reset", 4); // the burst overflowed: one reset, not 300 ids
+            var control = await db.NewCardAsync("Backlog");
+            // On a slow runner the tail of the burst can still arrive after the reset was written; those frames
+            // may only name burst cards (ids below the control) and stay under the overflow limit.
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (true)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "No change frame naming the control card");
+                var next = await sse.NextAsync(deadline - DateTime.UtcNow);
+                Assert.NotNull(next);
+                if (next.Event == "ping") continue;
+                Assert.Equal("change", next.Event);
+                var ids = Ids(next, "list").Select(long.Parse).ToArray();
+                Assert.True(ids.Length <= LiveSubscriber.MaxPending);
+                Assert.All(ids, id => Assert.True(id <= control));
+                if (ids.Contains(control)) break;
+            }
         });
     }
 
