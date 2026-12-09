@@ -36,7 +36,44 @@ public class BoardUiNotifyTests
         })
             Assert.Equal([$"{f.Project} {card} L"], await f.CollectAsync(() => f.ExecAsync($"UPDATE board_card SET {set} WHERE card_id = $1", card)));
         var parent = await f.NewCardAsync("Backlog");
-        Assert.Equal([$"{f.Project} {card} L"], await f.CollectAsync(() => f.ExecAsync("UPDATE board_card SET parent_card_id = $2 WHERE card_id = $1", card, parent)));
+        // V40: the new parent's page lists this child, so it is told too.
+        Assert.Equal([$"{f.Project} {card} L", $"{f.Project} {parent} L"], await f.CollectAsync(() => f.ExecAsync("UPDATE board_card SET parent_card_id = $2 WHERE card_id = $1", card, parent)));
+    });
+
+    [Fact]
+    public Task ChildCard_NotifiesItsParents() => WithDbAsync(async f =>
+    {
+        var parent = await f.NewCardAsync("Backlog");
+        var other = await f.NewCardAsync("Backlog");
+        long child = 0;
+        var inserted = await f.CollectAsync(async () =>
+            child = (long)(await f.ScalarAsync("INSERT INTO board_card (project_id, title, column_name, parent_card_id) VALUES ($1, 't', 'Backlog', $2) RETURNING card_id", f.Project, parent))!);
+        Assert.Equal([$"{f.Project} {child} L", $"{f.Project} {parent} L"], inserted);
+        // Re-parenting tells the old and the new parent.
+        Assert.Equal([$"{f.Project} {child} L", $"{f.Project} {parent} L", $"{f.Project} {other} L"],
+            await f.CollectAsync(() => f.ExecAsync("UPDATE board_card SET parent_card_id = $2 WHERE card_id = $1", child, other)));
+        Assert.Equal([$"{f.Project} {child} L", $"{f.Project} {other} L"], await f.CollectAsync(() => f.ExecAsync("DELETE FROM board_card WHERE card_id = $1", child)));
+    });
+
+    [Fact]
+    public Task NoOpUpdate_IsSilent_OnEveryChildTable() => WithDbAsync(async f =>
+    {
+        var card = await f.NewCardAsync("Backlog");
+        await f.ExecAsync("INSERT INTO card_question (card_id, batch_id, seq, asked_in, question) VALUES ($1, gen_random_uuid(), 1, 'x', 'Which?')", card);
+        var step = (long)(await f.ScalarAsync("INSERT INTO task_step (card_id, seq, label, title) VALUES ($1, 1, '1', 'One') RETURNING step_id", card))!;
+        await f.ExecAsync("INSERT INTO step_attempt (step_id, n) VALUES ($1, 1)", step);
+        await f.ExecAsync("INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind) VALUES ($1, 'design', 'v1', '', 0, 'a', 'agent')", card);
+        await f.ExecAsync("INSERT INTO board_comment (card_id, author, body) VALUES ($1, 'me', 'hi')", card);
+        await f.ExecAsync("INSERT INTO card_event (card_id, kind, author, body) VALUES ($1, 'run', 'agent', 'b')", card);
+        Assert.Empty(await f.CollectAsync(async () =>
+        {
+            await f.ExecAsync("UPDATE card_question SET question = question WHERE card_id = $1", card);
+            await f.ExecAsync("UPDATE task_step SET title = title WHERE step_id = $1", step);
+            await f.ExecAsync("UPDATE step_attempt SET n = n WHERE step_id = $1", step);
+            await f.ExecAsync("UPDATE card_section SET content = content WHERE card_id = $1", card);
+            await f.ExecAsync("UPDATE board_comment SET body = body WHERE card_id = $1", card);
+            await f.ExecAsync("UPDATE card_event SET body = body WHERE card_id = $1", card);
+        }));
     });
 
     [Fact]

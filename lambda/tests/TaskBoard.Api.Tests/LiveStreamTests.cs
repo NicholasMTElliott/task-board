@@ -84,6 +84,7 @@ public class LiveStreamTests
         var hub = f.Services.GetRequiredService<LiveHub>();
         for (var i = 0; i < 100 && !hub.Listening; i++) await Task.Delay(50);
         Assert.True(hub.Listening, "the live listener never connected");
+        await Task.Delay(150); // the reset every first LISTEN broadcasts has gone out before a test's stream opens
     }
 
     private static string[] Ids(Frame f, string key) => f.Data.GetProperty(key).EnumerateArray().Select(e => e.GetString()!).ToArray();
@@ -181,12 +182,13 @@ public class LiveStreamTests
         await using var f = new ApiFactory { Settings = { ["LiveUpdates:CoalesceMs"] = "1000" } };
         await WithAsync(f, async db =>
         {
-            var card = await db.NewCardAsync("Backlog");
-            var other = await db.NewCardAsync("Backlog");
-            await db.BarrierAsync();
-            await Task.Delay(300); // the hub has seen the setup notifications before the stream opens
             await using var sse = await OpenAsync(f, db.Project);
             await sse.ExpectAsync("hello");
+            var card = await db.NewCardAsync("Backlog");
+            var other = await db.NewCardAsync("Backlog");
+            // Barrier on the stream under test: the setup inserts arrive as one frame; nothing later is mixed into it.
+            var setup = await sse.ExpectAsync("change", 4);
+            Assert.Equal([card.ToString(), other.ToString()], Ids(setup, "list").Order().ToArray());
             for (var i = 0; i < 30; i++)
                 await db.ExecAsync("INSERT INTO card_event (card_id, kind, author, body) VALUES ($1, 'run', 'agent', 'b')", card);
             var one = await sse.ExpectAsync("change", 4);
@@ -283,6 +285,51 @@ public class LiveStreamTests
             await sse.ExpectAsync("down", 5);
             await sse.ExpectAsync("reset", 8);
         });
+    }
+
+    [Fact]
+    public async Task Subscriber_OverflowThenDown_KeepsBoth_ResetThenDown_AndUpCancelsDown()
+    {
+        var sub = new LiveSubscriber("p");
+        for (var i = 0; i < LiveSubscriber.MaxPending + 1; i++) sub.Add(i, true);
+        sub.Down();
+        var (down, reset, list, _) = sub.Drain();
+        Assert.True(down);
+        Assert.True(reset); // data invalidation survives the health change (LiveApi writes it first, then down)
+        Assert.Empty(list);
+
+        sub.Down();
+        sub.Reset(); // the listener came back before the frame was written: the client only needs a reconcile
+        var (down2, reset2, _, _) = sub.Drain();
+        Assert.False(down2);
+        Assert.True(reset2);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task FirstListen_ResetsAStreamOpenedBeforeIt()
+    {
+        await using var f = new ApiFactory();
+        var db = await LiveDb.TryCreateAsync();
+        if (db is null) return;
+        await using (db)
+        {
+            var hub = new LiveHub(Microsoft.Extensions.Options.Options.Create(new LiveOptions { ReconnectSeconds = 1, ListenerName = "live-first-listen-" + Guid.NewGuid().ToString("N")[..8] }),
+                f.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<LiveHub>.Instance);
+            var sub = hub.TryOpen(db.Project)!;
+            Assert.False(hub.Listening); // a hello written now says live:false
+            await hub.StartAsync(CancellationToken.None);
+            try
+            {
+                await Task.WhenAny(sub.Signaled, Task.Delay(5000));
+                Assert.True(sub.Signaled.IsCompleted, "no reset after the first LISTEN");
+                var (down, reset, _, _) = sub.Drain();
+                Assert.True(reset);
+                Assert.False(down);
+            }
+            finally { await hub.StopAsync(CancellationToken.None); hub.Dispose(); }
+        }
     }
 
     [Fact]

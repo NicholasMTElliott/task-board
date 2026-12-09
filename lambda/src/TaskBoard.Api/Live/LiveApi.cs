@@ -100,8 +100,9 @@ public static class LiveApi
                 {
                     if (sub.OnlyIds && coalesce > TimeSpan.Zero) await Task.Delay(coalesce, time, ct);
                     var (down, reset, list, detail) = sub.Drain();
-                    if (down) await WriteAsync(res, Frame("down", "{}"), ct);
+                    // Data first, health last: a reset queued before the listener died must not bring the client back to "live".
                     if (reset) await WriteAsync(res, Frame("reset", "{}"), ct);
+                    if (down) await WriteAsync(res, Frame("down", "{}"), ct);
                     if (list.Length + detail.Length > 0)
                         await WriteAsync(res, Frame("change", JsonSerializer.Serialize(new
                         {

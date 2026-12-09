@@ -60,8 +60,10 @@ public sealed class LiveSubscriber(string project)
         }
     }
 
-    public void Reset() { lock (_gate) { _pending.Clear(); _reset = true; _signal.TrySetResult(); } }
+    /// <summary>The listener is (back) up: data may have been missed, so reconcile. Cancels a pending <c>down</c> (health follows the latest transition).</summary>
+    public void Reset() { lock (_gate) { _pending.Clear(); _reset = true; _down = false; _signal.TrySetResult(); } }
 
+    /// <summary>The listener is down. A pending <c>reset</c> stays and is written BEFORE <c>down</c>, so the client ends up down.</summary>
     public void Down() { lock (_gate) { _pending.Clear(); _down = true; _signal.TrySetResult(); } }
 
     public (bool Down, bool Reset, long[] List, long[] Detail) Drain()
@@ -157,7 +159,6 @@ public sealed class LiveHub : BackgroundService
     {
         if (!_options.Enabled) return;
         var reconnect = TimeSpan.FromSeconds(Math.Max(1, _options.ReconnectSeconds));
-        var first = true;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -168,8 +169,7 @@ public sealed class LiveHub : BackgroundService
                 await using (var listen = new NpgsqlCommand($"LISTEN {Channel}", conn))
                     await listen.ExecuteNonQueryAsync(stoppingToken);
                 Listening = true;
-                if (!first) Broadcast(s => s.Reset()); // changes were missed while the listener was away
-                first = false;
+                Broadcast(s => s.Reset()); // changes may have been missed while the listener was away (or before the first LISTEN: a stream that said live:false)
                 while (!stoppingToken.IsCancellationRequested)
                 {
                     if (await conn.WaitAsync(TimeSpan.FromSeconds(15), stoppingToken)) continue;
@@ -185,7 +185,6 @@ public sealed class LiveHub : BackgroundService
             {
                 Listening = false;
                 Broadcast(s => s.Down());
-                first = false;
                 _logger.LogWarning(e, "Live update listener lost its connection; retrying in {Seconds}s (clients poll meanwhile)", reconnect.TotalSeconds);
                 try { await Task.Delay(reconnect, stoppingToken); }
                 catch (OperationCanceledException) { return; }
