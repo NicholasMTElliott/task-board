@@ -483,8 +483,10 @@ void LogMissingConfig(string requiredKeys)
     }
 
     logger.LogInformation("All prerequisites validated successfully");
-    logger.LogInformation("Agent executor mode: {Mode}. Available providers: {Providers}",
-        agentExecutorMode, string.Join(", ", executorTypes.Keys.Where(p => p != "stub").Order()));
+    logger.LogInformation("Agent executor mode: {Mode}. Providers: {Providers}",
+        agentExecutorMode,
+        string.Join(", ", executorTypes.Where(p => p.Key != "stub").OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => $"{p.Key} -> {p.Value.Name}")));
 
     // Check for orphaned aiboard-* containers from prior crashed runs
     var orphanedContainers = await PrerequisiteValidator.DetectOrphanedContainersAsync();
