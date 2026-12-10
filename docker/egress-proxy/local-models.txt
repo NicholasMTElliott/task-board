@@ -1,0 +1,3 @@
+# Local model hosts on llm-net, reachable over plain HTTP on port 8080 only (docker-claude-qwen).
+llama-server
+llm-proxy
