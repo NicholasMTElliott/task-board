@@ -8,8 +8,7 @@ namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
 /// Live smoke test against a real <c>docker-codex</c> container. Skipped by
-/// default — like its sibling <see cref="CodexAgentExecutorLiveTests"/>, this
-/// is a release-readiness check, not a unit test.
+/// default. This is a release-readiness check, not a unit test.
 /// </summary>
 /// <remarks>
 /// <para>

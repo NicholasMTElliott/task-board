@@ -2,7 +2,7 @@
 
 The Codex sandbox runs agent invocations inside an isolated Docker container (`aiboard-codex-sandbox` image) using the OpenAI Codex CLI. Filesystem isolation is provided by Docker, so the agent can run with `--yolo` and full autonomy — its writes only land inside the container's view of the worktree, and the host repo / dotfiles / SSH keys / shell history are out of reach.
 
-This is the recommended way to run Codex against your codebase. The host-CLI variant (`codex` provider key) is **off by default** as of this version and requires explicit `--unsafe` opt-in.
+This is the only way to run Codex. The host-CLI variant (the `codex` provider key) and the `--unsafe` flag that allowed it were removed (P3-1b). A workflow, config or fallback that still names `codex` fails at startup with a message that points here: change it to `docker-codex`.
 
 ---
 
@@ -87,16 +87,16 @@ Set `provider` on each role you want to route through the sandboxed Codex:
 
 This is the recommended pattern — different roles can use different providers (e.g. `senior_engineer` on `docker-claude-cli`, `implementer` on `docker-codex`, `gate_checker` on `docker-claude-qwen`).
 
-### Whole-workflow default
+### What `AgentExecutor=docker-codex` does
 
-To route every role through `docker-codex` without per-role provider fields, leave `provider` off the roles and set `AgentExecutor=docker-codex` at the process level:
+`AgentExecutor=docker-codex` switches the worker to Docker mode. It does not route every role to Codex. In Docker mode all three Docker executors are available, and each role still uses the provider it names. A role that names none defaults to `claude-cli`, which in Docker mode is the Docker Claude executor. To run a role on Codex, set that role's `provider` to `docker-codex`.
 
 ```powershell
 $env:AgentExecutor = "docker-codex"
 aiboard --mode polling --workspace C:/path/to/repo
 ```
 
-This is useful when migrating an existing workflow that previously used `codex` (host) — instead of editing every role, just flip the env var. Startup will fail loudly if Docker isn't reachable.
+If you are migrating a workflow that used the old host `codex` provider, edit those roles to say `docker-codex`. Startup fails loudly if Docker isn't reachable, and again if a role still says `codex`.
 
 ### Per-step `providerParams` overrides
 
@@ -184,20 +184,19 @@ Docker/Codex complete, outcome=COMPLETE, ...
 
 ---
 
-## 8. Comparison vs. the host `codex` executor
+## 8. The removed host `codex` executor
 
-| | `docker-codex` | `codex` (host) |
+The host `codex` executor ran the Codex CLI on your machine with your files and credentials. It was removed in P3-1b, and so was the `--unsafe` flag that allowed it. What changed for a workflow that used it:
+
+| | Before (`codex`, host) | Now (`docker-codex`) |
 |---|---|---|
-| Provider key | `docker-codex` | `codex` |
-| Filesystem isolation | Container | Codex CLI's `--sandbox` only |
-| Default `Yolo` | `true` (safe) | `false` |
-| Available without `--unsafe` | yes (default) | no — requires `--unsafe` |
-| Credentials | Per-run staged copy of `~/.codex` | Direct host process |
-| Network | internal `aiboard-agents`, allowlist proxy only | host |
-| Image build needed | yes (one-time) | no |
-| Best for | All workloads against a real codebase | Single-machine ad-hoc dev where you trust the agent |
+| Filesystem isolation | Codex CLI's `--sandbox` only | Container |
+| Default `Yolo` | `false` | `true` (safe, the container is the sandbox) |
+| Credentials | Direct host process | Per-run staged copy of `~/.codex` |
+| Network | host | internal `aiboard-agents`, allowlist proxy only |
+| Image build needed | no | yes (one-time) |
 
-Migrate workflow roles from `codex` → `docker-codex` to keep working without `--unsafe`.
+Change every role, candidate and fallback that says `codex` to `docker-codex`. Also delete any `CodexCli` config section (use `DockerAgents:Codex`) and any `Unsafe` key. Startup refuses all three and names the replacement.
 
 ---
 

@@ -100,6 +100,8 @@ If a step fails, the plan is amended before code (owner told).
 
 ### 4. Host executors removed (P3-1b, separate PR, decision 1)
 
+**Built in P3-1b, see [the plan](P3-1b-remove-host-executors.md).** The original outline follows.
+
 - Delete `ClaudeAgentExecutor`, `CodexAgentExecutor`, their resolvers if unused elsewhere, `UnsafeGate`, `--unsafe`, the `Unsafe` key, registrations, `CliVersionStartupCheck` host paths, live-CLI host tests and docs. Keep the static helpers the Docker executors use (`IsRateLimited`, `IsRateLimitedStdout`) by moving them to `CliRateLimitDetector`.
 - `claude-cli` becomes an unconditional alias of `docker-claude-cli`. Provider `codex` → error "The host `codex` executor was removed (P3-1b). Use `docker-codex`." `--unsafe` → CLI error with the same pointer.
 - A future host exception for one project goes through the host broker (D9) as a typed action and its own Decision.

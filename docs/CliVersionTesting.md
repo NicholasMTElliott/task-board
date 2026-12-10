@@ -42,7 +42,9 @@ Running [`scripts/check-cli-versions.ps1`](../scripts/check-cli-versions.ps1) hi
 
 ### 4. Live smoke tests — pre-release version validation
 
-[`CodexAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/CodexAgentExecutorLiveTests.cs) and [`ClaudeAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/ClaudeAgentExecutorLiveTests.cs) invoke the real installed CLI against a trivial prompt and assert the parser extracts an outcome. These confirm the *currently installed* CLI version is end-to-end compatible — the layer that catches "my Codex CLI auto-updated yesterday and now production is broken."
+[`DockerCodexAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/DockerCodexAgentExecutorLiveTests.cs) runs the real Codex CLI, inside its sandbox container, against a trivial prompt and asserts the parser extracts an outcome. It confirms the CLI version baked into the image is end-to-end compatible — the layer that catches "my Codex CLI auto-updated yesterday and now production is broken."
+
+There used to be a second pair of live tests for the host Claude and Codex executors. They went with those executors (P3-1b): no agent CLI runs on the host any more, so there is no "currently installed" version to check. The Claude CLI version is whatever the sandbox image holds. The recorded-output corpus tests above cover both CLIs' parsers.
 
 Skip-by-default. Enable with:
 
