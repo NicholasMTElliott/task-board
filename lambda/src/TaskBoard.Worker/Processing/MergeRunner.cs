@@ -277,7 +277,7 @@ public sealed class MergeRunner(
                     guardedAfterPush = true;
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (ClaudeTokenUnavailableException)
+                catch (AgentEnvironmentUnavailableException)
                 {
                     // The card stays and the poller retries later: do not leave this attempt's temporary
                     // worktree and merge branch behind to collide with the next one.
@@ -285,7 +285,7 @@ public sealed class MergeRunner(
                     throw;
                 }
                 catch (Exception ex) when (attempt < maxRetries
-                    && ex is not SecretLeakException and not ClaudeTokenUnavailableException)
+                    && ex is not SecretLeakException and not AgentEnvironmentUnavailableException)
                 {
                     // Unexpected error during this attempt — clean up and retry
                     logger.LogWarning(ex, "Merge attempt {Attempt} failed unexpectedly for card {CardId}, will retry",
@@ -302,7 +302,7 @@ public sealed class MergeRunner(
             return new AgentRunResult(AgentOutcome.ERROR, exhaustedDetail);
         }
         catch (OperationCanceledException) { throw; }
-        catch (ClaudeTokenUnavailableException) { throw; } // the card stays in its column; the poller backs off
+        catch (AgentEnvironmentUnavailableException) { throw; } // the card stays in its column; the poller backs off
         catch (Exception ex)
         {
             logger.LogError(ex, "Merge failed for card {CardId}: {Message}", cardId, ex.Message);
@@ -507,7 +507,7 @@ public sealed class MergeRunner(
         }
         catch (OperationCanceledException) { throw; }
         // A leaked token or an unusable token file is not a merge conflict: let the caller decide.
-        catch (Exception ex) when (ex is SecretLeakException or ClaudeTokenUnavailableException) { throw; }
+        catch (Exception ex) when (ex is SecretLeakException or AgentEnvironmentUnavailableException) { throw; }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Merge resolution failed for card {CardId} — falling back to conflict transition", cardId);

@@ -443,6 +443,12 @@ builder.Services.AddSingleton(agentIdentity);
 var shutdownCoordinator = new ShutdownCoordinator();
 builder.Services.AddSingleton(shutdownCoordinator);
 
+// Per-run check that the internal agent network and the egress proxy are in place (P3-1). Real only when agents
+// can run: agent and polling modes, not the stub executor. The Docker executors call it before every container.
+builder.Services.AddSingleton<IEgressCheck>(sp => new EgressCheck(
+    enabled: builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" && agentExecutorMode != "stub",
+    logger: sp.GetRequiredService<ILogger<EgressCheck>>()));
+
 // Docker-Claude agent options (always registered; defaults used when neither section is set).
 // Legacy `Docker` section binds first; new `DockerAgents:Claude` section wins on conflict.
 builder.Services.Configure<DockerClaudeAgentOptions>(
@@ -735,21 +741,21 @@ if (dockerModeRequested && detectedProviders.Contains("docker-claude-cli"))
 {
     var dockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
     logger.LogInformation(
-        "DockerClaudeAgentOptions: ImageName={Image}, NetworkMode={Network}, MemoryLimit={Memory}, CredentialPath={Creds}",
-        dockerOpts.ImageName, dockerOpts.NetworkMode, dockerOpts.MemoryLimit ?? "(none)", dockerOpts.CredentialPath);
+        "DockerClaudeAgentOptions: ImageName={Image}, Network={Network}, MemoryLimit={Memory}, CredentialPath={Creds}",
+        dockerOpts.ImageName, AgentRunProfile.AgentsNetwork, dockerOpts.MemoryLimit, dockerOpts.CredentialPath);
 }
 if (detectedProviders.Contains("docker-claude-qwen"))
 {
     var cqOpts = host.Services.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value;
     logger.LogInformation(
-        "DockerClaudeQwenAgentOptions: ImageName={Image}, NetworkMode={Network}, ProviderBaseUrl={Url}, ModelName={Model}, AttributionHeader={Attr}, NonessentialTraffic={Ness}",
-        cqOpts.ImageName, cqOpts.NetworkMode,
+        "DockerClaudeQwenAgentOptions: ImageName={Image}, Network={Network}, ProviderBaseUrl={Url}, ModelName={Model}, AttributionHeader={Attr}, NonessentialTraffic={Ness}",
+        cqOpts.ImageName, AgentRunProfile.AgentsNetwork,
         cqOpts.ProviderBaseUrl, cqOpts.ModelName,
         cqOpts.DisableAttributionHeader ? "off" : "on",
         cqOpts.DisableNonessentialTraffic ? "off" : "on");
     logger.LogInformation(
-        "Claude→Qwen executor registered. Ensure the 'llm-net' Docker network exists " +
-        "(start the local-llm compose project) before routing roles to 'docker-claude-qwen'.");
+        "Claude→Qwen executor registered. The agent reaches the local model through the egress proxy, which must be " +
+        "attached to 'llm-net' (start the local-llm compose project, then `pwsh scripts/egress-proxy.ps1 up`).");
 }
 
 // ── 8. Resolve shared runtime parameters from merged configuration ───────────
@@ -828,11 +834,11 @@ if (mode == "agent")
             cardId);
         return;
     }
-    catch (ClaudeTokenUnavailableException tokenEx)
+    catch (AgentEnvironmentUnavailableException tokenEx)
     {
         logger.LogError(tokenEx,
-            "The Claude token file is unusable for card {CardId}. The card stays in its column. " +
-            "Fix the file and run again.",
+            "The agent environment is unusable for card {CardId} (Claude token file or egress proxy). The card stays in its column. " +
+            "Fix it as the message says and run again.",
             cardId);
         return;
     }

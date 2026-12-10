@@ -132,12 +132,12 @@ public sealed partial class StepLoopRunner(
             if (attemptId is { } a) await steps.RequeueAsync(a, "Rate limited. Will retry when quota returns.", CancellationToken.None);
             throw;
         }
-        catch (ClaudeTokenUnavailableException ex)
+        catch (AgentEnvironmentUnavailableException ex)
         {
             // Like a rate limit: the card stays, the attempt is requeued, the poller backs off.
-            logger.LogError(ex, "Claude token file is unusable for card {CardId}; step {Label} will retry. {Message}",
+            logger.LogError(ex, "The agent environment is unusable for card {CardId}; step {Label} will retry. {Message}",
                 cardId, current.Label, ex.Message);
-            if (attemptId is { } a) await steps.RequeueAsync(a, "The Claude token file is unusable. Will retry.", CancellationToken.None);
+            if (attemptId is { } a) await steps.RequeueAsync(a, "The agent environment (Claude token file or egress proxy) is unusable. Will retry.", CancellationToken.None);
             throw;
         }
         catch (ClaimLostException)

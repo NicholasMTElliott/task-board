@@ -133,8 +133,7 @@ public static class StartupConfigValidator
 
         // ── Error 11: Docker agents must not run as root ────────────────────
         // Claude CLI rejects bypass-permissions mode when run as root/sudo, and
-        // root also changes HOME for several CLIs. Use --group-add for Docker
-        // socket permissions instead of changing the runtime user.
+        // root also changes HOME for several CLIs.
         AddRootContainerUserFindings(findings, config, DockerClaudeAgentOptions.SectionName);
         AddRootContainerUserFindings(findings, config, DockerClaudeQwenAgentOptions.SectionName);
         AddRootContainerUserFindings(findings, config, DockerCodexAgentOptions.SectionName);
@@ -144,8 +143,70 @@ public static class StartupConfigValidator
         AddPerformanceVolumeFindings(findings, config, DockerClaudeQwenAgentOptions.SectionName);
         AddPerformanceVolumeFindings(findings, config, DockerCodexAgentOptions.SectionName);
 
+        // ── Errors 13-15 (P3-1): removed network/socket options, limits, operator mounts ──
+        foreach (var section in new[]
+                 { DockerClaudeAgentOptions.SectionName, DockerClaudeQwenAgentOptions.SectionName, DockerCodexAgentOptions.SectionName })
+        {
+            AddRemovedIsolationOptionFindings(findings, config, section);
+            AddLimitFindings(findings, config, section);
+            AddAdditionalMountFindings(findings, config, section);
+        }
+
         return findings;
     }
+
+    /// <summary>Option names removed in P3-1 (agents always run on the internal network behind the egress proxy).</summary>
+    internal static readonly string[] RemovedIsolationOptions =
+        { "NetworkMode", "MountHostDockerSocket", "HostDockerSocketPath", "ContainerDockerSocketPath", "GroupAdd" };
+
+    private static void AddRemovedIsolationOptionFindings(List<Finding> findings, IConfiguration config, string sectionName)
+    {
+        var section = config.GetSection(sectionName);
+        foreach (var name in RemovedIsolationOptions)
+        {
+            // Presence alone counts, even an empty value or an empty list.
+            if (!section.GetChildren().Any(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            findings.Add(new Finding(Severity.Error, $"{sectionName}:{name}",
+                $"{sectionName}:{name} was removed in P3-1: agents always run on the internal `aiboard-agents` network " +
+                "behind the egress proxy, with no host network and no Docker socket (docs/DockerSandbox.md → Network and limits). " +
+                "Remove the setting."));
+        }
+    }
+
+    private static void AddLimitFindings(List<Finding> findings, IConfiguration config, string sectionName)
+    {
+        var probe = new ProbeOptions();
+        var section = config.GetSection(sectionName);
+        void Take(string name, Action<string> set)
+        {
+            var child = section.GetChildren().FirstOrDefault(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase));
+            if (child is not null) set(child.Value ?? "");
+        }
+        Take(nameof(DockerAgentOptionsBase.MemoryLimit), v => probe.MemoryLimit = v);
+        Take(nameof(DockerAgentOptionsBase.CpuLimit), v => probe.CpuLimit = v);
+        Take(nameof(DockerAgentOptionsBase.TmpSize), v => probe.TmpSize = v);
+        Take(nameof(DockerAgentOptionsBase.HomeSize), v => probe.HomeSize = v);
+        Take(nameof(DockerAgentOptionsBase.PidsLimit), v => probe.PidsLimit = int.TryParse(v, out var n) ? n : 0);
+        Take(nameof(DockerAgentOptionsBase.AgentUid), v => probe.AgentUid = int.TryParse(v, out var n) ? n : -1);
+        Take(nameof(DockerAgentOptionsBase.AgentGid), v => probe.AgentGid = int.TryParse(v, out var n) ? n : -1);
+        foreach (var problem in AgentRunProfile.LimitProblems(probe))
+            findings.Add(new Finding(Severity.Error, sectionName, $"{sectionName}: {problem}"));
+    }
+
+    private static void AddAdditionalMountFindings(List<Finding> findings, IConfiguration config, string sectionName)
+    {
+        foreach (var mount in config.GetSection($"{sectionName}:AdditionalMounts").GetChildren())
+        {
+            var host = mount["HostPath"] ?? "";
+            var container = mount["ContainerPath"] ?? "";
+            var readOnly = bool.TryParse(mount["ReadOnly"], out var ro) && ro;
+            if (AgentRunProfile.MountProblem(host, container, readOnly) is { } problem)
+                findings.Add(new Finding(Severity.Error, mount.Path, $"{mount.Path}: {problem}"));
+        }
+    }
+
+    private sealed class ProbeOptions : DockerAgentOptionsBase;
 
     /// <summary>
     /// Emits warnings (if any) and errors (if any). Returns <c>false</c> when
@@ -188,8 +249,7 @@ public static class StartupConfigValidator
         findings.Add(new Finding(Severity.Error, key,
             $"{key} is set to '{value}', which runs the agent CLI as root. " +
             "Claude CLI rejects bypass-permissions mode under root/sudo, and other CLIs may drift to /root for credentials. " +
-            "Leave ContainerUser unset and use MountHostDockerSocket=true plus GroupAdd=[\"<docker-socket-gid>\"] " +
-            "when the non-root agent user needs Docker socket access."));
+            "Leave ContainerUser unset (the image's non-root agent user), or set a non-zero uid[:gid]."));
     }
 
     private static bool IsRootUser(string value)

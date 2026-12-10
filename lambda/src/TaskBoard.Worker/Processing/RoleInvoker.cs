@@ -102,7 +102,7 @@ internal static class RoleInvoker
         if (ex is OperationCanceledException) return false;
         // A leaked token and an unusable token file are not provider failures: a fallback provider
         // cannot fix them, and the first must stop the run.
-        if (ex is SecretLeakException or ClaudeTokenUnavailableException) return false;
+        if (ex is SecretLeakException or AgentEnvironmentUnavailableException) return false;
         return fallbackOn.Contains(Classify(ex));
     }
 

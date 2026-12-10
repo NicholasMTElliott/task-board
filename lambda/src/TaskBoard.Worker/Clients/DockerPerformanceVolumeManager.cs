@@ -86,17 +86,13 @@ internal static class DockerPerformanceVolumeManager
             var sentinel = "/init/.aiboard-volume-owner";
             var chownScript =
                 $"if [ ! -e {sentinel} ]; then chown -R {options.PerformanceVolumeOwner} /init && touch {sentinel}; fi";
-            var chownArgs = new[]
-            {
-                "run", "--rm",
-                "-u", "0",
-                "-v", $"{volumeName}:/init",
-                options.ImageName,
-                "sh", "-c", chownScript,
-            };
+            // One-off root container (it chowns), but no network, three capabilities, read-only root, small limits.
+            var chownArgs = new List<string> { "run", "--rm" };
+            chownArgs.AddRange(AgentRunProfile.VolumeInitFlags());
+            chownArgs.AddRange(["-u", "0", "-v", $"{volumeName}:/init", options.ImageName, "sh", "-c", chownScript]);
 
             var (chownExit, _, chownErr) = await runProcess(
-                DockerExecutable, chownArgs, worktreePath, InitTimeoutSeconds, cancellationToken,
+                DockerExecutable, chownArgs.ToArray(), worktreePath, InitTimeoutSeconds, cancellationToken,
                 agentName: $"Docker performance volume init ({volumeName})");
             if (chownExit != 0)
             {

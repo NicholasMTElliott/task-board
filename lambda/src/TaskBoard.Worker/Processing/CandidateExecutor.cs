@@ -602,7 +602,7 @@ public sealed class CandidateExecutor(
                 WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);
                 return (result, RateLimited: false);
             }
-            catch (Exception ex) when (ex is SecretLeakException or ClaudeTokenUnavailableException)
+            catch (Exception ex) when (ex is SecretLeakException or AgentEnvironmentUnavailableException)
             {
                 // Stops the whole run: not a candidate failure that a sibling or the next slot could absorb.
                 throw;
@@ -1227,7 +1227,7 @@ public sealed class CandidateExecutor(
                 ex is not OperationCanceledException
                 && ex is not RateLimitException
                 && ex is not SecretLeakException
-                && ex is not ClaudeTokenUnavailableException)
+                && ex is not AgentEnvironmentUnavailableException)
             {
                 // Last attempt threw before returning a valid verdict. Preserve
                 // original "convert to ERROR result" semantics for everything
@@ -1313,7 +1313,7 @@ public sealed class CandidateExecutor(
     }
 
     private static bool ShouldFallbackEvaluatorAttempt(Exception ex)
-        => ex is not (OperationCanceledException or SecretLeakException or ClaudeTokenUnavailableException);
+        => ex is not (OperationCanceledException or SecretLeakException or AgentEnvironmentUnavailableException);
 
     private static bool IsInvalidCompleteEvaluatorVerdict(
         AgentResult evaluatorResult, EvaluatorVerdict verdict)

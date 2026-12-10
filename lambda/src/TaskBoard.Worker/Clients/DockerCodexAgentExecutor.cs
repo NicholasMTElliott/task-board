@@ -32,7 +32,8 @@ public sealed class DockerCodexAgentExecutor(
     ProjectKey project,
     ILogger<DockerCodexAgentExecutor> logger,
     DockerCodexMountBuilder? mountBuilder = null,
-    ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
+    ProcessRunnerDelegate? processRunner = null,
+    IEgressCheck? egressCheck = null) : IAgentExecutor
 {
     private readonly DockerCodexAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -50,6 +51,9 @@ public sealed class DockerCodexAgentExecutor(
     public async Task<AgentResult> ExecuteAsync(
         AgentExecutionContext context, CancellationToken cancellationToken)
     {
+        // The internal network and the egress proxy must be in place before any container starts.
+        if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
+
         var containerName = BuildContainerName(context.TargetCardId);
 
         logger.LogInformation(
@@ -231,6 +235,7 @@ public sealed class DockerCodexAgentExecutor(
                 if (hint is not null) detail.Append($"\n[Hint] {hint.Category}: {hint.Hint}");
                 if (!string.IsNullOrEmpty(stderrSnippet)) detail.Append($"\nStderr: {stderrSnippet}");
                 if (!string.IsNullOrEmpty(stdoutSnippet)) detail.Append($"\nStdout: {stdoutSnippet}");
+                if (exitCode == 137) detail.Append(AgentRunProfile.KilledHint(_options, DockerCodexAgentOptions.SectionName));
 
                 if (IsDockerExitCode(exitCode)
                     || ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode))
@@ -581,44 +586,15 @@ public sealed class DockerCodexAgentExecutor(
             "--name", containerName,
         };
 
-        if (!string.IsNullOrWhiteSpace(_options.NetworkMode))
-        {
-            args.Add("--network");
-            args.Add(_options.NetworkMode);
-        }
-        if (!string.IsNullOrWhiteSpace(_options.MemoryLimit))
-        {
-            args.Add("--memory");
-            args.Add(_options.MemoryLimit);
-        }
-        if (!string.IsNullOrWhiteSpace(_options.CpuLimit))
-        {
-            args.Add("--cpus");
-            args.Add(_options.CpuLimit);
-        }
+        // Hardened profile: internal network + proxy, caps dropped, read-only root, tmpfs (incl. ~/.codex), limits.
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Codex));
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
         {
             args.Add("--user");
             args.Add(_options.ContainerUser);
         }
-        foreach (var group in _options.GroupAdd.Where(g => !string.IsNullOrWhiteSpace(g)))
-        {
-            args.Add("--group-add");
-            args.Add(group);
-        }
 
-        if (_options.MountHostDockerSocket)
-        {
-            AddVolumeMount(
-                args,
-                "host Docker socket",
-                new DockerMount
-                {
-                    HostPath = _options.HostDockerSocketPath,
-                    ContainerPath = _options.ContainerDockerSocketPath,
-                    ReadOnly = false,
-                });
-        }
+        AgentRunProfile.ValidateAdditionalMounts(_options);
 
         if (mountContext is not null)
         {
