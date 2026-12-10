@@ -13,10 +13,9 @@ namespace TaskBoard.Worker.Tests;
 /// arbitrary subprocess throws.
 /// </summary>
 /// <remarks>
-/// The temp-file naming uses the <c>docker-codex-schema-</c> prefix
-/// (deliberately distinct from host Codex's <c>codex-schema-</c> prefix) so
-/// the count assertions in this suite don't pollute or get polluted by
-/// <see cref="CodexAgentExecutorSchemaCleanupTests"/> running in parallel.
+/// The temp-file naming uses the <c>docker-codex-schema-</c> prefix. Cases covered: success,
+/// timeout, cancellation, arbitrary throw and non-zero exit (the host executor's three cases
+/// were a subset).
 /// </remarks>
 public class DockerCodexAgentExecutorSchemaCleanupTests
 {

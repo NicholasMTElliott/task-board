@@ -143,7 +143,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
     public async Task CrossProviderCandidate_DoesNotInheritRoleModel()
     {
         // Role provider=claude-cli, model=claude-opus-4-6.
-        // Candidate provider=codex, model=null. The runtime must NOT pass the
+        // Candidate provider=docker-codex, model=null. The runtime must NOT pass the
         // role's claude-opus-4-6 to Codex CLI (which would error with "model
         // not supported when using Codex with a ChatGPT account"). Codex
         // candidate's executor must receive Model = null.
@@ -153,7 +153,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
         {
             ["docker-claude-cli"] = new ScriptedWriter(AgentOutcome.COMPLETE, "claude side",
                 new Dictionary<string, string> { [TestTaskWriteKey] = "Claude version" }),
-            ["codex"]             = capturingCodex,
+            ["docker-codex"]      = capturingCodex,
             ["claude-cli"]        = new CapturingExecutor(AgentOutcome.COMPLETE,
                 """
                 ```json
@@ -169,7 +169,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
 
         // Use a request whose role.Provider = "claude-cli" (set up via
         // WorkflowRoles + Role params in NewRequest below) and a candidate
-        // whose Provider = "codex" — note this exercises the cross-provider
+        // whose Provider = "docker-codex" — note this exercises the cross-provider
         // Model-inheritance path in CandidateExecutor.
         var request = NewCrossProviderRequest();
 
@@ -199,7 +199,7 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
                 Candidates:
                 [
                     new CandidateOverride("docker-claude-cli"),  // matches role.Provider — inherits model
-                    new CandidateOverride("codex"),              // differs — model must be null
+                    new CandidateOverride("docker-codex"),       // differs — model must be null
                 ],
                 Evaluator: new EvaluatorConfig("evaluator", TaskPrompt: "judge")),
             Role: new WorkflowRole(

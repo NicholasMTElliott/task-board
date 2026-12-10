@@ -5,9 +5,7 @@ namespace TaskBoard.Worker.Clients;
 
 /// <summary>
 /// NDJSON parsing for the OpenAI Codex CLI's <c>codex exec --json</c> stream
-/// output. Shared between <see cref="CodexAgentExecutor"/> (host CLI) and
-/// <see cref="DockerCodexAgentExecutor"/> (containerized CLI) — the wire shape
-/// is identical regardless of where the CLI runs.
+/// output. Used by <see cref="DockerCodexAgentExecutor"/> (containerized CLI).
 /// </summary>
 /// <remarks>
 /// Defensive against version drift: warns on unknown top-level event types,

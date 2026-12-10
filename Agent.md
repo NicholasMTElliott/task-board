@@ -45,11 +45,9 @@ PollingRunner / AgentRunner (the orchestrator)
         ├─► CrossReferenceResolver / ImageDownloader        (fill the workspace)
         ├─► TaskFileManager                                 (write .aiboard/tasks/{id}.md)
         ├─► AgentExecutorResolver.Resolve(role.Provider)    (pick the right executor)
-        │   ├─► DockerClaudeAgentExecutor                   (docker-claude-cli)
+        │   ├─► DockerClaudeAgentExecutor                   (docker-claude-cli, and the claude-cli alias)
         │   ├─► DockerCodexAgentExecutor                    (docker-codex)
         │   ├─► DockerClaudeQwenAgentExecutor               (docker-claude-qwen → local Qwen)
-        │   ├─► ClaudeAgentExecutor                         (claude-cli, host — REQUIRES --unsafe)
-        │   ├─► CodexAgentExecutor                          (codex, host — REQUIRES --unsafe)
         │   └─► StubAgentExecutor                           (agent stub for tests)
         ├─► CandidateExecutor                               (optional: parallel A/B + evaluator)
         ├─► HandleGitBehaviorAsync                          (commit / push / discard)
@@ -126,7 +124,7 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 {
   // === Top-level selection ===
   "BoardProvider": "db",                         // db (default when unset); anything else is refused
-  "AgentExecutor": "claude-cli",                 // see §7
+  "AgentExecutor": "stub",                       // stub (default) | docker-claude-cli | docker-codex | docker-claude-qwen; see §7
   "WorkflowConfigPath": "./workflow.steps.json",
 
   // === Database (board tables, run + step tracking, metrics) — required ===
@@ -143,17 +141,9 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 
   // === Agent executor configs ===
 
-  // Required only when AgentExecutor is set to claude-cli or any state's role has provider=claude-cli
-  // (auto-resolved if "claude" is on PATH).
-  "ClaudeCli": {
-    "ExecutablePath": "claude",                  // auto-detected: claude.cmd → claude.exe
-    "TimeoutSeconds": 7200,                      // hard cap; inactivity is the normal stuck detector
-    "InactivityTimeoutSeconds": 1200,
-    "MaxBudgetUsd": 10.00,
-    "MaxTurns": 0                                // 0 = unlimited (preferred)
-  },
-
-  // Required when AgentExecutor=docker-claude-cli OR a role uses provider=docker-claude-cli
+  // The ClaudeCli and CodexCli sections were removed with the host executors (P3-1b): a config that
+  // still has any key under them fails at startup and names DockerAgents:Claude / DockerAgents:Codex.
+  // Used in every Docker mode: `claude-cli` roles run as docker-claude-cli.
   "DockerAgents": {
     "Claude": {                                  // section: DockerAgents:Claude
       "ImageName": "aiboard-agent-sandbox:latest",
@@ -197,18 +187,6 @@ Most operators will only edit a small subset of keys. A complete annotated examp
     }
   },
 
-  // Required only when a role uses provider=codex (legacy/secondary path)
-  "CodexCli": {
-    "ExecutablePath": "codex",
-    "TimeoutSeconds": 7200,
-    "InactivityTimeoutSeconds": 1200,
-    "FullAuto": true,                            // = --sandbox workspace-write when Sandbox is null
-    "Sandbox": null,                             // read-only | workspace-write | danger-full-access | null (wins over FullAuto)
-    "Yolo": false,
-    "RateLimitPatterns": [],
-    "EnvVarsToRemove": []
-  },
-
   // === Runtime ===
   "WorktreeBasePath": null,                      // override the default {repo}-worktrees location
   "PollIntervalSeconds": 30,                     // polling mode: how often to scan the board
@@ -223,7 +201,9 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 `StartupConfigValidator` flags inconsistencies before the host starts:
 - **Errors (exit)**: `BoardProvider` other than `db`; missing `DbBoard:Project` or `Database:ConnectionString`.
 - **Errors (exit)**: unsafe Docker `ContainerUser=root|0`; invalid `DockerAgents:*:PerformanceVolumes` paths (absolute paths, `..`, `.git`, workspace root).
-- **Warnings (continue)**: legacy `Docker` section in use (migrate to `DockerAgents:Claude`); unrecognized `AgentExecutor` value.
+- **Errors (exit)**: `AgentExecutor=codex` or a `codex` provider anywhere (`The host codex executor was removed (P3-1b). Use docker-codex.`); any key under `ClaudeCli` or `CodexCli`; `Unsafe` set to `true`, `1` or `yes`; an unrecognized `AgentExecutor` value; legacy `Docker` section in use (migrate to `DockerAgents:Claude`).
+- **Warnings (continue)**: `AgentExecutor=claude-cli` (it means `docker-claude-cli`; change the value); `Unsafe` set to anything else (delete the key).
+- Config env vars are unprefixed, so an ambient `UNSAFE` environment variable reaches the `Unsafe` check. Unset it.
 
 `DockerAgents:*:PerformanceVolumes` is for hot, reproducible dependency/cache directories that should live on Docker's native Linux volume filesystem instead of the host worktree bind mount. Good examples: `node_modules`, `.pnpm-store`, `.gradle`, `target`, `.godot/imported`. Do not use it for source directories or generated artifacts that must be committed. Each path mounts as `/workspace/{path}` after the workspace bind mount, so it shadows that subdirectory. Volume names are deterministic per worktree/path and labeled `aiboard-perf=1`.
 
@@ -422,7 +402,7 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
 ```json
 "senior_engineer": {
   "model": "claude-opus-4-6",
-  "provider": "claude-cli",                      // optional; defaults to AgentExecutor setting
+  "provider": "claude-cli",                      // optional; defaults to claude-cli (Docker Claude in Docker mode)
   "systemPromptFile": "prompts/senior_engineer.md",
   "systemPrompt": null                           // alternative: inline string
 }
@@ -482,30 +462,25 @@ Priority is the card's `priority` column. In `--mode polling`, the runner scans 
 
 ## 7. Agent executors — what's available and when to use which
 
-There are **five real executors** plus a stub. All implement `IAgentExecutor`; some additionally implement `ISessionableAgentExecutor` for container reuse across steps. Provider keys are matched case-insensitively.
+There are **three real executors**, all in Docker, plus a stub. All implement `IAgentExecutor`. Provider keys are matched case-insensitively.
 
-**Sandboxed by default.** As of this version, the Docker-wrapped executors are the default. The host CLI executors (`claude-cli`, `codex`) are gated behind a `--unsafe` CLI flag (or `Unsafe: true` in config) because they bypass the container filesystem boundary and run with full host credentials. Workflows referencing them refuse to start without `--unsafe`. Migrate `claude-cli` → `docker-claude-cli` and `codex` → `docker-codex` to keep working without the flag.
+**Docker only.** No code path starts an agent CLI on the host. The host `claude-cli` and `codex` executors, the `--unsafe` flag and the `ClaudeCli` / `CodexCli` config sections were removed in P3-1b. `claude-cli` is still a valid provider name, because roles default to it: in Docker mode it means `docker-claude-cli`. `codex` is refused anywhere it is named; use `docker-codex`.
 
 | Provider key | Class | Backend | Schema enforcement | Cost | Sandboxed | When to use |
 |---|---|---|---|---|---|---|
-| `docker-claude-cli` | `DockerClaudeAgentExecutor` | Claude CLI inside Docker | Server-side via `--json-schema` | Anthropic pricing | yes | Default Claude path. `.git` mounted RO so agents can't push. Supports session reuse across steps for a card. |
+| `docker-claude-cli` (alias `claude-cli`) | `DockerClaudeAgentExecutor` | Claude CLI inside Docker | Server-side via `--json-schema` | Anthropic pricing | yes | Default Claude path. `.git` mounted RO so agents can't push. |
 | `docker-codex` | `DockerCodexAgentExecutor` | OpenAI Codex CLI inside Docker | Server-side via `--output-schema` | OpenAI pricing | yes | Default Codex path. Defaults to `--yolo` since Docker provides the filesystem sandbox — fast and autonomous. See [docs/CodexSandbox.md](docs/CodexSandbox.md). |
 | `docker-claude-qwen` | `DockerClaudeQwenAgentExecutor` | Claude CLI in Docker → same local llama.cpp proxy | Server-side via `--json-schema` → tool-call → llama.cpp grammar | $0 (local) | yes | Free with **wire-enforced** schema. Uses the `local-llm` llama-server via the Anthropic Messages format. |
-| `claude-cli` | `ClaudeAgentExecutor` | Claude CLI subprocess on the host | Server-side via `--json-schema` | Anthropic pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev where you trust the agent and don't want a Docker dependency. |
-| `codex` | `CodexAgentExecutor` | OpenAI Codex CLI subprocess on the host | Server-side via `--output-schema` | OpenAI pricing | **NO — requires `--unsafe`** | Single-machine ad-hoc dev. The defensive diagnostics path is shared with `docker-codex`, so prefer the Docker variant for sandbox parity. |
-| `stub` | `StubAgentExecutor` | Fake agent responses | n/a | $0 | yes (no agent runs) | Tests / dev. Set `AgentExecutor=stub` to map every provider key to the stub. The board is still the Postgres board. |
+| `stub` | `StubAgentExecutor` | Fake agent responses | n/a | $0 | yes (no agent runs) | Tests / dev. The default. Maps every provider key to the stub. The board is still the Postgres board. |
 
-**Auto-detection vs. explicit selection:**
+**The two modes** (`AgentExecutorMap`):
 
-- `AgentExecutor` env var = `stub` → all keys map to stub. The `--unsafe` gate is bypassed in stub mode (no real CLI runs, so there's nothing to sandbox), so existing test workflows referencing `claude-cli` or `codex` keep working without `--unsafe`.
-- `AgentExecutor` = `docker-claude-cli` → fail-fast if Docker isn't running; transparently routes `claude-cli` workflow roles through Docker. Workflows referencing `claude-cli` in this mode do NOT need `--unsafe` because the actual execution is sandboxed via the redirect. (Workflows referencing `codex` still need `--unsafe` — there's no `docker-claude-cli` redirect for codex.)
-- `AgentExecutor` = `docker-codex` → fail-fast if Docker isn't running; **distinct** key, no aliasing
-- `AgentExecutor` = `docker-claude-qwen` → fail-fast if Docker isn't running; **distinct** key, no aliasing
-- `AgentExecutor` unset (or any other value) → production auto-detect: every Docker-wrapped executor whose CLI is available is registered. Host CLIs (`claude-cli`, `codex`) are auto-registered only when `--unsafe` is also passed.
+- `AgentExecutor` unset or `stub` → every provider key maps to the stub. No Docker needed.
+- `AgentExecutor` = `docker-claude-cli`, `docker-codex` or `docker-claude-qwen` → **Docker mode**. Startup fails fast, naming the mode, if Docker isn't running. All three Docker executors are registered whichever value you picked, and `claude-cli` is an alias of `docker-claude-cli`. So a workflow whose roles use the default `claude-cli` runs Docker Claude under `AgentExecutor=docker-codex` too. That uses your Claude credentials (token file or host login copy), inside the hardened container.
+- `AgentExecutor=claude-cli` is accepted with a warning and means `docker-claude-cli`. `AgentExecutor=codex` is refused. There is no auto-detect mode.
+- A provider named by the workflow that no executor serves (for example `stub` in Docker mode) is a startup error that lists it.
 
-The full unsafe-gate logic lives in `UnsafeGate.Evaluate`; the source repo's `UnsafeGateTests` covers the exhaustive scenario matrix.
-
-**Per-role provider override** (the recommended pattern in production): leave `AgentExecutor` unset, then set each role's `provider` field in `workflow.json`:
+**Per-role provider override** (the recommended pattern in production): set `AgentExecutor` to a Docker mode, then set each role's `provider` field in `workflow.json`:
 
 ```json
 "roles": {
@@ -523,7 +498,7 @@ The full unsafe-gate logic lives in `UnsafeGate.Evaluate`; the source repo's `Un
 
 ## 8. Models — what's available and how to pick
 
-### 8.1 Anthropic Claude (via `claude-cli` or `docker-claude-cli`)
+### 8.1 Anthropic Claude (via `docker-claude-cli`, alias `claude-cli`)
 
 | Model ID | Tier | Strengths | Use for |
 |---|---|---|---|
@@ -533,7 +508,7 @@ The full unsafe-gate logic lives in `UnsafeGate.Evaluate`; the source repo's `Un
 
 `providerParams.effort` accepts `low | medium | high | max`. The Opus tier respects `max` to give the most thorough output; Sonnet/Haiku usage with `max` is wasted spend.
 
-### 8.2 OpenAI (via `codex`)
+### 8.2 OpenAI (via `docker-codex`)
 
 Codex CLI accepts an explicit `--model` arg. The runtime passes it from the role's `model` field (or a candidate's `model` override). Models valid against a Codex / ChatGPT account today:
 
@@ -549,9 +524,9 @@ Codex CLI accepts an explicit `--model` arg. The runtime passes it from the role
 - `fullAuto: true | false` — shorthand for `sandbox: workspace-write` when `sandbox` is unset (codex-cli removed the `--full-auto` flag; task-board emits `--sandbox workspace-write` instead)
 - `yolo: true | false` — bypass all safety prompts (overrides `fullAuto` and `sandbox`)
 
-Workflow roles using `provider=codex` should pin one of `sandbox` / `yolo` / `fullAuto` in their `providerParams` — the workflow validator emits a warning otherwise.
+`docker-codex` defaults to `yolo: true` because the container is the sandbox, so roles need no sandbox params. The host `codex` provider no longer exists.
 
-**Cross-provider candidates:** if a step's role has `provider: claude-cli` (so its `model` is e.g. `claude-opus-4-6`) but a candidate sets `provider: codex` without overriding `model`, the runtime now suppresses `--model` rather than passing the Anthropic name to Codex CLI (which would error). Pin `model` on the candidate to a value from the table above to silence the validator's audit warning.
+**Cross-provider candidates:** if a step's role has `provider: claude-cli` (so its `model` is e.g. `claude-opus-4-6`) but a candidate sets `provider: docker-codex` without overriding `model`, the runtime now suppresses `--model` rather than passing the Anthropic name to Codex CLI (which would error). Pin `model` on the candidate to a value from the table above to silence the validator's audit warning.
 
 ### 8.3 Local Qwen3.6 (via `docker-claude-qwen`)
 
@@ -865,7 +840,7 @@ Facts that hold regardless:
 
 - **Failure classification.** `agent_run.failure_reason` enum: `RATE_LIMIT` (CLI rate-limit detected → claim released, card stays in its stage and retries in place), `INFRASTRUCTURE` (CLI shell-level launch failure or Docker daemon error), `TIMEOUT`, `AGENT_ERROR` (everything else).
 
-- **Codex defensive diagnostics.** When a role uses `provider=codex`, the executor runs in loud-failure mode: startup `codex --version` probe, per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
+- **Codex defensive diagnostics.** When a role uses `provider=docker-codex`, the executor runs in loud-failure mode: per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
 
 - **Schema migrations.** Flyway via `docker compose run --rm migrate`. Migrations are in `db/migrations`; the latest is V33 (drops the retired queue tables). When adding a new migration, prefer `DROP VIEW IF EXISTS` before `CREATE VIEW` in any view that adds/reorders columns — Postgres rejects column reorders in `CREATE OR REPLACE VIEW`.
 

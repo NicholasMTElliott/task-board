@@ -6,7 +6,7 @@ namespace TaskBoard.Worker.Clients;
 /// <summary>
 /// Executes the Claude CLI inside a Docker container via <c>docker run</c>.
 /// Reuses <see cref="AgentOutputParser"/> for NDJSON stream parsing and
-/// <see cref="ClaudeAgentExecutor.IsRateLimited"/> for rate-limit detection.
+/// <see cref="CliRateLimitDetector.IsClaudeRateLimited"/> for rate-limit detection.
 /// </summary>
 public sealed class DockerClaudeAgentExecutor(
     IOptions<DockerClaudeAgentOptions> options,
@@ -105,7 +105,7 @@ public sealed class DockerClaudeAgentExecutor(
             var promptContext = (mountContext is not null && context.CommentsFilePath is not null)
                 ? context with { CommentsFilePath = mountContext.TranslatePath(context.CommentsFilePath) }
                 : context;
-            var userPrompt = ClaudeAgentExecutor.BuildUserPrompt(promptContext, containerTaskFilePath);
+            var userPrompt = PromptBuilder.BuildUserPrompt(promptContext, containerTaskFilePath);
 
             // Translate system prompt file path: mount host directory into container
             var (hostPromptDir, containerPromptPath) = TranslateSystemPromptPath(
@@ -167,7 +167,7 @@ public sealed class DockerClaudeAgentExecutor(
             if (exitCode != 0)
             {
                 // Check for rate limiting from Claude CLI stderr before classifying as Docker error
-                if (!IsDockerExitCode(exitCode) && ClaudeAgentExecutor.IsRateLimited(stderr))
+                if (!IsDockerExitCode(exitCode) && CliRateLimitDetector.IsClaudeRateLimited(stderr))
                 {
                     var snippet = stderr[..Math.Min(500, stderr.Length)].Trim();
                     logger.LogWarning(
@@ -182,7 +182,7 @@ public sealed class DockerClaudeAgentExecutor(
                 // (a `rate_limit_event` NDJSON line), not stderr. Without this branch the
                 // 5-hour-window-rejected / out-of-credits shape gets misclassified as
                 // AGENT_ERROR and the card moves to Problems instead of being held.
-                if (!IsDockerExitCode(exitCode) && ClaudeAgentExecutor.IsRateLimitedStdout(stdout))
+                if (!IsDockerExitCode(exitCode) && CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout))
                 {
                     logger.LogWarning(
                         "Docker/Claude rate limited for card {CardId} via stdout rate_limit_event. Exit code {ExitCode}.",
@@ -212,10 +212,9 @@ public sealed class DockerClaudeAgentExecutor(
                 if (exitCode == 137)
                     detail.Append(AgentRunProfile.KilledHint(_options, DockerClaudeAgentOptions.SectionName));
 
-                // Docker daemon-level failures (125/126/127/137) and Claude-CLI
-                // shell-level failures (126/127) are infrastructure problems.
-                if (IsDockerExitCode(exitCode)
-                    || ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode))
+                // Docker daemon-level and shell-level failures (125/126/127/137)
+                // are infrastructure problems.
+                if (IsDockerExitCode(exitCode))
                     throw new CliInfrastructureException(detail.ToString());
 
                 throw new InvalidOperationException(detail.ToString());
@@ -223,7 +222,7 @@ public sealed class DockerClaudeAgentExecutor(
 
             if (string.IsNullOrWhiteSpace(stdout))
             {
-                if (ClaudeAgentExecutor.IsRateLimited(stderr))
+                if (CliRateLimitDetector.IsClaudeRateLimited(stderr))
                 {
                     var snippet = stderr[..Math.Min(500, stderr.Length)].Trim();
                     logger.LogWarning(
@@ -539,8 +538,7 @@ public sealed class DockerClaudeAgentExecutor(
 
     /// <summary>
     /// Builds the Claude CLI argument list using the container-side system prompt path.
-    /// Mirrors <see cref="ClaudeAgentExecutor.BuildArgumentList"/> with budget sourced
-    /// from <see cref="DockerClaudeAgentOptions"/> instead of <see cref="ClaudeCliLlmOptions"/>.
+    /// Budget comes from <see cref="DockerClaudeAgentOptions"/>.
     /// </summary>
     internal string[] BuildClaudeArgumentList(
         AgentExecutionContext context,

@@ -18,11 +18,6 @@ internal static class CliDefinitions
         ["--config"] = "ConfigPath",
         ["--prompt-root"] = "PromptRoot",
 
-        // Unsafe mode: opt in to host-CLI executors (claude-cli, codex) that
-        // bypass the Docker filesystem sandbox. Without this flag, only
-        // docker-* providers are usable.
-        ["--unsafe"] = "Unsafe",
-
         // init mode: overwrite a different DbBoard:Project already recorded in the workspace's .aiboard/appsettings.json.
         ["--force"] = "Force",
 
@@ -34,12 +29,6 @@ internal static class CliDefinitions
         ["--workspace"] = "AgentWorkspacePath",
         ["--worktree-base"] = "WorktreeBasePath",
         ["--poll-interval"] = "PollIntervalSeconds",
-
-        // Claude CLI
-        ["--claude-path"] = "ClaudeCli:ExecutablePath",
-        ["--claude-max-turns"] = "ClaudeCli:MaxTurns",
-        ["--claude-max-budget"] = "ClaudeCli:MaxBudgetUsd",
-        ["--claude-timeout"] = "ClaudeCli:TimeoutSeconds",
 
         // Database
         ["--db-connection"] = "Database:ConnectionString",
@@ -78,7 +67,6 @@ internal static class CliDefinitions
     public static readonly IReadOnlyCollection<string> BareBooleanFlags =
         new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "--unsafe",
             "--force",
         };
 
@@ -120,6 +108,20 @@ internal static class CliDefinitions
     };
 
     /// <summary>
+    /// Flags that existed once and were removed on purpose. Each maps to the sentence that
+    /// says why and what to use instead. Matched in both the bare and the <c>=value</c> form.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<string, string> RemovedFlagHints =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["--unsafe"] = "`--unsafe` was removed (P3-1b): host agents no longer exist. Agents run only in Docker.",
+            ["--claude-path"] = "`--claude-path` was removed (P3-1b): the Claude CLI runs only inside Docker. See DockerAgents:Claude.",
+            ["--claude-max-turns"] = "`--claude-max-turns` was removed (P3-1b): the host Claude executor is gone. Docker agents are bounded by budget and time; see DockerAgents:Claude.",
+            ["--claude-max-budget"] = "`--claude-max-budget` was removed (P3-1b). Set DockerAgents:Claude:MaxBudgetUsd instead.",
+            ["--claude-timeout"] = "`--claude-timeout` was removed (P3-1b). Set DockerAgents:Claude:TimeoutSeconds instead.",
+        };
+
+    /// <summary>
     /// Result of a CLI-arg sanity check. <see cref="UnknownFlags"/> is empty
     /// when every <c>--foo</c>/<c>-x</c> token in <paramref name="args"/> is
     /// either a recognised switch in <see cref="SwitchMappings"/>, the help
@@ -128,7 +130,13 @@ internal static class CliDefinitions
     /// </summary>
     public sealed record UnknownFlagsReport(
         IReadOnlyList<string> UnknownFlags,
-        IReadOnlyDictionary<string, string> TypoHints);
+        IReadOnlyDictionary<string, string> TypoHints,
+        IReadOnlyDictionary<string, string>? RemovedFlags = null)
+    {
+        /// <summary>Removed flags that were found, each with its explanation (never null).</summary>
+        public IReadOnlyDictionary<string, string> RemovedFlags { get; } =
+            RemovedFlags ?? new Dictionary<string, string>();
+    }
 
     /// <summary>
     /// Scans <paramref name="args"/> for tokens that look like flags
@@ -143,6 +151,7 @@ internal static class CliDefinitions
     {
         var unknown = new List<string>();
         var hints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var removed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -159,11 +168,13 @@ internal static class CliDefinitions
             if (SwitchMappings.ContainsKey(flagToken)) continue;
 
             unknown.Add(flagToken);
-            if (CommonTypoHints.TryGetValue(flagToken, out var hint))
+            if (RemovedFlagHints.TryGetValue(flagToken, out var removedHint))
+                removed[flagToken] = removedHint;
+            else if (CommonTypoHints.TryGetValue(flagToken, out var hint))
                 hints[flagToken] = hint;
         }
 
-        return new UnknownFlagsReport(unknown, hints);
+        return new UnknownFlagsReport(unknown, hints, removed);
     }
 
     public static void PrintHelp()
@@ -213,14 +224,6 @@ internal static class CliDefinitions
             ("--workspace <path>",        "Agent workspace / repository path",                 null),
             ("--worktree-base <path>",    "Base path for git worktrees",                       null),
             ("--poll-interval <secs>",    "Base polling interval in seconds (adaptive backoff scales up on idle/error)", "120"),
-            ("--unsafe",                  "Allow host CLI agents (claude-cli, codex) which bypass the Docker sandbox. Off by default — sandboxed (docker-*) agents only.", "off"),
-        ], pad);
-
-        WriteSection("Claude CLI", [
-            ("--claude-path <path>",        "Path to Claude CLI executable",        "claude"),
-            ("--claude-max-turns <n>",      "Max agent turns per invocation",       "5"),
-            ("--claude-max-budget <usd>",   "Max budget in USD per invocation",     "10.00"),
-            ("--claude-timeout <secs>",     "Claude CLI timeout in seconds",        "900"),
         ], pad);
 
         WriteSection("Database / Metrics", [

@@ -16,9 +16,10 @@ public sealed class DockerImageProbe(
         IReadOnlySet<string> providerKeys, CancellationToken ct)
     {
         // provider key -> configured image name. Only docker-* providers
-        // appear here; other keys (codex, claude-cli, stub) are skipped.
+        // appear here, plus the claude-cli alias (Docker Claude); stub is skipped.
         var providerToImage = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
+            ["claude-cli"]         = claudeOpts.Value.ImageName,
             ["docker-claude-cli"]  = claudeOpts.Value.ImageName,
             ["docker-claude-qwen"] = claudeQwenOpts.Value.ImageName,
             ["docker-codex"]       = codexOpts.Value.ImageName,

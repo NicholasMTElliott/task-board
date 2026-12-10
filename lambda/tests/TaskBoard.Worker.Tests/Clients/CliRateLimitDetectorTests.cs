@@ -118,4 +118,105 @@ public class CliRateLimitDetectorTests
         Assert.True(CliRateLimitDetector.Matches("insufficient_quota", CliRateLimitDetector.CodexDefaultPatterns));
         Assert.False(CliRateLimitDetector.Matches("insufficient_quota", CliRateLimitDetector.ClaudePatterns));
     }
+
+    // ── IsClaudeRateLimited (stderr) ─────────────────────────────────────────
+
+    [Theory]
+    [InlineData("API Error: Rate limit reached")]
+    [InlineData("some text with rate limit in it")]
+    [InlineData("server overloaded")]
+    [InlineData("Rate Limit Reached")]
+    [InlineData("The system is OVERLOADED right now")]
+    public void IsClaudeRateLimited_RateLimitSignal_ReturnsTrue(string stderr)
+        => Assert.True(CliRateLimitDetector.IsClaudeRateLimited(stderr));
+
+    [Theory]
+    [InlineData("some other error")]
+    [InlineData("Connection refused")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void IsClaudeRateLimited_NoSignal_ReturnsFalse(string? stderr)
+        => Assert.False(CliRateLimitDetector.IsClaudeRateLimited(stderr!));
+
+    // ── IsClaudeRateLimitedStdout ────────────────────────────────────────────
+    //
+    // Claude CLI in --output-format stream-json emits the machine-readable
+    // rate-limit signal in stdout as a `rate_limit_event` line, not in stderr.
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_RejectedFiveHourWindow_ReturnsTrue()
+    {
+        var stdout = """
+{"type":"system","subtype":"init","cwd":"/workspace","session_id":"abc"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1778438400,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"x","session_id":"abc"}
+""";
+        Assert.True(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_AllowedStatus_ReturnsFalse()
+    {
+        var stdout = """
+{"type":"system","subtype":"init"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits"}}
+""";
+        Assert.False(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_NoRateLimitEvent_ReturnsFalse()
+    {
+        var stdout = """
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"hi"}
+""";
+        Assert.False(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_AssistantMentionsRateLimitInProse_ReturnsFalse()
+    {
+        // Detection is type-discriminated, not substring-based.
+        var stdout = """
+{"type":"assistant","message":{"content":[{"type":"text","text":"To handle this, you should add rate limit checks before each call."}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"ok"}
+""";
+        Assert.False(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_MalformedNdjsonLine_StillScansRemaining()
+    {
+        var stdout = """
+{"type":"system","subtype":"init"}
+{not valid json at all
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}
+""";
+        Assert.True(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void IsClaudeRateLimitedStdout_EmptyStdout_ReturnsFalse(string? stdout)
+        => Assert.False(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout!));
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_RateLimitEventWithoutStatusField_ReturnsFalse()
+    {
+        var stdout = """
+{"type":"rate_limit_event","rate_limit_info":{}}
+{"type":"rate_limit_event"}
+""";
+        Assert.False(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
+
+    [Fact]
+    public void IsClaudeRateLimitedStdout_QueuedStatus_ReturnsTrue()
+    {
+        // Any status other than "allowed" counts, so future CLI versions don't regress silently.
+        var stdout = """{"type":"rate_limit_event","rate_limit_info":{"status":"queued"}}""";
+        Assert.True(CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout));
+    }
 }

@@ -13,11 +13,11 @@ public class WorkflowRoleTests
     [Fact]
     public void WorkflowRole_Deserialization_WithProvider_DeserializesCorrectly()
     {
-        var json = """{"model":"codex-5.3","systemPrompt":"","sections":[],"provider":"codex"}""";
+        var json = """{"model":"codex-5.3","systemPrompt":"","sections":[],"provider":"docker-codex"}""";
 
         var role = JsonSerializer.Deserialize<WorkflowRole>(json, JsonOptions)!;
 
-        Assert.Equal("codex", role.Provider);
+        Assert.Equal("docker-codex", role.Provider);
     }
 
     [Fact]

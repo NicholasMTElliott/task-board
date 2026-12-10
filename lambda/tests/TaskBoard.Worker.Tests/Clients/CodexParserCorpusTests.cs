@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Tests.Helpers;
 using TaskBoard.Worker.Validation;
@@ -7,7 +6,7 @@ using TaskBoard.Worker.Validation;
 namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
-/// Parser regression suite for <see cref="CodexAgentExecutor.ParseStreamOutput"/>.
+/// Parser regression suite for <see cref="CodexOutputParser.Parse"/>.
 /// Each [Theory] case loads a captured stdout fixture from
 /// <c>Fixtures/Cli/codex/{version}/</c> and asserts the parser extracts a
 /// recognised outcome.
@@ -26,23 +25,6 @@ namespace TaskBoard.Worker.Tests.Clients;
 /// </summary>
 public class CodexParserCorpusTests
 {
-    private readonly CodexAgentExecutor _executor;
-
-    public CodexParserCorpusTests()
-    {
-        // ParseStreamOutput is an instance method (uses ILogger), so we need a
-        // real instance — but we don't need ExecuteAsync to actually run, so the
-        // delegate is a sentinel that throws if called.
-        ProcessRunnerDelegate trapRunner =
-            (_, _, _, _, _, _, _, _, _) => throw new InvalidOperationException(
-                "ProcessRunner should not be invoked from a parser-corpus test.");
-
-        _executor = new CodexAgentExecutor(
-            Options.Create(new CodexCliLlmOptions()),
-            NullLogger<CodexAgentExecutor>.Instance,
-            trapRunner);
-    }
-
     public static IEnumerable<object[]> CodexFixtures =>
         CliFixtureLoader.EnumerateFixtures("codex")
             .Select(f => new object[] { f.Version, f.Filename });
@@ -54,11 +36,11 @@ public class CodexParserCorpusTests
     {
         var stdout = CliFixtureLoader.Read("codex", version, filename);
 
-        var (resultJson, _) = _executor.ParseStreamOutput(stdout);
+        var (resultJson, _) = CodexOutputParser.Parse(stdout, NullLogger.Instance);
 
         Assert.NotNull(resultJson);
 
-        var result = CodexAgentExecutor.ParseResult(resultJson);
+        var result = AgentOutputParser.ParseResult(resultJson);
         Assert.True(
             result.Outcome is AgentOutcome.COMPLETE
                 or AgentOutcome.NEEDS_INFO

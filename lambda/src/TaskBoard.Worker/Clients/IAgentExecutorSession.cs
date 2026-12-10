@@ -28,7 +28,7 @@ public interface IAgentExecutorSession : IAsyncDisposable
 /// Marker interface for agent executors that support long-lived container sessions.
 /// Executors implementing this interface can create sessions that span multiple steps
 /// within a single agent run, avoiding per-step container startup overhead.
-/// Non-session executors (ClaudeAgentExecutor, CodexAgentExecutor, StubAgentExecutor) do not
+/// Non-session executors (every executor today) do not
 /// implement this interface and are unaffected by session logic.
 /// </summary>
 public interface ISessionableAgentExecutor : IAgentExecutor

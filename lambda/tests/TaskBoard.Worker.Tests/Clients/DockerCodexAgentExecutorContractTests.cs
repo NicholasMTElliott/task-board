@@ -5,9 +5,8 @@ using TaskBoard.Worker.Clients;
 namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
-/// Contract-level tests for <see cref="DockerCodexAgentExecutor"/>. Same NDJSON
-/// shape as the host Codex CLI (the parser is shared via
-/// <see cref="CodexOutputParser"/>) — only the process invocation differs.
+/// Contract-level tests for <see cref="DockerCodexAgentExecutor"/>. The NDJSON
+/// shape is parsed by <see cref="CodexOutputParser"/>.
 /// </summary>
 public class DockerCodexAgentExecutorContractTests : AgentExecutorContractTests
 {

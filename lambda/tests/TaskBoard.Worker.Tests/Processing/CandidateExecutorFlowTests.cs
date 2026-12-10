@@ -1016,7 +1016,6 @@ public class CandidateExecutorFlowTests : IDisposable
     // ── Cross-provider init-file mirroring (AgentInitFileResolver) ─────────
 
     [Theory]
-    [InlineData("codex")]
     [InlineData("docker-codex")]
     public async Task Candidate_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {
@@ -1054,7 +1053,6 @@ public class CandidateExecutorFlowTests : IDisposable
     }
 
     [Theory]
-    [InlineData("codex")]
     [InlineData("docker-codex")]
     public async Task Evaluator_CodexProvider_AgentsMirroredFromClaude_ExistsAtCallTime(string codexKey)
     {

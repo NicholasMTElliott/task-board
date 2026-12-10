@@ -56,7 +56,6 @@ public class AgentRunnerInitFileTests : IDisposable
     }
 
     [Theory]
-    [InlineData("codex")]
     [InlineData("docker-codex")]
     public async Task ExecuteAsync_CodexRole_AgentsMirroredFromClaude_BeforeExecutorRuns(string codexKey)
     {

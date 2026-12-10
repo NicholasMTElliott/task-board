@@ -48,7 +48,7 @@ Set `AgentExecutor=docker-claude-cli` in your environment (or `.env.local`):
 $env:AgentExecutor = "docker-claude-cli"
 ```
 
-At startup the worker probes the Docker daemon (`PrerequisiteValidator.IsDockerAvailableAsync`). If Docker is reachable, the `docker-claude-cli` provider is registered and `claude-cli` roles are transparently routed through it. If the daemon is unreachable, startup fails fast with a diagnostic message.
+Any of `docker-claude-cli`, `docker-codex` and `docker-claude-qwen` turns on Docker mode. In Docker mode the worker probes the Docker daemon (`PrerequisiteValidator.IsDockerAvailableAsync`) and registers all three Docker executors. `claude-cli` is an alias of `docker-claude-cli`, so roles that name `claude-cli` (the default for a role with no provider) run in Docker without any edit to the workflow. If the daemon is unreachable, startup fails fast with a message naming the mode. There is no mode that runs an agent CLI on the host: the host executors and `--unsafe` were removed (P3-1b).
 
 ### Optional tuning (`appsettings.json`, `DockerAgents:Claude` section)
 
@@ -223,7 +223,7 @@ docker ps -a --filter name=aiboard-    # expect empty
 ```
 
 ### 5.4 Database metrics (authoritative)
-Session-mode runs populate two columns that are `NULL` for host `claude-cli` runs:
+Session-mode runs populate two columns that are `NULL` for ordinary one-container-per-call runs:
 
 ```powershell
 aiboard --mode metrics --card-id 3
@@ -236,7 +236,7 @@ If both are `NULL` after a run with `AgentExecutor=docker-claude-cli`, the sessi
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| All steps ran, metrics NULL | Image missing → `TryCreateSessionAsync` returned null, transparent fallback to host CLI | `.\scripts\build-sandbox.ps1` |
+| All steps ran, metrics NULL | Image missing → `TryCreateSessionAsync` returned null, transparent fallback to one `docker run` per call | `.\scripts\build-sandbox.ps1` |
 | Worker logs "docker daemon not available" | Docker not running | Start Docker Desktop / `systemctl start docker` |
 | Container exits 125/126/127 | Docker invocation error (bad mount, bad image) | Check `docker logs`, verify `CredentialPath` |
 | Container exits 137 | OOM kill | Raise `MemoryLimit` |
@@ -311,7 +311,7 @@ The agent runs with the token in its environment, so it can read it. This is the
 
 ## 6. Disable
 
-Either unset `AgentExecutor` (defaults back to stub / whatever `appsettings.json` selects) or set it explicitly to `claude-cli`. No image cleanup needed.
+Unset `AgentExecutor` or set it to `stub`. The stub agent maps every provider, and nothing runs in Docker. There is no host-CLI mode to fall back to. No image cleanup needed.
 
 ---
 

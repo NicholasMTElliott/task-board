@@ -22,7 +22,7 @@ if (CliDefinitions.ShouldShowHelp(args))
     return;
 }
 
-// Normalise bare boolean flags (e.g. --unsafe) into
+// Normalise bare boolean flags (e.g. --force) into
 // --name=true form so AddCommandLine binds them. Must happen BEFORE every
 // downstream consumer (AddCommandLine, ValidateKnownFlags). All downstream
 // code uses normalisedArgs instead of args.
@@ -115,6 +115,8 @@ configSources.Add($"  cli    command-line arguments  [{(args.Length == 0 ? "none
             $"Unknown CLI flag(s): {string.Join(", ", report.UnknownFlags)}.");
         foreach (var (typo, suggestion) in report.TypoHints)
             Console.Error.WriteLine($"  Did you mean '{suggestion}' instead of '{typo}'?");
+        foreach (var message in report.RemovedFlags.Values)
+            Console.Error.WriteLine($"  {message}");
         Console.Error.WriteLine("Run 'aiboard --help' for the full list of recognised flags.");
         Environment.ExitCode = 1;
         return;
@@ -218,189 +220,79 @@ builder.Services.AddSingleton<ICardDependencyClient, DbCardDependencyClient>();
 builder.Services.AddSingleton<IDockerImageProbe, DockerImageProbe>();
 
 // ── 6. Agent executor selection ──────────────────────────────────────────────
-// AgentExecutor=stub              → all providers mapped to stub (testing/dev)
-// AgentExecutor=docker-claude-cli → Docker executor registered under both
-//                                    "docker-claude-cli" and "claude-cli" keys
-//                                    (transparent substitution; fails if Docker unavailable)
-// AgentExecutor=docker-claude-qwen→ Claude-CLI-in-Docker pointed at the local
-//                                    llama.cpp proxy (Qwen3.6) registered under
-//                                    "docker-claude-qwen". Fails if Docker unavailable.
-// AgentExecutor=docker-codex      → Codex-CLI-in-Docker registered under
-//                                    "docker-codex" (sandboxed Codex with --yolo;
-//                                    container is the security boundary). Fails
-//                                    if Docker unavailable.
-// Any other value (or unset)       → production mode: real providers are auto-detected
-var agentExecutorMode = builder.Configuration["AgentExecutor"]?.ToLowerInvariant() ?? "stub";
-var dockerModeRequested = agentExecutorMode == "docker-claude-cli";
-var claudeQwenModeRequested = agentExecutorMode == "docker-claude-qwen";
-var codexDockerModeRequested = agentExecutorMode == "docker-codex";
-
-// --unsafe gating: by default, host CLI executors (claude-cli, codex) are NOT
-// registered. Only the sandboxed (docker-*) executors are available.
-// Operators must opt in via --unsafe (or "Unsafe": true in config) to permit
-// host-CLI execution, which runs the agent with full filesystem and credential
-// access on the host. Workflows referencing claude-cli or codex without
-// --unsafe fail at startup with a clear migration message.
-var unsafeMode = string.Equals(
-    builder.Configuration["Unsafe"], "true", StringComparison.OrdinalIgnoreCase);
+// Two modes (P3-1b). No mode starts an agent CLI on the host.
+// AgentExecutor unset or stub     → all providers mapped to stub (testing/dev)
+// AgentExecutor=docker-claude-cli |
+//   docker-codex | docker-claude-qwen
+//                                  → Docker mode: all three Docker executors are registered,
+//                                    `claude-cli` is an alias of docker-claude-cli, and Docker
+//                                    must be available (one fail-fast below).
+// Invalid values (codex, typos) are refused by StartupConfigValidator before anything runs.
+var agentExecutorMode = AgentExecutorMap.NormalizeMode(builder.Configuration["AgentExecutor"]);
+var dockerMode = AgentExecutorMap.IsDockerMode(agentExecutorMode);
 
 // Always register StubAgentExecutor (used in stub mode and tests)
 builder.Services.AddSingleton<StubAgentExecutor>();
 
-HashSet<string> detectedProviders;
-if (agentExecutorMode == "stub")
+// Whether Docker answers `docker info`; only probed in Docker mode.
+var dockerAvailable = dockerMode && await PrerequisiteValidator.IsDockerAvailableAsync();
+// Built after config validation (section 7) so an invalid mode is reported by the validator first.
+IReadOnlyDictionary<string, Type> executorTypes = new Dictionary<string, Type>();
+
+if (dockerMode)
 {
-    // Stub mode: all providers map to stub, all considered available
-    detectedProviders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli", "codex", "stub", "docker-claude-cli", "docker-codex", "docker-claude-qwen" };
-}
-else
-{
-    detectedProviders = await PrerequisiteValidator.DetectAvailableProvidersAsync();
-
-    // Host CLI executors (claude-cli, codex) require --unsafe. Without it,
-    // they're filtered out of detectedProviders here so the workflow-vs-providers
-    // cross-check below produces a clear error if the workflow references them.
-    // Docker-wrapped executors are always available (when Docker itself is detected).
-    if (!unsafeMode)
+    // Bind legacy `Docker` section first (deprecated; provides defaults when set),
+    // then the new `DockerAgents:Claude` section on top so new values win on conflict.
+    builder.Services.Configure<DockerClaudeAgentOptions>(
+        builder.Configuration.GetSection(DockerClaudeAgentOptions.LegacySectionName));
+    builder.Services.Configure<DockerClaudeAgentOptions>(
+        builder.Configuration.GetSection(DockerClaudeAgentOptions.SectionName));
+    builder.Services.PostConfigure<DockerClaudeAgentOptions>(opts =>
     {
-        detectedProviders.Remove("claude-cli");
-        detectedProviders.Remove("codex");
-    }
-
-    // In docker-claude-cli mode, claude-cli is intentionally routed through Docker —
-    // do not register ClaudeAgentExecutor for direct (non-Docker) use.
-    // Also requires --unsafe (host CLI execution).
-    if (detectedProviders.Contains("claude-cli") && !dockerModeRequested && unsafeMode)
-    {
-        builder.Services.Configure<ClaudeCliLlmOptions>(builder.Configuration.GetSection(ClaudeCliLlmOptions.SectionName));
-        builder.Services.PostConfigure<ClaudeCliLlmOptions>(opts =>
+        if (string.IsNullOrEmpty(opts.CredentialPath))
         {
-            opts.ExecutablePath = ClaudeCliResolver.Resolve(opts.ExecutablePath);
-        });
-        builder.Services.AddSingleton<ClaudeAgentExecutor>();
-    }
-
-    if (detectedProviders.Contains("codex") && unsafeMode)
-    {
-        builder.Services.Configure<CodexCliLlmOptions>(builder.Configuration.GetSection(CodexCliLlmOptions.SectionName));
-        builder.Services.PostConfigure<CodexCliLlmOptions>(opts =>
-        {
-            opts.ExecutablePath = CodexCliResolver.Resolve(opts.ExecutablePath);
-        });
-        builder.Services.AddSingleton<CodexAgentExecutor>();
-    }
-
-    if (detectedProviders.Contains("docker") || dockerModeRequested)
-    {
-        // Ensure ClaudeCliLlmOptions is available for Docker-only environments
-        // (budget/timeout config is shared with the containerized claude invocation)
-        if (dockerModeRequested && !detectedProviders.Contains("claude-cli"))
-        {
-            builder.Services.Configure<ClaudeCliLlmOptions>(builder.Configuration.GetSection(ClaudeCliLlmOptions.SectionName));
+            var credPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+            if (Directory.Exists(credPath))
+                opts.CredentialPath = credPath;
         }
-
-        // Bind legacy `Docker` section first (deprecated; provides defaults when set),
-        // then the new `DockerAgents:Claude` section on top so new values win on conflict.
-        builder.Services.Configure<DockerClaudeAgentOptions>(
-            builder.Configuration.GetSection(DockerClaudeAgentOptions.LegacySectionName));
-        builder.Services.Configure<DockerClaudeAgentOptions>(
-            builder.Configuration.GetSection(DockerClaudeAgentOptions.SectionName));
-        builder.Services.PostConfigure<DockerClaudeAgentOptions>(opts =>
-        {
-            if (string.IsNullOrEmpty(opts.CredentialPath))
-            {
-                var credPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-                if (Directory.Exists(credPath))
-                    opts.CredentialPath = credPath;
-            }
-        });
-        builder.Services.AddSingleton<DockerClaudeAgentExecutor>();
-
-        // Only mark docker-claude-cli as available when Docker is actually detected.
-        // If dockerModeRequested but docker is absent, the fail-fast check below fires.
-        if (dockerModeRequested && detectedProviders.Contains("docker"))
-            detectedProviders.Add("docker-claude-cli");
-    }
+    });
+    builder.Services.AddSingleton<DockerClaudeAgentExecutor>();
 
     // Claude-CLI-on-Qwen executor (provider key: docker-claude-qwen).
     // Same Claude CLI binary as docker-claude-cli but with the endpoint
     // redirected to the local llama-server proxy via env vars + a synthetic
     // ~/.claude.
-    if (detectedProviders.Contains("docker") || claudeQwenModeRequested)
-    {
-        builder.Services.Configure<DockerClaudeQwenAgentOptions>(
-            builder.Configuration.GetSection(DockerClaudeQwenAgentOptions.SectionName));
-        builder.Services.AddSingleton<DockerClaudeQwenMountBuilder>();
-        builder.Services.AddSingleton<DockerClaudeQwenAgentExecutor>();
-
-        if (detectedProviders.Contains("docker"))
-            detectedProviders.Add("docker-claude-qwen");
-    }
+    builder.Services.Configure<DockerClaudeQwenAgentOptions>(
+        builder.Configuration.GetSection(DockerClaudeQwenAgentOptions.SectionName));
+    builder.Services.AddSingleton<DockerClaudeQwenMountBuilder>();
+    builder.Services.AddSingleton<DockerClaudeQwenAgentExecutor>();
 
     // Codex-CLI-in-Docker executor (provider key: docker-codex). Sandboxed
     // Codex with --yolo by default — the container itself provides the
     // filesystem isolation that --yolo would normally bypass. Auth comes from
     // the host's ~/.codex/ directory copied into a per-run staging dir.
-    if (detectedProviders.Contains("docker") || codexDockerModeRequested)
+    builder.Services.Configure<DockerCodexAgentOptions>(
+        builder.Configuration.GetSection(DockerCodexAgentOptions.SectionName));
+    builder.Services.PostConfigure<DockerCodexAgentOptions>(opts =>
     {
-        builder.Services.Configure<DockerCodexAgentOptions>(
-            builder.Configuration.GetSection(DockerCodexAgentOptions.SectionName));
-        builder.Services.PostConfigure<DockerCodexAgentOptions>(opts =>
+        if (string.IsNullOrEmpty(opts.CredentialPath))
         {
-            if (string.IsNullOrEmpty(opts.CredentialPath))
-            {
-                var credPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
-                if (Directory.Exists(credPath))
-                    opts.CredentialPath = credPath;
-            }
-        });
-        builder.Services.AddSingleton<DockerCodexMountBuilder>();
-        builder.Services.AddSingleton<DockerCodexAgentExecutor>();
-
-        if (detectedProviders.Contains("docker"))
-            detectedProviders.Add("docker-codex");
-    }
+            var credPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+            if (Directory.Exists(credPath))
+                opts.CredentialPath = credPath;
+        }
+    });
+    builder.Services.AddSingleton<DockerCodexMountBuilder>();
+    builder.Services.AddSingleton<DockerCodexAgentExecutor>();
 }
 
 builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
 {
-    if (agentExecutorMode == "stub")
-    {
-        return AgentExecutorResolver.ForSingleExecutor(
-            sp.GetRequiredService<StubAgentExecutor>());
-    }
-
     var executors = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase);
-
-    if (detectedProviders.Contains("claude-cli") && !dockerModeRequested && unsafeMode)
-        executors["claude-cli"] = sp.GetRequiredService<ClaudeAgentExecutor>();
-
-    if (detectedProviders.Contains("codex") && unsafeMode)
-        executors["codex"] = sp.GetRequiredService<CodexAgentExecutor>();
-
-    if (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-claude-cli"))
-    {
-        var dockerExecutor = sp.GetRequiredService<DockerClaudeAgentExecutor>();
-        executors["docker-claude-cli"] = dockerExecutor;
-
-        // In docker-claude-cli mode, transparently redirect "claude-cli" roles to Docker
-        // so workflow configs don't need modification.
-        if (dockerModeRequested)
-            executors["claude-cli"] = dockerExecutor;
-    }
-
-    if (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-claude-qwen"))
-    {
-        executors["docker-claude-qwen"] = sp.GetRequiredService<DockerClaudeQwenAgentExecutor>();
-    }
-
-    if (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-codex"))
-    {
-        executors["docker-codex"] = sp.GetRequiredService<DockerCodexAgentExecutor>();
-    }
-
+    foreach (var (provider, type) in executorTypes)
+        executors[provider] = (IAgentExecutor)sp.GetRequiredService(type);
     return new AgentExecutorResolver(executors);
 });
 
@@ -446,7 +338,7 @@ builder.Services.AddSingleton(shutdownCoordinator);
 // Per-run check that the internal agent network and the egress proxy are in place (P3-1). Real only when agents
 // can run: agent and polling modes, not the stub executor. The Docker executors call it before every container.
 builder.Services.AddSingleton<IEgressCheck>(sp => new EgressCheck(
-    enabled: builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" && agentExecutorMode != "stub",
+    enabled: builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" && dockerMode,
     logger: sp.GetRequiredService<ILogger<EgressCheck>>()));
 
 // Docker-Claude agent options (always registered; defaults used when neither section is set).
@@ -506,7 +398,7 @@ builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
 // After a takeover, stop the dead worker's containers. Only when Docker is there.
-if (detectedProviders.Contains("docker"))
+if (dockerMode)
 {
     builder.Services.AddSingleton<IContainerReaper>(sp => new DockerContainerReaper(
         sp.GetRequiredService<ProjectKey>(),
@@ -549,81 +441,37 @@ void LogMissingConfig(string requiredKeys)
 
 // ── 7. Runtime prerequisite validation ───────────────────────────────────────
 {
-    var rawAgentExec = builder.Configuration["AgentExecutor"];
-
-    // Recognized selection modes — no warning needed
-    if (rawAgentExec is not null
-        && !string.Equals(rawAgentExec, "stub", StringComparison.OrdinalIgnoreCase)
-        && !string.Equals(rawAgentExec, "docker-claude-cli", StringComparison.OrdinalIgnoreCase)
-        && !string.Equals(rawAgentExec, "docker-claude-qwen", StringComparison.OrdinalIgnoreCase)
-        && !string.Equals(rawAgentExec, "docker-codex", StringComparison.OrdinalIgnoreCase))
+    // Docker mode needs Docker: one fail-fast that names the mode. Build also picks the executor
+    // type for every provider name (stub mode: the stub for all of them).
+    try
     {
-        // Warn if AgentExecutor is set to a real provider name (now deprecated for provider selection)
-        logger.LogWarning(
-            "AgentExecutor is set to '{Value}' but this value is no longer used for provider selection — " +
-            "real providers are now auto-detected. Only 'stub', 'docker-claude-cli', 'docker-codex', and 'docker-claude-qwen' retain special meaning.",
-            rawAgentExec);
+        executorTypes = AgentExecutorMap.Build(agentExecutorMode, dockerAvailable);
     }
-
-    // Fail fast when docker-claude-cli is explicitly requested but Docker is unavailable
-    if (dockerModeRequested && !detectedProviders.Contains("docker-claude-cli"))
+    catch (InvalidOperationException ex)
     {
-        logger.LogError(
-            "AgentExecutor=docker-claude-cli is configured but Docker is not available. " +
-            "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed).");
-        Environment.ExitCode = 1;
-        return;
-    }
-
-    // Fail fast when docker-claude-qwen is explicitly requested but Docker is unavailable
-    if (claudeQwenModeRequested && !detectedProviders.Contains("docker-claude-qwen"))
-    {
-        logger.LogError(
-            "AgentExecutor=docker-claude-qwen is configured but Docker is not available. " +
-            "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
-            "and that the aiboard-agent-sandbox image (Claude CLI) has been built (scripts/build-sandbox.ps1).");
-        Environment.ExitCode = 1;
-        return;
-    }
-
-    // Fail fast when docker-codex is explicitly requested but Docker is unavailable
-    if (codexDockerModeRequested && !detectedProviders.Contains("docker-codex"))
-    {
-        logger.LogError(
-            "AgentExecutor=docker-codex is configured but Docker is not available. " +
-            "Ensure the Docker CLI is installed and the Docker daemon is running ('docker info' must succeed), " +
-            "and that the aiboard-codex-sandbox image has been built (scripts/build-codex-sandbox.ps1).");
+        logger.LogError("{Message}", ex.Message);
         Environment.ExitCode = 1;
         return;
     }
 
     var config = host.Services.GetRequiredService<WorkflowConfig>();
 
-    // ── --unsafe gating ──────────────────────────────────────────────────────
-    // Host CLI executors (claude-cli, codex) bypass the Docker filesystem
-    // sandbox. The gate is centralized in UnsafeGate.Evaluate so its logic
-    // (stub-mode and docker-claude-cli-mode carve-outs) is unit-tested. See
-    // UnsafeGateTests for the full scenario coverage.
+    // A provider the workflow names but no executor serves would fail card by card (or skip the card
+    // silently). Refuse it here.
+    var missingProviders = AgentExecutorMap.MissingProviders(config.GetAllReferencedProviders(), executorTypes);
+    if (missingProviders.Count > 0)
     {
-        var gateResult = UnsafeGate.Evaluate(config, unsafeMode, agentExecutorMode);
-        if (!gateResult.Allow)
-        {
-            logger.LogError("{ErrorMessage}", gateResult.ErrorMessage);
-            Environment.ExitCode = 1;
-            return;
-        }
-
-        if (unsafeMode)
-        {
-            logger.LogWarning(
-                "**UNSAFE MODE ENABLED** — host CLI agents (claude-cli, codex) may run with " +
-                "full filesystem and credential access. The container sandbox is bypassed. " +
-                "Use only in trusted, isolated environments.");
-        }
+        logger.LogError(
+            "The workflow names provider(s) with no executor in AgentExecutor mode '{Mode}': {Providers}. " +
+            "Available: {Available}.",
+            agentExecutorMode, string.Join(", ", missingProviders),
+            string.Join(", ", executorTypes.Keys.Order(StringComparer.OrdinalIgnoreCase)));
+        Environment.ExitCode = 1;
+        return;
     }
 
     var prereqErrors = await PrerequisiteValidator.ValidateAsync(
-        config, detectedProviders, promptBaseDir);
+        config, new HashSet<string>(executorTypes.Keys, StringComparer.OrdinalIgnoreCase), promptBaseDir);
 
     if (prereqErrors.Count > 0)
     {
@@ -635,33 +483,10 @@ void LogMissingConfig(string requiredKeys)
     }
 
     logger.LogInformation("All prerequisites validated successfully");
-    logger.LogInformation("Available AI providers: {Providers}",
-        string.Join(", ", detectedProviders.Where(p => p != "stub").Order()));
-
-    // CLI version checks against CliVersionPolicy.KnownGood. Old → block
-    // startup; Newer → loud warning + proceed; Supported/Unknown → log + proceed.
-    // See CliVersionStartupCheck for the severity rules.
-    if (detectedProviders.Contains("codex"))
-    {
-        var codexOpts = host.Services.GetRequiredService<IOptions<CodexCliLlmOptions>>().Value;
-        var codexOk = await CliVersionStartupCheck.CheckAsync(
-            CliKey.Codex, codexOpts.ExecutablePath, logger);
-        if (!codexOk) { Environment.ExitCode = 1; return; }
-    }
-
-    // Claude CLI is exercised via three providers (claude-cli direct,
-    // docker-claude-cli, docker-claude-qwen). Only check the host-installed
-    // version when at least one path uses the host CLI directly. Docker
-    // paths bake the CLI into the sandbox image — that version is checked
-    // against the same policy from inside the container at first use, but
-    // not from here.
-    if (detectedProviders.Contains("claude-cli") && !dockerModeRequested)
-    {
-        var claudeOpts = host.Services.GetRequiredService<IOptions<ClaudeCliLlmOptions>>().Value;
-        var claudeOk = await CliVersionStartupCheck.CheckAsync(
-            CliKey.Claude, claudeOpts.ExecutablePath, logger);
-        if (!claudeOk) { Environment.ExitCode = 1; return; }
-    }
+    logger.LogInformation("Agent executor mode: {Mode}. Providers: {Providers}",
+        agentExecutorMode,
+        string.Join(", ", executorTypes.Where(p => p.Key != "stub").OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => $"{p.Key} -> {p.Value.Name}")));
 
     // Check for orphaned aiboard-* containers from prior crashed runs
     var orphanedContainers = await PrerequisiteValidator.DetectOrphanedContainersAsync();
@@ -701,9 +526,8 @@ void LogMissingConfig(string requiredKeys)
     // Claude auth: say which sign-in the Docker Claude executor will use, and refuse a broken token file.
     // Agent and polling modes only (metrics, diagnose, validation and init never start an agent).
     if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling"
-        && agentExecutorMode != "stub"
-        // Same condition that registers the Docker Claude executor, whichever executor was selected.
-        && (detectedProviders.Contains("docker") || detectedProviders.Contains("docker-claude-cli")))
+        // Docker mode registers the Docker Claude executor whichever Docker executor was selected.
+        && dockerMode)
     {
         var claudeDockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
         try
@@ -728,23 +552,14 @@ logger.LogInformation("Agent identity: {AgentName}", agentIdentity.DisplayName);
 // ── Diagnostic: dump resolved configuration values ──────────────────────────
 logger.LogInformation("Content root: {ContentRoot}", builder.Environment.ContentRootPath);
 logger.LogInformation("AppContext.BaseDirectory: {BaseDir}", AppContext.BaseDirectory);
-logger.LogInformation("Raw config ClaudeCli:TimeoutSeconds = {RawTimeout}",
-    builder.Configuration["ClaudeCli:TimeoutSeconds"] ?? "(not set)");
-if (detectedProviders.Contains("claude-cli") && agentExecutorMode != "stub" && !dockerModeRequested)
-{
-    var claudeOpts = host.Services.GetRequiredService<IOptions<ClaudeCliLlmOptions>>().Value;
-    logger.LogInformation(
-        "ClaudeCliLlmOptions: ExecutablePath={Exe}, TimeoutSeconds={Timeout}, MaxBudgetUsd={Budget}, MaxTurns={Turns}",
-        claudeOpts.ExecutablePath, claudeOpts.TimeoutSeconds, claudeOpts.MaxBudgetUsd, claudeOpts.MaxTurns);
-}
-if (dockerModeRequested && detectedProviders.Contains("docker-claude-cli"))
+if (dockerMode)
 {
     var dockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
     logger.LogInformation(
         "DockerClaudeAgentOptions: ImageName={Image}, Network={Network}, MemoryLimit={Memory}, CredentialPath={Creds}",
         dockerOpts.ImageName, AgentRunProfile.AgentsNetwork, dockerOpts.MemoryLimit, dockerOpts.CredentialPath);
 }
-if (detectedProviders.Contains("docker-claude-qwen"))
+if (agentExecutorMode == "docker-claude-qwen")
 {
     var cqOpts = host.Services.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value;
     logger.LogInformation(

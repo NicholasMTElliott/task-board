@@ -290,7 +290,7 @@ public class PollingRunnerTests
     [Fact]
     public async Task RunAsync_CardSkippedByProvider_LogsWarning()
     {
-        // Config where the state requires "codex" but only "claude-cli" is available
+        // Config where the state requires "docker-codex" but only "claude-cli" is available
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
@@ -311,7 +311,7 @@ public class PollingRunnerTests
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["codex_role"] = new("codex-model", "You are a coder.", new List<string>(),
-                    Provider: "codex"),
+                    Provider: "docker-codex"),
             }).Normalised();
 
         var boardClient = Substitute.For<ITaskBoardClient>();
@@ -344,7 +344,7 @@ public class PollingRunnerTests
             Substitute.For<IAgentExecutorResolver>(),
             NullLogger<MergeRunner>.Instance);
 
-        // Resolver only has "claude-cli", not "codex"
+        // Resolver only has "claude-cli", not "docker-codex"
         var resolverWithClaudeOnly = new AgentExecutorResolver(
             new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
             {
@@ -366,17 +366,17 @@ public class PollingRunnerTests
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
         await pollingRunner.RunAsync(BoardId, Workspace, TimeSpan.FromMilliseconds(50), cts.Token);
 
-        // Card "42" was skipped because "codex" wasn't available — warning should be logged
+        // Card "42" was skipped because "docker-codex" wasn't available — warning should be logged
         var warnings = warningLogger.Logs
             .Where(l => l.Level == Microsoft.Extensions.Logging.LogLevel.Warning)
             .ToList();
-        Assert.Contains(warnings, l => l.Message.Contains("42") && l.Message.Contains("codex"));
+        Assert.Contains(warnings, l => l.Message.Contains("42") && l.Message.Contains("docker-codex"));
     }
 
     [Fact]
     public async Task RunAsync_PassesAvailableProvidersToCardSelector()
     {
-        // Card requires "codex"; resolver only has "claude-cli" — card is NOT executed
+        // Card requires "docker-codex"; resolver only has "claude-cli" — card is NOT executed
         var config = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
@@ -396,7 +396,7 @@ public class PollingRunnerTests
             },
             Roles: new Dictionary<string, WorkflowRole>
             {
-                ["codex_role"] = new("codex-model", "prompt", new List<string>(), Provider: "codex"),
+                ["codex_role"] = new("codex-model", "prompt", new List<string>(), Provider: "docker-codex"),
             }).Normalised();
 
         var boardClient = Substitute.For<ITaskBoardClient>();

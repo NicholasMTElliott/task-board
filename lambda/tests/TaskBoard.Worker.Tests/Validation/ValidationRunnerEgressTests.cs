@@ -29,8 +29,13 @@ public class ValidationRunnerEgressTests
 
     private sealed class NoProbe : IDockerImageProbe
     {
-        public Task<IReadOnlyList<DockerImageCheck>> CheckAsync(IReadOnlySet<string> providerKeys, CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<DockerImageCheck>>([]);
+        public List<string> Probed { get; } = [];
+
+        public Task<IReadOnlyList<DockerImageCheck>> CheckAsync(IReadOnlySet<string> providerKeys, CancellationToken ct)
+        {
+            Probed.AddRange(providerKeys);
+            return Task.FromResult<IReadOnlyList<DockerImageCheck>>([]);
+        }
     }
 
     private static WorkflowConfig Config(string provider) => new(
@@ -46,6 +51,20 @@ public class ValidationRunnerEgressTests
         {
             ["ba"] = new("m", "s", ["S"], Provider: provider),
         });
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("stub", false)]
+    [InlineData("docker-claude-cli", true)]
+    [InlineData("docker-codex", true)]
+    public async Task ClaudeCliImage_IsProbedOnlyInDockerMode(string? agentExecutor, bool probed)
+    {
+        var probe = new NoProbe();
+
+        await new ValidationRunner(Config("claude-cli"), probe, new CaptureLogger(), null, agentExecutor).RunAsync(CancellationToken.None);
+
+        Assert.Equal(probed, probe.Probed.Contains("claude-cli"));
+    }
 
     [Fact]
     public async Task DockerProvider_RunsTheCheck_AndAFailureIsAWarningWithTheFix()
@@ -79,6 +98,31 @@ public class ValidationRunnerEgressTests
             .RunAsync(CancellationToken.None);
 
         Assert.Equal(new[] { false }, check.Calls);
+    }
+
+    [Theory]
+    [InlineData("docker-codex")]
+    [InlineData("docker-claude-qwen")]
+    [InlineData("claude-cli")]
+    public async Task ClaudeCliRole_UnderAnyDockerMode_RunsTheCheck_BecauseClaudeCliIsTheDockerExecutor(string executor)
+    {
+        var check = new RecordingCheck(fail: false);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, executor)
+            .RunAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { false }, check.Calls);
+    }
+
+    [Fact]
+    public async Task ClaudeCliRole_WithNoExecutorSet_SkipsTheCheck()
+    {
+        var check = new RecordingCheck(fail: true);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, null)
+            .RunAsync(CancellationToken.None);
+
+        Assert.Empty(check.Calls);
     }
 
     [Fact]

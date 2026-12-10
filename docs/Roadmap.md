@@ -311,7 +311,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 ### Phase 3: Safe by default
 
 - Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first). **Hardened profile and egress proxy built in P3-1a** ([plan](plans/P3-1-agent-isolation.md), D21): internal `aiboard-agents` network, allowlist proxy, read-only root, no capabilities, limits. Credential handling and the host broker are still open. **Follow-up after 2026-12-13** (Codex quota, GPU coordination): real cards for Claude (token and host-login), Codex and Qwen with their proxy logs, then tighten the provider wildcards in `allowlist.txt` to the hosts seen.
-- Remove the `--unsafe` host executors, the Docker socket mount, and host networking. **Docker socket mount and host networking removed in P3-1a** (the options are gone; a config that sets one fails at startup). The `--unsafe` host executors go in P3-1b, the next PR.
+- Remove the `--unsafe` host executors, the Docker socket mount, and host networking. **Done.** Docker socket mount and host networking removed in P3-1a (the options are gone; a config that sets one fails at startup). The host executors, `--unsafe`, and the `ClaudeCli` and `CodexCli` config sections removed in P3-1b ([plan](plans/P3-1b-remove-host-executors.md)): the worker has two modes, stub and Docker, and `claude-cli` is an alias of `docker-claude-cli`.
 - Model gateway as the only route to model providers, and a built-in tool allowlist per role (D18; [plan](plans/P3-research-and-tool-services.md) P3-a, P3-b). Subscription auth only on a single-user setup (D19, P3-c).
 - Then two Phase 3b tracks from the same plan: a read-only research agent (web reader, untrusted research section, Research Review gate), and Tripo through the host broker with credit approvals.
 
@@ -357,7 +357,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 | Executor interfaces + the 3 Docker executors | Polling → leased worker jobs | GitHub Projects + Trello clients, `scaffold-board`, the board-shape probe in `validation`, GitHub-specific `init` templates |
 | `ResourcePool` (basis for exclusive GPU) | Becomes DB-backed resources claimed with the job | |
 | Orchestrator-owned git, read-only `.git` | Commit per step | PGMQ / Lambda / Cloudflare-Worker queue path |
-| Rate-limit detection, failure classes, inactivity timeout | Credentials and network (see §4) | `--unsafe` host executors, Docker socket, host network |
+| Rate-limit detection, failure classes, inactivity timeout | Credentials and network (see §4) | `--unsafe` host executors (removed in P3-1b), Docker socket, host network (removed in P3-1a) |
 | Role fallback chains | Add the substitution policy (wait / ask / substitute) | `effort: max` defaults |
 | Rerun cache, metrics, estimation, dependency guard | Rekey the cache on contract + commit | Candidates and 34 specialist prompts as defaults (code kept, off) |
 

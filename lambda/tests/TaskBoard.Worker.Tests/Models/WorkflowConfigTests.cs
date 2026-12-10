@@ -15,7 +15,7 @@ public class WorkflowConfigTests
         var stateRoles = roles ?? new Dictionary<string, WorkflowRole>
         {
             ["claude_role"] = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
-            ["codex_role"]  = new("model", "prompt", new List<string>(), Provider: "codex"),
+            ["codex_role"]  = new("model", "prompt", new List<string>(), Provider: "docker-codex"),
             ["gate_role"]   = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
         };
 
@@ -70,7 +70,7 @@ public class WorkflowConfigTests
             roles: new Dictionary<string, WorkflowRole>
             {
                 ["claude_role"] = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
-                ["codex_gate"]  = new("model", "prompt", new List<string>(), Provider: "codex"),
+                ["codex_gate"]  = new("model", "prompt", new List<string>(), Provider: "docker-codex"),
             },
             steps: [new WorkflowStep("step1", "claude_role")],
             gateCheck: new GateCheckConfig("codex_gate"));
@@ -78,7 +78,7 @@ public class WorkflowConfigTests
         var providers = config.GetRequiredProviders(StateOf(config));
 
         Assert.Contains("claude-cli", providers);
-        Assert.Contains("codex", providers);
+        Assert.Contains("docker-codex", providers);
         Assert.Equal(2, providers.Count);
     }
 
@@ -95,7 +95,7 @@ public class WorkflowConfigTests
         var providers = config.GetRequiredProviders(StateOf(config));
 
         Assert.Contains("claude-cli", providers);
-        Assert.Contains("codex", providers);
+        Assert.Contains("docker-codex", providers);
     }
 
     [Fact]
@@ -105,7 +105,7 @@ public class WorkflowConfigTests
             roles: new Dictionary<string, WorkflowRole>
             {
                 ["claude_role"] = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
-                ["codex_role"]  = new("model", "prompt", new List<string>(), Provider: "codex"),
+                ["codex_role"]  = new("model", "prompt", new List<string>(), Provider: "docker-codex"),
             },
             steps:
             [
@@ -117,7 +117,7 @@ public class WorkflowConfigTests
         var providers = config.GetRequiredProviders(StateOf(config));
 
         Assert.Contains("claude-cli", providers);
-        Assert.Contains("codex", providers);
+        Assert.Contains("docker-codex", providers);
         Assert.Equal(2, providers.Count); // deduped
     }
 
@@ -231,7 +231,7 @@ public class WorkflowConfigTests
                     Candidates:
                     [
                         new CandidateOverride("docker-claude-qwen"),
-                        new CandidateOverride("codex"),
+                        new CandidateOverride("docker-codex"),
                     ],
                     Evaluator: new EvaluatorConfig("impl", TaskPrompt: "judge")),
             ]);
@@ -240,7 +240,7 @@ public class WorkflowConfigTests
 
         Assert.Contains("claude-cli", providers);
         Assert.Contains("docker-claude-qwen", providers);
-        Assert.Contains("codex", providers);
+        Assert.Contains("docker-codex", providers);
     }
 
     [Fact]

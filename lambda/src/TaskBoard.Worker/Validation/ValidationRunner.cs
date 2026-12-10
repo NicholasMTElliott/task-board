@@ -26,20 +26,28 @@ public sealed class ValidationRunner(
         // Pass 2: prompt files on disk
         findings.AddRange(CheckPromptFiles(config));
 
+        // In Docker mode (any docker-* AgentExecutor) the `claude-cli` provider is an alias of the Docker Claude executor.
+        // Roles that name no provider default to claude-cli (workflow.classic.json). In stub mode it needs no image.
+        var dockerMode = !string.IsNullOrWhiteSpace(agentExecutor)
+                         && !string.Equals(agentExecutor.Trim(), "stub", StringComparison.OrdinalIgnoreCase);
+
         // Pass 3: docker images for every docker-* provider referenced by the
-        // workflow (roles AND candidate overrides). Catches the "workflow loads
-        // fine but runtime fails on missing image" case.
+        // workflow (roles AND candidate overrides), plus claude-cli in Docker mode.
+        // Catches the "workflow loads fine but runtime fails on missing image" case.
         try
         {
-            var providers = config.GetAllReferencedProviders();
+            var providers = config.GetAllReferencedProviders()
+                .Where(p => dockerMode || !string.Equals(p, "claude-cli", StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var checks = await dockerImageProbe.CheckAsync(providers, ct);
             foreach (var c in checks)
             {
                 if (c.ExistsLocally) continue;
                 var hint = c.ProviderKey switch
                 {
-                    "docker-claude-cli"  => "build via scripts/build-sandbox.ps1",
+                    "claude-cli" or "docker-claude-cli" => "build via scripts/build-sandbox.ps1",
                     "docker-claude-qwen" => "build via scripts/build-sandbox.ps1 (reuses the Claude image)",
+                    "docker-codex" => "build via scripts/build-codex-sandbox.ps1",
                     _ => null,
                 };
                 findings.Add(new ValidationFinding(
@@ -63,9 +71,7 @@ public sealed class ValidationRunner(
             var referenced = config.GetAllReferencedProviders();
             var dockerProviders = referenced
                 .Where(p => p.StartsWith("docker-", StringComparison.OrdinalIgnoreCase)).ToList();
-            // With AgentExecutor=docker-claude-cli the `claude-cli` provider is an alias of the Docker executor.
-            // Roles that name no provider default to claude-cli (workflow.classic.json), so they are covered too.
-            var claudeAlias = string.Equals(agentExecutor?.Trim(), "docker-claude-cli", StringComparison.OrdinalIgnoreCase)
+            var claudeAlias = dockerMode
                               && referenced.Contains("claude-cli", StringComparer.OrdinalIgnoreCase);
             if (dockerProviders.Count > 0 || claudeAlias)
             {

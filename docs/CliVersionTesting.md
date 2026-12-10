@@ -16,11 +16,11 @@ Located at [lambda/src/TaskBoard.Worker/Validation/CliVersionPolicy.cs](../lambd
 [CliKey.Codex] = new(MinSupported: new SemVer(0, 125, 0), MaxKnown: new SemVer(0, 125, 0)),
 ```
 
-- `MinSupported` — oldest CLI version this build's parser handles. Below this, the runtime errors at startup ("upgrade the CLI before continuing") and the operator must upgrade to proceed.
-- `MaxKnown` — newest CLI version we've captured a stdout fixture for. Above this, the runtime warns loudly at startup ("you're on uncharted ground; capture a fixture if it works"). The run still proceeds.
-- Both `null` means the policy is unpinned; the runtime logs the version at Info but enforces nothing. Used for CLIs (currently Claude) where we haven't yet committed to a tested range.
+- `MinSupported` — oldest CLI version this build's parser handles.
+- `MaxKnown` — newest CLI version we've captured a stdout fixture for.
+- Both `null` means the policy is unpinned. Used for CLIs (currently Claude) where we haven't yet committed to a tested range.
 
-Consumed by both `CliVersionStartupCheck` (runtime) and `*ParserCorpusTests.EveryFixtureVersion_IsAcknowledgedByPolicy` (regression guard against fixture/policy drift).
+Consumed by `*ParserCorpusTests.EveryFixtureVersion_IsAcknowledgedByPolicy` (regression guard against fixture/policy drift). The worker does not check CLI versions at startup: the CLIs live inside the sandbox images, so the version is the one the image build pins (`scripts/build-sandbox.ps1 -ClaudeCliVersion`, `scripts/build-codex-sandbox.ps1 -CodexCliVersion`).
 
 ### 2. Fixture corpus tests — always-on parser regression coverage
 
@@ -42,7 +42,9 @@ Running [`scripts/check-cli-versions.ps1`](../scripts/check-cli-versions.ps1) hi
 
 ### 4. Live smoke tests — pre-release version validation
 
-[`CodexAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/CodexAgentExecutorLiveTests.cs) and [`ClaudeAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/ClaudeAgentExecutorLiveTests.cs) invoke the real installed CLI against a trivial prompt and assert the parser extracts an outcome. These confirm the *currently installed* CLI version is end-to-end compatible — the layer that catches "my Codex CLI auto-updated yesterday and now production is broken."
+[`DockerCodexAgentExecutorLiveTests`](../lambda/tests/TaskBoard.Worker.Tests/Clients/DockerCodexAgentExecutorLiveTests.cs) runs the real Codex CLI, inside its sandbox container, against a trivial prompt and asserts the parser extracts an outcome. It confirms the CLI version baked into the image is end-to-end compatible — the layer that catches "my Codex CLI auto-updated yesterday and now production is broken."
+
+There used to be a second pair of live tests for the host Claude and Codex executors. They went with those executors (P3-1b): no agent CLI runs on the host any more, so there is no "currently installed" version to check. The Claude CLI version is whatever the sandbox image holds. The recorded-output corpus tests above cover both CLIs' parsers.
 
 Skip-by-default. Enable with:
 
@@ -155,13 +157,4 @@ The drift report is the trigger for the bump dance above — when a CLI shows `d
 
 ## What the runtime does at startup
 
-`Program.cs` calls `CliVersionStartupCheck.CheckAsync` once per detected CLI provider after the executable path is resolved:
-
-| Status      | Severity | Behaviour                                                              |
-|-------------|----------|------------------------------------------------------------------------|
-| `Old`       | Error    | Startup aborts; operator must upgrade or downgrade the CLI.            |
-| `Newer`     | Warning  | Loud log; startup proceeds. Operator should capture a fixture.         |
-| `Supported` | Info     | Quiet "OK" log; startup proceeds.                                      |
-| `Unknown`   | Info     | Logged as informational (no policy pinned, or version string opaque).  |
-
-Probe failures (`(unknown: ...)` from `TryGetVersionAsync`) log a Warning and proceed — an unrecorded version is worse than no version check at all, but not worth blocking on.
+Nothing version-related. Until P3-1b the worker probed host-installed CLIs with `--version` and checked them against the policy. Agents now run only in the sandbox images, so the CLI version is whatever the image build installed. Pin it there, and keep the policy and fixtures in step with that pin.

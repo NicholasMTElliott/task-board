@@ -31,7 +31,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, and P3-1 (agent isolation: internal network, egress proxy, hardened containers) |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), and P3-1b (removing the host executors) |
 
 ---
 
@@ -276,7 +276,7 @@ See [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) for a walkt
 |-------|------------|
 | Board | Postgres-backed web board: React UI, ASP.NET Core API, `DbTaskBoardClient` behind `ITaskBoardClient` |
 | Orchestrator | C# / .NET 10 |
-| Agent executors | Five implementations behind `IAgentExecutor` — sandboxed by default (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) plus host CLI variants (`claude-cli`, `codex`) gated behind `--unsafe`. See [Agent.md §7](Agent.md) for the full provider table, or per-sandbox how-tos: [docs/DockerSandbox.md](docs/DockerSandbox.md), [docs/CodexSandbox.md](docs/CodexSandbox.md), [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) |
+| Agent executors | Three Docker implementations behind `IAgentExecutor` (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) plus the stub. Agents run only in Docker; `claude-cli` is an alias of `docker-claude-cli`. See [Agent.md §7](Agent.md) for the full provider table, or per-sandbox how-tos: [docs/DockerSandbox.md](docs/DockerSandbox.md), [docs/CodexSandbox.md](docs/CodexSandbox.md), [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) |
 | Multi-agent candidate evaluation | `CandidateExecutor` — opt-in per step. Runs N agents in parallel against the same task, an evaluator picks a winner, the winner's branch is promoted, and per-(role, provider) win-rate + quality-score + cost / token / structurer-fallback / evaluator-reliability / re-run-fast-path-hit metrics accumulate. See [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) |
 | Named-resource concurrency pool | `IResourcePool` / `ResourcePool` — opt-in via `ResourcePool` config section. Operators declare named resources (e.g. a single shared local llama.cpp server) with concurrency caps, and tag providers that need them. Wired around every executor invocation site so cross-provider candidates can't stomp on a shared backend. See [Agent.md §10.3](Agent.md). |
 | Agent sandbox image (Claude) | `docker/agent-sandbox/Dockerfile` — node:22-slim + Claude CLI + git + ripgrep; `aiboard-agent-sandbox:latest` |
@@ -324,7 +324,7 @@ docker compose --profile build up agent-sandbox
 
 Build args: `-BaseImage`, `-AgentUid`, `-AgentGid`, `-ClaudeCliVersion`, `-Tag`, `-NoCache`.
 
-To enable the sandbox at runtime, set `AgentExecutor=docker-claude-cli`. It is off by default.
+To run real agents, set `AgentExecutor=docker-claude-cli`. The default (`stub`) runs no agent. There is no mode that runs an agent CLI on the host.
 
 For dependency-heavy projects on Docker Desktop Windows, opt into Docker named-volume overlays for hot cache directories so test runners do not traverse thousands of small files through the host bind mount:
 
@@ -344,7 +344,7 @@ A separate sandbox wraps the OpenAI Codex CLI for sandboxed use against a real c
 .\scripts\build-codex-sandbox.ps1
 ```
 
-Auto-registered when Docker is detected. Provider key `docker-codex`. Migrate workflow roles from `codex` (host) to `docker-codex` to keep them usable without `--unsafe`.
+Registered in every Docker mode (any `AgentExecutor` of `docker-claude-cli`, `docker-codex` or `docker-claude-qwen`). Provider key `docker-codex`. The old host `codex` provider is gone: change roles that name `codex` to `docker-codex`.
 
 ### Use the Claude CLI against the local Qwen server (optional, for schema-enforced local runs)
 
@@ -387,9 +387,8 @@ Press **Ctrl+C twice** to force quit immediately (the card stays in its column; 
 
 ## Safety Model
 
-- **Sandboxed by default.** Only Docker-based providers (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) are usable out of the box. The agent runs inside a hardened container (non-root, no capabilities, read-only root filesystem, memory/CPU/process limits) with a read-only base `.git` and no host filesystem access beyond the worktree.
+- **Agents run only in Docker.** The providers are `docker-claude-cli` (alias `claude-cli`), `docker-codex` and `docker-claude-qwen`. The agent runs inside a hardened container (non-root, no capabilities, read-only root filesystem, memory/CPU/process limits) with a read-only base `.git` and no host filesystem access beyond the worktree.
 - **No network except an allowlist proxy; no Docker socket.** Agent containers sit on the internal network `aiboard-agents`. Their only exit is the `egress-proxy` service: model providers and the npm, NuGet and PyPI registries by default, more hosts in `~/.aiboard/egress/allowlist.txt`. The host, Postgres, the board API and the other stacks are unreachable. Still open: data can leave through an allowed provider or registry, and agents can reach each other (D21). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
-- **Host CLI agents require `--unsafe`.** The `claude-cli` and `codex` providers run on the host with full credentials and filesystem access; workflows that reference them refuse to start unless you pass `--unsafe` (or set `Unsafe: true` in config). Migrate to `docker-claude-cli` / `docker-codex` to keep working without the flag.
 - Agents cannot transition state directly -- the orchestrator validates all transitions.
 - Manual approval gates block progression until a human moves the card.
 - Automated gate checks (Haiku) validate agent output before state transitions.

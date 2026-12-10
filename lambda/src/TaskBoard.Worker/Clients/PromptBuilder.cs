@@ -5,10 +5,24 @@ namespace TaskBoard.Worker.Clients;
 /// <summary>
 /// Shared prompt section builder for agent executors.
 /// Ensures quality gates, outcome rules, and context sections stay in sync
-/// between <see cref="ClaudeAgentExecutor"/> and <see cref="CodexAgentExecutor"/>.
+/// between the Docker Claude, Codex and Qwen executors.
 /// </summary>
 internal static class PromptBuilder
 {
+    /// <summary>
+    /// The user prompt piped to the Claude CLI: the task prompt, a rule, then the shared sections.
+    /// </summary>
+    internal static string BuildUserPrompt(AgentExecutionContext context, string taskFilePath)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(context.TaskPrompt);
+        sb.AppendLine();
+        sb.AppendLine("---");
+        sb.AppendLine();
+        AppendSharedSections(sb, context, taskFilePath);
+        return sb.ToString();
+    }
+
     /// <summary>
     /// How to ask the owner a question. The owner reads these on a phone between other things, so each
     /// question must stand on its own and lead with the decision.

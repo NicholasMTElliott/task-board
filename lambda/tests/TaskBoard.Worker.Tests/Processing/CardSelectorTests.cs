@@ -568,7 +568,7 @@ public class CardSelectorTests
     [Fact]
     public void MissingProvider_CardSkipped()
     {
-        var config = MakeConfigWithProviders("codex");
+        var config = MakeConfigWithProviders("docker-codex");
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
 
         var result = CardSelector.SelectNext(
@@ -580,7 +580,7 @@ public class CardSelectorTests
     [Fact]
     public void MissingProvider_CardIncludedInSkippedList()
     {
-        var config = MakeConfigWithProviders("codex");
+        var config = MakeConfigWithProviders("docker-codex");
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
 
         var result = CardSelector.SelectNext(
@@ -589,7 +589,7 @@ public class CardSelectorTests
         Assert.Single(result.SkippedDueToProviders);
         Assert.Equal("1", result.SkippedDueToProviders[0].Card.Id);
         Assert.Equal("Ready for Design", result.SkippedDueToProviders[0].StateName);
-        Assert.Contains("codex", result.SkippedDueToProviders[0].MissingProviders);
+        Assert.Contains("docker-codex", result.SkippedDueToProviders[0].MissingProviders);
     }
 
     [Fact]
@@ -608,7 +608,7 @@ public class CardSelectorTests
             },
             Roles: new Dictionary<string, WorkflowRole>
             {
-                ["codex_role"] = new("model", "prompt", new List<string>(), Provider: "codex"),
+                ["codex_role"] = new("model", "prompt", new List<string>(), Provider: "docker-codex"),
                 ["claude_role"] = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
             });
 
@@ -630,7 +630,7 @@ public class CardSelectorTests
     [Fact]
     public void AllCardsSkippedByProvider_ReturnsNullWithSkippedList()
     {
-        var config = MakeConfigWithProviders("codex");
+        var config = MakeConfigWithProviders("docker-codex");
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
 
         var result = CardSelector.SelectNext(
@@ -644,7 +644,7 @@ public class CardSelectorTests
     public void NullAvailableProviders_NoFiltering()
     {
         // When availableProviders is null, backward-compatible: no filtering occurs
-        var config = MakeConfigWithProviders("codex");
+        var config = MakeConfigWithProviders("docker-codex");
 
         var result = CardSelector.SelectNext(
             [Card("1", "Ready for Design")], config, availableProviders: null);
@@ -672,7 +672,7 @@ public class CardSelectorTests
     public void GateCheckRequiresUnavailableProvider_CardSkipped()
     {
         // Gate check uses a provider that's not available
-        var config = MakeConfigWithProviders(stepProvider: "claude-cli", gateProvider: "codex");
+        var config = MakeConfigWithProviders(stepProvider: "claude-cli", gateProvider: "docker-codex");
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
 
         var result = CardSelector.SelectNext(
@@ -680,7 +680,7 @@ public class CardSelectorTests
 
         Assert.Null(result.Selected);
         Assert.Single(result.SkippedDueToProviders);
-        Assert.Contains("codex", result.SkippedDueToProviders[0].MissingProviders);
+        Assert.Contains("docker-codex", result.SkippedDueToProviders[0].MissingProviders);
     }
 
     [Fact]
@@ -701,7 +701,7 @@ public class CardSelectorTests
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["claude_role"] = new("model", "prompt", new List<string>(), Provider: "claude-cli"),
-                ["codex_role"] = new("model", "prompt", new List<string>(), Provider: "codex"),
+                ["codex_role"] = new("model", "prompt", new List<string>(), Provider: "docker-codex"),
             });
 
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "claude-cli" };
@@ -711,6 +711,6 @@ public class CardSelectorTests
 
         Assert.Null(result.Selected);
         Assert.Single(result.SkippedDueToProviders);
-        Assert.Contains("codex", result.SkippedDueToProviders[0].MissingProviders);
+        Assert.Contains("docker-codex", result.SkippedDueToProviders[0].MissingProviders);
     }
 }

@@ -22,7 +22,7 @@ public interface IContainerReaper
 /// containers (<c>aiboard-postgres</c>, <c>aiboard-grafana</c>) never match. Only containers created before
 /// the new holder's claim are removed, by container id.
 /// Containers named with the pre-upgrade hash (<see cref="ProjectKey.LegacyHash"/>) are matched too.
-/// Limits: this Docker host only; host (<c>--unsafe</c>) executors leave CLI processes it cannot stop; two
+/// Limits: this Docker host only; two
 /// databases on one host that share a project slug and card id share container names.
 /// </summary>
 public sealed class DockerContainerReaper(

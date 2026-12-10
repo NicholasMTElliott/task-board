@@ -572,13 +572,13 @@ public class AgentRunnerTests : IDisposable
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["role_a"] = new("model-a", "System prompt A.", [], Provider: "claude-cli"),
-                ["role_b"] = new("model-b", "System prompt B.", [], Provider: "codex"),
+                ["role_b"] = new("model-b", "System prompt B.", [], Provider: "docker-codex"),
             }).Normalised();
 
         var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["claude-cli"] = executorA,
-            ["codex"] = executorB,
+            ["docker-codex"] = executorB,
         });
 
         var runner = new AgentRunner(

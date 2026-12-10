@@ -9,9 +9,9 @@ namespace TaskBoard.Worker.Clients;
 /// <c>docker run -i --rm --init</c>. Provider key: <c>docker-codex</c>.
 /// </summary>
 /// <remarks>
-/// Mirrors <see cref="CodexAgentExecutor"/>'s wire shape (NDJSON parsing via
+/// Wire shape: NDJSON parsing via
 /// <see cref="CodexOutputParser"/>, agent_message fallback, stdout-over-exit
-/// recovery, version-drift warnings) but wraps the call in a Docker container
+/// recovery, version-drift warnings. The call runs in a Docker container
 /// so the agent runs with <c>--yolo</c> safely — filesystem isolation is
 /// provided by the container, not by the Codex CLI's own sandbox layer.
 ///
@@ -88,9 +88,8 @@ public sealed class DockerCodexAgentExecutor(
             "Codex output schema: {Length} chars, sha256={Hash}",
             schemaJson.Length, schemaHash);
 
-        // Distinct prefix from host CodexAgentExecutor's `codex-schema-*.json`
-        // pattern so test suites that count temp files by prefix don't collide
-        // when both executors run in parallel.
+        // Distinct `docker-codex-schema-*.json` prefix so test suites that count
+        // temp files by prefix don't collide.
         var hostSchemaFile = Path.Combine(Path.GetTempPath(), $"docker-codex-schema-{Guid.NewGuid():N}.json");
         const string ContainerSchemaPath = "/tmp/codex-schema.json";
 
@@ -98,7 +97,7 @@ public sealed class DockerCodexAgentExecutor(
         {
             await File.WriteAllTextAsync(hostSchemaFile, schemaJson, cancellationToken);
 
-            // Build combined prompt: same shape as host CodexAgentExecutor.
+            // Build combined prompt (system + task).
             //
             // Path translation: PromptBuilder.AppendSharedSections embeds
             // context.CommentsFilePath verbatim into the prompt. The host
@@ -204,11 +203,9 @@ public sealed class DockerCodexAgentExecutor(
                         RateLimitSource.AgentCli);
                 }
 
-                // Stdout-over-exit recovery — same rationale as host CodexAgentExecutor.
-                // Bypass for Docker daemon errors AND Codex infrastructure exit codes
-                // (output untrustworthy when those fire).
+                // Stdout-over-exit recovery. Bypass for Docker daemon and shell-level
+                // exit codes (output untrustworthy when those fire).
                 if (!IsDockerExitCode(exitCode)
-                    && !ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode)
                     && !string.IsNullOrWhiteSpace(stdout)
                     && CodexOutputParser.TryRecoverStructuredOutput(stdout, logger) is { } recovered)
                 {
@@ -237,8 +234,7 @@ public sealed class DockerCodexAgentExecutor(
                 if (!string.IsNullOrEmpty(stdoutSnippet)) detail.Append($"\nStdout: {stdoutSnippet}");
                 if (exitCode == 137) detail.Append(AgentRunProfile.KilledHint(_options, DockerCodexAgentOptions.SectionName));
 
-                if (IsDockerExitCode(exitCode)
-                    || ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode))
+                if (IsDockerExitCode(exitCode))
                     throw new CliInfrastructureException(detail.ToString());
 
                 throw new InvalidOperationException(detail.ToString());
@@ -427,9 +423,8 @@ public sealed class DockerCodexAgentExecutor(
     }
 
     /// <summary>
-    /// Builds the system+task prompt for Codex inside the container. Mirrors
-    /// <see cref="CodexAgentExecutor.BuildCombinedPromptAsync"/> shape but
-    /// takes a pre-translated container-side task file path.
+    /// Builds the system+task prompt for Codex inside the container. Takes
+    /// a pre-translated container-side task file path.
     /// </summary>
     internal static async Task<string> BuildContainerPromptAsync(
         AgentExecutionContext context,
@@ -465,8 +460,7 @@ public sealed class DockerCodexAgentExecutor(
     }
 
     /// <summary>
-    /// Codex CLI argument list for in-container invocation. Same shape as
-    /// <see cref="CodexAgentExecutor.BuildArgumentList"/> but sources
+    /// Codex CLI argument list for in-container invocation. Sources
     /// yolo/fullAuto/sandbox from <see cref="DockerCodexAgentOptions"/>
     /// (which defaults <c>Yolo = true</c>).
     /// </summary>

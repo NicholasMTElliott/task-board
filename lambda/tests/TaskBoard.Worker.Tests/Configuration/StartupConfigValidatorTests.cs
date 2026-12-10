@@ -87,17 +87,113 @@ public class StartupConfigValidatorTests
 
     [Theory]
     [InlineData("stub")]
-    [InlineData("claude-cli")]
     [InlineData("docker-claude-cli")]
     [InlineData("docker-codex")]
     [InlineData("docker-claude-qwen")]
-    [InlineData("codex")]
+    [InlineData(" Docker-Codex ")]
     public void KnownAgentExecutorValues_DoNotWarn(string executor)
     {
         var findings = StartupConfigValidator.Validate(Build(
             ("AgentExecutor", executor)));
 
         Assert.DoesNotContain(findings, f => f.Key == "AgentExecutor");
+    }
+
+    [Fact]
+    public void AgentExecutorClaudeCli_WarnsToChangeTheValue_NotAnError()
+    {
+        var findings = StartupConfigValidator.Validate(Build(("AgentExecutor", "claude-cli")));
+
+        var warning = Assert.Single(findings, f => f.Key == "AgentExecutor");
+        Assert.Equal(StartupConfigValidator.Severity.Warning, warning.Severity);
+        Assert.Contains("docker-claude-cli", warning.Message);
+    }
+
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("CODEX")]
+    public void AgentExecutorCodex_IsRefused_WithTheRemovalMessage(string executor)
+    {
+        var findings = StartupConfigValidator.Validate(Build(("AgentExecutor", executor)));
+
+        var error = Assert.Single(findings, f => f.Key == "AgentExecutor");
+        Assert.Equal(StartupConfigValidator.Severity.Error, error.Severity);
+        Assert.Equal("The host `codex` executor was removed (P3-1b). Use `docker-codex`.", error.Message);
+    }
+
+    // ── Unsafe: removed in P3-1b ─────────────────────────────────────────────
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("TRUE")]
+    [InlineData("1")]
+    [InlineData("yes")]
+    public void UnsafeConfigKey_Truthy_IsAnError_NamingTheRemoval(string value)
+    {
+        var findings = StartupConfigValidator.Validate(Build(("Unsafe", value)));
+
+        var error = Assert.Single(findings, f => f.Key == "Unsafe");
+        Assert.Equal(StartupConfigValidator.Severity.Error, error.Severity);
+        Assert.Contains("`--unsafe` was removed (P3-1b): host agents no longer exist. Agents run only in Docker.", error.Message);
+        Assert.Contains("UNSAFE", error.Message);
+    }
+
+    [Theory]
+    [InlineData("false")]
+    [InlineData("0")]
+    [InlineData("no")]
+    [InlineData("whatever")]
+    public void UnsafeConfigKey_NotTruthy_IsAWarningToDeleteTheKey(string value)
+    {
+        var findings = StartupConfigValidator.Validate(Build(("Unsafe", value)));
+
+        var warning = Assert.Single(findings, f => f.Key == "Unsafe");
+        Assert.Equal(StartupConfigValidator.Severity.Warning, warning.Severity);
+        Assert.Contains("Delete the key", warning.Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void UnsafeConfigKey_Blank_NoFinding(string value)
+    {
+        var findings = StartupConfigValidator.Validate(Build(("Unsafe", value)));
+
+        Assert.DoesNotContain(findings, f => f.Key == "Unsafe");
+    }
+
+    // ── ClaudeCli / CodexCli sections: removed in P3-1b ──────────────────────
+
+    [Theory]
+    [InlineData("ClaudeCli:TimeoutSeconds", "ClaudeCli", "DockerAgents:Claude")]
+    [InlineData("ClaudeCli:ExecutablePath", "ClaudeCli", "DockerAgents:Claude")]
+    [InlineData("CodexCli:TimeoutSeconds", "CodexCli", "DockerAgents:Codex")]
+    [InlineData("CodexCli:MaxBudgetUsd", "CodexCli", "DockerAgents:Codex")]
+    public void HostCliSection_AnyKey_IsAnError_NamingTheReplacement(string key, string section, string replacement)
+    {
+        var findings = StartupConfigValidator.Validate(Build((key, "1")));
+
+        var error = Assert.Single(findings, f => f.Key == section);
+        Assert.Equal(StartupConfigValidator.Severity.Error, error.Severity);
+        Assert.Contains("P3-1b", error.Message);
+        Assert.Contains(replacement, error.Message);
+        Assert.Contains(key[(section.Length + 1)..], error.Message);
+    }
+
+    [Fact]
+    public void HostCliSections_Absent_NoFinding()
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid(("DockerAgents:Claude:MaxBudgetUsd", "5")));
+
+        Assert.DoesNotContain(findings, f => f.Key is "ClaudeCli" or "CodexCli");
+    }
+
+    [Fact]
+    public void KnownProviders_AreStubClaudeCliAndTheDockerOnes_NotCodex()
+    {
+        Assert.Equal(
+            ["claude-cli", "docker-claude-cli", "docker-claude-qwen", "docker-codex", "stub"],
+            StartupConfigValidator.KnownProviders.Order(StringComparer.Ordinal));
     }
 
     // ── Negative cases: things we chose not to flag ─────────────────────────
@@ -236,35 +332,35 @@ public class StartupConfigValidatorTests
         Assert.DoesNotContain(findings, f => f.Key == "Docker");
     }
 
-    // ── Error 10: CodexCli:MaxBudgetUsd is unsupported ───────────────────────
+    // ── Error 9c: ResourcePool binding on the removed host `codex` provider ──
 
     [Fact]
-    public void CodexCliMaxBudgetUsd_Set_ProducesError()
+    public void RemovedCodexResourcePoolBinding_NamesDockerCodex()
     {
         var findings = StartupConfigValidator.Validate(Build(
-            ("CodexCli:MaxBudgetUsd", "5.00")));
+            ("ResourcePool:Pools:local-llm:MaxConcurrent", "1"),
+            ("ResourcePool:ProviderResources:codex:0", "local-llm")));
 
-        Assert.Contains(findings, f =>
-            f.Severity == StartupConfigValidator.Severity.Error
-            && f.Key == "CodexCli:MaxBudgetUsd");
+        var error = Assert.Single(findings, f => f.Key == "ResourcePool:ProviderResources:codex");
+        Assert.Equal(StartupConfigValidator.Severity.Error, error.Severity);
+        Assert.Contains("The host `codex` executor was removed (P3-1b)", error.Message);
+        Assert.Contains("`docker-codex`", error.Message);
+        Assert.DoesNotContain("docker-claude-qwen", error.Message);
     }
 
     [Fact]
-    public void CodexCliMaxBudgetUsd_Absent_NoFinding()
+    public void ResourcePoolBindings_OnBothRemovedProviders_GetOneFindingEachWithTheirOwnReplacement()
     {
         var findings = StartupConfigValidator.Validate(Build(
-            ("CodexCli:TimeoutSeconds", "600")));
+            ("ResourcePool:ProviderResources:codex:0", "a"),
+            ("ResourcePool:ProviderResources:docker-opencode:0", "b"),
+            ("ResourcePool:ProviderResources:docker-codex:0", "c")));
 
-        Assert.DoesNotContain(findings, f => f.Key == "CodexCli:MaxBudgetUsd");
-    }
-
-    [Fact]
-    public void CodexCliMaxBudgetUsd_Empty_NoFinding()
-    {
-        var findings = StartupConfigValidator.Validate(Build(
-            ("CodexCli:MaxBudgetUsd", "")));
-
-        Assert.DoesNotContain(findings, f => f.Key == "CodexCli:MaxBudgetUsd");
+        Assert.Single(findings, f => f.Key == "ResourcePool:ProviderResources:codex"
+                                      && f.Message.Contains("`docker-codex`"));
+        Assert.Single(findings, f => f.Key == "ResourcePool:ProviderResources:docker-opencode"
+                                      && f.Message.Contains("`docker-claude-qwen`"));
+        Assert.DoesNotContain(findings, f => f.Key == "ResourcePool:ProviderResources:docker-codex");
     }
 
     // ── Error 11: Docker ContainerUser root is unsupported ──────────────────

@@ -88,7 +88,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
             var promptContext = (mountContext is not null && context.CommentsFilePath is not null)
                 ? context with { CommentsFilePath = mountContext.TranslatePath(context.CommentsFilePath) }
                 : context;
-            var userPrompt = ClaudeAgentExecutor.BuildUserPrompt(promptContext, containerTaskFilePath);
+            var userPrompt = PromptBuilder.BuildUserPrompt(promptContext, containerTaskFilePath);
 
             var (hostPromptDir, containerPromptPath) = TranslateSystemPromptPath(
                 context.SystemPromptFilePath);
@@ -170,7 +170,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
                 // (a `rate_limit_event` NDJSON line), not stderr. Defensive parity with
                 // the real-Anthropic executors — covers the case where the local proxy
                 // forwards an upstream Anthropic-shape rate-limit event.
-                if (!IsDockerExitCode(exitCode) && ClaudeAgentExecutor.IsRateLimitedStdout(stdout))
+                if (!IsDockerExitCode(exitCode) && CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout))
                 {
                     logger.LogWarning(
                         "Docker/Claude→Qwen rate limited for card {CardId} via stdout rate_limit_event. Exit code {ExitCode}.",
@@ -197,8 +197,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
                 if (!string.IsNullOrEmpty(stdoutSnippet)) detail.Append($"\nStdout: {stdoutSnippet}");
                 if (exitCode == 137) detail.Append(AgentRunProfile.KilledHint(_options, DockerClaudeQwenAgentOptions.SectionName));
 
-                if (IsDockerExitCode(exitCode)
-                    || ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode))
+                if (IsDockerExitCode(exitCode))
                     throw new CliInfrastructureException(detail.ToString());
 
                 throw new InvalidOperationException(detail.ToString());
