@@ -254,10 +254,13 @@ public static class StartupConfigValidator
 
     private static bool IsRootUser(string value)
     {
-        if (string.Equals(value, "root", StringComparison.OrdinalIgnoreCase)) return true;
-
-        var userPart = value.Split(':', 2)[0].Trim();
-        return userPart == "0";
+        // Both parts count: root as a name or as any spelling of zero ("0", "00", "+0"), user or group.
+        return value.Split(':').Any(part =>
+        {
+            var p = part.Trim();
+            return string.Equals(p, "root", StringComparison.OrdinalIgnoreCase)
+                   || System.Text.RegularExpressions.Regex.IsMatch(p, @"^\+?0+$");
+        });
     }
 
     private static void AddPerformanceVolumeFindings(

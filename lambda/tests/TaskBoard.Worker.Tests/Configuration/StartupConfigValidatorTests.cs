@@ -274,6 +274,13 @@ public class StartupConfigValidatorTests
     [InlineData("DockerAgents:ClaudeQwen:ContainerUser", "0")]
     [InlineData("DockerAgents:Codex:ContainerUser", "0:0")]
     [InlineData("DockerAgents:Codex:ContainerUser", "ROOT")]
+    [InlineData("DockerAgents:Codex:ContainerUser", "00")]
+    [InlineData("DockerAgents:Claude:ContainerUser", "000:1000")]
+    [InlineData("DockerAgents:Claude:ContainerUser", "root:agent")]
+    [InlineData("DockerAgents:Claude:ContainerUser", "0:agent")]
+    [InlineData("DockerAgents:Claude:ContainerUser", " 0 : 0 ")]
+    [InlineData("DockerAgents:Claude:ContainerUser", "1000:0")]
+    [InlineData("DockerAgents:Claude:ContainerUser", "+0")]
     public void DockerContainerUserRoot_ProducesError(string key, string value)
     {
         var findings = StartupConfigValidator.Validate(Build((key, value)));

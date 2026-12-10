@@ -12,7 +12,8 @@ public sealed class ValidationRunner(
     WorkflowConfig config,
     IDockerImageProbe dockerImageProbe,
     ILogger<ValidationRunner> logger,
-    IEgressCheck? egressCheck = null)
+    IEgressCheck? egressCheck = null,
+    string? agentExecutor = null)
 {
     public async Task<int> RunAsync(CancellationToken ct)
     {
@@ -59,9 +60,14 @@ public sealed class ValidationRunner(
         // Pass 4: agent isolation (internal network + egress proxy) for workflows that use Docker providers.
         if (egressCheck is not null)
         {
-            var dockerProviders = config.GetAllReferencedProviders()
+            var referenced = config.GetAllReferencedProviders();
+            var dockerProviders = referenced
                 .Where(p => p.StartsWith("docker-", StringComparison.OrdinalIgnoreCase)).ToList();
-            if (dockerProviders.Count > 0)
+            // With AgentExecutor=docker-claude-cli the `claude-cli` provider is an alias of the Docker executor.
+            // Roles that name no provider default to claude-cli (workflow.classic.json), so they are covered too.
+            var claudeAlias = string.Equals(agentExecutor?.Trim(), "docker-claude-cli", StringComparison.OrdinalIgnoreCase)
+                              && referenced.Contains("claude-cli", StringComparer.OrdinalIgnoreCase);
+            if (dockerProviders.Count > 0 || claudeAlias)
             {
                 try
                 {

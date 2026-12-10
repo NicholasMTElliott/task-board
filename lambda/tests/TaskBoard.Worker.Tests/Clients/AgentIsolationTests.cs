@@ -191,7 +191,13 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
 public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<AgentIsolationFixture>
 {
     private const string P = AgentIsolationFixture.ProxyUrl;
-    public static IEnumerable<object[]> Kinds() { yield return [AgentKind.Claude]; yield return [AgentKind.Codex]; }
+    // The Qwen kind uses the Claude image and needs no llm-net for these rows.
+    public static IEnumerable<object[]> Kinds()
+    {
+        yield return [AgentKind.Claude];
+        yield return [AgentKind.Codex];
+        yield return [AgentKind.ClaudeQwen];
+    }
 
     private static string Code(string url, string extra = "") =>
         $"c=$(curl -sS -m 10 -o /dev/null -w '%{{http_code}}' {extra} --proxy {P} '{url}' 2>&1); echo \"{url} => $c\"";
@@ -277,16 +283,20 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
         hosts.AddRange(fx.Gateways);
         var ports = new[] { 5432, 5080, 3000, 8080, 3128, 2375 };
         var script =
+            // Positive control: the same bash /dev/tcp + timeout probe DOES connect to the proxy. If bash, /dev/tcp or
+            // timeout were missing, every "closed" below would be vacuous, so the row would fail here instead.
+            "if timeout 2 bash -c \"exec 3<>/dev/tcp/egress-proxy/3128\" 2>/dev/null; then echo CONTROL_OPEN; fi; " +
             $"for h in {string.Join(' ', hosts.Distinct())}; do ( for p in {string.Join(' ', ports)}; do " +
             // direct: a TCP connect must not succeed
-            "if timeout 2 bash -c \"exec 3<>/dev/tcp/$h/$p\" 2>/dev/null; then echo \"OPEN direct $h:$p\"; fi; " +
+            "if timeout 2 bash -c \"exec 3<>/dev/tcp/$h/$p\" 2>/dev/null; then echo \"LEAK direct $h:$p\"; fi; " +
             // via the proxy, plain and CONNECT: only a 403 (or a failure) is acceptable
             $"for s in http https; do c=$(curl -sS -m 4 -o /dev/null -w '%{{http_code}}' --proxy {P} \"$s://$h:$p/\" 2>/dev/null); " +
-            "case $c in 403|000) ;; *) echo \"OPEN proxy $s $h:$p => $c\";; esac; done; " +
+            "case $c in 403|000) ;; *) echo \"LEAK proxy $s $h:$p => $c\";; esac; done; " +
             "done ) & done; wait; echo done";
         var (_, o) = await fx.ProbeAsync(kind, script);
+        Assert.Contains("CONTROL_OPEN", o);
         Assert.Contains("done", o);
-        Assert.DoesNotContain("OPEN", o);
+        Assert.DoesNotContain("LEAK", o);
     }
 
     // ── row 6 ───────────────────────────────────────────────────────────────
@@ -420,8 +430,15 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
     public async Task Row13_Qwen_TheModelHostIsReachedThroughTheProxy()
     {
         if (!fx.Available || !fx.QwenAvailable) return;
-        var (_, o) = await fx.ProbeAsync(AgentKind.ClaudeQwen, Code("http://llama-server:8080/health"));
-        Assert.Matches(@"=> 2\d\d\s*$", Line(o, "llama-server:8080/health =>"));
+        // Reached = any HTTP status except the proxy's 403 (the model server may answer /health with anything).
+        // One retry, because the first request can hit a cold proxy-to-model connection.
+        var script =
+            $"for i in 1 2; do c=$(curl -sS -m 10 -o /dev/null -w '%{{http_code}}' --proxy {P} 'http://llama-server:8080/health' 2>&1); " +
+            "case $c in 000|403) ;; [1-5][0-9][0-9]) break;; esac; done; echo \"llama-server:8080/health => $c\"";
+        var (_, o) = await fx.ProbeAsync(AgentKind.ClaudeQwen, script);
+        var line = Line(o, "llama-server:8080/health =>");
+        Assert.Matches(@"=> [1-5]\d\d\s*$", line);
+        Assert.DoesNotContain("=> 403", line);
     }
 
     [Fact]
@@ -459,6 +476,45 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
         finally
         {
             await AgentIsolationFixture.Docker("rm", "-f", name);
+        }
+    }
+
+    // ── performance-volume init container (real Docker) ─────────────────────
+
+    [Fact]
+    public async Task VolumeInit_RunsAsRootWithOnlyChownCaps_OnAReadOnlyRoot_AndChownWorks()
+    {
+        if (!fx.Available) return;
+        var volume = "aiboard-iso-vol-" + Guid.NewGuid().ToString("N")[..8];
+        var flags = AgentRunProfile.VolumeInitFlags().ToArray();
+        var script =
+            "id -u; grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status; " +
+            "touch /etc/x 2>/dev/null; echo etc=$?; " +                       // read-only root
+            "curl -sS -m 3 -o /dev/null http://example.com 2>/dev/null; echo net=$?; " + // --network none
+            "mkdir -p /init/a && touch /init/a/f && chown -R agent:agent /init && touch /init/.sentinel; echo chown=$?; " +
+            "stat -c '%U:%G' /init/a/f";
+        try
+        {
+            var (create, _, cerr) = await AgentIsolationFixture.Docker("volume", "create", volume);
+            Assert.True(create == 0, cerr);
+            var args = new List<string> { "run", "--rm" };
+            args.AddRange(flags);
+            args.AddRange(["-u", "0", "-v", $"{volume}:/init", AgentIsolationFixture.ClaudeImage, "sh", "-c", script]);
+            var (exit, o, e) = await AgentIsolationFixture.Docker(args.ToArray());
+            var all = o + e;
+            Assert.Equal(0, exit);
+            Assert.StartsWith("0", all.TrimStart());                        // root
+            Assert.Matches(@"CapEff:\s+0000000000000[0-9a-f]{3}", all);     // only a few low bits (CHOWN=0, DAC_OVERRIDE=1, FOWNER=3)
+            Assert.DoesNotMatch(@"CapEff:\s+0000000000000000", all);
+            Assert.Matches(@"NoNewPrivs:\s+1", all);
+            Assert.Matches(@"etc=[1-9]", all);
+            Assert.DoesNotContain("net=0", all);
+            Assert.Contains("chown=0", all);
+            Assert.Contains("agent:agent", all);
+        }
+        finally
+        {
+            await AgentIsolationFixture.Docker("volume", "rm", "-f", volume);
         }
     }
 }

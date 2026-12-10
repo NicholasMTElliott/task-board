@@ -144,6 +144,94 @@ public class AgentRunProfileTests
         Assert.Equal(refused, AgentRunProfile.MountProblem(host, container, readOnly, Profile) is not null);
     }
 
+    [Theory]
+    [InlineData("relative/dir")]
+    [InlineData("./x")]
+    [InlineData("myvolume")]               // a Docker named volume is not a path
+    [InlineData("my_vol.1")]
+    [InlineData("C:data")]                 // drive-relative
+    public void MountProblem_RefusesNonAbsoluteAndNamedVolumes(string host)
+    {
+        Assert.NotNull(AgentRunProfile.MountProblem(host, "/x", true, Profile));
+    }
+
+    [Theory]
+    [InlineData("/srv/../var/run")]
+    [InlineData("/srv/ref/..")]
+    [InlineData("/srv/ref/../ref")]        // refused even when harmless: no '..' at all
+    [InlineData("C:\\work\\..\\Users")]
+    [InlineData("/srv/.. /x")]
+    [InlineData("/srv/.../x")]
+    public void MountProblem_RefusesDotDotSegments(string host)
+    {
+        var problem = AgentRunProfile.MountProblem(host, "/x", true, Profile);
+        Assert.NotNull(problem);
+        Assert.Contains("..", problem);
+    }
+
+    private const string WinProfile = "C:\\Users\\dev";
+
+    [Theory]
+    [InlineData("/c/Users/dev/.aiboard", true)]
+    [InlineData("//c/Users/dev/.ssh", true)]
+    [InlineData("/mnt/c/Users/dev/.codex", true)]
+    [InlineData("/host_mnt/c/Users/dev/.claude", true)]
+    [InlineData("/host_mnt/C/Users/DEV/.Claude/x", true)]
+    [InlineData("\\\\?\\C:\\Users\\dev\\.aiboard", true)]
+    [InlineData("\\\\?\\c:\\users\\dev\\.ssh\\id_rsa", true)]
+    [InlineData("c:\\USERS\\Dev\\.SSH", true)]
+    [InlineData("C:/Users/dev/.ssh. /key", true)]            // trailing dot and space on a segment
+    [InlineData("C:\\Users\\dev\\.aiboard..", true)]
+    [InlineData("C:\\Users\\dev\\.ssh \\x", true)]
+    [InlineData("/c/Users/dev", true)]                       // contains the secret dirs
+    [InlineData("/mnt/c/Users", true)]
+    [InlineData("C:\\", true)]
+    [InlineData("/c", true)]
+    [InlineData("/c/Users/dev/projects", false)]
+    [InlineData("/mnt/c/Users/dev/.sshfoo", false)]
+    [InlineData("C:\\work\\ref", false)]
+    [InlineData("\\\\?\\C:\\work\\ref", false)]
+    public void MountProblem_FoldsWindowsAndWslSpellingsBeforeComparing(string host, bool refused)
+    {
+        Assert.Equal(refused, AgentRunProfile.MountProblem(host, "/x", true, WinProfile) is not null);
+    }
+
+    [Theory]
+    [InlineData("/var/lib/docker", true)]
+    [InlineData("/var/lib/docker/volumes/x/_data", true)]
+    [InlineData("/var/lib", true)]
+    [InlineData("/var/lib/dockerfoo", false)]
+    public void MountProblem_RefusesTheDockerDataDirectory(string host, bool refused)
+    {
+        Assert.Equal(refused, AgentRunProfile.MountProblem(host, "/x", true, Profile) is not null);
+    }
+
+    [Fact]
+    public void MountProblem_FollowsLinksAndJunctions_WhenThePathExists()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "aiboard-link-" + Guid.NewGuid().ToString("N")[..8]);
+        var profile = Path.Combine(root, "profile");
+        var secret = Path.Combine(profile, ".ssh");
+        var link = Path.Combine(root, "innocent");
+        Directory.CreateDirectory(secret);
+        try
+        {
+            try { Directory.CreateSymbolicLink(link, secret); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                return; // creating links needs a privilege this machine does not give the test user
+            }
+
+            Assert.NotNull(AgentRunProfile.MountProblem(link, "/x", true, profile));
+            Assert.NotNull(AgentRunProfile.MountProblem(Path.Combine(link, "key"), "/x", true, profile));
+            Assert.Null(AgentRunProfile.MountProblem(Path.Combine(root, "other"), "/x", true, profile));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     [Fact]
     public void MountProblem_IsCaseInsensitive_ForProfileDirs()
     {

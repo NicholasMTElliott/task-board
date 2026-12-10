@@ -310,7 +310,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 
 ### Phase 3: Safe by default
 
-- Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first). **Hardened profile and egress proxy built in P3-1a** ([plan](plans/P3-1-agent-isolation.md), D21): internal `aiboard-agents` network, allowlist proxy, read-only root, no capabilities, limits. Credential handling and the host broker are still open.
+- Hardened container profile, egress proxy, credential handling, host broker (non-GPU capability first). **Hardened profile and egress proxy built in P3-1a** ([plan](plans/P3-1-agent-isolation.md), D21): internal `aiboard-agents` network, allowlist proxy, read-only root, no capabilities, limits. Credential handling and the host broker are still open. **Follow-up after 2026-12-13** (Codex quota, GPU coordination): real cards for Claude (token and host-login), Codex and Qwen with their proxy logs, then tighten the provider wildcards in `allowlist.txt` to the hosts seen.
 - Remove the `--unsafe` host executors, the Docker socket mount, and host networking. **Docker socket mount and host networking removed in P3-1a** (the options are gone; a config that sets one fails at startup). The `--unsafe` host executors go in P3-1b, the next PR.
 - Model gateway as the only route to model providers, and a built-in tool allowlist per role (D18; [plan](plans/P3-research-and-tool-services.md) P3-a, P3-b). Subscription auth only on a single-user setup (D19, P3-c).
 - Then two Phase 3b tracks from the same plan: a read-only research agent (web reader, untrusted research section, Research Review gate), and Tripo through the host broker with credit approvals.

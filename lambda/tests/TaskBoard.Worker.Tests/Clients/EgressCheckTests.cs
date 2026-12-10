@@ -96,6 +96,37 @@ public class EgressCheckTests
         await Check(withLlm).EnsureAsync(needsLlmNet: true, CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(typeof(TimeoutException))]
+    [InlineData(typeof(System.ComponentModel.Win32Exception))]
+    [InlineData(typeof(InvalidOperationException))]
+    [InlineData(typeof(IOException))]
+    [InlineData(typeof(CliInfrastructureException))]
+    public async Task AnyDockerCallFailure_BecomesEgressUnavailable_OnEitherCall(Type exceptionType)
+    {
+        foreach (var failOn in new[] { "network", "inspect" })
+        {
+            ProcessRunnerDelegate run = (_, args, _, _, _, _, _, _, _) =>
+                args[0] == failOn
+                    ? throw (Exception)Activator.CreateInstance(exceptionType, "boom")!
+                    : Task.FromResult(args[0] == "network" ? InternalNet : (0, $"true|{Networks}", ""));
+
+            var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+                Check(run).EnsureAsync(false, CancellationToken.None));
+            Assert.Contains("pwsh scripts/egress-proxy.ps1 up", ex.Message);
+        }
+    }
+
+    [Fact]
+    public async Task CallerCancellation_IsNotWrapped()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        ProcessRunnerDelegate run = (_, _, _, _, ct, _, _, _, _) => throw new OperationCanceledException(ct);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Check(run).EnsureAsync(false, cts.Token));
+    }
+
     // ── executors: the check runs before any container, a failure never starts docker run ──
 
     private sealed class FailingCheck : IEgressCheck

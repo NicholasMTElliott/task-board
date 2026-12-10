@@ -942,7 +942,8 @@ if (mode == "validation")
     var dockerImageProbe = scope.ServiceProvider.GetRequiredService<IDockerImageProbe>();
     var runnerLogger = scope.ServiceProvider.GetRequiredService<ILogger<ValidationRunner>>();
     // A real check here (the registered one is a no-op outside agent and polling modes).
-    var validationRunner = new ValidationRunner(workflowCfg, dockerImageProbe, runnerLogger, new EgressCheck(enabled: true));
+    var validationRunner = new ValidationRunner(workflowCfg, dockerImageProbe, runnerLogger,
+        new EgressCheck(enabled: true), builder.Configuration["AgentExecutor"]);
 
     var exitCode = await validationRunner.RunAsync(CancellationToken.None);
     Environment.ExitCode = exitCode;

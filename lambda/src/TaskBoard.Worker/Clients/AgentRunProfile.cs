@@ -172,34 +172,122 @@ public static class AgentRunProfile
         if (!readOnly)
             return "operator mounts must be read-only (set ReadOnly: true). Agents may write only to the worktree, tmpfs and per-run credential mounts.";
 
-        var host = Normalize(hostPath);
-        if (host.Contains("docker.sock", StringComparison.OrdinalIgnoreCase) || host.Contains("pipe/docker_engine", StringComparison.OrdinalIgnoreCase))
+        var raw = hostPath.Trim().Replace('\\', '/');
+        if (raw.Contains("docker.sock", StringComparison.OrdinalIgnoreCase) || raw.Contains("pipe/docker_engine", StringComparison.OrdinalIgnoreCase))
             return $"'{hostPath}' is a Docker socket or pipe; agents never get Docker control.";
-        if (Normalize(containerPath).Contains("docker.sock", StringComparison.OrdinalIgnoreCase))
+        if (containerPath.Replace('\\', '/').Contains("docker.sock", StringComparison.OrdinalIgnoreCase))
             return $"container path '{containerPath}' names a Docker socket.";
 
+        var forms = Forms(hostPath, out var problem);
+        if (problem is not null) return $"'{hostPath}' {problem}";
+
         var profile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var forbidden = new List<string> { "/var/run", "/run" };
+        var forbidden = new List<string> { "/var/run", "/run", "/var/lib/docker" };
         if (!string.IsNullOrWhiteSpace(profile))
         {
-            var p = Normalize(profile);
-            foreach (var dir in new[] { ".aiboard", ".claude", ".codex", ".ssh" })
-                forbidden.Add($"{p}/{dir}");
+            foreach (var p in Forms(profile, out _))
+                foreach (var dir in new[] { ".aiboard", ".claude", ".codex", ".ssh" })
+                    forbidden.Add($"{p}/{dir}");
         }
-        foreach (var f in forbidden)
+        foreach (var form in forms)
         {
-            if (Overlaps(host, f))
-                return $"'{hostPath}' is, contains or sits under '{f}', which agents must not see.";
+            if (form.Contains("docker.sock", StringComparison.OrdinalIgnoreCase))
+                return $"'{hostPath}' is a Docker socket; agents never get Docker control.";
+            foreach (var f in forbidden)
+            {
+                if (Overlaps(form, f))
+                    return $"'{hostPath}' is, contains or sits under '{f}', which agents must not see.";
+            }
         }
         return null;
     }
 
-    private static string Normalize(string path)
+    /// <summary>
+    /// The comparable forms of a host path: normalised (backslashes to slashes, <c>\\?\</c> stripped, <c>.</c> segments
+    /// dropped, trailing dots and spaces removed per segment); the same with <c>/c/</c>, <c>//c/</c>, <c>/mnt/c/</c>,
+    /// <c>/host_mnt/c/</c> folded to <c>C:/</c>; and, when the path exists and goes through a symlink or junction,
+    /// the resolved target. <paramref name="problem"/> is set (and the list empty) for a path that is not absolute,
+    /// contains a <c>..</c> segment, or is not a path at all (a Docker named volume).
+    /// </summary>
+    internal static IReadOnlyList<string> Forms(string path, out string? problem)
     {
+        problem = null;
         var s = path.Trim().Replace('\\', '/');
-        while (s.Contains("//", StringComparison.Ordinal)) s = s.Replace("//", "/", StringComparison.Ordinal);
-        if (s.Length > 1) s = s.TrimEnd('/');
-        return s;
+        if (s.StartsWith("//?/", StringComparison.Ordinal)) s = s[4..];
+        var drive = Regex.IsMatch(s, @"^[A-Za-z]:(/|$)");
+        if (!drive && !s.StartsWith('/'))
+        {
+            problem = Regex.IsMatch(s, @"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+                ? "is not a path: Docker named volumes are not allowed as operator mounts (use an absolute host path)."
+                : "is not an absolute path.";
+            return [];
+        }
+
+        var segments = new List<string>();
+        foreach (var seg in s.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var t = seg.TrimEnd('.', ' ');
+            if (seg.TrimEnd(' ') == ".." || (t.Length == 0 && seg.Contains("..", StringComparison.Ordinal)))
+            {
+                problem = "contains a '..' segment.";
+                return [];
+            }
+            if (t.Length == 0 || seg == ".") continue;
+            segments.Add(t);
+        }
+
+        var forms = new List<string>();
+        void Add(string f) { if (!forms.Contains(f, StringComparer.OrdinalIgnoreCase)) forms.Add(f); }
+
+        if (drive)
+        {
+            var rest = segments.Skip(1); // segments[0] is "C:"
+            Add($"{char.ToUpperInvariant(segments[0][0])}:/{string.Join('/', rest)}".TrimEnd('/'));
+        }
+        else
+        {
+            Add("/" + string.Join('/', segments));
+            // /c/..., /mnt/c/..., /host_mnt/c/... name the C: drive.
+            var i = segments.Count > 0 && (segments[0].Equals("mnt", StringComparison.OrdinalIgnoreCase)
+                                           || segments[0].Equals("host_mnt", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+            if (segments.Count > i && segments[i].Length == 1 && char.IsLetter(segments[i][0]))
+                Add($"{char.ToUpperInvariant(segments[i][0])}:/{string.Join('/', segments.Skip(i + 1))}".TrimEnd('/'));
+        }
+
+        // Links and junctions, when the path exists on this machine.
+        foreach (var f in forms.ToArray())
+        {
+            if (ResolveLinks(f) is { } resolved)
+                foreach (var r in Forms(resolved, out var rp).Take(rp is null ? 2 : 0)) Add(r);
+        }
+        return forms;
+    }
+
+    private static string? ResolveLinks(string path)
+    {
+        try
+        {
+            if (!Path.IsPathRooted(path)) return null;
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full) ?? "";
+            var cur = root;
+            var traversed = false;
+            foreach (var seg in full[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cur = Path.Combine(cur, seg);
+                FileSystemInfo? fi = Directory.Exists(cur) ? new DirectoryInfo(cur) : File.Exists(cur) ? new FileInfo(cur) : null;
+                if (fi?.LinkTarget is not null && fi.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                {
+                    cur = target.FullName;
+                    traversed = true;
+                }
+            }
+            return traversed ? cur : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool Overlaps(string host, string forbidden)

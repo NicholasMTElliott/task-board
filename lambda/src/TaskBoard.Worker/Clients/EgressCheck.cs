@@ -69,8 +69,25 @@ public sealed class EgressCheck(
         logger?.LogDebug("Egress check ok (proxy on {Networks})", string.Join(", ", attached.Order()));
     }
 
-    private Task<(int ExitCode, string Stdout, string Stderr)> Docker(string[] args, CancellationToken ct) =>
-        _run("docker", args, Directory.GetCurrentDirectory(), 20, ct, agentName: "Egress check");
+    /// <summary>
+    /// Runs one docker command. Any failure other than the caller's own cancellation (timeout, docker missing,
+    /// a Win32 error, anything) becomes <see cref="EgressUnavailableException"/>: the card stays, never Error.
+    /// </summary>
+    private async Task<(int ExitCode, string Stdout, string Stderr)> Docker(string[] args, CancellationToken ct)
+    {
+        try
+        {
+            return await _run("docker", args, Directory.GetCurrentDirectory(), 20, ct, agentName: "Egress check");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw Unavailable($"could not run `docker {args[0]}` ({ex.GetType().Name}: {First(ex.Message)}). Is Docker running? Fix: {FixUp}");
+        }
+    }
 
     private static EgressUnavailableException Unavailable(string reason) =>
         new($"Agent isolation is not in place: {reason}");

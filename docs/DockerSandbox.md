@@ -89,7 +89,7 @@ Example (in `appsettings.user.json`):
 | `TimeoutSeconds` | `7200` | Hard wall-clock cap |
 | `InactivityTimeoutSeconds` | `1200` | Stuck detector; kills the process when no stdout/stderr has appeared for N seconds. Set null to disable. |
 | `MaxBudgetUsd` | `10.00` | Per-invocation Claude CLI budget |
-| `AdditionalMounts` | `{}` | Extra mounts, each with `HostPath`, `ContainerPath` and `"ReadOnly": true` (required). Refused: a host path that is, contains or sits under `/var/run`, `/run`, any `docker.sock*`, the Docker named pipe, or your profile's `.aiboard`, `.claude`, `.codex`, `.ssh`. |
+| `AdditionalMounts` | `{}` | Extra mounts, each with `HostPath`, `ContainerPath` and `"ReadOnly": true` (required). The host path must be absolute (no named volumes) with no `..` segment. Refused: a path that is, contains or sits under `/var/run`, `/run`, `/var/lib/docker`, any `docker.sock*`, the Docker named pipe, or your profile's `.aiboard`, `.claude`, `.codex`, `.ssh`. The check folds `/c/`, `/mnt/c/`, `/host_mnt/c/`, `\\?\C:\` to `C:/`, ignores case, strips trailing dots and spaces per segment and follows symlinks and junctions that exist. |
 | `PerformanceVolumes` | `[]` | Workspace-relative dependency/cache directories to shadow with Docker named volumes. Use for reproducible hot paths such as `node_modules`, `.pnpm-store`, `.gradle`, `target`, or `.godot/imported`. Do not use for source or generated artifacts that must be committed. |
 | `PerformanceVolumeOwner` | `agent:agent` | Owner applied the first time a performance volume is initialized. Set to the image's non-root user/group, or empty to skip ownership initialization. |
 
@@ -115,7 +115,7 @@ Every agent container (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`
 agent container  ->  aiboard-agents (internal network, no route out)  ->  egress-proxy  ->  allowed hosts only
 ```
 
-- **`aiboard-agents`** is an internal Docker network (no gateway, no IPv6). Only the agent containers and the proxy are on it. Docker's embedded DNS answers container names; any other name has nowhere to be forwarded (the container is started with `--dns 192.0.2.1`, an address nothing answers).
+- **`aiboard-agents`** is an internal Docker network (Docker still assigns it a gateway address, but containers get no route out through it; no IPv6). Only the agent containers and the proxy are on it. Docker's embedded DNS answers container names; any other name has nowhere to be forwarded (the container is started with `--dns 192.0.2.1`, an address nothing answers).
 - **`egress-proxy`** is a Squid proxy (compose service `egress-proxy`, container `aiboard-egress-proxy`) beside Postgres. Agents get `HTTPS_PROXY`/`HTTP_PROXY` pointing at it. Its rules are in `docker/egress-proxy/squid.conf`: HTTPS (port 443 only) to hosts on the allowlist, plain HTTP to the local model hosts on port 8080 only, everything else denied. It does not cache and sends no forwarding headers.
 - **Default allowlist** (`docker/egress-proxy/allowlist.txt`): the model providers (`.anthropic.com`, `.claude.ai`, `.claude.com`, `.openai.com`, `.chatgpt.com`) and the package registries (`registry.npmjs.org`, `api.nuget.org`, `globalcdn.nuget.org`, `pypi.org`, `files.pythonhosted.org`) so agents can install dependencies.
 - **Not reachable:** the host (`host.docker.internal`, gateways), Postgres, the board API, the Cloudflare tunnel, other stacks, cloud metadata addresses. One known gap: agents on `aiboard-agents` can reach each other (concurrent cards, candidates).
@@ -127,21 +127,23 @@ Accepted for now, recorded as D21 in [Decisions](Decisions.md): an agent can sti
 `pwsh scripts/start.ps1 -Workspace <repo>` starts it for you. By hand:
 
 ```powershell
-pwsh scripts/egress-proxy.ps1 up        # create the owner dir, start the proxy, attach llm-net if it exists
+pwsh scripts/egress-proxy.ps1 up        # create the owner dir, start the proxy, test its config, attach llm-net if it exists
 pwsh scripts/egress-proxy.ps1 status    # running? on which networks?
 ```
+
+The proxy is in the compose profile `agents`, so a bare `docker compose up -d` never creates or recreates it (the script passes `--profile agents`). The Docker board (`scripts/board.ps1`) never touches it. The proxy mounts its configuration (`docker/egress-proxy`) from the checkout that ran `up`: run `up` again from the checkout you want it to follow (for example after moving to a new worktree).
 
 Before every agent run the worker checks that `aiboard-agents` exists and is internal and that the proxy runs on it. If not, the card stays in its column, the claim is released and the worker waits and retries; the log names the command to run. Nothing is sent to Error.
 
 ### Add a host
 
-Put one host per line in `%USERPROFILE%\.aiboard\egress\allowlist.txt` (create it if missing; `.example.com` = the domain and all subdomains), then reload:
+Put one host per line in `%USERPROFILE%\.aiboard\egress\allowlist.txt` (create it if missing), then reload. Rules, enforced by the script: host names only; at least two labels; an alphabetic last label (no IP addresses, ports, paths or wildcards); not a bare public suffix (`.com`, `co.uk`). `example.com` is that host; `.example.com` is the domain and all its subdomains.
 
 ```powershell
 pwsh scripts/egress-proxy.ps1 reconfigure
 ```
 
-The script refuses a file with a byte order mark, NUL bytes (UTF-16) or a line that is not a host name. The directory (not the file) is mounted into the proxy, read-only, so editors that replace the file are fine. Do not edit `docker/egress-proxy/allowlist.txt` for local needs.
+The script also refuses a file with a byte order mark or NUL bytes (UTF-16), and runs `squid -k parse` before it reloads (and at the end of `up`). A line that overlaps a shipped entry (`api.anthropic.com` next to `.anthropic.com`, or a duplicate) is harmless: squid starts and reloads normally. The directory (not the file) is mounted into the proxy, read-only, so editors that replace the file are fine. Do not edit `docker/egress-proxy/allowlist.txt` for local needs.
 
 ### Read the proxy log
 
@@ -151,7 +153,7 @@ Every allow and deny is logged:
 docker exec -u proxy aiboard-egress-proxy tail -n 50 /var/log/squid/access.log
 ```
 
-`TCP_TUNNEL/200 CONNECT api.anthropic.com:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`. If an agent fails with a network error, look here first, then add the host as above.
+`TCP_TUNNEL/200 CONNECT api.anthropic.com:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`; the healthcheck is not logged. Squid keeps 5 rotated files; `up` rotates the log when it is over 50 MB, and `pwsh scripts/egress-proxy.ps1 rotate` does it on demand. If an agent fails with a network error, look here first, then add the host as above.
 
 ### Limits and the filesystem
 

@@ -831,7 +831,7 @@ Setup: `pwsh scripts/start.ps1 -Workspace <repo> [-Project <slug>] [-Executor <k
 
 Facts that hold regardless:
 
-- Postgres comes up with `docker compose up -d`. Apply migrations with `docker compose run --rm migrate`.
+- Postgres comes up with `docker compose up -d postgres`. Apply migrations with `docker compose run --rm migrate`.
 - The worker needs `DbBoard:Project` and `Database:ConnectionString`. The project row is created on first card.
 - Per-project config lives in the project repo's `.aiboard/` (§4). Keep runtime files out of git:
 

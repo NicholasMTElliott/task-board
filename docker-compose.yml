@@ -78,14 +78,13 @@ services:
   egress-proxy:
     image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
     container_name: aiboard-egress-proxy
+    profiles: ["agents"]  # a bare `docker compose up -d` never creates or recreates it; scripts/egress-proxy.ps1 passes --profile agents
     restart: unless-stopped
     user: proxy
     entrypoint: ["/usr/sbin/squid"]
-    command: ["-f", "/etc/squid/squid.conf", "-NYC"]
+    command: ["-f", "/etc/aiboard/proxy/squid.conf", "-NYC"]
     volumes:
-      - ./docker/egress-proxy/squid.conf:/etc/squid/squid.conf:ro
-      - ./docker/egress-proxy/allowlist.txt:/etc/squid/allowlist.txt:ro
-      - ./docker/egress-proxy/local-models.txt:/etc/squid/local-models.txt:ro
+      - ./docker/egress-proxy:/etc/aiboard/proxy:ro  # config comes from the checkout that ran `up`
       - ${AIBOARD_EGRESS_DIR:-./.local-egress}:/etc/aiboard/egress:ro
       - egress_logs:/var/log/squid
     read_only: true

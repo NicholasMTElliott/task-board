@@ -71,6 +71,44 @@ public class ValidationRunnerEgressTests
     }
 
     [Fact]
+    public async Task ClaudeCliRole_WithTheDockerClaudeExecutor_RunsTheCheck()
+    {
+        var check = new RecordingCheck(fail: false);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, "docker-claude-cli")
+            .RunAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { false }, check.Calls);
+    }
+
+    [Fact]
+    public async Task RolesWithoutAProvider_DefaultToClaudeCli_AndAreCovered()
+    {
+        // workflow.classic.json names no provider: the record default (claude-cli) applies.
+        var cfg = Config("ignored") with
+        {
+            Roles = new Dictionary<string, WorkflowRole> { ["ba"] = new("m", "s", ["S"]) },
+        };
+        var check = new RecordingCheck(fail: false);
+
+        await new ValidationRunner(cfg, new NoProbe(), new CaptureLogger(), check, "docker-claude-cli")
+            .RunAsync(CancellationToken.None);
+
+        Assert.Single(check.Calls);
+    }
+
+    [Fact]
+    public async Task ClaudeCliRole_WithAnotherExecutor_SkipsTheCheck()
+    {
+        var check = new RecordingCheck(fail: true);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, "stub")
+            .RunAsync(CancellationToken.None);
+
+        Assert.Empty(check.Calls);
+    }
+
+    [Fact]
     public async Task NoDockerProvider_SkipsTheCheck()
     {
         var check = new RecordingCheck(fail: true);
