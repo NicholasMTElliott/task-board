@@ -67,14 +67,16 @@ public static class CliFailureHintDetector
     public static readonly IReadOnlyList<(string Pattern, string Category, string Hint)>
         ClaudeQwenSignatures = new (string, string, string)[]
     {
-        ("network llm-net not found", "Network",
-            "Docker network 'llm-net' does not exist. Start the local-llm compose project first: `cd ../local-llm && docker compose up -d`."),
+        ("network aiboard-agents not found", "Network",
+            "Docker network 'aiboard-agents' does not exist. Start the egress proxy, which creates it: `pwsh scripts/egress-proxy.ps1 up`."),
         ("could not resolve host", "Network",
-            "Sandbox could not resolve the llama-server hostname. Verify the sandbox is attached to llm-net and that the local-llm stack is up."),
+            "Sandbox could not resolve the llama-server hostname. The egress proxy resolves it on llm-net: check `pwsh scripts/egress-proxy.ps1 status` (the proxy must be attached to llm-net: `docker network connect llm-net aiboard-egress-proxy`) and that the local-llm stack is up."),
+        ("403 forbidden", "Network",
+            "The egress proxy denied the request. For local models only the hosts in docker/egress-proxy/local-models.txt on port 8080 are allowed (docs/DockerSandbox.md, Network and limits)."),
         ("connection refused", "Network",
             "llama-server refused the connection. Check `docker ps` for the llama-server container and that it is listening on the configured port."),
         ("no route to host", "Network",
-            "No route to llama-server. Likely a network-mode misconfiguration (llm-net not attached) or llama-server is not running."),
+            "No route to llama-server. Likely the egress proxy is down or not attached to llm-net (`pwsh scripts/egress-proxy.ps1 status`), or llama-server is not running."),
         ("model_not_found", "Model",
             "llama-server proxy reports an unknown model. Verify ANTHROPIC_MODEL matches an alias exposed by local-llm (e.g. qwen3.6-35b-a3b or qwen3.6-35b-a3b-think)."),
         ("model not found", "Model",

@@ -70,7 +70,7 @@ The practice agent writes placeholder output. To use Claude:
 pwsh scripts/start.ps1 -Workspace C:\code\practice -Executor docker-claude-cli
 ```
 
-The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree.
+The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree. The container has no route to your PC or the internet except through an allowlist proxy that `start.ps1` starts for you (model providers and the npm, NuGet and PyPI registries; add more hosts in `%USERPROFILE%\.aiboard\egress\allowlist.txt`, then `pwsh scripts/egress-proxy.ps1 reconfigure`). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
 
 The launcher offers only `stub` and `docker-claude-cli`: the board's workflow (`workflow.steps.json`) routes every role to Claude. Other executors need a workflow that routes to them; see [docs/DockerSandbox.md](docs/DockerSandbox.md) and the sibling docs.
 
@@ -133,6 +133,7 @@ The dev-login link is for local use only. Postgres uses the password `aiboard` a
 | Migrations fail | Read the last lines the script prints. `docker compose logs postgres` shows the database side. |
 | "Project '...' is not on the board" | The worker was started for a project that does not exist. Run `start.ps1 -Workspace <repo>`; it creates the project. |
 | "Author identity unknown" / agent commit fails | Set your git identity: `git config --global user.name "Your Name"` and `git config --global user.email you@example.com`. |
+| "The egress proxy is not available" / the first `-Workspace` run pulls an image | `-Workspace` now starts the agents' egress proxy (`ubuntu/squid`, pulled the first time) and agents run only behind it. Docker must be running; `pwsh scripts/egress-proxy.ps1 status` shows its state, [docs/DockerSandbox.md](docs/DockerSandbox.md) "Network and limits" explains it. |
 | Claude says "not logged in" | Run `claude` on this machine and log in, then start again. |
 | Browser shows 401/403 | Use the `Board:` link the script printed; it sets the dev-login cookie. |
 | Something else | API log: `~/.aiboard/logs/api-<time>.log` (on Windows `%USERPROFILE%\.aiboard\logs`). Logs older than 7 days are deleted on start. |

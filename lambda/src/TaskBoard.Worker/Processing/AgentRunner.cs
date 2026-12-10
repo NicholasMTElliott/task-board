@@ -1340,12 +1340,13 @@ public sealed partial class AgentRunner(
             // Rethrow so PollingRunner can back off, or Program.cs can handle cleanly
             throw;
         }
-        catch (ClaudeTokenUnavailableException tokenEx)
+        catch (AgentEnvironmentUnavailableException tokenEx)
         {
             // Handled like a rate limit: the card never leaves its column, the claim is released
             // by the caller, and the poller backs off. It never sends the card to Error.
+            // (The Claude token file or the egress proxy/network is unusable; the message names the fix.)
             logger.LogError(tokenEx,
-                "Claude token file is unusable for card {CardId} — releasing the claim; the card stays in {TriggerColumn}. {Message}",
+                "The agent environment is unusable for card {CardId} — releasing the claim; the card stays in {TriggerColumn}. {Message}",
                 cardId, targetCard.ColumnId, tokenEx.Message);
 
             if (gitBehavior == "discard")
@@ -2232,11 +2233,11 @@ public sealed partial class AgentRunner(
                 OutputSummary: BuildOutputSummary(gateResult));
             await SafeDbCallAsync(() => runStore.SaveStepResultAsync(gateRecord, cancellationToken));
         }
-        catch (Exception ex) when (ex is not (SecretLeakException or ClaudeTokenUnavailableException or OperationCanceledException))
+        catch (Exception ex) when (ex is not (SecretLeakException or AgentEnvironmentUnavailableException or OperationCanceledException))
         {
             // Gate check infrastructure failure is non-blocking.
             // A leaked token and an unusable token file are not: they propagate (SecretLeakException sends
-            // the card to Error; ClaudeTokenUnavailableException leaves it in its column). Neither is
+            // the card to Error; AgentEnvironmentUnavailableException leaves it in its column). Neither is
             // cancellation or a lost claim (ClaimLostException is an OperationCanceledException): the run stops.
             logger.LogError(ex, "Gate check failed to execute for card {CardId} — proceeding without verification", cardId);
             var gateIdentity = $"(via {agentIdentity.FormatAgentName(gateActualProvider, gateActualModel)})";
@@ -2764,7 +2765,7 @@ public sealed partial class AgentRunner(
                     return (sessionResult, (int)sw.ElapsedMilliseconds);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException
-                    and not SecretLeakException and not ClaudeTokenUnavailableException)
+                    and not SecretLeakException and not AgentEnvironmentUnavailableException)
                 {
                     sw.Stop();
                     logger.LogWarning(ex,

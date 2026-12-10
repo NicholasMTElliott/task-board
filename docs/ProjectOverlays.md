@@ -20,12 +20,12 @@ Your project ships a tiny `Dockerfile` that does `FROM aiboard-X-sandbox:latest`
 
 aiboard's executors don't care what's in the image as long as the agent CLI is on PATH and the `agent` user (UID 1000) is the runtime user — both inherited from the upstream base. Everything else you add is yours.
 
-If the project tooling itself runs Docker, split the work in two places:
+Two rules from the hardened run profile ([DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits)) shape what an overlay can do:
 
-- Overlay image: install Docker CLI / Compose.
-- Runtime config: set `DockerAgents:<Provider>:MountHostDockerSocket = true` so the sandbox can reach the host daemon.
+- **Nothing baked under `/home/agent` survives.** A tmpfs covers the home directory at run time. Install tools in `/usr/local`, `/opt` or similar in the Dockerfile; the root filesystem is read-only at run time, so installing into `/usr` while the agent runs fails.
+- **The agent has no Docker.** There is no Docker socket and no `MountHostDockerSocket` option any more, and the container has no route to the internet except through the egress proxy (model providers and the npm, NuGet and PyPI registries by default; add hosts in `~/.aiboard/egress/allowlist.txt`). Tooling that needs a daemon, a database or another service cannot run inside the sandbox; use a check command or a tool service outside it (Phase 3).
 
-A Dockerfile cannot grant daemon access by itself. The socket mount is a runtime `docker run -v /var/run/docker.sock:/var/run/docker.sock` decision and gives the agent host-Docker control. If the sandbox user cannot read/write the socket, keep the runtime user as `agent` and add the socket's group id with `DockerAgents:<Provider>:GroupAdd`. Do not set `ContainerUser` to `root`; Claude CLI rejects bypass-permissions mode under root/sudo, and other CLIs can drift to `/root` for credentials.
+Do not set `ContainerUser` to `root`; Claude CLI rejects bypass-permissions mode under root/sudo, and other CLIs can drift to `/root` for credentials. Overlay images must keep the agent user at the uid/gid set by `DockerAgents:<Provider>:AgentUid`/`AgentGid` (default 1000).
 
 ---
 

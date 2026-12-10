@@ -162,18 +162,20 @@ Most operators will only edit a small subset of keys. A complete annotated examp
       "TimeoutSeconds": 7200,
       "InactivityTimeoutSeconds": 1200,
       "MaxBudgetUsd": 10.00,
-      "NetworkMode": "host",                     // host | llm-net | task-board_default | <other>
-      "MemoryLimit": null,                       // e.g. "4g"
-      "CpuLimit": null,                          // e.g. "2.0"
-      "ContainerUser": "",                       // empty = image default
-      "GroupAdd": [],                            // docker run --group-add entries
-      "MountHostDockerSocket": false,            // true => -v /var/run/docker.sock:/var/run/docker.sock
-      "HostDockerSocketPath": "/var/run/docker.sock",
-      "ContainerDockerSocketPath": "/var/run/docker.sock",
+      "MemoryLimit": "6g",                       // hardened profile (all Docker agents); blank/0 is a startup error
+      "CpuLimit": "2",
+      "PidsLimit": 1024,
+      "TmpSize": "512m",                         // tmpfs at /tmp
+      "HomeSize": "1g",                          // tmpfs at /home/agent (nothing baked there survives)
+      "AgentUid": 1000, "AgentGid": 1000,        // owner of the tmpfs home; a numeric ContainerUser wins
+      "ContainerUser": "",                       // empty = image default (never root)
+      // Removed (P3-1, startup error if present): NetworkMode, MountHostDockerSocket,
+      // HostDockerSocketPath, ContainerDockerSocketPath, GroupAdd. Agents always run on the internal
+      // `aiboard-agents` network behind the egress proxy: docs/DockerSandbox.md -> Network and limits.
       "PromptMountPoint": "/mnt/aiboard/prompts",
       "CredentialPath": null,                    // auto-detect ~/.claude when null
       "CredentialMountPoint": null,
-      "AdditionalMounts": {},                    // operator-supplied static mounts
+      "AdditionalMounts": {},                    // operator mounts; ReadOnly: true required; docker.sock, /run, ~/.aiboard etc. refused
       "PerformanceVolumes": [],                  // opt-in named-volume overlays for hot dependency/cache dirs
       "PerformanceVolumeOwner": "agent:agent"    // owner applied on first volume init; empty disables chown
     },
@@ -181,8 +183,6 @@ Most operators will only edit a small subset of keys. A complete annotated examp
     // Required when AgentExecutor=docker-claude-qwen OR a role uses provider=docker-claude-qwen
     "ClaudeQwen": {                              // section: DockerAgents:ClaudeQwen
       "ImageName": "aiboard-agent-sandbox:latest",   // reuses the Claude sandbox
-      "NetworkMode": "llm-net",
-      "MountHostDockerSocket": false,
       "ContainerNamePrefix": "aiboard-cq",
       "ProviderBaseUrl": "http://llama-server:8080", // NO /v1 suffix (Anthropic adapter appends it)
       "AuthToken": "local",
@@ -831,7 +831,7 @@ Setup: `pwsh scripts/start.ps1 -Workspace <repo> [-Project <slug>] [-Executor <k
 
 Facts that hold regardless:
 
-- Postgres comes up with `docker compose up -d`. Apply migrations with `docker compose run --rm migrate`.
+- Postgres comes up with `docker compose up -d postgres`. Apply migrations with `docker compose run --rm migrate`.
 - The worker needs `DbBoard:Project` and `Database:ConnectionString`. The project row is created on first card.
 - Per-project config lives in the project repo's `.aiboard/` (§4). Keep runtime files out of git:
 

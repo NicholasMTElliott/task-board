@@ -46,47 +46,40 @@ public abstract class DockerAgentOptionsBase
     public string ContainerUser { get; set; } = "";
 
     /// <summary>
-    /// Supplementary groups to add to the container process. Forwarded to
-    /// <c>docker run --group-add</c>. Useful for granting the non-root agent
-    /// user access to a mounted Docker socket without running the agent as root.
+    /// Container memory limit (<c>--memory</c>). The tmpfs mounts count against it. Blank or 0 is a startup error;
+    /// raise it when an agent run is OOM-killed (exit 137).
     /// </summary>
-    public List<string> GroupAdd { get; set; } = [];
+    public string MemoryLimit { get; set; } = "6g";
 
-    /// <summary>Optional container memory limit (e.g., "4g"). Null = no limit.</summary>
-    public string? MemoryLimit { get; set; }
+    /// <summary>CPU limit (<c>--cpus</c>). Blank or 0 is a startup error.</summary>
+    public string CpuLimit { get; set; } = "2";
 
-    /// <summary>Optional CPU limit (e.g., "2.0"). Null = no limit.</summary>
-    public string? CpuLimit { get; set; }
+    /// <summary>Process limit (<c>--pids-limit</c>). Must be positive.</summary>
+    public int PidsLimit { get; set; } = 1024;
+
+    /// <summary>Size of the writable tmpfs at <c>/tmp</c> (e.g. "512m").</summary>
+    public string TmpSize { get; set; } = "512m";
 
     /// <summary>
-    /// Container network mode. Default "host" allows web access.
-    /// Use "none" for full network isolation.
+    /// Size of the writable tmpfs at <c>/home/agent</c> (e.g. "1g"). Nothing an image bakes under /home/agent
+    /// survives: the tmpfs hides it.
     /// </summary>
-    public string NetworkMode { get; set; } = "host";
+    public string HomeSize { get; set; } = "1g";
 
     /// <summary>
-    /// When true, bind-mounts the host Docker daemon socket into the agent
-    /// container so project commands such as <c>docker compose up</c> can run
-    /// from inside the sandbox. This intentionally grants host-Docker control
-    /// to the agent; leave false unless the project workflow requires Docker.
+    /// uid that owns the tmpfs home. Used when <see cref="ContainerUser"/> is empty or not numeric; it must match
+    /// the user the sandbox image runs as (its AGENT_UID build arg).
     /// </summary>
-    public bool MountHostDockerSocket { get; set; }
+    public int AgentUid { get; set; } = 1000;
 
-    /// <summary>
-    /// Host-side Docker socket path mounted when
-    /// <see cref="MountHostDockerSocket"/> is true.
-    /// </summary>
-    public string HostDockerSocketPath { get; set; } = "/var/run/docker.sock";
-
-    /// <summary>
-    /// Container-side Docker socket path mounted when
-    /// <see cref="MountHostDockerSocket"/> is true.
-    /// </summary>
-    public string ContainerDockerSocketPath { get; set; } = "/var/run/docker.sock";
+    /// <summary>gid that owns the tmpfs home; see <see cref="AgentUid"/> (AGENT_GID build arg).</summary>
+    public int AgentGid { get; set; } = 1000;
 
     /// <summary>
     /// Additional volume mounts passed to <c>docker run -v</c>.
-    /// Key: a human-readable label for logging; value: mount details.
+    /// Key: a human-readable label for logging; value: mount details. Each must be <c>ReadOnly</c> and may not be
+    /// or contain the Docker socket, /var/run, /run, or the user profile's .aiboard, .claude, .codex or .ssh
+    /// (<see cref="AgentRunProfile.ValidateAdditionalMounts"/>).
     /// </summary>
     public Dictionary<string, DockerMount> AdditionalMounts { get; set; } = [];
 

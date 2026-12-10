@@ -220,16 +220,16 @@ public sealed class PollingRunner(
                 try { await Task.Delay(rateLimitDelay, idleToken); }
                 catch (OperationCanceledException) { break; }
             }
-            catch (ClaudeTokenUnavailableException ex)
+            catch (AgentEnvironmentUnavailableException ex)
             {
                 // Like a rate limit: the card stays in its column and the poller backs off. The owner fixes
-                // the file (the next run reads it again), so there is nothing to restart.
+                // the token file or starts the egress proxy (the next run checks again), so there is nothing to restart.
                 consecutiveErrors++;
                 var tokenDelay = ComputeErrorDelay(pollInterval, consecutiveErrors);
                 logger.LogError(ex,
-                    "Claude token file is unusable (cycle {Cycle}, consecutive errors: {ConsecutiveErrors}). " +
+                    "The agent environment is unusable: {Message} (cycle {Cycle}, consecutive errors: {ConsecutiveErrors}). " +
                     "The card stays in its column. Waiting {DelaySec}s before retry",
-                    totalCycles, consecutiveErrors, tokenDelay.TotalSeconds);
+                    ex.Message, totalCycles, consecutiveErrors, tokenDelay.TotalSeconds);
 
                 try { await Task.Delay(tokenDelay, idleToken); }
                 catch (OperationCanceledException) { break; }

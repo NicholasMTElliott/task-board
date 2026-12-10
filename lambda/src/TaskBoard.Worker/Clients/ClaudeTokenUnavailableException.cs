@@ -10,4 +10,4 @@ namespace TaskBoard.Worker.Clients;
 /// released and the poller backs off. It never sends a card to Error, and it never triggers
 /// role fallback (a fallback provider cannot fix the owner's token file).
 /// </remarks>
-public sealed class ClaudeTokenUnavailableException(string message) : InvalidOperationException(message);
+public sealed class ClaudeTokenUnavailableException(string message) : AgentEnvironmentUnavailableException(message);

@@ -27,9 +27,8 @@ public sealed class DockerClaudeQwenAgentOptions : DockerAgentOptionsBase
         // Reuse the existing Claude sandbox image — the CLI binary is already
         // installed and the Qwen targeting is purely runtime env-var work.
         ImageName = "aiboard-agent-sandbox:latest";
-        // Must attach to llm-net so the container resolves `llama-server` via
-        // its bridge-network DNS name.
-        NetworkMode = "llm-net";
+        // The container is not on llm-net: the egress proxy (attached to llm-net) resolves `llama-server` and
+        // allows only that host on port 8080 (docs/DockerSandbox.md, "Network and limits").
         // Distinct prefix so the orphan-detection log can tell at a glance
         // whether a leftover container came from real-Anthropic, Qwen-target
         // Claude runs. Still starts with `aiboard-` so the
@@ -42,8 +41,8 @@ public sealed class DockerClaudeQwenAgentOptions : DockerAgentOptionsBase
     /// <summary>
     /// Bare host:port of the local llama.cpp proxy (no <c>/v1</c> suffix —
     /// Claude CLI's Anthropic Messages adapter appends <c>/v1/messages</c>
-    /// itself). Default <c>http://llama-server:8080</c> matches the service
-    /// DNS name on the <c>llm-net</c> bridge network.
+    /// itself). Default <c>http://llama-server:8080</c> is the host name the egress
+    /// proxy resolves on <c>llm-net</c> (plain HTTP through the proxy, port 8080 only).
     /// </summary>
     public string ProviderBaseUrl { get; set; } = "http://llama-server:8080";
 

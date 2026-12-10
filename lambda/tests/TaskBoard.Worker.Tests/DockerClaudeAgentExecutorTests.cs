@@ -11,12 +11,9 @@ public class DockerClaudeAgentExecutorTests
         string promptMountPoint = "/mnt/aiboard/prompts",
         decimal maxBudgetUsd = 10.00m,
         Dictionary<string, DockerMount>? additionalMounts = null,
-        string networkMode = "host",
-        string? memoryLimit = null,
-        string? cpuLimit = null,
+        string memoryLimit = "6g",
+        string cpuLimit = "2",
         string containerUser = "",
-        List<string>? groupAdd = null,
-        bool mountHostDockerSocket = false,
         List<string>? performanceVolumes = null)
     {
         var opts = Options.Create(new DockerClaudeAgentOptions
@@ -26,12 +23,9 @@ public class DockerClaudeAgentExecutorTests
             MaxBudgetUsd = maxBudgetUsd,
             ContainerNamePrefix = "aiboard-run",
             AdditionalMounts = additionalMounts ?? [],
-            NetworkMode = networkMode,
             MemoryLimit = memoryLimit,
             CpuLimit = cpuLimit,
             ContainerUser = containerUser,
-            GroupAdd = groupAdd ?? [],
-            MountHostDockerSocket = mountHostDockerSocket,
             PerformanceVolumes = performanceVolumes ?? [],
         });
         return new DockerClaudeAgentExecutor(opts, TaskBoard.Worker.Tests.Helpers.TestProject.Key,
@@ -265,8 +259,8 @@ public class DockerClaudeAgentExecutorTests
             ["workspace"] = new DockerMount
             {
                 HostPath = "/host/workspace",
-                ContainerPath = "/workspace",
-                ReadOnly = false,
+                ContainerPath = "/extra",
+                ReadOnly = true,
             }
         };
         var executor = CreateExecutor(additionalMounts: mounts);
@@ -283,9 +277,8 @@ public class DockerClaudeAgentExecutorTests
         Assert.Equal(2, vIndices.Count);
         // First mount: system prompt (read-only)
         Assert.Contains(":ro", dockerArgs[vIndices[0] + 1]);
-        // Second mount: workspace (not read-only)
-        Assert.DoesNotContain(":ro", dockerArgs[vIndices[1] + 1]);
-        Assert.Contains("/host/workspace:/workspace", dockerArgs[vIndices[1] + 1]);
+        // Second mount: the operator mount (always read-only)
+        Assert.Equal("/host/workspace:/extra:ro", dockerArgs[vIndices[1] + 1]);
     }
 
     [Fact]
@@ -343,14 +336,51 @@ public class DockerClaudeAgentExecutorTests
     }
 
     [Fact]
-    public void BuildDockerArgumentList_MountHostDockerSocket_AddsWritableSocketMount()
+    public void BuildDockerArgumentList_NeverMountsTheDockerSocketOrAddsGroups()
     {
-        var executor = CreateExecutor(mountHostDockerSocket: true);
+        var executor = CreateExecutor();
         var dockerArgs = executor.BuildDockerArgumentList(
             "container1", "", ["--print"]);
 
-        Assert.Contains("/var/run/docker.sock:/var/run/docker.sock", dockerArgs);
-        Assert.DoesNotContain("/var/run/docker.sock:/var/run/docker.sock:ro", dockerArgs);
+        Assert.DoesNotContain(dockerArgs, a => a.Contains("docker.sock"));
+        Assert.DoesNotContain("--group-add", dockerArgs);
+    }
+
+    [Fact]
+    public void BuildDockerArgumentList_ContainsTheRunProfileVerbatim()
+    {
+        var executor = CreateExecutor();
+        var dockerArgs = executor.BuildDockerArgumentList("c1", "/host/prompts", ["--print"]);
+
+        var profile = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude);
+        var start = Array.IndexOf(dockerArgs, "--name") + 2;
+        Assert.Equal(profile, dockerArgs.Skip(start).Take(profile.Count));
+        Assert.DoesNotContain("host", dockerArgs.Skip(Array.IndexOf(dockerArgs, "--network")).Take(2));
+    }
+
+    [Fact]
+    public void BuildDockerArgumentList_RefusesAWritableOperatorMount()
+    {
+        var executor = CreateExecutor(additionalMounts: new()
+        {
+            ["data"] = new DockerMount { HostPath = "/host/data", ContainerPath = "/data", ReadOnly = false },
+        });
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            executor.BuildDockerArgumentList("c1", "/host/prompts", ["--print"]));
+        Assert.Contains("read-only", ex.Message);
+    }
+
+    [Fact]
+    public void BuildDockerArgumentList_RefusesTheDockerSocketAsAnOperatorMount()
+    {
+        var executor = CreateExecutor(additionalMounts: new()
+        {
+            ["sock"] = new DockerMount { HostPath = "/var/run/docker.sock", ContainerPath = "/var/run/docker.sock", ReadOnly = true },
+        });
+
+        Assert.Throws<InvalidOperationException>(() =>
+            executor.BuildDockerArgumentList("c1", "/host/prompts", ["--print"]));
     }
 
     [Fact]
@@ -372,38 +402,30 @@ public class DockerClaudeAgentExecutorTests
     // ── BuildDockerArgumentList — network, resource limits, user ─────────────
 
     [Fact]
-    public void BuildDockerArgumentList_NetworkModeHost_PassesNetworkHostFlag()
+    public void BuildDockerArgumentList_AlwaysUsesTheInternalAgentNetwork()
     {
-        var executor = CreateExecutor(networkMode: "host");
+        var executor = CreateExecutor();
         var dockerArgs = executor.BuildDockerArgumentList(
             "c1", "/host/prompts", ["--print"]);
 
         var idx = Array.IndexOf(dockerArgs, "--network");
         Assert.True(idx >= 0, "Expected --network flag");
-        Assert.Equal("host", dockerArgs[idx + 1]);
+        Assert.Equal("aiboard-agents", dockerArgs[idx + 1]);
+        Assert.Single(dockerArgs, "--network");
+        Assert.DoesNotContain("host", dockerArgs.Where((_, i) => i > 0 && dockerArgs[i - 1] == "--network"));
     }
 
     [Fact]
-    public void BuildDockerArgumentList_CustomNetworkMode_PassesConfiguredValue()
+    public void BuildDockerArgumentList_BlankOrZeroLimits_AreRefused()
     {
-        // e.g. an operator pointing the sandbox at a docker-compose network by name.
-        var executor = CreateExecutor(networkMode: "task-board_default");
-        var dockerArgs = executor.BuildDockerArgumentList(
-            "c1", "/host/prompts", ["--print"]);
-
-        var idx = Array.IndexOf(dockerArgs, "--network");
-        Assert.True(idx >= 0, "Expected --network flag");
-        Assert.Equal("task-board_default", dockerArgs[idx + 1]);
-    }
-
-    [Fact]
-    public void BuildDockerArgumentList_EmptyNetworkMode_OmitsNetworkFlag()
-    {
-        var executor = CreateExecutor(networkMode: "");
-        var dockerArgs = executor.BuildDockerArgumentList(
-            "c1", "/host/prompts", ["--print"]);
-
-        Assert.DoesNotContain("--network", dockerArgs);
+        foreach (var bad in new[] { "", "0", " ", "0g" })
+        {
+            var executor = CreateExecutor(memoryLimit: bad);
+            Assert.Throws<InvalidOperationException>(() =>
+                executor.BuildDockerArgumentList("c1", "/host/prompts", ["--print"]));
+        }
+        Assert.Throws<InvalidOperationException>(() =>
+            CreateExecutor(cpuLimit: "0").BuildDockerArgumentList("c1", "/host/prompts", ["--print"]));
     }
 
     [Fact]
@@ -418,15 +440,6 @@ public class DockerClaudeAgentExecutorTests
         Assert.Equal("4g", dockerArgs[idx + 1]);
     }
 
-    [Fact]
-    public void BuildDockerArgumentList_NoMemoryLimit_OmitsMemoryFlag()
-    {
-        var executor = CreateExecutor(memoryLimit: null);
-        var dockerArgs = executor.BuildDockerArgumentList(
-            "c1", "/host/prompts", ["--print"]);
-
-        Assert.DoesNotContain("--memory", dockerArgs);
-    }
 
     [Fact]
     public void BuildDockerArgumentList_CpuLimit_PassesCpusFlag()
@@ -440,15 +453,6 @@ public class DockerClaudeAgentExecutorTests
         Assert.Equal("2.0", dockerArgs[idx + 1]);
     }
 
-    [Fact]
-    public void BuildDockerArgumentList_NoCpuLimit_OmitsCpusFlag()
-    {
-        var executor = CreateExecutor(cpuLimit: null);
-        var dockerArgs = executor.BuildDockerArgumentList(
-            "c1", "/host/prompts", ["--print"]);
-
-        Assert.DoesNotContain("--cpus", dockerArgs);
-    }
 
     [Fact]
     public void BuildDockerArgumentList_ContainerUser_PassesUserFlag()
@@ -463,24 +467,6 @@ public class DockerClaudeAgentExecutorTests
     }
 
     [Fact]
-    public void BuildDockerArgumentList_GroupAdd_PassesGroupAddFlags()
-    {
-        var executor = CreateExecutor(groupAdd: ["998", "docker"]);
-        var dockerArgs = executor.BuildDockerArgumentList(
-            "c1", "/host/prompts", ["--print"]);
-
-        var indexes = dockerArgs
-            .Select((value, index) => (value, index))
-            .Where(x => x.value == "--group-add")
-            .Select(x => x.index)
-            .ToArray();
-
-        Assert.Equal(2, indexes.Length);
-        Assert.Equal("998", dockerArgs[indexes[0] + 1]);
-        Assert.Equal("docker", dockerArgs[indexes[1] + 1]);
-    }
-
-    [Fact]
     public void BuildDockerArgumentList_EmptyContainerUser_OmitsUserFlag()
     {
         var executor = CreateExecutor(containerUser: "");
@@ -488,6 +474,16 @@ public class DockerClaudeAgentExecutorTests
             "c1", "/host/prompts", ["--print"]);
 
         Assert.DoesNotContain("--user", dockerArgs);
+    }
+
+    [Fact]
+    public void BuildDockerArgumentList_NumericContainerUser_OwnsTheTmpfsHome()
+    {
+        var executor = CreateExecutor(containerUser: "1001:1002");
+        var dockerArgs = executor.BuildDockerArgumentList(
+            "c1", "/host/prompts", ["--print"]);
+
+        Assert.Contains(dockerArgs, a => a.StartsWith("/home/agent:") && a.EndsWith("uid=1001,gid=1002"));
     }
 
     // ── TranslateSystemPromptPath ─────────────────────────────────────────────

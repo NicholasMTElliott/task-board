@@ -26,7 +26,8 @@ public sealed class DockerClaudeQwenAgentExecutor(
     ProjectKey project,
     ILogger<DockerClaudeQwenAgentExecutor> logger,
     DockerClaudeQwenMountBuilder? mountBuilder = null,
-    ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
+    ProcessRunnerDelegate? processRunner = null,
+    IEgressCheck? egressCheck = null) : IAgentExecutor
 {
     private readonly DockerClaudeQwenAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -41,6 +42,9 @@ public sealed class DockerClaudeQwenAgentExecutor(
     public async Task<AgentResult> ExecuteAsync(
         AgentExecutionContext context, CancellationToken cancellationToken)
     {
+        // Internal network + egress proxy (attached to llm-net for the local model) must be in place.
+        if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: true, cancellationToken);
+
         var containerName = BuildContainerName(context.TargetCardId);
 
         // Per-call model selection: workflow role's Model wins over the
@@ -191,6 +195,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
                 if (hint is not null) detail.Append($"\n[Hint] {hint.Category}: {hint.Hint}");
                 if (!string.IsNullOrEmpty(stderrSnippet)) detail.Append($"\nStderr: {stderrSnippet}");
                 if (!string.IsNullOrEmpty(stdoutSnippet)) detail.Append($"\nStdout: {stdoutSnippet}");
+                if (exitCode == 137) detail.Append(AgentRunProfile.KilledHint(_options, DockerClaudeQwenAgentOptions.SectionName));
 
                 if (IsDockerExitCode(exitCode)
                     || ClaudeAgentExecutor.IsInfrastructureExitCode(exitCode))
@@ -375,44 +380,15 @@ public sealed class DockerClaudeQwenAgentExecutor(
             "--name", containerName,
         };
 
-        if (!string.IsNullOrWhiteSpace(_options.NetworkMode))
-        {
-            args.Add("--network");
-            args.Add(_options.NetworkMode);
-        }
-        if (!string.IsNullOrWhiteSpace(_options.MemoryLimit))
-        {
-            args.Add("--memory");
-            args.Add(_options.MemoryLimit);
-        }
-        if (!string.IsNullOrWhiteSpace(_options.CpuLimit))
-        {
-            args.Add("--cpus");
-            args.Add(_options.CpuLimit);
-        }
+        // Hardened profile: internal network + proxy, caps dropped, read-only root, tmpfs, limits.
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.ClaudeQwen));
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
         {
             args.Add("--user");
             args.Add(_options.ContainerUser);
         }
-        foreach (var group in _options.GroupAdd.Where(g => !string.IsNullOrWhiteSpace(g)))
-        {
-            args.Add("--group-add");
-            args.Add(group);
-        }
 
-        if (_options.MountHostDockerSocket)
-        {
-            AddVolumeMount(
-                args,
-                "host Docker socket",
-                new DockerMount
-                {
-                    HostPath = _options.HostDockerSocketPath,
-                    ContainerPath = _options.ContainerDockerSocketPath,
-                    ReadOnly = false,
-                });
-        }
+        AgentRunProfile.ValidateAdditionalMounts(_options);
 
         if (mountContext is not null)
         {

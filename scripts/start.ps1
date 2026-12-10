@@ -8,6 +8,7 @@
   Ctrl+C once: the worker finishes its current card and exits; then the API stops (only if this script started it).
   Ctrl+C twice: the worker quits at once. Postgres keeps running (docker compose stop).
   Logs and the API process record live under ~/.aiboard/ (logs/, run/). The record holds the dev-login key and is owner-only.
+  With -Workspace it also starts the agents' egress proxy (scripts/egress-proxy.ps1; owner allowlist in ~/.aiboard/egress/).
 
 .PARAMETER Workspace
   Git repo the agents work on. Without it: database + API only, no worker.
@@ -290,6 +291,13 @@ try {
         else { Invoke-Native 'Migrations (docker compose run --rm migrate)' { docker compose run --rm migrate } | Out-Null }
     }
     finally { Pop-Location }
+
+    # Agents run on the internal network aiboard-agents; the allowlist proxy is their only way out (docs/DockerSandbox.md).
+    if ($Workspace) {
+        Write-Step 'Starting the egress proxy'
+        & (Join-Path $PSScriptRoot 'egress-proxy.ps1') up
+        if ($LASTEXITCODE -ne 0) { Stop-Script 'The egress proxy is not available. Fix the message above and run again.' }
+    }
 
     # -----------------------------------------------------------------------------------------
     # 3. Port ownership: decide reuse / stale / refuse under the per-port lock

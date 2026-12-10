@@ -272,7 +272,7 @@ All of a card's questions stay expanded; there is no one-at-a-time pager, so you
 The UI has Playwright tests that drive a real browser against the real API and Postgres. They check what matters for this owner: the queue order, that decisions lead with the bottom line, that sending things back requires a note, keyboard use, phone layout, dark mode, and WCAG AA (via axe), including colour contrast.
 
 ```powershell
-docker compose up -d          # Postgres
+docker compose up -d postgres  # Postgres (name the service: the egress proxy is a separate profile)
 cd web
 npm run test:e2e              # builds the UI, starts the API on :5099, runs the tests
 npx playwright show-report    # details and traces for failures

@@ -151,7 +151,7 @@ internal static class SecretTripwire
             result = await call();
         }
         catch (Exception ex) when (SecretRedactor.HasSecrets
-            && ex is not (SecretLeakException or ClaudeTokenUnavailableException))
+            && ex is not (SecretLeakException or AgentEnvironmentUnavailableException))
         {
             await ThrowIfLeakOnFailureAsync(worktree, ex, logger);
             throw;

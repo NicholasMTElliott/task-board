@@ -13,7 +13,8 @@ public sealed class DockerClaudeAgentExecutor(
     ProjectKey project,
     ILogger<DockerClaudeAgentExecutor> logger,
     DockerClaudeMountBuilder? mountBuilder = null,
-    ProcessRunnerDelegate? processRunner = null) : IAgentExecutor
+    ProcessRunnerDelegate? processRunner = null,
+    IEgressCheck? egressCheck = null) : IAgentExecutor
 {
     private readonly DockerClaudeAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -36,6 +37,10 @@ public sealed class DockerClaudeAgentExecutor(
     public async Task<AgentResult> ExecuteAsync(
         AgentExecutionContext context, CancellationToken cancellationToken)
     {
+        // The internal network and the egress proxy must be in place before any container starts (the card stays
+        // in its column when they are not: EgressUnavailableException).
+        if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
+
         var containerName = BuildContainerName(context.TargetCardId);
 
         logger.LogInformation(
@@ -204,6 +209,8 @@ public sealed class DockerClaudeAgentExecutor(
                     detail.Append($"\nStderr: {stderrSnippet}");
                 if (!string.IsNullOrEmpty(stdoutSnippet))
                     detail.Append($"\nStdout: {stdoutSnippet}");
+                if (exitCode == 137)
+                    detail.Append(AgentRunProfile.KilledHint(_options, DockerClaudeAgentOptions.SectionName));
 
                 // Docker daemon-level failures (125/126/127/137) and Claude-CLI
                 // shell-level failures (126/127) are infrastructure problems.
@@ -440,26 +447,8 @@ public sealed class DockerClaudeAgentExecutor(
             "--name", containerName,
         };
 
-        // Network mode — empty/null leaves Docker default (bridge); "host" gives the
-        // container access to host-published ports (e.g. the docker-compose support
-        // stack on localhost:5432, etc.).
-        if (!string.IsNullOrWhiteSpace(_options.NetworkMode))
-        {
-            args.Add("--network");
-            args.Add(_options.NetworkMode);
-        }
-
-        // Resource limits (optional)
-        if (!string.IsNullOrWhiteSpace(_options.MemoryLimit))
-        {
-            args.Add("--memory");
-            args.Add(_options.MemoryLimit);
-        }
-        if (!string.IsNullOrWhiteSpace(_options.CpuLimit))
-        {
-            args.Add("--cpus");
-            args.Add(_options.CpuLimit);
-        }
+        // Hardened profile (internal network + proxy, caps dropped, read-only root, tmpfs, limits): AgentRunProfile.
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude));
 
         // Container user (empty = image default)
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
@@ -467,24 +456,8 @@ public sealed class DockerClaudeAgentExecutor(
             args.Add("--user");
             args.Add(_options.ContainerUser);
         }
-        foreach (var group in _options.GroupAdd.Where(g => !string.IsNullOrWhiteSpace(g)))
-        {
-            args.Add("--group-add");
-            args.Add(group);
-        }
 
-        if (_options.MountHostDockerSocket)
-        {
-            AddVolumeMount(
-                args,
-                "host Docker socket",
-                new DockerMount
-                {
-                    HostPath = _options.HostDockerSocketPath,
-                    ContainerPath = _options.ContainerDockerSocketPath,
-                    ReadOnly = false,
-                });
-        }
+        AgentRunProfile.ValidateAdditionalMounts(_options);
 
         // Workspace, git, and credential mounts from DockerClaudeMountBuilder
         if (mountContext is not null)

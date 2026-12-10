@@ -71,6 +71,52 @@ services:
     profiles:
       - build
 
+  # Allowlist forward proxy: the only way out for agent containers (P3-1, D21). Agents join `aiboard-agents`
+  # (internal: no route out); only this service also joins `aiboard-egress`. Brought up by scripts/egress-proxy.ps1
+  # (start.ps1 calls it), never by board.ps1. Squid needs no capabilities as user `proxy`.
+  # Owner-added hosts: ~/.aiboard/egress/allowlist.txt (the DIRECTORY is mounted; single-file binds go stale).
+  egress-proxy:
+    image: ubuntu/squid@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+    container_name: aiboard-egress-proxy
+    profiles: ["agents"]  # a bare `docker compose up -d` never creates or recreates it; scripts/egress-proxy.ps1 passes --profile agents
+    restart: unless-stopped
+    user: proxy
+    entrypoint: ["/usr/sbin/squid"]
+    command: ["-f", "/etc/aiboard/proxy/squid.conf", "-NYC"]
+    volumes:
+      - ./docker/egress-proxy:/etc/aiboard/proxy:ro  # config comes from the checkout that ran `up`
+      - ${AIBOARD_EGRESS_DIR:-./.local-egress}:/etc/aiboard/egress:ro
+      - egress_logs:/var/log/squid
+    read_only: true
+    tmpfs:
+      - /run:rw,nosuid,nodev,size=16m,uid=13,gid=13
+      - /tmp:rw,nosuid,nodev,size=16m
+      - /var/spool/squid:rw,nosuid,nodev,size=64m,uid=13,gid=13
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3128"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    networks:
+      - agents
+      - egress
+
+networks:
+  agents:
+    name: aiboard-agents  # fixed: the worker passes it to docker run --network
+    internal: true  # no route out; the proxy is the only exit
+    enable_ipv6: false
+  egress:
+    name: aiboard-egress
+
 volumes:
   pgdata:
   grafana_data:
+  egress_logs:
+    name: aiboard-egress-logs

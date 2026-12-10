@@ -75,14 +75,13 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
         $"{{\"type\":\"result\",\"structured_output\":{{\"outcome\":\"{outcome}\",\"detail\":\"{detail}\"}}}}";
 
     [Fact]
-    public void BuildDockerArgumentList_MountHostDockerSocket_AddsWritableSocketMount()
+    public void BuildDockerArgumentList_UsesTheRunProfile_NotLlmNetNorDockerSocket()
     {
         var executor = CreateExecutor(
             (_, _, _, _, _, _, _, _, _) => Task.FromResult((0, "", "")),
             new DockerClaudeQwenAgentOptions
             {
                 ImageName = "aiboard-cq-test:latest",
-                MountHostDockerSocket = true,
             });
 
         var args = executor.BuildDockerArgumentList(
@@ -91,8 +90,15 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
             claudeArgs: ["--print"],
             mountContext: null);
 
-        Assert.Contains("/var/run/docker.sock:/var/run/docker.sock", args);
-        Assert.DoesNotContain("/var/run/docker.sock:/var/run/docker.sock:ro", args);
+        var profile = AgentRunProfile.Build(new DockerClaudeQwenAgentOptions(), AgentKind.ClaudeQwen);
+        var start = Array.IndexOf(args, "--name") + 2;
+        Assert.Equal(profile, args.Skip(start).Take(profile.Count));
+        Assert.Equal("aiboard-agents", args[Array.IndexOf(args, "--network") + 1]);
+        Assert.DoesNotContain("llm-net", args);
+        Assert.DoesNotContain(args, a => a.Contains("docker.sock"));
+        Assert.DoesNotContain("--group-add", args);
+        // The Qwen builder owns this variable (behind DisableNonessentialTraffic); the profile must not add it.
+        Assert.DoesNotContain("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", args);
     }
 
     [Fact]
@@ -310,7 +316,8 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
 public class ClaudeQwenSignatureTests
 {
     [Theory]
-    [InlineData("Error: network llm-net not found", "Network")]
+    [InlineData("Error: network aiboard-agents not found", "Network")]
+    [InlineData("curl: (56) Received HTTP code 403 Forbidden from proxy", "Network")]
     [InlineData("could not resolve host llama-server", "Network")]
     [InlineData("connection refused on port 8080", "Network")]
     [InlineData("upstream server returned model_not_found", "Model")]

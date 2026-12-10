@@ -26,12 +26,12 @@ Agents execute work in isolated git worktrees.
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
-| [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify |
+| [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify; network isolation, egress proxy allowlist, limits |
 | [docs/CodexSandbox.md](docs/CodexSandbox.md) | Codex CLI sandbox setup |
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel) and the Phase 3 research agent and tool services plan |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, and P3-1 (agent isolation: internal network, egress proxy, hardened containers) |
 
 ---
 
@@ -387,7 +387,8 @@ Press **Ctrl+C twice** to force quit immediately (the card stays in its column; 
 
 ## Safety Model
 
-- **Sandboxed by default.** Only Docker-based providers (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) are usable out of the box. The agent runs inside a container with a read-only base `.git` and no host filesystem access beyond the worktree.
+- **Sandboxed by default.** Only Docker-based providers (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) are usable out of the box. The agent runs inside a hardened container (non-root, no capabilities, read-only root filesystem, memory/CPU/process limits) with a read-only base `.git` and no host filesystem access beyond the worktree.
+- **No network except an allowlist proxy; no Docker socket.** Agent containers sit on the internal network `aiboard-agents`. Their only exit is the `egress-proxy` service: model providers and the npm, NuGet and PyPI registries by default, more hosts in `~/.aiboard/egress/allowlist.txt`. The host, Postgres, the board API and the other stacks are unreachable. Still open: data can leave through an allowed provider or registry, and agents can reach each other (D21). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
 - **Host CLI agents require `--unsafe`.** The `claude-cli` and `codex` providers run on the host with full credentials and filesystem access; workflows that reference them refuse to start unless you pass `--unsafe` (or set `Unsafe: true` in config). Migrate to `docker-claude-cli` / `docker-codex` to keep working without the flag.
 - Agents cannot transition state directly -- the orchestrator validates all transitions.
 - Manual approval gates block progression until a human moves the card.
