@@ -63,8 +63,7 @@ Example (in `appsettings.user.json`):
     "Claude": {
       "ImageName": "aiboard-agent-sandbox:latest",
       "ReuseContainer": true,
-      "NetworkMode": "host",
-      "MountHostDockerSocket": false,
+      "MemoryLimit": "6g",
       "TimeoutSeconds": 7200,
       "InactivityTimeoutSeconds": 1200,
       "MaxBudgetUsd": 10.00,
@@ -78,21 +77,19 @@ Example (in `appsettings.user.json`):
 |---|---|---|
 | `ImageName` | `aiboard-agent-sandbox:latest` | Image to run |
 | `ReuseContainer` | `true` | Session reuse across steps (one container per run). Set `false` for per-step `docker run`. |
-| `NetworkMode` | `host` | Forwarded to `docker run --network`. `host` lets the agent reach host-published ports from your local `docker-compose` support stack (Postgres `localhost:5432`, Grafana `localhost:3000`, etc.). Use a compose network name (e.g. `task-board_default` — see `docker network ls`) to reach services by service name instead. `none` for full isolation. Empty value omits the flag (Docker default bridge). **Note:** host networking on Docker Desktop for Windows/Mac requires 4.34+ with *Enable host networking* turned on in Settings → Resources → Network; on older versions it silently falls back to bridge. |
-| `MountHostDockerSocket` | `false` | When true, adds `-v {HostDockerSocketPath}:{ContainerDockerSocketPath}` so commands inside the agent can talk to the host Docker daemon. Use only for projects whose verification workflow runs Docker or Docker Compose. This grants the agent host-Docker control. |
-| `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
-| `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |
-| `MemoryLimit` | *(unset)* | Forwarded to `docker run --memory` when set. e.g. `4g` |
-| `CpuLimit` | *(unset)* | Forwarded to `docker run --cpus` when set. e.g. `2.0` |
-| `ContainerUser` | *(unset)* | Forwarded to `docker run --user` when set. e.g. `1000:1000` |
-| `GroupAdd` | `[]` | Forwarded to `docker run --group-add` once per entry. Use this to grant the default non-root `agent` user access to a mounted Docker socket group. |
+| `MemoryLimit` | `6g` | `docker run --memory`. The `/tmp` and home tmpfs count against it. Blank or `0` is a startup error. See [Network and limits](#network-and-limits). |
+| `CpuLimit` | `2` | `docker run --cpus`. Blank or `0` is a startup error. |
+| `PidsLimit` | `1024` | `docker run --pids-limit`. |
+| `TmpSize` / `HomeSize` | `512m` / `1g` | Size of the writable tmpfs at `/tmp` and `/home/agent`. |
+| `AgentUid` / `AgentGid` | `1000` / `1000` | Owner of the tmpfs home. Must match the image's `AGENT_UID`/`AGENT_GID` build args. A numeric `ContainerUser` (`1001:1001`) wins. |
+| `ContainerUser` | *(unset)* | Forwarded to `docker run --user` when set. e.g. `1000:1000`. Never root. |
 | `CredentialPath` | *(auto `~/.claude`)* | Source for the per-run staged RW copy mounted into the container (so the Claude CLI can create `session-env/` at runtime). Host `~/.claude/` is never written to by the agent. Large subdirs (`projects`, `shell-snapshots`, `todos`, `history`) are skipped during the copy. |
 | `CredentialMountPoint` | `/home/agent/.claude` | Container-side target for the staged credentials. Matches the `agent` user's home directory in the default sandbox image. |
 | `PromptMountPoint` | `/mnt/aiboard/prompts` | Read-only mount for system-prompt files. |
 | `TimeoutSeconds` | `7200` | Hard wall-clock cap |
 | `InactivityTimeoutSeconds` | `1200` | Stuck detector; kills the process when no stdout/stderr has appeared for N seconds. Set null to disable. |
 | `MaxBudgetUsd` | `10.00` | Per-invocation Claude CLI budget |
-| `AdditionalMounts` | `{}` | Extra `-v host:container[:ro]` mounts |
+| `AdditionalMounts` | `{}` | Extra mounts, each with `HostPath`, `ContainerPath` and `"ReadOnly": true` (required). Refused: a host path that is, contains or sits under `/var/run`, `/run`, any `docker.sock*`, the Docker named pipe, or your profile's `.aiboard`, `.claude`, `.codex`, `.ssh`. |
 | `PerformanceVolumes` | `[]` | Workspace-relative dependency/cache directories to shadow with Docker named volumes. Use for reproducible hot paths such as `node_modules`, `.pnpm-store`, `.gradle`, `target`, or `.godot/imported`. Do not use for source or generated artifacts that must be committed. |
 | `PerformanceVolumeOwner` | `agent:agent` | Owner applied the first time a performance volume is initialized. Set to the image's non-root user/group, or empty to skip ownership initialization. |
 
@@ -104,9 +101,84 @@ Example for Node/Vitest projects on Docker Desktop Windows:
 "PerformanceVolumes": ["node_modules", ".pnpm-store"]
 ```
 
-`MountHostDockerSocket` only provides daemon access. The sandbox image still needs Docker client tooling installed. For project-specific needs, add Docker CLI / Compose in a project overlay image, then enable the socket mount in that project's `.aiboard/appsettings.json`.
+The options `NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `ContainerDockerSocketPath` and `GroupAdd` no longer exist. A config that still sets one fails at startup with a message naming this change. Agents never get the host network or the Docker socket. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex credential lookup can drift to `/root`.
 
-Socket permissions are host-dependent. If Docker commands inside the sandbox fail with "permission denied" on `/var/run/docker.sock`, keep `ContainerUser` unset and add the socket group id with `GroupAdd`. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex credential lookup can drift to `/root`.
+---
+
+## Network and limits
+
+Every agent container (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) runs with one hardened profile. Why: an agent runs code from a model. Before this change, containers shared the host network, so a prompt-injected agent could reach your Postgres (user `aiboard`, password `aiboard`), the board API and anything else listening on the PC. Now the only way out is an allowlist proxy.
+
+### What an agent can reach
+
+```
+agent container  ->  aiboard-agents (internal network, no route out)  ->  egress-proxy  ->  allowed hosts only
+```
+
+- **`aiboard-agents`** is an internal Docker network (no gateway, no IPv6). Only the agent containers and the proxy are on it. Docker's embedded DNS answers container names; any other name has nowhere to be forwarded (the container is started with `--dns 192.0.2.1`, an address nothing answers).
+- **`egress-proxy`** is a Squid proxy (compose service `egress-proxy`, container `aiboard-egress-proxy`) beside Postgres. Agents get `HTTPS_PROXY`/`HTTP_PROXY` pointing at it. Its rules are in `docker/egress-proxy/squid.conf`: HTTPS (port 443 only) to hosts on the allowlist, plain HTTP to the local model hosts on port 8080 only, everything else denied. It does not cache and sends no forwarding headers.
+- **Default allowlist** (`docker/egress-proxy/allowlist.txt`): the model providers (`.anthropic.com`, `.claude.ai`, `.claude.com`, `.openai.com`, `.chatgpt.com`) and the package registries (`registry.npmjs.org`, `api.nuget.org`, `globalcdn.nuget.org`, `pypi.org`, `files.pythonhosted.org`) so agents can install dependencies.
+- **Not reachable:** the host (`host.docker.internal`, gateways), Postgres, the board API, the Cloudflare tunnel, other stacks, cloud metadata addresses. One known gap: agents on `aiboard-agents` can reach each other (concurrent cards, candidates).
+
+Accepted for now, recorded as D21 in [Decisions](Decisions.md): an agent can still send data to an allowed provider under a foreign API key, or publish a package to an allowed registry. A model gateway and a read-only registry path (Phase 3) close that.
+
+### Start the proxy
+
+`pwsh scripts/start.ps1 -Workspace <repo>` starts it for you. By hand:
+
+```powershell
+pwsh scripts/egress-proxy.ps1 up        # create the owner dir, start the proxy, attach llm-net if it exists
+pwsh scripts/egress-proxy.ps1 status    # running? on which networks?
+```
+
+Before every agent run the worker checks that `aiboard-agents` exists and is internal and that the proxy runs on it. If not, the card stays in its column, the claim is released and the worker waits and retries; the log names the command to run. Nothing is sent to Error.
+
+### Add a host
+
+Put one host per line in `%USERPROFILE%\.aiboard\egress\allowlist.txt` (create it if missing; `.example.com` = the domain and all subdomains), then reload:
+
+```powershell
+pwsh scripts/egress-proxy.ps1 reconfigure
+```
+
+The script refuses a file with a byte order mark, NUL bytes (UTF-16) or a line that is not a host name. The directory (not the file) is mounted into the proxy, read-only, so editors that replace the file are fine. Do not edit `docker/egress-proxy/allowlist.txt` for local needs.
+
+### Read the proxy log
+
+Every allow and deny is logged:
+
+```powershell
+docker exec -u proxy aiboard-egress-proxy tail -n 50 /var/log/squid/access.log
+```
+
+`TCP_TUNNEL/200 CONNECT api.anthropic.com:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`. If an agent fails with a network error, look here first, then add the host as above.
+
+### Limits and the filesystem
+
+| Setting | Default | Notes |
+|---|---|---|
+| `MemoryLimit` | `6g` | The tmpfs mounts count against it. An out-of-memory kill is exit 137 (the error message says so); raise `MemoryLimit` if a run legitimately needs more. Role fallback still treats 137 as an infrastructure error. |
+| `CpuLimit` | `2` | |
+| `PidsLimit` | `1024` | |
+| `TmpSize` / `HomeSize` | `512m` / `1g` | |
+
+Each container: non-root (`agent`), all capabilities dropped, `no-new-privileges`, read-only root filesystem. Writable: the worktree (`/workspace`), tmpfs at `/tmp` and `/home/agent` (executable, so build tools can run native code from there), and the per-run credential mounts. **Nothing an image bakes under `/home/agent` survives**, because the tmpfs covers it. If you build an overlay image ([ProjectOverlays.md](ProjectOverlays.md)), install tools outside the home directory (`/usr/local`, `/opt`) in the Dockerfile; installing into `/usr` at run time fails on the read-only root.
+
+Operator mounts (`AdditionalMounts`) must be read-only, and the one-off container that prepares a performance volume has no network and only the three capabilities `chown` needs.
+
+### Local Qwen (`docker-claude-qwen`)
+
+The container is never attached to `llm-net`. The proxy is, and it forwards `http://llama-server:8080` (and `llm-proxy`, port 8080 only; the ComfyUI port 8188 stays denied). `start.ps1` and `egress-proxy.ps1 up` attach the proxy to `llm-net` when that network exists; before each Qwen run the worker checks it is attached.
+
+Before you `docker compose down` the local-LLM stack, detach the proxy, or Docker reports the network in use:
+
+```powershell
+docker network disconnect llm-net aiboard-egress-proxy
+```
+
+### Prove it
+
+`lambda/tests/TaskBoard.Worker.Tests/Clients/AgentIsolationTests.cs` runs the real sandbox images with each executor's real `docker run` list (only the CLI swapped for a probe script) and checks that direct internet, DNS, the host, the other stacks, the Docker socket, writes outside the allowed places and capabilities are all closed. It needs both images built and the proxy running (`AIBOARD_TEST_REQUIRE_DOCKER=1` makes a missing environment a failure, as in CI).
 
 ---
 

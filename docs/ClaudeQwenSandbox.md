@@ -28,6 +28,7 @@ It is the right choice when you need wire-enforced schema reliability (the candi
 | Docker daemon running | `docker info` |
 | `llm-net` bridge network exists | `docker network ls \| Select-String llm-net` |
 | `local-llm` compose project running | `docker ps \| Select-String llama-server` |
+| Egress proxy running and attached to `llm-net` | `pwsh scripts/egress-proxy.ps1 status` (`up` attaches it) |
 | Claude sandbox image built | `docker images aiboard-agent-sandbox` |
 | `.NET` worker built | `dotnet build` succeeds |
 
@@ -59,9 +60,11 @@ $env:AgentExecutor = "docker-claude-qwen"
 At startup the worker logs:
 
 ```
-DockerClaudeQwenAgentOptions: ImageName=aiboard-agent-sandbox:latest, NetworkMode=llm-net, ProviderBaseUrl=http://llama-server:8080, ModelName=qwen3.6-35b-a3b, AttributionHeader=off, NonessentialTraffic=off
-Claude→Qwen executor registered. Ensure the 'llm-net' Docker network exists (start the local-llm compose project) before routing roles to 'docker-claude-qwen'.
+DockerClaudeQwenAgentOptions: ImageName=aiboard-agent-sandbox:latest, Network=aiboard-agents, ProviderBaseUrl=http://llama-server:8080, ModelName=qwen3.6-35b-a3b, AttributionHeader=off, NonessentialTraffic=off
+Claude→Qwen executor registered. The agent reaches the local model through the egress proxy, which must be attached to 'llm-net' (start the local-llm compose project, then `pwsh scripts/egress-proxy.ps1 up`).
 ```
+
+**How the container reaches the model.** The agent container is on the internal `aiboard-agents` network, never on `llm-net`. The egress proxy is attached to `llm-net` and forwards plain HTTP for `llama-server` and `llm-proxy` on port 8080 only (the ComfyUI port 8188 is denied). The Claude CLI sends an ordinary `POST http://llama-server:8080/v1/messages` through the proxy. `start.ps1` and `egress-proxy.ps1 up` attach the proxy when `llm-net` exists, and the worker checks it before every Qwen run (the card stays in its column with the fix command in the log if not). Before you `docker compose down` the local-LLM stack run `docker network disconnect llm-net aiboard-egress-proxy`. Details: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits).
 
 The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cache-friendliness toggles are active — both prevent Claude CLI from busting llama.cpp's prefix cache or hitting `api.anthropic.com` for telemetry.
 
@@ -72,8 +75,7 @@ The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cach
   "DockerAgents": {
     "ClaudeQwen": {
       "ImageName": "aiboard-agent-sandbox:latest",
-      "NetworkMode": "llm-net",
-      "MountHostDockerSocket": false,
+      "MemoryLimit": "6g",
       "ProviderBaseUrl": "http://llama-server:8080",
       "AuthToken": "local",
       "ModelName": "qwen3.6-35b-a3b",
@@ -91,10 +93,7 @@ The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cach
 | Key | Default | Purpose |
 |---|---|---|
 | `ImageName` | `aiboard-agent-sandbox:latest` | Reuses the existing Claude sandbox. |
-| `NetworkMode` | `llm-net` | Bridge network owned by `local-llm`. |
-| `MountHostDockerSocket` | `false` | When true, bind-mounts the host Docker daemon socket into the sandbox. Use with a project overlay that installs Docker CLI / Compose when this executor must run Docker-backed verification commands. Grants host-Docker control. |
-| `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
-| `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |
+| `MemoryLimit` / `CpuLimit` / `PidsLimit` / `TmpSize` / `HomeSize` | `6g` / `2` / `1024` / `512m` / `1g` | Limits of the shared hardened profile; see [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits). `NetworkMode` and the Docker-socket options were removed. |
 | `ProviderBaseUrl` | `http://llama-server:8080` | **No `/v1` suffix** — Claude CLI's Anthropic Messages adapter appends `/v1/messages` itself. |
 | `AuthToken` | `local` | llama.cpp accepts any non-empty token; this is a local dummy. |
 | `ModelName` | `qwen3.6-35b-a3b` | **Default** model when the workflow role doesn't pin one. Per-role `model` overrides this. |

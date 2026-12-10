@@ -791,9 +791,9 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         var args = executor.BuildDockerArgumentList("test-container", "/host/prompts", [], ctx);
 
-        var eIdx = Array.IndexOf(args, "-e");
-        Assert.True(eIdx >= 0, "Expected -e flag");
-        Assert.Equal("GIT_OPTIONAL_LOCKS=0", args[eIdx + 1]);
+        var eIdx = Array.IndexOf(args, "GIT_OPTIONAL_LOCKS=0");
+        Assert.True(eIdx > 0, "Expected GIT_OPTIONAL_LOCKS=0 to be injected");
+        Assert.Equal("-e", args[eIdx - 1]);
     }
 
     [Fact]

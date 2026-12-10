@@ -9,7 +9,8 @@ namespace TaskBoard.Worker.Tests;
 /// <c>-e KEY=VALUE</c> for every environment variable in the supplied
 /// <see cref="DockerMountContext"/>. Gaps in this path leak through to the
 /// container and quietly break features that depend on env injection
-/// (e.g. <c>GIT_OPTIONAL_LOCKS=0</c>).
+/// (e.g. <c>GIT_OPTIONAL_LOCKS=0</c>). The run profile's own variables (proxy settings) are
+/// always present; these tests look only at the ones that come from the mount context.
 /// </summary>
 public class DockerClaudeAgentExecutorEnvVarTests
 {
@@ -30,6 +31,22 @@ public class DockerClaudeAgentExecutorEnvVarTests
             tempDirs: new List<string>());
     }
 
+    /// <summary>The <c>-e</c> values that do not come from the run profile.</summary>
+    private static List<string> MountEnv(string[] args)
+    {
+        var profileEnv = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude)
+            .Select((a, i) => (a, i))
+            .Where(x => x.a == "-e")
+            .Select(x => AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude)[x.i + 1])
+            .ToHashSet();
+        return args
+            .Select((a, i) => (arg: a, idx: i))
+            .Where(x => x.arg == "-e")
+            .Select(x => args[x.idx + 1])
+            .Where(v => !profileEnv.Contains(v))
+            .ToList();
+    }
+
     [Fact]
     public void BuildDockerArgumentList_MountContextEnvVar_EmitsDashE()
     {
@@ -42,9 +59,7 @@ public class DockerClaudeAgentExecutorEnvVarTests
         var args = executor.BuildDockerArgumentList(
             "container1", "/host/prompts", ["--print"], ctx);
 
-        var idx = Array.IndexOf(args, "-e");
-        Assert.True(idx >= 0, "Expected -e flag for env var injection");
-        Assert.Equal("GIT_OPTIONAL_LOCKS=0", args[idx + 1]);
+        Assert.Equal(new[] { "GIT_OPTIONAL_LOCKS=0" }, MountEnv(args));
     }
 
     [Fact]
@@ -60,11 +75,7 @@ public class DockerClaudeAgentExecutorEnvVarTests
         var args = executor.BuildDockerArgumentList(
             "container1", "/host/prompts", ["--print"], ctx);
 
-        var envPairs = args
-            .Select((a, i) => (arg: a, idx: i))
-            .Where(x => x.arg == "-e")
-            .Select(x => args[x.idx + 1])
-            .ToList();
+        var envPairs = MountEnv(args);
 
         Assert.Equal(2, envPairs.Count);
         Assert.Contains("GIT_OPTIONAL_LOCKS=0", envPairs);
@@ -72,7 +83,7 @@ public class DockerClaudeAgentExecutorEnvVarTests
     }
 
     [Fact]
-    public void BuildDockerArgumentList_EmptyEnvVars_NoEFlag()
+    public void BuildDockerArgumentList_EmptyEnvVars_OnlyTheProfileEnv()
     {
         var executor = CreateExecutor();
         var ctx = MakeMountContext(new Dictionary<string, string>());
@@ -80,19 +91,21 @@ public class DockerClaudeAgentExecutorEnvVarTests
         var args = executor.BuildDockerArgumentList(
             "container1", "/host/prompts", ["--print"], ctx);
 
-        Assert.DoesNotContain("-e", args);
+        Assert.Empty(MountEnv(args));
+        Assert.Contains("HTTPS_PROXY=http://egress-proxy:3128", args);
     }
 
     [Fact]
-    public void BuildDockerArgumentList_NoMountContext_NoEFlag()
+    public void BuildDockerArgumentList_NoMountContext_OnlyTheProfileEnv()
     {
-        // Without a mount context, no env vars are emitted regardless of defaults.
+        // Without a mount context, no mount env vars are emitted; the profile's proxy settings still are.
         var executor = CreateExecutor();
 
         var args = executor.BuildDockerArgumentList(
             "container1", "/host/prompts", ["--print"]);
 
-        Assert.DoesNotContain("-e", args);
+        Assert.Empty(MountEnv(args));
+        Assert.Contains("HTTPS_PROXY=http://egress-proxy:3128", args);
     }
 
     [Fact]
@@ -109,7 +122,6 @@ public class DockerClaudeAgentExecutorEnvVarTests
         var args = executor.BuildDockerArgumentList(
             "container1", "/host/prompts", ["--print"], ctx);
 
-        var idx = Array.IndexOf(args, "-e");
-        Assert.Equal("KEY=v=alue with spaces", args[idx + 1]);
+        Assert.Equal(new[] { "KEY=v=alue with spaces" }, MountEnv(args));
     }
 }

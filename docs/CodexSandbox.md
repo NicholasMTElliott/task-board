@@ -58,8 +58,10 @@ $env:AgentExecutor = "docker-codex"
 At startup the worker logs:
 
 ```
-docker-codex executor registered (image=aiboard-codex-sandbox:latest, network=host)
+docker-codex executor registered (image=aiboard-codex-sandbox:latest, network=aiboard-agents)
 ```
+
+Codex runs on the internal `aiboard-agents` network and reaches `chatgpt.com` and `*.openai.com` only through the egress proxy (`pwsh scripts/egress-proxy.ps1 up`; `scripts/start.ps1 -Workspace` does it for you). Add hosts and read the proxy log: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits). The root filesystem is read-only; `~/.codex` is a tmpfs inside the container with the credential files bound read-only into it, and the entrypoint writes `installation_id` there.
 
 Having the executor registered is not the same as using it — nothing routes to `docker-codex` until you point a role at it in your workflow config.
 
@@ -121,8 +123,7 @@ Both patterns above support per-step `providerParams` to override the executor's
   "DockerAgents": {
     "Codex": {
       "ImageName": "aiboard-codex-sandbox:latest",
-      "NetworkMode": "host",
-      "MountHostDockerSocket": false,
+      "MemoryLimit": "6g",
       "ContainerNamePrefix": "aiboard-cdx",
       "TimeoutSeconds": 7200,
       "InactivityTimeoutSeconds": 1200,
@@ -140,10 +141,7 @@ Both patterns above support per-step `providerParams` to override the executor's
 | Key | Default | Notes |
 |---|---|---|
 | `ImageName` | `aiboard-codex-sandbox:latest` | Override to use a tag-pinned build |
-| `NetworkMode` | `host` | Codex needs outbound HTTPS to api.openai.com. Differs from `docker-claude-qwen` which targets `llm-net` |
-| `MountHostDockerSocket` | `false` | When true, bind-mounts the host Docker daemon socket into the sandbox. Use with a project overlay that installs Docker CLI / Compose when Codex must run Docker-backed verification commands. Grants host-Docker control. |
-| `HostDockerSocketPath` | `/var/run/docker.sock` | Host socket path used when `MountHostDockerSocket=true`. |
-| `ContainerDockerSocketPath` | `/var/run/docker.sock` | Container socket path used when `MountHostDockerSocket=true`. |
+| `MemoryLimit` / `CpuLimit` / `PidsLimit` / `TmpSize` / `HomeSize` | `6g` / `2` / `1024` / `512m` / `1g` | Limits of the shared hardened profile; see [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits). Network and Docker-socket options were removed. |
 | `ContainerNamePrefix` | `aiboard-cdx` | Per-run name prefix (`{prefix}-{projectHash}-{cardId}-{rand}`) |
 | `TimeoutSeconds` | `7200` | Hard wall-clock cap |
 | `InactivityTimeoutSeconds` | `1200` | "Stuck" detection threshold; null disables |
@@ -195,7 +193,7 @@ Docker/Codex complete, outcome=COMPLETE, ...
 | Default `Yolo` | `true` (safe) | `false` |
 | Available without `--unsafe` | yes (default) | no — requires `--unsafe` |
 | Credentials | Per-run staged copy of `~/.codex` | Direct host process |
-| Network | host (or operator-restricted) | host |
+| Network | internal `aiboard-agents`, allowlist proxy only | host |
 | Image build needed | yes (one-time) | no |
 | Best for | All workloads against a real codebase | Single-machine ad-hoc dev where you trust the agent |
 

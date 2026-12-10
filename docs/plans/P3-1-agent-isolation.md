@@ -35,9 +35,14 @@ Real images, the draft profile, the new proxy config:
 5. **exec on tmpfs**: a script in `/tmp` and `~` runs with the `exec` option.
 If a step fails, the plan is amended before code (owner told).
 
+**Spike result (2026-12-10, [results](../../spikes/p3-1/results.md)): all checks pass; two design changes.** Not run, by instruction: `codex exec` (quota; only the entrypoint file, `codex --version` and chatgpt.com through the proxy were proved), Claude host-login mode (covered by `AgentIsolationTests` with the real mount builder and fake credential files), real Qwen inference (a stub server stood in; Slice 5 does the real card).
+- The Claude CLI sends a plain `POST http://llama-server:8080/v1/messages` through the proxy (no CONNECT). The `CONNECT model_port localmodels` rule is dropped.
+- Squid needs no capabilities: `user: proxy`, entrypoint `/usr/sbin/squid` (the image entrypoint script is bypassed), `cap_drop: ALL` with nothing added, tmpfs `/run` (pid file, so `squid -k reconfigure` works), `/tmp`, `/var/spool/squid`, log volume at `/var/log/squid` (read with `docker exec -u proxy`).
+- `HTTPS_PROXY` alone is enough for the Claude CLI (no `NODE_USE_ENV_PROXY`).
+
 ### 1. Egress proxy (`docker/egress-proxy/`, compose service `egress-proxy`)
 
-- Image `ubuntu/squid` pinned by digest; `squid.conf`, `allowlist.txt`, `local-models.txt` from the repo, mounted RO. Owner dir `%USERPROFILE%\.aiboard\egress\` mounted RO as a directory (single-file binds go stale when an editor replaces the file); `allowlist.txt` inside it is optional. `start.ps1` creates the dir, checks the file (no BOM, no NUL, as `board.ps1` checks `board.env`), and runs `docker exec aiboard-egress-proxy squid -k reconfigure` after changes. Docs say the same.
+- Image `ubuntu/squid` pinned by digest; `squid.conf`, `allowlist.txt`, `local-models.txt` from the repo, mounted RO. Owner dir `%USERPROFILE%\.aiboard\egress\` mounted RO as a directory (single-file binds go stale when an editor replaces the file); `allowlist.txt` inside it is optional. `scripts/egress-proxy.ps1` (`up`, `reconfigure`, `status`; `start.ps1` and CI call it) creates the dir, checks the file (no BOM, no NUL, host names only, as `board.ps1` checks `board.env`), and `reconfigure` runs `squid -k reconfigure` after changes. Docs say the same.
 - Networks with fixed `name:`: `aiboard-agents` (`internal: true`, `enable_ipv6: false`) and `aiboard-egress`. Only the proxy joins `aiboard-agents`. One compose definition only (no overlay).
 - Rules, in this order:
   ```
@@ -48,7 +53,6 @@ If a step fails, the plan is amended before code (owner told).
   acl CONNECT     method CONNECT
   http_access deny manager
   http_access allow CONNECT ssl_port allowed
-  http_access allow CONNECT model_port localmodels      # only if spike 0.3 shows CONNECT
   http_access allow !CONNECT model_port localmodels
   http_access deny all
   via off
@@ -58,7 +62,7 @@ If a step fails, the plan is amended before code (owner told).
   ```
   (Exact form settled by the spike; if the owner file is absent, squid gets an empty file from `start.ps1`.) No `dst`, `dstdom_regex` or `srcdomain` ACLs, so no reverse lookups and no resolution of denied names. A unit test lints the shipped config for these properties.
 - Default `allowlist.txt` (decision 2): `.anthropic.com .claude.ai .claude.com .openai.com .chatgpt.com registry.npmjs.org api.nuget.org globalcdn.nuget.org pypi.org files.pythonhosted.org`. After the Slice 6 logs, provider wildcards are tightened to the hosts seen, in the same PR.
-- Access log to a file in named volume `aiboard-egress-logs`. Hardening: `cap_drop: ALL` plus only what the pinned image needs (named in the compose file), `read_only` + tmpfs for run/spool, `no-new-privileges`, `restart: unless-stopped`, memory/pids limits.
+- Access log to a file in named volume `aiboard-egress-logs`. Hardening: `user: proxy` and `cap_drop: ALL` with nothing added (the spike showed none is needed), `read_only` + tmpfs for run/spool, `no-new-privileges`, `restart: unless-stopped`, memory/pids limits.
 - Name collision: `start.ps1` refuses (with the stop command) when `aiboard-egress-proxy` exists with a `com.docker.compose.project` label other than `task-board`, like `board.ps1` does for Postgres. Slice 1 removes the spike stack (`docker compose -p aiboard-egress-spike down`).
 - `start.ps1` (both paths) brings it up with Postgres. `board.ps1` never touches it.
 - Squid also listens on `aiboard-egress` and (when attached) `llm-net`, so containers there can use it as an allowlisted proxy. Harmless; noted.

@@ -281,8 +281,84 @@ public class StartupConfigValidatorTests
         var error = Assert.Single(findings, f =>
             f.Severity == StartupConfigValidator.Severity.Error
             && f.Key == key);
-        Assert.Contains("GroupAdd", error.Message);
         Assert.Contains("root", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ── Errors 13-15 (P3-1): removed options, limits, operator mounts ───────
+
+    [Theory]
+    [InlineData("DockerAgents:Claude:NetworkMode", "host")]
+    [InlineData("DockerAgents:Claude:NetworkMode", "")]
+    [InlineData("DockerAgents:ClaudeQwen:NetworkMode", "llm-net")]
+    [InlineData("DockerAgents:Codex:MountHostDockerSocket", "true")]
+    [InlineData("DockerAgents:Codex:MountHostDockerSocket", "false")]
+    [InlineData("DockerAgents:Claude:HostDockerSocketPath", "/var/run/docker.sock")]
+    [InlineData("DockerAgents:Claude:ContainerDockerSocketPath", "/var/run/docker.sock")]
+    [InlineData("DockerAgents:ClaudeQwen:GroupAdd:0", "998")]
+    public void RemovedIsolationOption_ProducesErrorNamingTheStage(string key, string value)
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid((key, value)));
+
+        var option = string.Join(":", key.Split(':').Take(3));
+        var error = Assert.Single(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error && f.Key == option);
+        Assert.Contains("removed in P3-1", error.Message);
+        Assert.Contains("aiboard-agents", error.Message);
+    }
+
+    [Theory]
+    [InlineData("MemoryLimit", "")]
+    [InlineData("MemoryLimit", "0")]
+    [InlineData("MemoryLimit", "lots")]
+    [InlineData("CpuLimit", "0")]
+    [InlineData("CpuLimit", "")]
+    [InlineData("PidsLimit", "0")]
+    [InlineData("TmpSize", "0m")]
+    [InlineData("HomeSize", "")]
+    public void BlankOrZeroLimit_ProducesError(string name, string value)
+    {
+        var key = $"DockerAgents:Codex:{name}";
+        var findings = StartupConfigValidator.Validate(BuildValid((key, value)));
+
+        Assert.Contains(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error
+            && f.Key == "DockerAgents:Codex"
+            && f.Message.Contains(name));
+    }
+
+    [Fact]
+    public void DefaultsAndSaneOverrides_ProduceNoIsolationFindings()
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid(
+            ("DockerAgents:Claude:MemoryLimit", "8g"),
+            ("DockerAgents:Claude:CpuLimit", "1.5"),
+            ("DockerAgents:Claude:PidsLimit", "2048"),
+            ("DockerAgents:Claude:AdditionalMounts:ref:HostPath", "/srv/reference"),
+            ("DockerAgents:Claude:AdditionalMounts:ref:ContainerPath", "/ref"),
+            ("DockerAgents:Claude:AdditionalMounts:ref:ReadOnly", "true")));
+
+        Assert.DoesNotContain(findings, f => f.Severity == StartupConfigValidator.Severity.Error);
+    }
+
+    [Theory]
+    [InlineData("/srv/data", "/data", "false")]
+    [InlineData("/var/run/docker.sock", "/x", "true")]
+    [InlineData("/var/run", "/x", "true")]
+    [InlineData("/run/user/1000", "/x", "true")]
+    [InlineData("/", "/x", "true")]
+    [InlineData("//./pipe/docker_engine", "/x", "true")]
+    [InlineData("/srv/docker.sock.raw", "/x", "true")]
+    [InlineData("/srv/data", "/var/run/docker.sock", "true")]
+    public void UnsafeOperatorMount_ProducesError(string host, string container, string readOnly)
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid(
+            ("DockerAgents:Claude:AdditionalMounts:m:HostPath", host),
+            ("DockerAgents:Claude:AdditionalMounts:m:ContainerPath", container),
+            ("DockerAgents:Claude:AdditionalMounts:m:ReadOnly", readOnly)));
+
+        Assert.Contains(findings, f =>
+            f.Severity == StartupConfigValidator.Severity.Error
+            && f.Key == "DockerAgents:Claude:AdditionalMounts:m");
     }
 
     [Theory]

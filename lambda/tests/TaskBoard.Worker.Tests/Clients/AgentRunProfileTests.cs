@@ -1,0 +1,152 @@
+using TaskBoard.Worker.Clients;
+
+namespace TaskBoard.Worker.Tests.Clients;
+
+public class AgentRunProfileTests
+{
+    private sealed class Opts : DockerAgentOptionsBase;
+
+    private static string[] Flags(AgentKind kind, Opts? o = null) => AgentRunProfile.Build(o ?? new Opts(), kind).ToArray();
+
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.ClaudeQwen)]
+    [InlineData(AgentKind.Codex)]
+    public void Profile_HasTheHardeningFlags_ForEveryKind(AgentKind kind)
+    {
+        var f = Flags(kind);
+
+        Assert.Equal("aiboard-agents", f[Array.IndexOf(f, "--network") + 1]);
+        Assert.Equal("192.0.2.1", f[Array.IndexOf(f, "--dns") + 1]);
+        Assert.Equal("ALL", f[Array.IndexOf(f, "--cap-drop") + 1]);
+        Assert.Equal("no-new-privileges", f[Array.IndexOf(f, "--security-opt") + 1]);
+        Assert.Contains("--read-only", f);
+        Assert.Contains("/tmp:rw,exec,nosuid,nodev,size=512m", f);
+        Assert.Contains("/home/agent:rw,exec,nosuid,nodev,size=1g,uid=1000,gid=1000", f);
+        Assert.Equal("1024", f[Array.IndexOf(f, "--pids-limit") + 1]);
+        Assert.Equal("6g", f[Array.IndexOf(f, "--memory") + 1]);
+        Assert.Equal("2", f[Array.IndexOf(f, "--cpus") + 1]);
+        foreach (var name in new[] { "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy" })
+            Assert.Contains($"{name}=http://egress-proxy:3128", f);
+        Assert.Contains("NO_PROXY=localhost,127.0.0.1", f);
+        Assert.Contains("no_proxy=localhost,127.0.0.1", f);
+        Assert.DoesNotContain("host", f);
+        Assert.DoesNotContain("--privileged", f);
+        Assert.DoesNotContain("--cap-add", f);
+        Assert.DoesNotContain("--group-add", f);
+        Assert.DoesNotContain(f, a => a.Contains("docker.sock"));
+    }
+
+    [Fact]
+    public void Codex_GetsTheExtraCodexTmpfs_OthersDoNot()
+    {
+        Assert.Contains("/home/agent/.codex:rw,nosuid,nodev,size=64m,uid=1000,gid=1000", Flags(AgentKind.Codex));
+        Assert.DoesNotContain(Flags(AgentKind.Claude), a => a.Contains(".codex"));
+        Assert.DoesNotContain(Flags(AgentKind.ClaudeQwen), a => a.Contains(".codex"));
+    }
+
+    [Fact]
+    public void OnlyTheClaudeKind_SetsNonessentialTrafficOff()
+    {
+        Assert.Contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", Flags(AgentKind.Claude));
+        Assert.DoesNotContain("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", Flags(AgentKind.ClaudeQwen));
+        Assert.DoesNotContain("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", Flags(AgentKind.Codex));
+    }
+
+    [Fact]
+    public void ConfiguredLimitsAndSizes_FlowIntoTheFlags()
+    {
+        var f = Flags(AgentKind.Claude, new Opts { MemoryLimit = "12g", CpuLimit = "3.5", PidsLimit = 300, TmpSize = "64m", HomeSize = "2g" });
+
+        Assert.Equal("12g", f[Array.IndexOf(f, "--memory") + 1]);
+        Assert.Equal("3.5", f[Array.IndexOf(f, "--cpus") + 1]);
+        Assert.Equal("300", f[Array.IndexOf(f, "--pids-limit") + 1]);
+        Assert.Contains("/tmp:rw,exec,nosuid,nodev,size=64m", f);
+        Assert.Contains("/home/agent:rw,exec,nosuid,nodev,size=2g,uid=1000,gid=1000", f);
+    }
+
+    [Theory]
+    [InlineData("1001:1002", 1001, 1002)]
+    [InlineData("1001", 1001, 1001)]
+    [InlineData("agent", 1000, 1000)]
+    [InlineData("", 1000, 1000)]
+    public void Ids_ComeFromANumericContainerUser_ElseTheConfiguredAgentIds(string user, int uid, int gid)
+    {
+        Assert.Equal((uid, gid), AgentRunProfile.ResolveIds(new Opts { ContainerUser = user }));
+    }
+
+    [Fact]
+    public void AgentUidAndGid_AreUsedWhenNoNumericUser()
+    {
+        var f = Flags(AgentKind.Claude, new Opts { AgentUid = 2000, AgentGid = 2001 });
+        Assert.Contains("/home/agent:rw,exec,nosuid,nodev,size=1g,uid=2000,gid=2001", f);
+    }
+
+    [Theory]
+    [InlineData("MemoryLimit", "")]
+    [InlineData("MemoryLimit", "0")]
+    [InlineData("MemoryLimit", "  ")]
+    [InlineData("CpuLimit", "0")]
+    [InlineData("CpuLimit", "0.0")]
+    [InlineData("CpuLimit", "")]
+    public void BlankOrZeroLimits_Throw(string name, string value)
+    {
+        var o = new Opts();
+        if (name == "MemoryLimit") o.MemoryLimit = value; else o.CpuLimit = value;
+        Assert.Throws<InvalidOperationException>(() => AgentRunProfile.Build(o, AgentKind.Claude));
+    }
+
+    [Fact]
+    public void VolumeInitFlags_AreMinimal()
+    {
+        var f = AgentRunProfile.VolumeInitFlags().ToArray();
+
+        Assert.Equal("none", f[Array.IndexOf(f, "--network") + 1]);
+        Assert.Equal(new[] { "CHOWN", "DAC_OVERRIDE", "FOWNER" },
+            f.Select((a, i) => (a, i)).Where(x => x.a == "--cap-add").Select(x => f[x.i + 1]).ToArray());
+        Assert.Contains("--read-only", f);
+        Assert.Equal("64", f[Array.IndexOf(f, "--pids-limit") + 1]);
+        Assert.Equal("256m", f[Array.IndexOf(f, "--memory") + 1]);
+        Assert.Equal("no-new-privileges", f[Array.IndexOf(f, "--security-opt") + 1]);
+    }
+
+    // ── operator mounts ──────────────────────────────────────────────────────
+
+    private const string Profile = "/home/dev";
+
+    [Theory]
+    [InlineData("/srv/ref", "/ref", true, false)]
+    [InlineData("/srv/ref", "/ref", false, true)]                    // not read-only
+    [InlineData("/var/run/docker.sock", "/x", true, true)]
+    [InlineData("/var/run", "/x", true, true)]
+    [InlineData("/var/run/", "/x", true, true)]
+    [InlineData("/var/run/something", "/x", true, true)]
+    [InlineData("/run", "/x", true, true)]
+    [InlineData("/run/user/1000/docker.sock", "/x", true, true)]
+    [InlineData("/var", "/x", true, true)]                           // contains /var/run
+    [InlineData("/", "/x", true, true)]                              // contains everything
+    [InlineData("/srv/docker.sock.raw", "/x", true, true)]
+    [InlineData("\\\\.\\pipe\\docker_engine", "/x", true, true)]
+    [InlineData("//./pipe/docker_engine", "/x", true, true)]
+    [InlineData("/srv/ref", "/var/run/docker.sock", true, true)]     // container side names the socket
+    [InlineData("/home/dev/.aiboard", "/x", true, true)]
+    [InlineData("/home/dev/.aiboard/egress", "/x", true, true)]
+    [InlineData("/home/dev/.claude", "/x", true, true)]
+    [InlineData("/home/dev/.codex/auth.json", "/x", true, true)]
+    [InlineData("/home/dev/.ssh", "/x", true, true)]
+    [InlineData("/home/dev", "/x", true, true)]                      // contains the secret dirs
+    [InlineData("/home", "/x", true, true)]
+    [InlineData("/home/dev/projects", "/x", true, false)]
+    [InlineData("/home/dev/.sshfoo", "/x", true, false)]             // not the .ssh directory
+    [InlineData("/runner/work", "/x", true, false)]                  // not /run
+    public void MountProblem_Rules(string host, string container, bool readOnly, bool refused)
+    {
+        Assert.Equal(refused, AgentRunProfile.MountProblem(host, container, readOnly, Profile) is not null);
+    }
+
+    [Fact]
+    public void MountProblem_IsCaseInsensitive_ForProfileDirs()
+    {
+        Assert.NotNull(AgentRunProfile.MountProblem("C:\\Users\\Dev\\.AIBOARD\\x", "/x", true, "C:\\Users\\dev"));
+    }
+}

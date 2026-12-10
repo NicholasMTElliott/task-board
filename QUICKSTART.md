@@ -70,7 +70,7 @@ The practice agent writes placeholder output. To use Claude:
 pwsh scripts/start.ps1 -Workspace C:\code\practice -Executor docker-claude-cli
 ```
 
-The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree.
+The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree. The container has no route to your PC or the internet except through an allowlist proxy that `start.ps1` starts for you (model providers and the npm, NuGet and PyPI registries; add more hosts in `%USERPROFILE%\.aiboard\egress\allowlist.txt`, then `pwsh scripts/egress-proxy.ps1 reconfigure`). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
 
 The launcher offers only `stub` and `docker-claude-cli`: the board's workflow (`workflow.steps.json`) routes every role to Claude. Other executors need a workflow that routes to them; see [docs/DockerSandbox.md](docs/DockerSandbox.md) and the sibling docs.
 

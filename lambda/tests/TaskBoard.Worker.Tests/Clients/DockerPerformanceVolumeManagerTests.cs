@@ -77,7 +77,13 @@ public class DockerPerformanceVolumeManagerTests
 
         Assert.Equal(4, calls.Count);
         Assert.Equal(["volume", "create", "--label", "aiboard-perf=1"], calls[0][..4]);
-        Assert.Equal(["run", "--rm", "-u", "0"], calls[1][..4]);
+        Assert.Equal(["run", "--rm"], calls[1][..2]);
+        // One-off root container, but no network, three capabilities, read-only root, small limits.
+        Assert.Equal("none", calls[1][Array.IndexOf(calls[1], "--network") + 1]);
+        Assert.Equal(new[] { "CHOWN", "DAC_OVERRIDE", "FOWNER" },
+            calls[1].Select((a, i) => (a, i)).Where(x => x.a == "--cap-add").Select(x => calls[1][x.i + 1]).ToArray());
+        Assert.Contains("--read-only", calls[1]);
+        Assert.Equal("0", calls[1][Array.IndexOf(calls[1], "-u") + 1]);
         Assert.Contains("aiboard-test:latest", calls[1]);
         Assert.Contains("chown -R agent:agent /init", string.Join(" ", calls[1]));
     }

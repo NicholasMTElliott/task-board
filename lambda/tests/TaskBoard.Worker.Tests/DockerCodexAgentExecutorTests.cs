@@ -12,12 +12,9 @@ public class DockerCodexAgentExecutorTests
         bool fullAuto = false,
         string? sandbox = null,
         Dictionary<string, DockerMount>? additionalMounts = null,
-        string networkMode = "host",
-        string? memoryLimit = null,
-        string? cpuLimit = null,
+        string memoryLimit = "6g",
+        string cpuLimit = "2",
         string containerUser = "",
-        List<string>? groupAdd = null,
-        bool mountHostDockerSocket = false,
         List<string>? performanceVolumes = null)
     {
         var opts = Options.Create(new DockerCodexAgentOptions
@@ -28,12 +25,9 @@ public class DockerCodexAgentExecutorTests
             FullAuto = fullAuto,
             Sandbox = sandbox,
             AdditionalMounts = additionalMounts ?? [],
-            NetworkMode = networkMode,
             MemoryLimit = memoryLimit,
             CpuLimit = cpuLimit,
             ContainerUser = containerUser,
-            GroupAdd = groupAdd ?? [],
-            MountHostDockerSocket = mountHostDockerSocket,
             PerformanceVolumes = performanceVolumes ?? [],
         });
         return new DockerCodexAgentExecutor(
@@ -242,25 +236,39 @@ public class DockerCodexAgentExecutorTests
     }
 
     [Fact]
-    public void BuildDockerArgumentList_HostNetworkByDefault()
+    public void BuildDockerArgumentList_AlwaysUsesTheInternalAgentNetwork()
     {
-        var executor = CreateExecutor(networkMode: "host");
+        var executor = CreateExecutor();
         var args = executor.BuildDockerArgumentList(
             "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
 
         var idx = Array.IndexOf(args, "--network");
         Assert.True(idx >= 0);
-        Assert.Equal("host", args[idx + 1]);
+        Assert.Equal("aiboard-agents", args[idx + 1]);
+        Assert.Single(args, "--network");
     }
 
     [Fact]
-    public void BuildDockerArgumentList_EmptyNetworkMode_OmitsNetworkFlag()
+    public void BuildDockerArgumentList_ContainsTheRunProfileVerbatim_IncludingTheCodexTmpfs()
     {
-        var executor = CreateExecutor(networkMode: "");
+        var executor = CreateExecutor();
         var args = executor.BuildDockerArgumentList(
             "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
 
-        Assert.DoesNotContain("--network", args);
+        var profile = AgentRunProfile.Build(new DockerCodexAgentOptions(), AgentKind.Codex);
+        var start = Array.IndexOf(args, "--name") + 2;
+        Assert.Equal(profile, args.Skip(start).Take(profile.Count));
+        Assert.Contains(args, a => a.StartsWith("/home/agent/.codex:rw,nosuid,nodev,size=64m,uid=1000,gid=1000"));
+        Assert.DoesNotContain(args, a => a.Contains("docker.sock"));
+        Assert.DoesNotContain("--group-add", args);
+    }
+
+    [Fact]
+    public void BuildDockerArgumentList_BlankMemoryLimit_IsRefused()
+    {
+        var executor = CreateExecutor(memoryLimit: "");
+        Assert.Throws<InvalidOperationException>(() => executor.BuildDockerArgumentList(
+            "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]));
     }
 
     [Fact]
@@ -287,13 +295,13 @@ public class DockerCodexAgentExecutorTests
             {
                 HostPath = "/var/cache/aiboard",
                 ContainerPath = "/cache",
-                ReadOnly = false,
+                ReadOnly = true,
             }
         });
         var args = executor.BuildDockerArgumentList(
             "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
 
-        Assert.Contains(args, a => a == "/var/cache/aiboard:/cache");
+        Assert.Contains(args, a => a == "/var/cache/aiboard:/cache:ro");
     }
 
     [Fact]
@@ -320,32 +328,14 @@ public class DockerCodexAgentExecutorTests
     }
 
     [Fact]
-    public void BuildDockerArgumentList_MountHostDockerSocket_AddsWritableSocketMount()
+    public void BuildDockerArgumentList_RefusesAWritableOperatorMount()
     {
-        var executor = CreateExecutor(mountHostDockerSocket: true);
-        var args = executor.BuildDockerArgumentList(
-            "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
-
-        Assert.Contains("/var/run/docker.sock:/var/run/docker.sock", args);
-        Assert.DoesNotContain("/var/run/docker.sock:/var/run/docker.sock:ro", args);
-    }
-
-    [Fact]
-    public void BuildDockerArgumentList_GroupAdd_PassesGroupAddFlags()
-    {
-        var executor = CreateExecutor(groupAdd: ["998", "docker"]);
-        var args = executor.BuildDockerArgumentList(
-            "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
-
-        var indexes = args
-            .Select((value, index) => (value, index))
-            .Where(x => x.value == "--group-add")
-            .Select(x => x.index)
-            .ToArray();
-
-        Assert.Equal(2, indexes.Length);
-        Assert.Equal("998", args[indexes[0] + 1]);
-        Assert.Equal("docker", args[indexes[1] + 1]);
+        var executor = CreateExecutor(additionalMounts: new()
+        {
+            ["extra"] = new DockerMount { HostPath = "/var/cache/aiboard", ContainerPath = "/cache", ReadOnly = false },
+        });
+        Assert.Throws<InvalidOperationException>(() => executor.BuildDockerArgumentList(
+            "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]));
     }
 
     // ── IsRateLimited ────────────────────────────────────────────────────────
