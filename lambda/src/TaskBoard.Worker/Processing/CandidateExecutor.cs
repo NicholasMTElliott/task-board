@@ -525,8 +525,7 @@ public sealed class CandidateExecutor(
             : AgentSchemas.EvaluatorOutcomeSchema;
 
     private static bool IsCodexCliProvider(string providerKey)
-        => string.Equals(providerKey, "codex", StringComparison.OrdinalIgnoreCase)
-           || string.Equals(providerKey, "docker-codex", StringComparison.OrdinalIgnoreCase);
+        => string.Equals(providerKey, "docker-codex", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Default failure categories that are retried in-place when the candidate

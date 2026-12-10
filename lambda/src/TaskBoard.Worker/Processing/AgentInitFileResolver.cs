@@ -29,7 +29,6 @@ public static class AgentInitFileResolver
             ["claude-cli"]         = "CLAUDE.md",
             ["docker-claude-cli"]  = "CLAUDE.md",
             ["docker-claude-qwen"] = "CLAUDE.md",
-            ["codex"]              = "AGENTS.md",
             ["docker-codex"]       = "AGENTS.md",
             // "stub" intentionally absent — early return below.
         };

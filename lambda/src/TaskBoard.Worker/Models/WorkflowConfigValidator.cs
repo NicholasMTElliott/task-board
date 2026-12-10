@@ -12,7 +12,7 @@ public static class WorkflowConfigValidator
     /// <list type="bullet">
     ///   <item>Each fallback's <c>provider</c> must be non-empty.</item>
     ///   <item>Each fallback's <c>provider</c> must be a recognised executor key
-    ///         (per <see cref="StartupConfigValidator.KnownAgentExecutors"/>).
+    ///         (per <see cref="StartupConfigValidator.KnownProviders"/>).
     ///         A typo here would surface as a runtime resolver miss when the
     ///         fallback fires — possibly hours into a polling run.</item>
     ///   <item><c>fallbackOn</c> without any fallbacks is invalid because it can
@@ -35,12 +35,12 @@ public static class WorkflowConfigValidator
                 if (StartupConfigValidator.RemovedProviderMessage(fb.Provider) is not null)
                     continue; // reported once, with the migration message, by Validate
 
-                if (!StartupConfigValidator.KnownAgentExecutors.Contains(
+                if (!StartupConfigValidator.KnownProviders.Contains(
                         fb.Provider.Trim().ToLowerInvariant()))
                 {
                     errors.Add(
                         $"Role '{roleId}' fallback #{i} references unknown provider '{fb.Provider}'. " +
-                        $"Accepted values: {string.Join(", ", StartupConfigValidator.KnownAgentExecutors)}.");
+                        $"Accepted values: {string.Join(", ", StartupConfigValidator.KnownProviders)}.");
                 }
             }
         }
@@ -222,11 +222,15 @@ public static class WorkflowConfigValidator
             ValidateRoleFallback(roleId, role, errors);
         }
 
-        // Removed providers (e.g. docker-opencode) fail with a migration message.
-        foreach (var provider in config.GetAllReferencedProviders().Order(StringComparer.OrdinalIgnoreCase))
+        // Removed providers (docker-opencode, codex) fail with a migration message: roles,
+        // candidates, slots, fallbacks and evaluators all come through here. One error per removed provider.
+        foreach (var removed in config.GetAllReferencedProviders()
+                     .Select(StartupConfigValidator.FindRemovedProvider)
+                     .Where(r => r is not null)
+                     .DistinctBy(r => r!.Provider)
+                     .OrderBy(r => r!.Provider, StringComparer.OrdinalIgnoreCase))
         {
-            var removed = StartupConfigValidator.RemovedProviderMessage(provider);
-            if (removed is not null) errors.Add(removed);
+            errors.Add(removed!.Message);
         }
 
         // Track optional step names across the whole config (uniqueness)
@@ -734,7 +738,6 @@ public static class WorkflowConfigValidator
     public static List<string> Audit(WorkflowConfig config)
     {
         var warnings = new List<string>();
-        AuditCodexSandboxDefaults(config, warnings);
         AuditCrossProviderCandidateModels(config, warnings);
         AuditFinalSlotRetries(config, warnings);
         AuditExplicitReads(config, warnings);
@@ -852,71 +855,6 @@ public static class WorkflowConfigValidator
                 }
             }
         }
-    }
-
-    /// <summary>
-    /// Keys in <c>providerParams</c> that make the Codex sandbox choice explicit.
-    /// Any one of these being set counts as an intentional choice.
-    /// </summary>
-    private static readonly string[] CodexSandboxParamKeys = { "sandbox", "yolo", "fullAuto" };
-
-    /// <summary>
-    /// Warns when a Codex role is invoked by a step whose effective provider params
-    /// set none of <see cref="CodexSandboxParamKeys"/>. The Codex CLI will still run
-    /// (falling back to <see cref="Clients.CodexCliLlmOptions.FullAuto"/>), but an
-    /// implicit sandbox choice is easy to miss on review — surfacing it lets the
-    /// operator opt in to a specific policy per role.
-    /// </summary>
-    private static void AuditCodexSandboxDefaults(WorkflowConfig config, List<string> warnings)
-    {
-        foreach (var (stateId, state) in config.States)
-        {
-            if (!string.Equals(state.GateType, GateTypes.AgentRun, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var stateHasSandboxChoice = HasAnyKey(state.ProviderParams, CodexSandboxParamKeys);
-
-            if (state.Steps is { Count: > 0 })
-            {
-                foreach (var step in state.Steps)
-                {
-                    if (!IsCodexRole(config, step.Role)) continue;
-                    if (stateHasSandboxChoice) continue;
-
-                    warnings.Add(
-                        $"State '{stateId}' ({state.Name}) step '{step.Name}' uses Codex role '{step.Role}' " +
-                        $"but no sandbox policy is configured in providerParams. " +
-                        $"Set one of {string.Join("/", CodexSandboxParamKeys)} on the state's providerParams " +
-                        $"to make the sandbox choice explicit (Codex will otherwise fall back to CodexCliLlmOptions.FullAuto).");
-                }
-            }
-
-            if (state.OptionalSteps is { Count: > 0 })
-            {
-                foreach (var optStep in state.OptionalSteps)
-                {
-                    if (!IsCodexRole(config, optStep.Role)) continue;
-                    var stepHasSandboxChoice = HasAnyKey(optStep.ProviderParams, CodexSandboxParamKeys);
-                    if (stateHasSandboxChoice || stepHasSandboxChoice) continue;
-
-                    warnings.Add(
-                        $"State '{stateId}' ({state.Name}) optional step '{optStep.Name}' uses Codex role " +
-                        $"'{optStep.Role}' but no sandbox policy is configured in providerParams (state or step). " +
-                        $"Set one of {string.Join("/", CodexSandboxParamKeys)} to make the sandbox choice explicit.");
-                }
-            }
-
-            // Legacy single-role state-level audit removed in v0.0.25:
-            // the legacy shape is now a hard validator error, so audit
-            // doesn't need a side path for it.
-        }
-    }
-
-    private static bool IsCodexRole(WorkflowConfig config, string? roleId)
-    {
-        if (string.IsNullOrEmpty(roleId)) return false;
-        return config.Roles.TryGetValue(roleId, out var role)
-            && string.Equals(role.Provider, "codex", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool HasAnyKey(IReadOnlyDictionary<string, string>? dict, IEnumerable<string> keys)

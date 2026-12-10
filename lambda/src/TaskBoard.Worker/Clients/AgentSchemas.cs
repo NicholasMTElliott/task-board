@@ -7,7 +7,7 @@ internal static class AgentSchemas
 {
     /// <summary>
     /// JSON Schema for the structured agent outcome response.
-    /// Used by <see cref="ClaudeAgentExecutor"/> (Claude's --json-schema).
+    /// Used by the Docker Claude executors (Claude's --json-schema).
     /// </summary>
     internal const string OutcomeSchema = """
         {
@@ -95,7 +95,7 @@ internal static class AgentSchemas
 
     /// <summary>
     /// OpenAI-compatible variant of <see cref="OutcomeSchema"/>.
-    /// Used by <see cref="CodexAgentExecutor"/> (codex --output-schema).
+    /// Used by <see cref="DockerCodexAgentExecutor"/> (codex --output-schema).
     /// OpenAI structured outputs require:
     ///   - "additionalProperties": false on every object
     ///   - All properties listed in "required"

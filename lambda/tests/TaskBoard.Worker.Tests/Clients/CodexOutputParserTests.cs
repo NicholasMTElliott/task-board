@@ -5,19 +5,10 @@ using TaskBoard.Worker.Clients;
 namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
-/// Direct tests for <see cref="CodexOutputParser"/> — the static helper
-/// shared by <see cref="CodexAgentExecutor"/> (host) and
-/// <see cref="DockerCodexAgentExecutor"/> (container).
+/// Direct tests for <see cref="CodexOutputParser"/> — the static helper used by
+/// <see cref="DockerCodexAgentExecutor"/>. <see cref="CodexParserCorpusTests"/> runs
+/// recorded CLI output through it too.
 /// </summary>
-/// <remarks>
-/// The host executor's instance method <c>ParseStreamOutput</c> is a thin
-/// delegate over <see cref="CodexOutputParser.Parse"/>, and existing tests in
-/// <see cref="CodexAgentExecutorTests"/> + <see cref="CodexParserCorpusTests"/>
-/// exercise it through that delegate. This suite tests the helper directly so
-/// (a) the parser is reachable from new call sites without paying the cost of
-/// instantiating an executor, and (b) extraction-preserving behaviour is
-/// pinned independently of the host wrapper.
-/// </remarks>
 public class CodexOutputParserTests
 {
     private static readonly ILogger Logger = NullLogger.Instance;
@@ -412,5 +403,69 @@ public class CodexOutputParserTests
         Assert.NotNull(resultJson);
         var parsed = AgentOutputParser.ParseResult(resultJson);
         Assert.Null(parsed.Usage);
+    }
+
+    // ── Conversation log extraction (ported from the removed host executor tests) ──
+
+    [Fact]
+    public void Parse_ItemCompletedEvent_ExtractsTextForLog()
+    {
+        var stdout = string.Join("\n",
+            """{"type":"item.completed","item":{"type":"output_text","text":"I analyzed the codebase."}}""",
+            """{"type":"turn.completed","structured_output":{"outcome":"COMPLETE"}}""");
+
+        var (resultJson, conversationLog) = CodexOutputParser.Parse(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("I analyzed the codebase.", conversationLog);
+    }
+
+    [Fact]
+    public void Parse_MessageWrapperShape_ExtractsTextForLog()
+    {
+        var stdout = string.Join("\n",
+            """{"type":"assistant","message":{"content":[{"type":"text","text":"Here is my analysis."}]}}""",
+            """{"type":"turn.completed","structured_output":{"outcome":"COMPLETE"}}""");
+
+        var (resultJson, conversationLog) = CodexOutputParser.Parse(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("Here is my analysis.", conversationLog);
+    }
+
+    [Fact]
+    public void Parse_OutputArrayShape_ExtractsTextForLog()
+    {
+        var stdout =
+            """{"type":"turn.completed","output":[{"type":"output_text","text":"Task is done."}],"structured_output":{"outcome":"COMPLETE"}}""";
+
+        var (resultJson, conversationLog) = CodexOutputParser.Parse(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("Task is done.", conversationLog);
+    }
+
+    [Fact]
+    public void Parse_EmptyStdout_ReturnsEmptyLog()
+    {
+        var (resultJson, conversationLog) = CodexOutputParser.Parse("", Logger);
+
+        Assert.Null(resultJson);
+        Assert.Equal("", conversationLog);
+    }
+
+    [Fact]
+    public void Parse_FirstStructuredOutputWinsOverLaterError()
+    {
+        var stdout = string.Join("\n",
+            """{"type":"turn.completed","structured_output":{"outcome":"COMPLETE","detail":"First"}}""",
+            """{"type":"turn.completed","structured_output":{"outcome":"ERROR","detail":"Second"}}""");
+
+        var (resultJson, _) = CodexOutputParser.Parse(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        var parsed = AgentOutputParser.ParseResult(resultJson);
+        Assert.Equal(AgentOutcome.COMPLETE, parsed.Outcome);
+        Assert.Equal("First", parsed.Detail);
     }
 }

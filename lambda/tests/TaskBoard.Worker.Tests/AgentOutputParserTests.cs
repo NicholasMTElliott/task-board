@@ -504,4 +504,108 @@ public class AgentOutputParserTests
         Assert.Null(result.Usage.CacheReadTokens);
         Assert.Null(result.Usage.CacheCreationTokens);
     }
+
+    // ── Ported from the removed host Claude executor tests (P3-1b) ───────────
+
+    private static readonly Microsoft.Extensions.Logging.ILogger Logger =
+        Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+
+    [Fact]
+    public void ParseResult_NullOutcomeInStructuredOutput_ReturnsError()
+    {
+        var json = """{"structured_output":{"outcome":null}}""";
+
+        var result = AgentOutputParser.ParseResult(json);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+    }
+
+    [Fact]
+    public void ParseResult_NonStringRequestedSteps_AreFiltered()
+    {
+        var json = """
+            {"structured_output":{"outcome":"COMPLETE","requestedSteps":["security_audit",42,null,"performance_review"]}}
+            """;
+
+        var result = AgentOutputParser.ParseResult(json);
+
+        Assert.NotNull(result.RequestedSteps);
+        Assert.Equal(["security_audit", "performance_review"], result.RequestedSteps);
+    }
+
+    [Fact]
+    public void ParseResult_WithoutRequestedSteps_ReturnsNull()
+    {
+        var json = """{"structured_output":{"outcome":"COMPLETE","detail":"Done."}}""";
+
+        Assert.Null(AgentOutputParser.ParseResult(json).RequestedSteps);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_ExtractsResultAndConversation()
+    {
+        var stdout = string.Join("\n",
+            """{"type":"system","content":"You are..."}""",
+            """{"type":"assistant","message":{"content":[{"type":"text","text":"I will analyze the codebase."}]}}""",
+            """{"type":"assistant","message":{"content":[{"type":"text","text":"Based on my analysis, the design looks good."}]}}""",
+            """{"type":"result","result":"done","structured_output":{"outcome":"COMPLETE","detail":"All good"}}""");
+
+        var (resultJson, conversationLog) = AgentOutputParser.ParseStreamOutput(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("structured_output", resultJson);
+        Assert.Contains("I will analyze the codebase.", conversationLog);
+        Assert.Contains("Based on my analysis", conversationLog);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_NoAssistantMessages_EmptyLog()
+    {
+        var stdout = """{"type":"result","result":"done","structured_output":{"outcome":"COMPLETE"}}""";
+
+        var (resultJson, conversationLog) = AgentOutputParser.ParseStreamOutput(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Empty(conversationLog);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_MalformedLines_SkippedAndLogKept()
+    {
+        var stdout = string.Join("\n",
+            "not json at all",
+            """{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}""",
+            "{broken json",
+            """{"type":"result","structured_output":{"outcome":"NEEDS_INFO"}}""");
+
+        var (resultJson, conversationLog) = AgentOutputParser.ParseStreamOutput(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("Hello", conversationLog);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_NoResultLine_ReturnsNullAndKeepsLog()
+    {
+        var stdout = """{"type":"assistant","message":{"content":[{"type":"text","text":"Working..."}]}}""";
+
+        var (resultJson, conversationLog) = AgentOutputParser.ParseStreamOutput(stdout, Logger);
+
+        Assert.Null(resultJson);
+        Assert.Contains("Working...", conversationLog);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_MultipleResults_PrefersOneWithStructuredOutput()
+    {
+        var stdout = string.Join("\n",
+            """{"type":"result","subtype":"success","structured_output":{"outcome":"COMPLETE","detail":"All good"}}""",
+            """{"type":"result","subtype":"success","result":"Follow-up text with no structured output"}""");
+
+        var (resultJson, _) = AgentOutputParser.ParseStreamOutput(stdout, Logger);
+
+        Assert.NotNull(resultJson);
+        Assert.Contains("structured_output", resultJson);
+        Assert.Contains("COMPLETE", resultJson);
+    }
 }

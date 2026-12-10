@@ -13,11 +13,11 @@ public class AgentExecutorResolverTests
         var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["claude-cli"] = executorA,
-            ["codex"] = executorB,
+            ["docker-codex"] = executorB,
         });
 
         Assert.Same(executorA, resolver.Resolve("claude-cli"));
-        Assert.Same(executorB, resolver.Resolve("codex"));
+        Assert.Same(executorB, resolver.Resolve("docker-codex"));
     }
 
     [Fact]
@@ -54,7 +54,7 @@ public class AgentExecutorResolverTests
         var resolver = AgentExecutorResolver.ForSingleExecutor(executor);
 
         Assert.Same(executor, resolver.Resolve("claude-cli"));
-        Assert.Same(executor, resolver.Resolve("codex"));
+        Assert.Same(executor, resolver.Resolve("docker-codex"));
         Assert.Same(executor, resolver.Resolve("stub"));
     }
 
@@ -66,11 +66,11 @@ public class AgentExecutorResolverTests
         var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["claude-cli"] = executorA,
-            ["codex"] = executorB,
+            ["docker-codex"] = executorB,
         });
 
         Assert.Contains("claude-cli", resolver.AvailableProviders);
-        Assert.Contains("codex", resolver.AvailableProviders);
+        Assert.Contains("docker-codex", resolver.AvailableProviders);
         Assert.Equal(2, resolver.AvailableProviders.Count);
     }
 
@@ -94,7 +94,7 @@ public class AgentExecutorResolverTests
         var resolver = AgentExecutorResolver.ForSingleExecutor(executor);
 
         Assert.Contains("claude-cli", resolver.AvailableProviders);
-        Assert.Contains("codex", resolver.AvailableProviders);
+        Assert.Contains("docker-codex", resolver.AvailableProviders);
         Assert.Contains("stub", resolver.AvailableProviders);
         Assert.Contains("docker-claude-cli", resolver.AvailableProviders);
     }

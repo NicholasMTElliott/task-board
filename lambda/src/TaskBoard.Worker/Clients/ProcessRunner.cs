@@ -5,7 +5,7 @@ namespace TaskBoard.Worker.Clients;
 
 /// <summary>
 /// Shared process execution utilities for agent executors.
-/// Used by both <see cref="ClaudeAgentExecutor"/> and <see cref="CodexAgentExecutor"/>.
+/// Used by the Docker executors and the step check runner.
 /// </summary>
 internal static class ProcessRunner
 {

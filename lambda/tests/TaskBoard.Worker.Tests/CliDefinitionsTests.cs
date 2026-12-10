@@ -154,7 +154,7 @@ public class CliDefinitionsTests
     [InlineData("--worktree-base", "WorktreeBasePath")]
     [InlineData("--mode", "Mode")]
     [InlineData("--card-id", "CardId")]
-    [InlineData("--claude-path", "ClaudeCli:ExecutablePath")]
+    [InlineData("--agent-executor", "AgentExecutor")]
     public void SwitchMappings_ContainsExpectedEntries(string flag, string configKey)
     {
         Assert.True(CliDefinitions.SwitchMappings.ContainsKey(flag));
@@ -227,45 +227,74 @@ public class CliDefinitionsTests
         Assert.Empty(report.UnknownFlags);
     }
 
-    // ── --unsafe flag ────────────────────────────────────────────────────────
+    // ── Flags removed in P3-1b: --unsafe and the --claude-* host CLI flags ───
 
-    [Fact]
-    public void SwitchMappings_UnsafeFlag_MapsToUnsafeKey()
+    [Theory]
+    [InlineData("--unsafe")]
+    [InlineData("--claude-path")]
+    [InlineData("--claude-max-turns")]
+    [InlineData("--claude-max-budget")]
+    [InlineData("--claude-timeout")]
+    public void RemovedHostFlags_AreNotSwitchMappings_AndNotBare(string flag)
     {
-        Assert.True(CliDefinitions.SwitchMappings.ContainsKey("--unsafe"));
-        Assert.Equal("Unsafe", CliDefinitions.SwitchMappings["--unsafe"]);
+        Assert.False(CliDefinitions.SwitchMappings.ContainsKey(flag));
+        Assert.DoesNotContain(flag, CliDefinitions.BareBooleanFlags);
     }
 
     [Fact]
-    public void BareBooleanFlags_IncludesUnsafe()
+    public void ValidateKnownFlags_BareUnsafe_IsRejected_WithTheRemovalHint()
     {
-        Assert.Contains("--unsafe", CliDefinitions.BareBooleanFlags);
-    }
-
-    [Fact]
-    public void NormalizeBareBooleanFlags_BareUnsafe_RewrittenToTrue()
-    {
-        var input = new[] { "--mode", "polling", "--unsafe" };
-        var result = CliDefinitions.NormalizeBareBooleanFlags(input);
-
-        Assert.Equal("--mode", result[0]);
-        Assert.Equal("polling", result[1]);
-        Assert.Equal("--unsafe=true", result[2]);
-    }
-
-    [Fact]
-    public void ValidateKnownFlags_BareUnsafe_NotRejected()
-    {
-        // Bare --unsafe must validate before normalisation.
         var report = CliDefinitions.ValidateKnownFlags(["--mode", "polling", "--unsafe"]);
-        Assert.Empty(report.UnknownFlags);
+
+        Assert.Contains("--unsafe", report.UnknownFlags);
+        Assert.Equal(
+            "`--unsafe` was removed (P3-1b): host agents no longer exist. Agents run only in Docker.",
+            report.RemovedFlags["--unsafe"]);
+    }
+
+    [Theory]
+    [InlineData("--unsafe=true")]
+    [InlineData("--unsafe=false")]
+    [InlineData("--UNSAFE=true")]
+    public void ValidateKnownFlags_UnsafeWithValue_IsRejected_WithTheRemovalHint(string arg)
+    {
+        var report = CliDefinitions.ValidateKnownFlags(["--mode", "polling", arg]);
+
+        Assert.Single(report.UnknownFlags);
+        Assert.Contains("P3-1b", Assert.Single(report.RemovedFlags).Value);
+    }
+
+    [Theory]
+    [InlineData("--claude-path", "DockerAgents:Claude")]
+    [InlineData("--claude-max-turns", "DockerAgents:Claude")]
+    [InlineData("--claude-max-budget", "DockerAgents:Claude:MaxBudgetUsd")]
+    [InlineData("--claude-timeout", "DockerAgents:Claude:TimeoutSeconds")]
+    public void ValidateKnownFlags_RemovedClaudeFlags_AreRejected_NamingTheReplacement(string flag, string replacement)
+    {
+        foreach (var args in new[] { new[] { flag, "5" }, new[] { $"{flag}=5" } })
+        {
+            var report = CliDefinitions.ValidateKnownFlags(args);
+
+            Assert.Contains(flag, report.UnknownFlags);
+            Assert.Contains("P3-1b", report.RemovedFlags[flag]);
+            Assert.Contains(replacement, report.RemovedFlags[flag]);
+        }
     }
 
     [Fact]
-    public void ValidateKnownFlags_UnsafeEqualsTrue_NotRejected()
+    public void ValidateKnownFlags_ForeignUnknownFlag_HasNoRemovedHint()
     {
-        var report = CliDefinitions.ValidateKnownFlags(["--mode", "polling", "--unsafe=true"]);
-        Assert.Empty(report.UnknownFlags);
+        var report = CliDefinitions.ValidateKnownFlags(["--definitely-not-real"]);
+
+        Assert.Empty(report.RemovedFlags);
+    }
+
+    [Fact]
+    public void NormalizeBareBooleanFlags_BareUnsafe_IsLeftAlone()
+    {
+        var result = CliDefinitions.NormalizeBareBooleanFlags(["--mode", "polling", "--unsafe"]);
+
+        Assert.Equal("--unsafe", result[2]);
     }
 
     // ── Flags removed with the GitHub/Trello/queue paths ─────────────────────
@@ -286,9 +315,9 @@ public class CliDefinitionsTests
     }
 
     [Fact]
-    public void BareBooleanFlags_AreUnsafeAndForce()
+    public void BareBooleanFlags_AreOnlyForce()
     {
-        Assert.Equal(["--unsafe", "--force"], CliDefinitions.BareBooleanFlags.OrderByDescending(f => f));
+        Assert.Equal(["--force"], CliDefinitions.BareBooleanFlags);
     }
 
     [Fact]

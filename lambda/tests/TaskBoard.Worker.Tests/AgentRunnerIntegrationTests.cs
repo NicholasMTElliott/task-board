@@ -11,7 +11,7 @@ using static TaskBoard.Worker.Tests.Helpers.TestGitHelper;
 namespace TaskBoard.Worker.Tests;
 
 /// <summary>
-/// Integration tests that invoke real Claude CLI as a coding agent.
+/// Integration tests that invoke the real Claude CLI, inside the Docker sandbox, as a coding agent.
 /// Uses the actual repo root as the workspace so Claude has proper
 /// workspace trust and project context.
 ///
@@ -24,9 +24,7 @@ namespace TaskBoard.Worker.Tests;
 /// Gated behind AGENT_INTEGRATION_TESTS=true environment variable.
 /// Uses claude-sonnet-4-6 with a $0.50 budget cap per test.
 ///
-/// IMPORTANT: Run from VS Test Explorer or a standalone terminal.
-/// Running via `dotnet test` inside a Claude Code session will fail because
-/// the Claude CLI subprocess inherits environment state from the parent session.
+/// Needs Docker, the built sandbox image and the agent network and egress proxy.
 /// </summary>
 [Trait("Category", "Integration")]
 public class AgentRunnerIntegrationTests : IDisposable
@@ -196,16 +194,18 @@ public class AgentRunnerIntegrationTests : IDisposable
             $"Expected ERROR or SUCCESS, got {result.Outcome}. ErrorDetail: {result.ErrorDetail}");
     }
 
-    private ClaudeAgentExecutor CreateRealExecutor(decimal maxBudgetUsd, int timeoutSeconds)
+    private DockerClaudeAgentExecutor CreateRealExecutor(decimal maxBudgetUsd, int timeoutSeconds)
     {
-        var options = Options.Create(new ClaudeCliLlmOptions
+        var options = Options.Create(new DockerClaudeAgentOptions
         {
-            ExecutablePath = "claude",
             MaxBudgetUsd = maxBudgetUsd,
             TimeoutSeconds = timeoutSeconds,
         });
 
-        return new ClaudeAgentExecutor(options, new XUnitLogger<ClaudeAgentExecutor>(_output));
+        return new DockerClaudeAgentExecutor(
+            options, TestProject.Key, new XUnitLogger<DockerClaudeAgentExecutor>(_output),
+            new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance),
+            egressCheck: new EgressCheck(enabled: true));
     }
 
     private AgentRunner CreateRunner(IAgentExecutor executor)

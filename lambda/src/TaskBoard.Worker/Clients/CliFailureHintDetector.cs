@@ -20,7 +20,7 @@ public static class CliFailureHintDetector
     /// <summary>
     /// Codex / OpenAI CLI signatures. Covers authentication, model catalog,
     /// CLI-version drift, schema validation, sandbox policy, quota, and network
-    /// categories. Used by <see cref="CodexAgentExecutor"/>.
+    /// categories. Used by <see cref="DockerCodexAgentExecutor"/>.
     /// </summary>
     public static readonly IReadOnlyList<(string Pattern, string Category, string Hint)>
         CodexSignatures = new (string, string, string)[]

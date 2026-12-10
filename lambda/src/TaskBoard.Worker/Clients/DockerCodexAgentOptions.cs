@@ -10,8 +10,7 @@ namespace TaskBoard.Worker.Clients;
 /// inside the sandbox because filesystem isolation is provided by Docker, not
 /// by the Codex CLI's own sandbox layer. Operators who want belt-and-braces
 /// can override <see cref="Yolo"/>/<see cref="Sandbox"/>/<see cref="FullAuto"/>
-/// per workflow step via <c>providerParams</c> exactly like the host
-/// <see cref="CodexCliLlmOptions"/>.
+/// per workflow step via <c>providerParams</c>.
 /// </remarks>
 public sealed class DockerCodexAgentOptions : DockerAgentOptionsBase
 {
@@ -106,9 +105,7 @@ public sealed class DockerCodexAgentOptions : DockerAgentOptionsBase
     // Unlike DockerClaudeAgentOptions.MaxBudgetUsd, this class deliberately
     // does NOT expose a budget cap. The Codex CLI has no `--max-budget-usd`
     // flag (or equivalent) — setting a value here would be silently ignored
-    // by the binary. StartupConfigValidator already errors on
-    // CodexCli:MaxBudgetUsd for the same reason; mirror the policy here so a
-    // future author doesn't "fix" the perceived omission and re-introduce
+    // by the binary. Don't "fix" the perceived omission and re-introduce
     // the silent-ignore footgun. Cost-control for Codex is operator-level
     // (rate limits / billing alerts), not per-invocation.
 }

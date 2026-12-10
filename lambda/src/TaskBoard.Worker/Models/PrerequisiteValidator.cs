@@ -6,8 +6,8 @@ namespace TaskBoard.Worker.Models;
 public static class PrerequisiteValidator
 {
     /// <summary>
-    /// Probes the local system for known AI provider CLIs.
-    /// Returns the set of provider keys that are available.
+    /// Probes the local system for what can run agents. Agents run only in Docker (P3-1b), so the
+    /// result is <c>{"docker"}</c> when the Docker CLI and daemon answer, else empty.
     /// Safe to call before host build (no DI dependencies).
     /// </summary>
     public static async Task<HashSet<string>> DetectAvailableProvidersAsync(
@@ -15,76 +15,10 @@ public static class PrerequisiteValidator
     {
         var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (await IsAnyCliAvailableAsync(
-                OperatingSystem.IsWindows() ? ["claude.cmd", "claude.exe"] : ["claude"],
-                WellKnownInstallPaths("claude"),
-                cancellationToken))
-            available.Add("claude-cli");
-
-        if (await IsAnyCliAvailableAsync(
-                OperatingSystem.IsWindows() ? ["codex.cmd", "codex.exe"] : ["codex"],
-                WellKnownInstallPaths("codex"),
-                cancellationToken))
-            available.Add("codex");
-
         if (await IsDockerAvailableAsync(cancellationToken))
             available.Add("docker");
 
         return available;
-    }
-
-    /// <summary>
-    /// Tries multiple executable names on PATH, then falls back to well-known install locations.
-    /// Returns true if any candidate is found and responds to --version.
-    /// </summary>
-    private static async Task<bool> IsAnyCliAvailableAsync(
-        string[] pathCandidates,
-        string[] directPaths,
-        CancellationToken cancellationToken)
-    {
-        // First: try PATH-based lookup (fast, covers most installs)
-        foreach (var candidate in pathCandidates)
-        {
-            if (await IsCliAvailableAsync(candidate, cancellationToken))
-                return true;
-        }
-
-        // Fallback: probe well-known install directories directly
-        foreach (var fullPath in directPaths)
-        {
-            if (File.Exists(fullPath) && await IsCliAvailableAsync(fullPath, cancellationToken))
-                return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Returns well-known install locations for a CLI tool on the current platform.
-    /// Covers npm global, user .local/bin, and nvm-for-windows paths.
-    /// </summary>
-    private static string[] WellKnownInstallPaths(string toolName)
-    {
-        var paths = new List<string>();
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-
-        if (OperatingSystem.IsWindows())
-        {
-            // Native install (Claude Desktop / standalone installer)
-            paths.Add(Path.Combine(home, ".local", "bin", $"{toolName}.exe"));
-            // npm global (nvm-for-windows)
-            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            paths.Add(Path.Combine(appData, "npm", $"{toolName}.cmd"));
-            paths.Add(Path.Combine(appData, "npm", $"{toolName}.exe"));
-        }
-        else
-        {
-            // Unix: ~/.local/bin (pip/pipx), /usr/local/bin (homebrew/npm global)
-            paths.Add(Path.Combine(home, ".local", "bin", toolName));
-            paths.Add($"/usr/local/bin/{toolName}");
-        }
-
-        return paths.ToArray();
     }
 
     /// <summary>
@@ -108,8 +42,8 @@ public static class PrerequisiteValidator
         if (availableProviders.Count == 0)
         {
             errors.Add("No AI agent providers are available. " +
-                "At least one of claude-cli (Claude CLI), codex (Codex CLI), " +
-                "or docker (Docker daemon) must be installed and available.");
+                "Agents run only in Docker: the Docker CLI must be installed and the daemon running " +
+                "('docker info' must succeed), or set AgentExecutor=stub.");
         }
 
         // Prompt file checks
@@ -218,7 +152,7 @@ public static class PrerequisiteValidator
     /// Returns true if the Docker CLI is on PATH and the daemon is responsive.
     /// Uses <c>docker info</c> so a running daemon is required (not just the client).
     /// </summary>
-    private static async Task<bool> IsDockerAvailableAsync(CancellationToken cancellationToken)
+    public static async Task<bool> IsDockerAvailableAsync(CancellationToken cancellationToken = default)
     {
         // First confirm the docker executable is on PATH
         if (!await IsCliAvailableAsync("docker", cancellationToken))

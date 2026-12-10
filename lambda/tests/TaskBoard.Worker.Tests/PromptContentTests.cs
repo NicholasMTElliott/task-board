@@ -251,7 +251,7 @@ public class PromptContentTests
             Model: "claude-sonnet-4-6",
             CommentsFilePath: "/tmp/comments.md");
 
-        var prompt = ClaudeAgentExecutor.BuildUserPrompt(context, "/tmp/task.md");
+        var prompt = PromptBuilder.BuildUserPrompt(context, "/tmp/task.md");
 
         Assert.Contains("Reviewer Directives", prompt);
         Assert.Contains("AUTHORITATIVE", prompt);
@@ -270,7 +270,7 @@ public class PromptContentTests
             SystemPromptFilePath: "/tmp/system.md",
             Model: "claude-sonnet-4-6");
 
-        var prompt = ClaudeAgentExecutor.BuildUserPrompt(context, "/tmp/task.md");
+        var prompt = PromptBuilder.BuildUserPrompt(context, "/tmp/task.md");
 
         Assert.DoesNotContain("Reviewer Directives", prompt);
         Assert.DoesNotContain("Agent History", prompt);

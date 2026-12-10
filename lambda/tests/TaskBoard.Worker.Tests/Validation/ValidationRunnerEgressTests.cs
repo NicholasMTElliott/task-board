@@ -81,6 +81,31 @@ public class ValidationRunnerEgressTests
         Assert.Equal(new[] { false }, check.Calls);
     }
 
+    [Theory]
+    [InlineData("docker-codex")]
+    [InlineData("docker-claude-qwen")]
+    [InlineData("claude-cli")]
+    public async Task ClaudeCliRole_UnderAnyDockerMode_RunsTheCheck_BecauseClaudeCliIsTheDockerExecutor(string executor)
+    {
+        var check = new RecordingCheck(fail: false);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, executor)
+            .RunAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { false }, check.Calls);
+    }
+
+    [Fact]
+    public async Task ClaudeCliRole_WithNoExecutorSet_SkipsTheCheck()
+    {
+        var check = new RecordingCheck(fail: true);
+
+        await new ValidationRunner(Config("claude-cli"), new NoProbe(), new CaptureLogger(), check, null)
+            .RunAsync(CancellationToken.None);
+
+        Assert.Empty(check.Calls);
+    }
+
     [Fact]
     public async Task RolesWithoutAProvider_DefaultToClaudeCli_AndAreCovered()
     {

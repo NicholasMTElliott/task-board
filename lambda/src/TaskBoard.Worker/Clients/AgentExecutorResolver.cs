@@ -23,7 +23,6 @@ public sealed class AgentExecutorResolver(
         new(new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
             ["claude-cli"] = executor,
-            ["codex"] = executor,
             ["stub"] = executor,
             ["docker-claude-cli"] = executor,
             ["docker-codex"] = executor,

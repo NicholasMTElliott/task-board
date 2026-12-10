@@ -17,21 +17,43 @@ public static class StartupConfigValidator
 
     private static readonly string[] KnownBoardProviders = { "db" };
     /// <summary>
-    /// Recognised provider keys for <c>AgentExecutor</c> selection, role
-    /// providers, candidate overrides, and role fallbacks. Internal so other
-    /// validators (notably <see cref="Models.WorkflowConfigValidator"/>) can
-    /// cross-check role/fallback provider names against the same source of
-    /// truth without duplicating the list.
+    /// Recognised provider keys for role providers, candidate overrides, and role
+    /// fallbacks. <c>claude-cli</c> stays a valid name: with Docker agents it is the Docker Claude executor.
+    /// Internal so other validators (notably <see cref="Models.WorkflowConfigValidator"/>) can
+    /// cross-check provider names against the same source of truth.
     /// </summary>
-    internal static readonly string[] KnownAgentExecutors = { "stub", "claude-cli", "docker-claude-cli", "docker-codex", "docker-claude-qwen", "codex" };
+    internal static readonly string[] KnownProviders = { "stub", "claude-cli", "docker-claude-cli", "docker-codex", "docker-claude-qwen" };
+
+    /// <summary>
+    /// Accepted values of <c>AgentExecutor</c>. <c>stub</c> runs every provider with the stub agent; the
+    /// rest are Docker mode. <c>claude-cli</c> is accepted with a warning (it means <c>docker-claude-cli</c>).
+    /// </summary>
+    internal static readonly string[] AgentExecutorModes = { "stub", "docker-claude-cli", "docker-codex", "docker-claude-qwen", "claude-cli" };
+
+    /// <summary>A provider name that no longer exists, what replaces it, and the message that says so.</summary>
+    internal sealed record RemovedProvider(string Provider, string Replacement, string Message);
+
+    internal static readonly RemovedProvider[] RemovedProviders =
+    [
+        new("docker-opencode", "docker-claude-qwen",
+            "`docker-opencode` was removed (D16). Use `docker-claude-qwen` for local Qwen."),
+        new("codex", "docker-codex",
+            "The host `codex` executor was removed (P3-1b). Use `docker-codex`."),
+    ];
+
+    /// <summary>The removed-provider entry for <paramref name="provider"/>, else null.</summary>
+    internal static RemovedProvider? FindRemovedProvider(string? provider) =>
+        RemovedProviders.FirstOrDefault(r =>
+            string.Equals(r.Provider, provider?.Trim(), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Migration message when <paramref name="provider"/> names a removed executor, else null.
     /// </summary>
     internal static string? RemovedProviderMessage(string? provider) =>
-        string.Equals(provider?.Trim(), "docker-opencode", StringComparison.OrdinalIgnoreCase)
-            ? "`docker-opencode` was removed (D16). Use `docker-claude-qwen` for local Qwen."
-            : null;
+        FindRemovedProvider(provider)?.Message;
+
+    internal const string UnsafeRemovedMessage =
+        "`--unsafe` was removed (P3-1b): host agents no longer exist. Agents run only in Docker.";
 
     /// <summary>
     /// Runs all pre-flight checks against the merged configuration and returns
@@ -77,11 +99,47 @@ public static class StartupConfigValidator
             findings.Add(new Finding(Severity.Error, "AgentExecutor", removedExecutor));
         }
         else if (!string.IsNullOrWhiteSpace(rawExecutor) &&
-            !KnownAgentExecutors.Contains(rawExecutor.Trim().ToLowerInvariant()))
+            !AgentExecutorModes.Contains(rawExecutor.Trim().ToLowerInvariant()))
         {
             findings.Add(new Finding(Severity.Error, "AgentExecutor",
                 $"AgentExecutor='{rawExecutor}' is not recognized. " +
-                $"Accepted values: {string.Join(", ", KnownAgentExecutors)}."));
+                $"Accepted values: {string.Join(", ", AgentExecutorModes)}."));
+        }
+        else if (string.Equals(rawExecutor?.Trim(), "claude-cli", StringComparison.OrdinalIgnoreCase))
+        {
+            findings.Add(new Finding(Severity.Warning, "AgentExecutor",
+                "AgentExecutor=claude-cli now means docker-claude-cli: the Claude CLI runs only in Docker (P3-1b). " +
+                "Change the value to docker-claude-cli."));
+        }
+
+        // ── Unsafe: the host-agent switch is gone ────────────────────────────
+        // Config env vars are unprefixed, so an ambient UNSAFE variable also lands here.
+        var rawUnsafe = config["Unsafe"]?.Trim();
+        if (!string.IsNullOrEmpty(rawUnsafe))
+        {
+            if (rawUnsafe.ToLowerInvariant() is "true" or "1" or "yes")
+            {
+                findings.Add(new Finding(Severity.Error, "Unsafe",
+                    $"Config key 'Unsafe' is '{rawUnsafe}'. {UnsafeRemovedMessage} Delete the key " +
+                    "(an ambient UNSAFE environment variable reaches this check too)."));
+            }
+            else
+            {
+                findings.Add(new Finding(Severity.Warning, "Unsafe",
+                    "Config key 'Unsafe' does nothing since `--unsafe` was removed (P3-1b). Delete the key."));
+            }
+        }
+
+        // ── Removed host-CLI sections ────────────────────────────────────────
+        // Any key counts, even an empty one.
+        foreach (var (section, replacement) in new[]
+                 { ("ClaudeCli", DockerClaudeAgentOptions.SectionName), ("CodexCli", DockerCodexAgentOptions.SectionName) })
+        {
+            var keys = config.GetSection(section).GetChildren().Select(c => c.Key).ToList();
+            if (keys.Count == 0) continue;
+            findings.Add(new Finding(Severity.Error, section,
+                $"Config section '{section}' was removed (P3-1b): host agents no longer exist (keys found: {string.Join(", ", keys)}). " +
+                $"Use '{replacement}' instead (budget, timeout and the rest live there). Remove the section."));
         }
 
         // ── Error 9: legacy `Docker` section is deprecated ───────────────────
@@ -111,24 +169,13 @@ public static class StartupConfigValidator
                 RemovedProviderMessage("docker-opencode") + " Remove the section."));
         }
 
-        // ── Error 9c: removed docker-opencode ResourcePool binding ───────────
-        if (config.GetSection("ResourcePool:ProviderResources").GetChildren().Any(c =>
-                RemovedProviderMessage(c.Key) is not null))
+        // ── Error 9c: ResourcePool binding on a removed provider ─────────────
+        foreach (var child in config.GetSection("ResourcePool:ProviderResources").GetChildren())
         {
-            findings.Add(new Finding(Severity.Error, "ResourcePool:ProviderResources:docker-opencode",
-                RemovedProviderMessage("docker-opencode") +
-                " Move the ResourcePool:ProviderResources binding to `docker-claude-qwen`."));
-        }
-
-        // ── Error 10: CodexCli:MaxBudgetUsd is not supported ─────────────────
-        // Codex CLI has no budget-cap flag; the value is silently ignored.
-        if (!string.IsNullOrWhiteSpace(config["CodexCli:MaxBudgetUsd"]))
-        {
-            findings.Add(new Finding(Severity.Error, "CodexCli:MaxBudgetUsd",
-                "CodexCli:MaxBudgetUsd is set but Codex CLI has no budget-cap flag; " +
-                "the value would be silently ignored. " +
-                "Use CodexCli:TimeoutSeconds to bound run cost by wall-clock time, " +
-                "or remove the setting."));
+            if (FindRemovedProvider(child.Key) is not { } removed) continue;
+            findings.Add(new Finding(Severity.Error, $"ResourcePool:ProviderResources:{child.Key}",
+                removed.Message +
+                $" Move the ResourcePool:ProviderResources binding to `{removed.Replacement}`."));
         }
 
         // ── Error 11: Docker agents must not run as root ────────────────────

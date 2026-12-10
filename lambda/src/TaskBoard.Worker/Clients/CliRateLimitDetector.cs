@@ -24,7 +24,7 @@ public static class CliRateLimitDetector
     /// <summary>
     /// Stderr patterns that indicate Codex / OpenAI CLI rate limiting.
     /// Covers the phrases emitted by OpenAI API errors when relayed through
-    /// the Codex CLI. Operators can extend via <c>CodexCli:RateLimitPatterns</c>.
+    /// the Codex CLI. Operators can extend via <c>DockerAgents:Codex:RateLimitPatterns</c>.
     /// Matches anywhere in stderr; case-insensitive.
     /// </summary>
     /// <remarks>

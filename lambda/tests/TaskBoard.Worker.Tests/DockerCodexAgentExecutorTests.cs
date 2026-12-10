@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TaskBoard.Worker.Clients;
@@ -164,6 +165,85 @@ public class DockerCodexAgentExecutorTests
         var args = executor.BuildCodexArgumentList(CreateContext(), "/tmp/s.json");
 
         Assert.Equal("-", args[^1]);
+    }
+
+    // Sandbox-flag precedence with yolo off (ported from the removed host executor tests).
+    // codex-cli 0.156 rejects --full-auto; fullAuto means `--sandbox workspace-write`.
+
+    [Fact]
+    public void BuildCodexArgumentList_OmitsSandboxFlag_WhenFullAutoDisabledAndNoSandbox()
+    {
+        var executor = CreateExecutor(yolo: false, fullAuto: false);
+        var args = executor.BuildCodexArgumentList(CreateContext(), "/tmp/s.json");
+
+        Assert.DoesNotContain("--full-auto", args);
+        Assert.DoesNotContain("--sandbox", args);
+    }
+
+    [Fact]
+    public void BuildCodexArgumentList_FullAutoOverrideViaProviderParams_OmitsSandbox()
+    {
+        var executor = CreateExecutor(yolo: false, fullAuto: true);
+        var args = executor.BuildCodexArgumentList(
+            CreateContext(providerParams: new Dictionary<string, string> { ["fullAuto"] = "false" }),
+            "/tmp/s.json");
+
+        Assert.DoesNotContain("--full-auto", args);
+        Assert.DoesNotContain("--sandbox", args);
+    }
+
+    [Fact]
+    public void BuildCodexArgumentList_FullAutoViaProviderParams_EmitsWorkspaceWriteSandbox()
+    {
+        var executor = CreateExecutor(yolo: false, fullAuto: false);
+        var args = executor.BuildCodexArgumentList(
+            CreateContext(providerParams: new Dictionary<string, string> { ["fullAuto"] = "true" }),
+            "/tmp/s.json");
+
+        var idx = Array.IndexOf(args, "--sandbox");
+        Assert.True(idx >= 0, "Expected --sandbox flag");
+        Assert.Equal("workspace-write", args[idx + 1]);
+    }
+
+    [Fact]
+    public void BuildCodexArgumentList_ExplicitSandboxWinsOverFullAuto_SingleSandboxFlag()
+    {
+        var executor = CreateExecutor(yolo: false, fullAuto: true);
+        var args = executor.BuildCodexArgumentList(
+            CreateContext(providerParams: new Dictionary<string, string>
+            {
+                ["fullAuto"] = "true",
+                ["sandbox"] = "read-only",
+            }),
+            "/tmp/s.json");
+
+        Assert.DoesNotContain("--full-auto", args);
+        Assert.Equal(1, args.Count(a => a == "--sandbox"));
+        Assert.Equal("read-only", args[Array.IndexOf(args, "--sandbox") + 1]);
+    }
+
+    [Fact]
+    public void BuildCodexArgumentList_SandboxFlag_WhenConfigured()
+    {
+        var executor = CreateExecutor(yolo: false, sandbox: "danger-full-access");
+        var args = executor.BuildCodexArgumentList(CreateContext(), "/tmp/s.json");
+
+        var idx = Array.IndexOf(args, "--sandbox");
+        Assert.True(idx >= 0, "Expected --sandbox flag");
+        Assert.Equal("danger-full-access", args[idx + 1]);
+    }
+
+    [Fact]
+    public void BuildCodexArgumentList_SandboxOverrideViaProviderParams()
+    {
+        var executor = CreateExecutor(yolo: false);
+        var args = executor.BuildCodexArgumentList(
+            CreateContext(providerParams: new Dictionary<string, string> { ["sandbox"] = "workspace-write" }),
+            "/tmp/s.json");
+
+        var idx = Array.IndexOf(args, "--sandbox");
+        Assert.True(idx >= 0);
+        Assert.Equal("workspace-write", args[idx + 1]);
     }
 
     // ── BuildContainerName ───────────────────────────────────────────────────
@@ -347,6 +427,154 @@ public class DockerCodexAgentExecutorTests
         Assert.True(executor.IsRateLimited("Error: rate limit exceeded"));
         Assert.True(executor.IsRateLimited("HTTP 429 too many requests"));
         Assert.False(executor.IsRateLimited("Some unrelated error"));
+    }
+
+    [Theory]
+    [InlineData("rate limit exceeded")]
+    [InlineData("HTTP 429 Too Many Requests")]
+    [InlineData("insufficient_quota for current billing period")]
+    [InlineData("rate_limit_exceeded")]
+    public void IsRateLimited_DefaultPatterns_AreDetected(string stderr)
+        => Assert.True(CreateExecutor().IsRateLimited(stderr));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("generic error")]
+    [InlineData("authentication failed")]
+    public void IsRateLimited_NonMatchingStderr_ReturnsFalse(string stderr)
+        => Assert.False(CreateExecutor().IsRateLimited(stderr));
+
+    private static DockerCodexAgentExecutor CreateExecutorWithRateLimitPatterns(params string[] patterns) =>
+        new(
+            Options.Create(new DockerCodexAgentOptions { RateLimitPatterns = [.. patterns] }),
+            Helpers.TestProject.Key,
+            NullLogger<DockerCodexAgentExecutor>.Instance);
+
+    [Fact]
+    public void IsRateLimited_OperatorOverridePattern_IsDetected()
+    {
+        var executor = CreateExecutorWithRateLimitPatterns("my-custom-throttle-marker");
+
+        Assert.True(executor.IsRateLimited("Error: my-custom-throttle-marker hit"));
+    }
+
+    [Fact]
+    public void IsRateLimited_OperatorOverride_DoesNotReplaceDefaults()
+    {
+        var executor = CreateExecutorWithRateLimitPatterns("custom-marker");
+
+        Assert.True(executor.IsRateLimited("rate limit exceeded"));
+        Assert.True(executor.IsRateLimited("custom-marker hit"));
+    }
+
+    [Fact]
+    public void RateLimitPatterns_BindsFromConfiguration()
+    {
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{DockerCodexAgentOptions.SectionName}:RateLimitPatterns:0"] = "custom-throttle",
+                [$"{DockerCodexAgentOptions.SectionName}:RateLimitPatterns:1"] = "backoff-requested",
+            })
+            .Build();
+
+        var opts = new DockerCodexAgentOptions();
+        config.GetSection(DockerCodexAgentOptions.SectionName).Bind(opts);
+
+        Assert.Equal(2, opts.RateLimitPatterns.Count);
+        Assert.Contains("custom-throttle", opts.RateLimitPatterns);
+    }
+
+    [Fact]
+    public void EnvVarsToRemove_Default_IsEmpty()
+        => Assert.Empty(new DockerCodexAgentOptions().EnvVarsToRemove);
+
+    [Fact]
+    public void EnvVarsToRemove_BindsFromConfiguration()
+    {
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{DockerCodexAgentOptions.SectionName}:EnvVarsToRemove:0"] = "CLAUDECODE",
+                [$"{DockerCodexAgentOptions.SectionName}:EnvVarsToRemove:1"] = "CODEX_RUNNING",
+            })
+            .Build();
+
+        var opts = new DockerCodexAgentOptions();
+        config.GetSection(DockerCodexAgentOptions.SectionName).Bind(opts);
+
+        Assert.Equal(2, opts.EnvVarsToRemove.Count);
+        Assert.Contains("CLAUDECODE", opts.EnvVarsToRemove);
+        Assert.Contains("CODEX_RUNNING", opts.EnvVarsToRemove);
+    }
+
+    // ── BuildContainerPromptAsync (ported from the host executor's BuildCombinedPromptAsync tests) ──
+
+    [Fact]
+    public async Task BuildContainerPromptAsync_NoSystemPromptFile_ContainsTaskPrompt()
+    {
+        var prompt = await DockerCodexAgentExecutor.BuildContainerPromptAsync(
+            CreateContext() with { SystemPromptFilePath = "/nonexistent/path.md" },
+            "/workspace/.aiboard/tasks/42.md", CancellationToken.None);
+
+        Assert.Contains("implement the feature", prompt);
+        Assert.DoesNotContain("## System Instructions", prompt);
+    }
+
+    [Fact]
+    public async Task BuildContainerPromptAsync_WithSystemPromptFile_PrependsSystemContent()
+    {
+        var tmpFile = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(tmpFile, "You are a senior engineer.");
+
+            var prompt = await DockerCodexAgentExecutor.BuildContainerPromptAsync(
+                CreateContext() with { SystemPromptFilePath = tmpFile },
+                "/workspace/.aiboard/tasks/42.md", CancellationToken.None);
+
+            Assert.Contains("You are a senior engineer.", prompt);
+            Assert.Contains("## System Instructions", prompt);
+            Assert.True(prompt.IndexOf("System Instructions", StringComparison.Ordinal)
+                < prompt.IndexOf("implement the feature", StringComparison.Ordinal));
+        }
+        finally
+        {
+            File.Delete(tmpFile);
+        }
+    }
+
+    [Fact]
+    public async Task BuildContainerPromptAsync_ContainsQualityGatesAndOutcomeRules()
+    {
+        var prompt = await DockerCodexAgentExecutor.BuildContainerPromptAsync(
+            CreateContext(), "/workspace/.aiboard/tasks/42.md", CancellationToken.None);
+
+        Assert.Contains("Quality Gates", prompt);
+        Assert.Contains("COMPLETE", prompt);
+        Assert.Contains("NEEDS_INFO", prompt);
+        Assert.Contains("/workspace/.aiboard/tasks/42.md", prompt);
+    }
+
+    [Fact]
+    public async Task BuildContainerPromptAsync_WithCommentsFile_IncludesConversationSection()
+    {
+        var context = CreateContext() with { CommentsFilePath = "/workspace/.aiboard/tasks/42-comments.md" };
+
+        var prompt = await DockerCodexAgentExecutor.BuildContainerPromptAsync(
+            context, "/workspace/.aiboard/tasks/42.md", CancellationToken.None);
+
+        Assert.Contains("Prior Conversation", prompt);
+        Assert.Contains("/workspace/.aiboard/tasks/42-comments.md", prompt);
+    }
+
+    [Fact]
+    public async Task BuildContainerPromptAsync_WithoutCommentsFile_NoPriorConversationSection()
+    {
+        var prompt = await DockerCodexAgentExecutor.BuildContainerPromptAsync(
+            CreateContext(), "/workspace/.aiboard/tasks/42.md", CancellationToken.None);
+
+        Assert.DoesNotContain("Prior Conversation", prompt);
     }
 
     // ── IsDockerExitCode ─────────────────────────────────────────────────────

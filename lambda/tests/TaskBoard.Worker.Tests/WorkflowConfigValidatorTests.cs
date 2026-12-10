@@ -687,6 +687,127 @@ public class WorkflowConfigValidatorTests
         Assert.Contains(RemovedOpenCodeMessage, errors);
     }
 
+    // ── Removed host `codex` provider (P3-1b) ───────────────────────────────
+
+    private const string RemovedCodexMessage =
+        "The host `codex` executor was removed (P3-1b). Use `docker-codex`.";
+
+    [Fact]
+    public void Role_ProviderCodex_ReportsRemovedMessage()
+    {
+        var role = new WorkflowRole(
+            "gpt-5.5", "prompt", new List<string> { "Design" },
+            Provider: "codex");
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.Contains(RemovedCodexMessage, errors);
+    }
+
+    [Fact]
+    public void Role_FallbackCodex_ReportsRemovedMessageOnce_NotUnknownProvider()
+    {
+        var role = new WorkflowRole(
+            "claude-opus-4-6", "prompt", new List<string> { "Design" },
+            Provider: "docker-claude-cli",
+            Fallbacks: new List<RoleFallback> { new("codex") });
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.Single(errors, e => e == RemovedCodexMessage);
+        Assert.DoesNotContain(errors, e => e.Contains("unknown provider"));
+    }
+
+    [Fact]
+    public void Role_FallbackClaudeCli_IsStillAccepted()
+    {
+        var role = new WorkflowRole(
+            "claude-opus-4-6", "prompt", new List<string> { "Design" },
+            Provider: "docker-codex",
+            Fallbacks: new List<RoleFallback> { new("claude-cli") });
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.DoesNotContain(errors, e => e.Contains("fallback") || e.Contains("removed"));
+    }
+
+    [Fact]
+    public void Step_CandidateCodex_ReportsRemovedMessage()
+    {
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Design"] = new WorkflowState(
+                    "Design", null, "agent_run",
+                    null, new Dictionary<string, TransitionTarget>(),
+                    Steps: new List<WorkflowStep>
+                    {
+                        new("design", "senior_engineer", TaskPrompt: "do it",
+                            Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("codex")]),
+                    }),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("claude-opus-4-6", "prompt", new List<string> { "Design" },
+                    Provider: "docker-claude-cli"),
+            });
+
+        Assert.Contains(RemovedCodexMessage, WorkflowConfigValidator.Validate(config));
+    }
+
+    [Fact]
+    public void Step_ExplicitSlotWithCodex_ReportsRemovedMessage()
+    {
+        var errors = WorkflowConfigValidator.Validate(
+            ConfigWithSlots([new SlotConfig([new CandidateOverride("codex")])]));
+
+        Assert.Contains(RemovedCodexMessage, errors);
+    }
+
+    [Fact]
+    public void Step_EvaluatorRoleOnCodex_ReportsRemovedMessage()
+    {
+        var config = new WorkflowConfig(
+            States: new Dictionary<string, WorkflowState>
+            {
+                ["Design"] = new WorkflowState(
+                    "Design", null, "agent_run",
+                    null, new Dictionary<string, TransitionTarget>(),
+                    Steps: new List<WorkflowStep>
+                    {
+                        new("design", "senior_engineer", TaskPrompt: "do it",
+                            Slots:
+                            [
+                                new SlotConfig(
+                                    [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-codex")],
+                                    new EvaluatorConfig("judge", TaskPrompt: "pick one")),
+                            ]),
+                    }),
+            },
+            Roles: new Dictionary<string, WorkflowRole>
+            {
+                ["senior_engineer"] = new("claude-opus-4-6", "prompt", new List<string> { "Design" },
+                    Provider: "docker-claude-cli"),
+                ["judge"] = new("gpt-5.5", "prompt", new List<string> { "Design" }, Provider: "codex"),
+            });
+
+        Assert.Contains(RemovedCodexMessage, WorkflowConfigValidator.Validate(config));
+    }
+
+    [Fact]
+    public void RemovedProviders_AreReportedOncePerProvider_WhenSeveralPlacesNameThem()
+    {
+        var role = new WorkflowRole(
+            "gpt-5.5", "prompt", new List<string> { "Design" },
+            Provider: "codex",
+            Fallbacks: new List<RoleFallback> { new("CODEX"), new("docker-opencode") });
+
+        var errors = WorkflowConfigValidator.Validate(MakeConfigWithRole(role));
+
+        Assert.Single(errors, e => e == RemovedCodexMessage);
+        Assert.Single(errors, e => e == RemovedOpenCodeMessage);
+    }
+
     private static WorkflowConfig ConfigWithSlots(List<SlotConfig> slots) =>
         new(
             States: new Dictionary<string, WorkflowState>
@@ -2078,33 +2199,14 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             e.Contains("shared_review") && e.Contains("unique across the whole config"));
     }
 
-    // ── Audit: Codex sandbox defaults ─────────────────────────────────────────
+    // ── Audit ─────────────────────────────────────────────────────────────────
+    // The Codex sandbox-default audit went with the host Codex executor (P3-1b):
+    // docker-codex defaults to Yolo inside the container, so there is nothing to warn about.
 
-    private static WorkflowConfig MakeCodexConfig(
-        Dictionary<string, string>? stateProviderParams = null,
-        Dictionary<string, string>? optionalStepProviderParams = null,
-        bool includeOptionalStep = false)
+    [Fact]
+    public void Audit_DockerCodexRoleWithoutSandboxParams_NoWarning()
     {
-        var steps = new List<WorkflowStep>
-        {
-            new("implement", "codex_implementer", "Do the thing."),
-        };
-
-        var optSteps = includeOptionalStep
-            ? new List<OptionalStepDefinition>
-            {
-                new("security_review", "codex_implementer", "Review security.",
-                    Description: "Security review",
-                    Triggers: "security-sensitive",
-                    ProviderParams: optionalStepProviderParams),
-            }
-            : null;
-
-        GateCheckConfig? gate = includeOptionalStep
-            ? new GateCheckConfig("codex_implementer", TaskPrompt: "gate")
-            : null;
-
-        return new WorkflowConfig(
+        var cfg = new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
             {
                 ["impl"] = new("Implementing", null, "agent_run", null,
@@ -2113,81 +2215,15 @@ public class WorkflowConfigValidatorAllowedChildrenTests
                         ["COMPLETE"] = TransitionTarget.ForColumn("impl"),
                         ["ERROR"]    = TransitionTarget.ForColumn("impl"),
                     },
-                    ProviderParams: stateProviderParams,
-                    Steps: steps,
-                    GateCheck: gate,
-                    OptionalSteps: optSteps),
+                    Steps: [new("implement", "codex_implementer", "Do the thing.")]),
             },
             Roles: new Dictionary<string, WorkflowRole>
             {
                 ["codex_implementer"] = new("gpt-4.1", "You are a dev.",
-                    new List<string> { "Implementation" }, Provider: "codex"),
+                    new List<string> { "Implementation" }, Provider: "docker-codex"),
             });
-    }
 
-    [Fact]
-    public void Audit_CodexStepWithoutSandbox_ProducesWarning()
-    {
-        var cfg = MakeCodexConfig();
-
-        var warnings = WorkflowConfigValidator.Audit(cfg);
-
-        Assert.Contains(warnings, w =>
-            w.Contains("Codex role 'codex_implementer'")
-            && w.Contains("no sandbox policy"));
-    }
-
-    [Theory]
-    [InlineData("sandbox", "read-only")]
-    [InlineData("yolo", "true")]
-    [InlineData("fullAuto", "true")]
-    public void Audit_CodexStepWithExplicitSandboxKey_NoWarning(string key, string value)
-    {
-        var cfg = MakeCodexConfig(stateProviderParams: new Dictionary<string, string>
-        {
-            [key] = value,
-        });
-
-        var warnings = WorkflowConfigValidator.Audit(cfg);
-
-        Assert.DoesNotContain(warnings, w => w.Contains("codex_implementer"));
-    }
-
-    [Fact]
-    public void Audit_OptionalCodexStep_InheritsStateSandboxChoice()
-    {
-        var cfg = MakeCodexConfig(
-            stateProviderParams: new Dictionary<string, string> { ["sandbox"] = "read-only" },
-            includeOptionalStep: true);
-
-        var warnings = WorkflowConfigValidator.Audit(cfg);
-
-        Assert.DoesNotContain(warnings, w => w.Contains("security_review"));
-    }
-
-    [Fact]
-    public void Audit_OptionalCodexStep_CanOverrideWithItsOwnParams()
-    {
-        var cfg = MakeCodexConfig(
-            stateProviderParams: null,
-            optionalStepProviderParams: new Dictionary<string, string> { ["sandbox"] = "workspace-write" },
-            includeOptionalStep: true);
-
-        var warnings = WorkflowConfigValidator.Audit(cfg);
-
-        Assert.DoesNotContain(warnings, w => w.Contains("security_review"));
-    }
-
-    [Fact]
-    public void Audit_OptionalCodexStep_NoSandboxAtAll_ProducesWarning()
-    {
-        var cfg = MakeCodexConfig(includeOptionalStep: true);
-
-        var warnings = WorkflowConfigValidator.Audit(cfg);
-
-        Assert.Contains(warnings, w =>
-            w.Contains("optional step 'security_review'")
-            && w.Contains("no sandbox policy"));
+        Assert.Empty(WorkflowConfigValidator.Audit(cfg));
     }
 
     [Fact]
@@ -2203,7 +2239,7 @@ public class WorkflowConfigValidatorAllowedChildrenTests
             },
             Roles: new Dictionary<string, WorkflowRole>
             {
-                ["ba"] = new("gpt-4.1", "sys", ["x"], Provider: "codex"),
+                ["ba"] = new("gpt-4.1", "sys", ["x"], Provider: "docker-codex"),
             });
 
         var warnings = WorkflowConfigValidator.Audit(cfg);
