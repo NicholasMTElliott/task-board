@@ -47,3 +47,6 @@ web/test-results/
 web/playwright-report/
 # Visual Studio per-user project settings
 *.user
+
+# Default owner egress dir when AIBOARD_EGRESS_DIR is unset (compose needs a path to parse)
+.local-egress/
