@@ -47,7 +47,7 @@ docker images aiboard-codex-sandbox
 
 ## 3. Enable the Codex sandbox executor
 
-Provider key: `docker-codex`. The executor is auto-registered when Docker is detected at startup — no environment variable needed for the executor to be available.
+Provider key: `docker-codex`. The executor is registered in every Docker mode, that is when `AgentExecutor` is `docker-claude-cli`, `docker-codex` or `docker-claude-qwen`. With `AgentExecutor` unset, the worker runs the stub for every role.
 
 To force-fail startup if Docker isn't reachable (useful in CI / production environments where missing Docker is a misconfiguration):
 

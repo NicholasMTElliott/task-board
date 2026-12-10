@@ -6,22 +6,6 @@ namespace TaskBoard.Worker.Models;
 public static class PrerequisiteValidator
 {
     /// <summary>
-    /// Probes the local system for what can run agents. Agents run only in Docker (P3-1b), so the
-    /// result is <c>{"docker"}</c> when the Docker CLI and daemon answer, else empty.
-    /// Safe to call before host build (no DI dependencies).
-    /// </summary>
-    public static async Task<HashSet<string>> DetectAvailableProvidersAsync(
-        CancellationToken cancellationToken = default)
-    {
-        var available = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (await IsDockerAvailableAsync(cancellationToken))
-            available.Add("docker");
-
-        return available;
-    }
-
-    /// <summary>
     /// Validates that all runtime prerequisites are met for the configured
     /// providers and board. Returns a list of human-readable error messages
     /// (empty = all checks passed).

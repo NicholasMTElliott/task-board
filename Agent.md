@@ -840,7 +840,7 @@ Facts that hold regardless:
 
 - **Failure classification.** `agent_run.failure_reason` enum: `RATE_LIMIT` (CLI rate-limit detected → claim released, card stays in its stage and retries in place), `INFRASTRUCTURE` (CLI shell-level launch failure or Docker daemon error), `TIMEOUT`, `AGENT_ERROR` (everything else).
 
-- **Codex defensive diagnostics.** When a role uses `provider=codex`, the executor runs in loud-failure mode: startup `codex --version` probe, per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
+- **Codex defensive diagnostics.** When a role uses `provider=docker-codex`, the executor runs in loud-failure mode: per-invocation Info logs of prompt size + schema SHA + effective sandbox policy, stderr signature detection, no silent text-keyword fallback.
 
 - **Schema migrations.** Flyway via `docker compose run --rm migrate`. Migrations are in `db/migrations`; the latest is V33 (drops the retired queue tables). When adding a new migration, prefer `DROP VIEW IF EXISTS` before `CREATE VIEW` in any view that adds/reorders columns — Postgres rejects column reorders in `CREATE OR REPLACE VIEW`.
 
