@@ -50,6 +50,27 @@ public static class CliRateLimitDetector
     };
 
     /// <summary>
+    /// Checks stderr for Claude CLI rate-limit signals (substring match, see
+    /// <see cref="ClaudePatterns"/>). Stderr-only by design: agent conversation prose
+    /// flows through stdout and may mention "rate limit" without being rate-limited.
+    /// </summary>
+    /// <remarks>
+    /// Pair with <see cref="IsClaudeRateLimitedStdout"/> at every non-zero-exit handler.
+    /// Claude CLI in <c>stream-json</c> mode emits its machine-readable rate-limit
+    /// signal as a <c>rate_limit_event</c> in stdout, not stderr.
+    /// </remarks>
+    internal static bool IsClaudeRateLimited(string stderr)
+        => Matches(stderr, ClaudePatterns);
+
+    /// <summary>
+    /// Checks Claude CLI stdout NDJSON for a <c>rate_limit_event</c> whose
+    /// <c>rate_limit_info.status</c> is not <c>"allowed"</c>. Shim over
+    /// <see cref="AgentOutputParser.HasRejectedRateLimitEvent"/>.
+    /// </summary>
+    internal static bool IsClaudeRateLimitedStdout(string stdout)
+        => AgentOutputParser.HasRejectedRateLimitEvent(stdout);
+
+    /// <summary>
     /// Returns true if <paramref name="stderr"/> contains any of <paramref name="patterns"/>
     /// as a case-insensitive substring. Empty patterns are ignored.
     /// </summary>

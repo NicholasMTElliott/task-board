@@ -96,7 +96,7 @@ public sealed class DockerCodexAgentOptions : DockerAgentOptionsBase
 
     /// <summary>
     /// Environment variables to remove from the Codex subprocess environment
-    /// (mirrors host <see cref="CodexCliLlmOptions.EnvVarsToRemove"/>).
+    /// (stops the host's own keys leaking into the agent).
     /// Default: empty.
     /// </summary>
     public List<string> EnvVarsToRemove { get; set; } = new();

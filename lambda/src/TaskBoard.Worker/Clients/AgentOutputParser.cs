@@ -4,7 +4,7 @@ namespace TaskBoard.Worker.Clients;
 
 /// <summary>
 /// Shared parsing utilities for structured agent output.
-/// Used by both <see cref="ClaudeAgentExecutor"/> and <see cref="CodexAgentExecutor"/>.
+/// Used by the Docker Claude, Codex and Qwen executors.
 /// </summary>
 internal static class AgentOutputParser
 {
