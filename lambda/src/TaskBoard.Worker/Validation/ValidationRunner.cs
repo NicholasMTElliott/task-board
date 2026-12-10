@@ -1,3 +1,4 @@
+using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
 namespace TaskBoard.Worker.Validation;
@@ -10,7 +11,8 @@ namespace TaskBoard.Worker.Validation;
 public sealed class ValidationRunner(
     WorkflowConfig config,
     IDockerImageProbe dockerImageProbe,
-    ILogger<ValidationRunner> logger)
+    ILogger<ValidationRunner> logger,
+    IEgressCheck? egressCheck = null)
 {
     public async Task<int> RunAsync(CancellationToken ct)
     {
@@ -52,6 +54,33 @@ public sealed class ValidationRunner(
             findings.Add(new ValidationFinding(
                 ValidationSeverity.Info, "docker-image", "",
                 $"Docker image probe failed (Docker may be unavailable): {ex.Message}. Skipped."));
+        }
+
+        // Pass 4: agent isolation (internal network + egress proxy) for workflows that use Docker providers.
+        if (egressCheck is not null)
+        {
+            var dockerProviders = config.GetAllReferencedProviders()
+                .Where(p => p.StartsWith("docker-", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (dockerProviders.Count > 0)
+            {
+                try
+                {
+                    await egressCheck.EnsureAsync(
+                        needsLlmNet: dockerProviders.Contains("docker-claude-qwen", StringComparer.OrdinalIgnoreCase), ct);
+                }
+                catch (EgressUnavailableException ex)
+                {
+                    findings.Add(new ValidationFinding(
+                        ValidationSeverity.Warning, "egress", "", ex.Message,
+                        "pwsh scripts/egress-proxy.ps1 up"));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    findings.Add(new ValidationFinding(
+                        ValidationSeverity.Info, "egress", "",
+                        $"Egress check failed (Docker may be unavailable): {ex.Message}. Skipped."));
+                }
+            }
         }
 
         return Report(findings);
