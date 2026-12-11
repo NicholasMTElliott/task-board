@@ -91,7 +91,7 @@ W = `lambda/src/TaskBoard.Worker`, A = `lambda/src/TaskBoard.Api`, T = `lambda/t
   - have `COMPLETE` move to a column whose states are all `manual_gate` (the owner gate). Other outcomes may go to holding/Error columns.
   - A `reads` that names an untrusted key is allowed (the explicit opt-in).
 - **Running an untrusted step** (`AgentRunner`):
-  - in a fresh worktree at a unique path (`{base}/aiboard-untrusted/{card}-{guid8}`, detached at the default branch head, no card branch). It is removed in `finally`; a failed removal is a `run` warning, and the path is never reused, so no file the agent left (`CLAUDE.md`, `.claude/settings.json`, `.aiboard/context/*`) reaches a later agent;
+  - in a fresh worktree at a unique path (`{base}/aiboard-isolated/{card}-{guid8}`, detached at the default branch head, no card branch). It is removed in `finally`; a failed removal is a `run` warning, and the path is never reused, so no file the agent left (`CLAUDE.md`, `.claude/settings.json`, `.aiboard/context/*`) reaches a later agent;
   - `ProcessUpdatesAsync` is skipped and `.aiboard/updates/` is ignored (no child cards, cross-card comments, `relationships.yaml` or `blockedBy`);
   - NEEDS_INFO becomes ERROR with the detail "An untrusted step can't ask questions. Edit the brief and move the card back." Questions are not recorded (`FormatAnswers` would otherwise copy agent text into an owner comment that later agents read as authoritative);
   - the rerun cache is bypassed (like `producesContract`): web results go stale.

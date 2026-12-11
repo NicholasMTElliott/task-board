@@ -262,7 +262,7 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
 
         // its worktree was fresh and is gone; its tools carried no Bash
         var worktreeA = Assert.Single(rig.Executor.ResearchWorktrees);
-        Assert.Contains("aiboard-untrusted", worktreeA);
+        Assert.Contains(GitWorkspaceManager.IsolatedRunDir, worktreeA);
         Assert.False(Directory.Exists(worktreeA));
         Assert.Equal(["Read", "Grep", "Glob"], rig.Executor.Tools["research"]);
         // no child card, no cross-card comment: cards = before

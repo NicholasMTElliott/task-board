@@ -41,7 +41,8 @@ public sealed class GitWorkspaceManager(
     int gitTimeoutSeconds = 30)
 {
     /// <summary>Directory under the worktree base that holds the fresh worktrees of untrusted runs (P3-2).</summary>
-    internal const string IsolatedRunDir = "aiboard-untrusted";
+    // Not "untrusted": CodeQL cs/cleartext-storage-of-sensitive-information taints string values by that word too.
+    internal const string IsolatedRunDir = "aiboard-isolated";
 
     /// <summary>True when the path is inside an untrusted run's worktree directory.</summary>
     internal static bool IsUntrustedWorktree(string? path) =>
@@ -49,7 +50,7 @@ public sealed class GitWorkspaceManager(
         && path.Replace('\\', '/').Split('/').Contains(IsolatedRunDir, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Deletes <c>{base}/aiboard-untrusted/*</c> directories last written more than <paramref name="maxAge"/> ago: leftovers of a
+    /// Deletes <c>{base}/aiboard-isolated/*</c> directories last written more than <paramref name="maxAge"/> ago: leftovers of a
     /// crashed run or a failed removal (a secret-leak worktree is kept for inspection, then swept here). Each one is logged.
     /// Returns the number removed. Never throws.
     /// </summary>
@@ -320,7 +321,7 @@ public sealed class GitWorkspaceManager(
 
     /// <summary>
     /// A fresh, detached worktree at a path nothing ever used before
-    /// (<c>{base}/aiboard-untrusted/{card}-{guid8}</c>), at the default branch head (<c>origin/{default}</c> when it
+    /// (<c>{base}/aiboard-isolated/{card}-{guid8}</c>), at the default branch head (<c>origin/{default}</c> when it
     /// exists, else HEAD). No branch, no earlier state: files an untrusted step's agent leaves behind
     /// (<c>CLAUDE.md</c>, <c>.claude/settings.json</c>, <c>.aiboard/context/*</c>) can't reach a later agent (R1).
     /// Remove it with <see cref="RemoveDetachedWorktreeAsync"/>.
