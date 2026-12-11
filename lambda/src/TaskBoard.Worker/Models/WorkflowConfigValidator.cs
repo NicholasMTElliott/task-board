@@ -69,6 +69,70 @@ public static class WorkflowConfigValidator
     private static bool IsTypeLabel(string? value) =>
         value is not null && value.StartsWith("type:", StringComparison.OrdinalIgnoreCase);
 
+    private static readonly string[] ClaudeFamilyProviders = ["claude-cli", "docker-claude-cli", "docker-claude-qwen"];
+
+    /// <summary>
+    /// Untrusted-step rules (P3-2, R1). A step marked <c>untrusted</c> reads outside content, so everything around it is
+    /// pinned: it writes a section and makes no cards; it is alone in a plain discard state (no gate, optional steps, slots);
+    /// its role is Claude-family without <c>Bash</c> or <c>NotebookEdit</c> (Codex runs with a shell); and COMPLETE leads only
+    /// to an owner gate. A later step names the section in <c>reads</c> to opt in.
+    /// </summary>
+    private static void ValidateUntrustedSteps(WorkflowConfig config, List<string> errors)
+    {
+        foreach (var (stateId, state) in config.States)
+        {
+            foreach (var step in state.Steps ?? [])
+            {
+                if (!step.Untrusted) continue;
+                var where = $"State '{stateId}' step '{step.Name}' is untrusted:";
+
+                if (step.WritesDescriptionSection == false)
+                    errors.Add($"{where} it must write a section (writesDescriptionSection can't be false), or its output goes nowhere.");
+                if (step.GenerationConfig is not null)
+                    errors.Add($"{where} it can't have generationConfig (an untrusted step creates no cards).");
+                if (step.ProducesContract || step.ProducesFixes)
+                    errors.Add($"{where} it can't be producesContract or producesFixes.");
+                if (step.GetEffectiveSlots().Count > 0 || step.Candidates is { Count: > 0 } || step.Slots is { Count: > 0 })
+                    errors.Add($"{where} it can't use candidates or slots.");
+
+                if ((state.Steps?.Count ?? 0) != 1)
+                    errors.Add($"{where} it must be the only step of its state.");
+                if (!string.Equals(state.GateType, GateTypes.AgentRun, StringComparison.OrdinalIgnoreCase))
+                    errors.Add($"{where} its state must have gateType agent_run.");
+                if (!string.Equals(state.GitBehavior ?? "discard", "discard", StringComparison.OrdinalIgnoreCase))
+                    errors.Add($"{where} its state must have gitBehavior discard.");
+                if (state.GateCheck is not null)
+                    errors.Add($"{where} its state can't have a gateCheck.");
+                if (state.OptionalSteps is { Count: > 0 })
+                    errors.Add($"{where} its state can't have optionalSteps.");
+                if (config.States.Values.Count(s => string.Equals(s.Name, state.Name, StringComparison.OrdinalIgnoreCase)) > 1)
+                    errors.Add($"{where} its state name '{state.Name}' must be unique in the workflow.");
+
+                if (config.Roles.TryGetValue(step.Role, out var role))
+                {
+                    var providers = new List<string> { role.Provider };
+                    providers.AddRange((role.Fallbacks ?? []).Select(f => f.Provider));
+                    foreach (var provider in providers.Where(p => !ClaudeFamilyProviders.Contains(p?.Trim().ToLowerInvariant() ?? "")))
+                        errors.Add($"{where} role '{step.Role}' uses provider '{provider}'; only Claude-family providers ({string.Join(", ", ClaudeFamilyProviders)}) are allowed (Codex runs with a shell).");
+                    foreach (var banned in new[] { "Bash", "NotebookEdit" }.Where(t => role.EffectiveBuiltInTools.Contains(t)))
+                        errors.Add($"{where} role '{step.Role}' has {banned} in its tools. Set builtInTools on the role without it (for example [\"Read\", \"Grep\", \"Glob\"]).");
+                }
+
+                var completeColumn = state.Transitions.GetValueOrDefault(TransitionKeys.Complete)?.Column;
+                if (string.IsNullOrWhiteSpace(completeColumn))
+                {
+                    errors.Add($"{where} its state needs a COMPLETE transition to an owner gate (a manual_gate column).");
+                }
+                else
+                {
+                    var targets = config.FindStatesByColumn(completeColumn);
+                    if (targets.Count == 0 || targets.Any(t => !string.Equals(t.GateType, GateTypes.ManualGate, StringComparison.OrdinalIgnoreCase)))
+                        errors.Add($"{where} COMPLETE must lead to an owner gate: column '{completeColumn}' has to be a manual_gate column (no agent may pick the card up straight after outside content was read).");
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Section rules (B5): every main step's <see cref="WorkflowStep.SectionKey"/> is a valid key and unique across the
     /// workflow; <c>section</c> needs <c>writesDescriptionSection</c> not false; <c>reads</c> names a section some step
@@ -593,6 +657,7 @@ public static class WorkflowConfigValidator
         }
 
         ValidateSections(config, errors);
+        ValidateUntrustedSteps(config, errors);
         ValidateTypedLiterals(config, errors);
 
         if (config.DependencyPolicy is { } dep)

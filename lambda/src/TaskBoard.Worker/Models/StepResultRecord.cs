@@ -157,4 +157,9 @@ public sealed record StepResultRecord(
     /// Null when the step didn't return a <c>section_update</c> (legacy
     /// agents, gates, evaluators, or steps that opted out).
     /// </summary>
-    string? SectionUpdateJson = null);
+    string? SectionUpdateJson = null,
+    /// <summary>
+    /// V41: the row came from an untrusted step. Such rows never reach a later agent
+    /// (<c>.aiboard/context/step-history.md</c>, the gate's <c>{StepHistory}</c>).
+    /// </summary>
+    bool Untrusted = false);

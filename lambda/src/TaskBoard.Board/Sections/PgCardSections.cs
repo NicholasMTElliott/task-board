@@ -18,7 +18,7 @@ public sealed class PgCardSections(
     private const string TruncationNote = "\n…(truncated)\n";
 
     private const string Columns =
-        "s.section_key, s.content, s.content_hash, s.position, s.updated_by, s.updated_kind, s.source_step, s.updated_at_utc";
+        "s.section_key, s.content, s.content_hash, s.position, s.updated_by, s.updated_kind, s.source_step, s.updated_at_utc, s.untrusted";
 
     public async Task<IReadOnlyList<CardSection>> ListAsync(string cardId, CancellationToken ct)
     {
@@ -78,7 +78,7 @@ public sealed class PgCardSections(
     }
 
     public async Task<CardSection?> WriteAgentAsync(string cardId, string key, string content, string author,
-        string? sourceStep, string? runId, CancellationToken ct)
+        string? sourceStep, string? runId, CancellationToken ct, bool untrusted = false)
     {
         var id = ParseId(cardId);
         if (!SectionText.KeyPattern.IsMatch(key))
@@ -115,11 +115,13 @@ public sealed class PgCardSections(
         CardSection written;
         await using (var cmd = new NpgsqlCommand(
             $"""
-            INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind, source_step, source_run_id)
-            VALUES ($1, $2, $3, '', COALESCE((SELECT max(position) + 1 FROM card_section WHERE card_id = $1), 0), $4, 'agent', $5, $6)
+            INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind, source_step, source_run_id, untrusted)
+            VALUES ($1, $2, $3, '', COALESCE((SELECT max(position) + 1 FROM card_section WHERE card_id = $1), 0), $4, 'agent', $5, $6, $7)
             ON CONFLICT (card_id, section_key) DO UPDATE SET
                 content = EXCLUDED.content, updated_by = EXCLUDED.updated_by, updated_kind = 'agent',
-                source_step = EXCLUDED.source_step, source_run_id = EXCLUDED.source_run_id, updated_at_utc = now()
+                source_step = EXCLUDED.source_step, source_run_id = EXCLUDED.source_run_id, updated_at_utc = now(),
+                -- sticky: once untrusted, always untrusted
+                untrusted = card_section.untrusted OR EXCLUDED.untrusted
             RETURNING {Columns.Replace("s.", "")}
             """, conn, tx))
         {
@@ -129,6 +131,7 @@ public sealed class PgCardSections(
             cmd.Parameters.AddWithValue(author);
             cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)sourceStep ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
             cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)runId ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = untrusted, NpgsqlDbType = NpgsqlDbType.Boolean });
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             await reader.ReadAsync(ct);
             written = Read(reader, 0);
@@ -216,7 +219,7 @@ public sealed class PgCardSections(
         var key = r.GetString(o);
         return new CardSection(key, SectionText.Title(key), r.GetString(o + 1), r.GetString(o + 2), r.GetInt32(o + 3),
             r.GetString(o + 4), r.GetString(o + 5), r.IsDBNull(o + 6) ? null : r.GetString(o + 6),
-            new DateTimeOffset(r.GetDateTime(o + 7), TimeSpan.Zero));
+            new DateTimeOffset(r.GetDateTime(o + 7), TimeSpan.Zero), r.GetBoolean(o + 8));
     }
 
     private static long ParseId(string cardId) =>

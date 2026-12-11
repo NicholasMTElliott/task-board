@@ -36,7 +36,7 @@ public sealed class FakeCardEvents : ICardEvents
             var data = e.Data ?? new Dictionary<string, string>();
             _records.Add(new CardEventRecord(id, e.Kind, e.State, e.Step, e.RunId, e.Outcome, e.Attempt,
                 "aiboard-agent", e.Body, new Dictionary<string, string>(data),
-                DateTimeOffset.UnixEpoch.AddSeconds(id), e.ReplaceKey));
+                DateTimeOffset.UnixEpoch.AddSeconds(id), e.ReplaceKey, e.Untrusted));
             _cards[id] = e.CardId;
         }
         return Task.CompletedTask;

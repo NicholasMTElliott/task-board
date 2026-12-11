@@ -91,13 +91,13 @@ public sealed class PgRunStore(
                  cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                  fast_path_hit, structurer_fallback_used, evaluator_prompt_chars, winner_regressed,
                  input_hash, section_output_hash, execution_kind, source_run_id, source_step_result_id, output_summary,
-                 section_update_json)
+                 section_update_json, untrusted)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::jsonb, $16, $17, $18,
                     $19, $20, $21, $22, $23, $24, $25,
                     $26, $27, $28, $29, $30,
                     $31, $32, $33, $34,
                     $35, $36, $37, $38, $39, $40,
-                    $41::jsonb)
+                    $41::jsonb, $42)
             ON CONFLICT (project_id, run_id, step_name) DO NOTHING
             """;
         cmd.Parameters.AddWithValue(project.Id);
@@ -166,6 +166,9 @@ public sealed class PgRunStore(
             ? DBNull.Value
             : (object)result.SectionUpdateJson;
 
+        // V41: rows of an untrusted step stay out of every later agent's context.
+        cmd.Parameters.Add(new NpgsqlParameter { Value = result.Untrusted, NpgsqlDbType = NpgsqlDbType.Boolean });
+
         await cmd.ExecuteNonQueryAsync(ct);
 
         logger.LogDebug("Saved step_result for run {RunId} step '{StepName}'", result.RunId, result.StepName);
@@ -219,7 +222,7 @@ public sealed class PgRunStore(
                    selected, quality_score, evaluator_reasoning, slot_index,
                    cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                    fast_path_hit, structurer_fallback_used, evaluator_prompt_chars, winner_regressed,
-                   execution_kind, output_summary
+                   execution_kind, output_summary, untrusted
             FROM step_result
             WHERE project_id = $1
               AND card_id = $2
@@ -247,7 +250,7 @@ public sealed class PgRunStore(
                    sr.selected, sr.quality_score, sr.evaluator_reasoning, sr.slot_index,
                    sr.cost_usd, sr.input_tokens, sr.output_tokens, sr.cache_read_tokens, sr.cache_creation_tokens,
                    sr.fast_path_hit, sr.structurer_fallback_used, sr.evaluator_prompt_chars, sr.winner_regressed,
-                   sr.execution_kind, sr.output_summary
+                   sr.execution_kind, sr.output_summary, sr.untrusted
             FROM step_result sr
             INNER JOIN (
                 SELECT run_id FROM agent_run
@@ -326,7 +329,8 @@ public sealed class PgRunStore(
                     ? (reader.IsDBNull(reader.GetOrdinal("output_summary"))
                         ? null
                         : reader.GetString(reader.GetOrdinal("output_summary")))
-                    : null));
+                    : null,
+                Untrusted: HasColumn(reader, "untrusted") && ReadNullableBool(reader, "untrusted") == true));
         }
         return results;
     }
