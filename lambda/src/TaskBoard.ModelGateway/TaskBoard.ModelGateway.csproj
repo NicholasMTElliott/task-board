@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The model gateway (P3-b, D24): the only route from an agent container to Anthropic. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>aiboard-model-gw</AssemblyName>
+    <RootNamespace>TaskBoard.ModelGateway</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TaskBoard.ModelGateway.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TaskBoard.RunTokens\TaskBoard.RunTokens.csproj" />
+  </ItemGroup>
+
+</Project>
