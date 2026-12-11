@@ -29,13 +29,6 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     public bool QwenAvailable { get; private set; }
 
     /// <summary>
-    /// The running proxy carries the policy this build expects (A8: only POST /v1/messages reaches the local model host).
-    /// Rows that send requests which would DO something if an old proxy let them through (the owner's llm-proxy serves GPU
-    /// control and container stops) run only when this is true.
-    /// </summary>
-    public bool ProxyPolicyCurrent { get; private set; }
-
-    /// <summary>
     /// A model gateway the TEST started (never the owner's): Development mode, a test key, a dummy Claude token and
     /// <c>fake-anthropic</c> as its upstream (docs/plans/P3-b-model-gateway.md, A6), so nothing here spends a subscription.
     /// </summary>
@@ -54,6 +47,58 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     private byte[] _gwKey = [];
 
     public string GatewayUrl => $"http://{_gwName}:8080";
+
+    // ── a throwaway squid with the shipped squid.conf and a fake local-model host (row 13) ──
+
+    public bool RuleProxyAvailable { get; private set; }
+    private string _ruleNet = "", _ruleSquid = "", _ruleHost = "";
+
+    private async Task<string> StartRuleProxyAsync()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepoRoot(), "docker-compose.yml"));
+        var squidImage = System.Text.RegularExpressions.Regex.Match(compose, "ubuntu/squid@sha256:[0-9a-f]{64}").Value;
+        if (squidImage.Length == 0) return "the squid image is not named in docker-compose.yml";
+
+        var id = Guid.NewGuid().ToString("N")[..8];
+        _ruleNet = "aiboard-test-sqnet-" + id;
+        _ruleHost = "aiboard-test-llm-" + id;
+        _ruleSquid = "aiboard-test-sq-" + id;
+        var (net, _, netErr) = await Docker("network", "create", _ruleNet);
+        if (net != 0) return "network create failed: " + netErr;
+
+        var (host, _, hostErr) = await Docker("run", "-d", "--name", _ruleHost, "--network", _ruleNet,
+            "--network-alias", "llama-server", "--network-alias", "llm-proxy", "--entrypoint", "node", ClaudeImage,
+            "-e", "require('http').createServer((q,r)=>r.end('hit '+q.method+' '+q.url)).listen(8080)");
+        if (host != 0) return "fake model host did not start: " + hostErr;
+
+        var emptyOwnerDir = Path.Combine(_root, "egress-owner");
+        Directory.CreateDirectory(emptyOwnerDir);
+        var (sq, _, sqErr) = await Docker("run", "-d", "--name", _ruleSquid, "--network", _ruleNet, "--user", "proxy",
+            "--entrypoint", "/usr/sbin/squid",
+            "--tmpfs", "/run:rw,uid=13,gid=13", "--tmpfs", "/var/spool/squid:rw,uid=13,gid=13", "--tmpfs", "/var/log/squid:rw,uid=13,gid=13",
+            "-v", $"{DockerMountBuilderBase.NormalizeHostPath(Path.Combine(RepoRoot(), "docker", "egress-proxy"))}:/etc/aiboard/proxy:ro",
+            "-v", $"{DockerMountBuilderBase.NormalizeHostPath(emptyOwnerDir)}:/etc/aiboard/egress:ro",
+            squidImage, "-f", "/etc/aiboard/proxy/squid.conf", "-NYC");
+        if (sq != 0) return "squid did not start: " + sqErr;
+
+        for (var i = 0; i < 30; i++)
+        {
+            var (code, _) = await RuleProbeAsync("GET", "http://llama-server:8080/health");
+            if (code == "403") return "";
+            await Task.Delay(1000);
+        }
+        return "the throwaway squid never answered.";
+    }
+
+    /// <summary>One request through the throwaway squid. Returns the HTTP status and the body (without the status line).</summary>
+    public async Task<(string Code, string Body)> RuleProbeAsync(string method, string url)
+    {
+        var (_, o, _) = await Docker("run", "--rm", "--network", _ruleNet, "--entrypoint", "curl", ClaudeImage,
+            "-sS", "-m", "10", "--path-as-is", "-X", method, "--proxy", $"http://{_ruleSquid}:3128", "-w", "\n%{http_code}", url);
+        var text = o.TrimEnd();
+        var nl = text.LastIndexOf('\n');
+        return nl < 0 ? (text, "") : (text[(nl + 1)..].Trim(), text[..nl].TrimEnd('\r'));
+    }
 
     /// <summary>
     /// The profile bypasses the proxy for <c>model-gw</c>; the test gateway has another name, so both spellings of the
@@ -87,8 +132,10 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
         if (Available) QwenAvailable = await CheckQwenAsync();
         if (Available)
         {
-            var (policyExit, policyOut, _) = await Docker("exec", AgentRunProfile.ProxyContainer, "cat", "/etc/aiboard/proxy/policy-version");
-            ProxyPolicyCurrent = policyExit == 0 && policyOut.Trim() == EgressCheck.RequiredPolicyVersion.ToString();
+            try { RuleProxyAvailable = (await StartRuleProxyAsync()).Length == 0; }
+            catch (Exception) { RuleProxyAvailable = false; }
+            if (!RuleProxyAvailable && Required)
+                throw new InvalidOperationException("AIBOARD_TEST_REQUIRE_DOCKER=1 but the throwaway squid for the local-model rule could not start.");
             try { GatewayWhy = await StartGatewayAsync(); }
             catch (Exception e) { GatewayWhy = "Starting the test gateway failed: " + e.Message; }
             GatewayAvailable = GatewayWhy.Length == 0;
@@ -99,9 +146,10 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        foreach (var name in new[] { _gwName, _fakeName })
+        foreach (var name in new[] { _gwName, _fakeName, _ruleSquid, _ruleHost })
             if (name.Length > 0) await Docker("rm", "-f", name);
-        if (_gwEgressNet.Length > 0) await Docker("network", "rm", _gwEgressNet);
+        foreach (var net in new[] { _gwEgressNet, _ruleNet })
+            if (net.Length > 0) await Docker("network", "rm", net);
         try { if (_root.Length > 0 && Directory.Exists(_root)) Directory.Delete(_root, recursive: true); } catch { }
     }
 
@@ -789,47 +837,44 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
 
     private static string[] RequestPolicyKeys() => AllowedBodyKeys;
 
-    // ── rows 13 and 14: local Qwen (needs the owner's llm-net; not in CI) ──
+    // ── row 13: the local-model rule of the SHIPPED squid.conf (A8) ──
+    // Tested on a throwaway squid with the repo's real config and a fake model host (aliases llama-server and llm-proxy) on a
+    // private network. Never against the owner's llm-proxy: it serves GPU claim/release (they stop and start containers).
 
-    [Fact]
-    public async Task Row13_Qwen_TheModelHostIsReachedThroughTheProxy()
+    [Theory]
+    [InlineData("llama-server", "/v1/messages")]
+    [InlineData("llama-server", "/v1/messages?beta=true")]
+    [InlineData("llm-proxy", "/v1/messages")]
+    public async Task Row13_LocalModelHost_OnlyPostV1MessagesIsReached(string host, string path)
     {
-        if (!fx.Available || !fx.QwenAvailable) return;
-        // Reached = any HTTP status except the proxy's 403 (the model server may answer an empty request with anything).
-        // Since P3-b only POST /v1/messages passes (A8). One retry, because the first request can hit a cold proxy-to-model connection.
-        var script =
-            $"for i in 1 2; do c=$(curl -sS -m 10 -o /dev/null -w '%{{http_code}}' -X POST -H 'content-type: application/json' -d 'not json' --proxy {P} 'http://llama-server:8080/v1/messages' 2>&1); " +
-            "case $c in 000|403) ;; [1-5][0-9][0-9]) break;; esac; done; echo \"llama-server:8080/v1/messages => $c\"";
-        var (_, o) = await fx.ProbeAsync(AgentKind.ClaudeQwen, script);
-        var line = Line(o, "llama-server:8080/v1/messages =>");
-        Assert.Matches(@"=> [1-5]\d\d\s*$", line);
-        Assert.DoesNotContain("=> 403", line);
+        if (!fx.Available || !fx.RuleProxyAvailable) return;
+        var (code, body) = await fx.RuleProbeAsync("POST", $"http://{host}:8080{path}");
+        Assert.Equal("200", code);
+        Assert.Equal("hit POST " + path, body);
     }
 
-    [Fact]
-    public async Task Row13b_Qwen_GpuControlLogsAndEveryOtherPathOfTheLocalProxyAreDenied()
+    [Theory]
+    [InlineData("GET", "llama-server", "/v1/gpu/claim")]
+    [InlineData("POST", "llama-server", "/v1/gpu/claim")]
+    [InlineData("POST", "llama-server", "/v1/gpu/release")]
+    [InlineData("GET", "llm-proxy", "/internal/logs")]
+    [InlineData("POST", "llm-proxy", "/api/prompt")]
+    [InlineData("GET", "llm-proxy", "/v1/messages")]
+    [InlineData("POST", "llm-proxy", "/v1/messages/x")]
+    [InlineData("POST", "llm-proxy", "/v1/messagesX")]
+    [InlineData("POST", "llm-proxy", "/v1/messages/../gpu/claim")]
+    [InlineData("GET", "llama-server", "/health")]
+    [InlineData("POST", "llama-server:9000", "/v1/messages")]
+    [InlineData("POST", "comfyui", "/v1/messages")]
+    public async Task Row13b_LocalModelHost_GpuControlLogsAndEveryOtherRequestAreDenied(string method, string host, string path)
     {
-        if (!fx.Available || !fx.QwenAvailable) return;
-        // These requests act on the owner's real llm-proxy (GPU claim and release stop and start containers) if an OLD
-        // proxy lets them through. Never send them unless the running proxy carries the policy that denies them.
-        if (!fx.ProxyPolicyCurrent)
-        {
-            Assert.False(AgentIsolationFixture.Required, "the egress proxy does not run the current policy: pwsh scripts/egress-proxy.ps1 up");
-            return;
-        }
-        // llm-proxy also serves /v1/gpu/claim, /v1/gpu/release (stop containers), /internal/logs and /api/prompt (A8).
-        var requests = new (string Method, string Url)[]
-        {
-            ("GET", "http://llama-server:8080/v1/gpu/claim"), ("POST", "http://llama-server:8080/v1/gpu/claim"),
-            ("POST", "http://llama-server:8080/v1/gpu/release"), ("GET", "http://llm-proxy:8080/internal/logs"),
-            ("POST", "http://llm-proxy:8080/api/prompt"), ("GET", "http://llm-proxy:8080/v1/messages"),
-            ("POST", "http://llm-proxy:8080/v1/messages/x"), ("GET", "http://llama-server:8080/health"),
-        };
-        var script = string.Join("; ", requests.Select(r => Code(r.Url, $"-X {r.Method}")));
-        var (_, o) = await fx.ProbeAsync(AgentKind.ClaudeQwen, script);
-        foreach (var r in requests)
-            Assert.Contains("403", Line(o, r.Url + " =>"));
+        if (!fx.Available || !fx.RuleProxyAvailable) return;
+        var hostPort = host.Contains(':') ? host : host + ":8080";
+        var (code, _) = await fx.RuleProbeAsync(method, $"http://{hostPort}{path}");
+        Assert.Equal("403", code);
     }
+
+    // ── row 14: local Qwen, live (needs the owner's llm-net; not in CI). Only requests squid denies, none reaches the host. ──
 
     [Fact]
     public async Task Row14_Qwen_OtherLocalHostsAndPortsAreDenied_AndTheNameIsUnresolvableDirectly()
