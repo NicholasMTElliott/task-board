@@ -79,6 +79,9 @@ public sealed class ValidationRunner(
                 {
                     await egressCheck.EnsureAsync(
                         needsLlmNet: dockerProviders.Contains("docker-claude-qwen", StringComparer.OrdinalIgnoreCase), ct);
+                    // Claude goes through the model gateway (P3-b).
+                    if (claudeAlias || referenced.Contains("docker-claude-cli", StringComparer.OrdinalIgnoreCase))
+                        await egressCheck.EnsureModelGatewayAsync(ct);
                 }
                 catch (EgressUnavailableException ex)
                 {

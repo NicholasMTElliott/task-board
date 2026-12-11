@@ -151,59 +151,54 @@ public class ClaudeTokenFileTests : IDisposable
     }
 
     [Fact]
-    public void Resolve_NullTokenFile_UsesDefaultOverride_AbsenceMeansHostLogin()
+    public void DefaultPath_IsTheTestSeam_NeverTheOwnersFile()
     {
-        // The test assembly points the default at a path that never exists.
-        Assert.False(ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions()).IsToken);
+        // The test assembly points the default at a file of its own (TestAssemblyInit).
+        Assert.Equal(ClaudeTokenFile.DefaultPathOverride, ClaudeTokenFile.DefaultPath());
+        Assert.DoesNotContain(Path.Combine(".aiboard", "claude.env"), ClaudeTokenFile.DefaultPath());
     }
 
     [Fact]
-    public void Resolve_EmptyTokenFile_IsHostLoginEvenWhenFileExists()
+    public void DefaultPath_WithoutTheSeam_UsesTheEnvironmentVariable_ThenTheOwnerFolder()
     {
-        var path = Write($"CLAUDE_CODE_OAUTH_TOKEN={NewToken()}\n");
+        var seam = ClaudeTokenFile.DefaultPathOverride;
+        var before = Environment.GetEnvironmentVariable(ClaudeTokenFile.PathVariable);
+        try
+        {
+            ClaudeTokenFile.DefaultPathOverride = null;
+            Environment.SetEnvironmentVariable(ClaudeTokenFile.PathVariable, Path.Combine(_dir, "elsewhere.env"));
+            Assert.Equal(Path.Combine(_dir, "elsewhere.env"), ClaudeTokenFile.DefaultPath());
 
-        Assert.False(ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = "" }).IsToken);
-        var auth = ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = path });
-        Assert.True(auth.IsToken);
-        Assert.Equal(path, auth.Path);
+            Environment.SetEnvironmentVariable(ClaudeTokenFile.PathVariable, null);
+            Assert.EndsWith(Path.Combine(".aiboard", "claude.env"), ClaudeTokenFile.DefaultPath());
+        }
+        finally
+        {
+            ClaudeTokenFile.DefaultPathOverride = seam;
+            Environment.SetEnvironmentVariable(ClaudeTokenFile.PathVariable, before);
+        }
     }
 
     [Fact]
-    public void Resolve_MissingFileOrMissingDirectory_IsGenuineAbsence_HostLogin()
-    {
-        Assert.False(ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = Path.Combine(_dir, "nope.env") }).IsToken);
-        Assert.False(ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = Path.Combine(_dir, "no-dir", "x.env") }).IsToken);
-    }
-
-    [Fact]
-    public void Resolve_DirectoryAtThePath_Throws_NotHostLogin()
+    public void Load_DirectoryAtThePath_Throws()
     {
         var dir = Path.Combine(_dir, "a-directory");
         Directory.CreateDirectory(dir);
 
-        var ex = Assert.Throws<ClaudeTokenUnavailableException>(
-            () => ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = dir }));
+        var ex = Assert.Throws<ClaudeTokenUnavailableException>(() => ClaudeTokenFile.Load(dir));
 
         Assert.Contains(dir, ex.Message);
     }
 
     [Fact]
-    public void Resolve_LockedFile_Throws_NotHostLogin()
+    public void Load_LockedFile_Throws()
     {
         if (!OperatingSystem.IsWindows()) return; // file locks are advisory elsewhere
         var path = Write($"CLAUDE_CODE_OAUTH_TOKEN={NewToken()}\n");
-        // An exclusive handle makes the read fail with an IOException: present but unreadable is not absence.
+        // An exclusive handle makes the read fail with an IOException.
         using var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
-        Assert.Throws<ClaudeTokenUnavailableException>(
-            () => ClaudeTokenFile.Resolve(new DockerClaudeAgentOptions { TokenFile = path }));
-    }
-
-    [Fact]
-    public void AuthToString_NeverPrintsTheToken()
-    {
-        var token = NewToken();
-        Assert.DoesNotContain(token, new ClaudeAuth("p", token).ToString());
+        Assert.Throws<ClaudeTokenUnavailableException>(() => ClaudeTokenFile.Load(path));
     }
 
     [Fact]

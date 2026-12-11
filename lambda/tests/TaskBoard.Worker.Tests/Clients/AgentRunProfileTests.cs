@@ -28,13 +28,42 @@ public class AgentRunProfileTests
         Assert.Equal("2", f[Array.IndexOf(f, "--cpus") + 1]);
         foreach (var name in new[] { "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy" })
             Assert.Contains($"{name}=http://egress-proxy:3128", f);
-        Assert.Contains("NO_PROXY=localhost,127.0.0.1", f);
-        Assert.Contains("no_proxy=localhost,127.0.0.1", f);
+        // Claude also bypasses the proxy for the model gateway (P3-b); the other kinds do not know it.
+        var noProxy = kind == AgentKind.Claude ? "localhost,127.0.0.1,model-gw" : "localhost,127.0.0.1";
+        Assert.Contains($"NO_PROXY={noProxy}", f);
+        Assert.Contains($"no_proxy={noProxy}", f);
         Assert.DoesNotContain("host", f);
         Assert.DoesNotContain("--privileged", f);
         Assert.DoesNotContain("--cap-add", f);
         Assert.DoesNotContain("--group-add", f);
         Assert.DoesNotContain(f, a => a.Contains("docker.sock"));
+    }
+
+    [Fact]
+    public void ModelGateway_NamesAreTheComposeNames()
+    {
+        Assert.Equal("aiboard-model-gw", AgentRunProfile.ModelGatewayContainer);
+        Assert.Equal("model-gw", AgentRunProfile.ModelGatewayHost);
+        Assert.Equal($"http://{AgentRunProfile.ModelGatewayHost}:8080", ModelGatewayOptions.DefaultUrl);
+    }
+
+    [Theory]
+    [InlineData("AIBOARD_CLAUDE_TOKEN_FILE")]
+    [InlineData("AIBOARD_MODEL_GW_KEY_FILE")]
+    public void MountProblem_RefusesTheFolderOfAnOwnerSecretFile_WhenItsVariableMovesItOutsideAiboard(string variable)
+    {
+        var before = Environment.GetEnvironmentVariable(variable);
+        var folder = Path.Combine(Path.GetTempPath(), "elsewhere-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, Path.Combine(folder, "secret.file"));
+
+            var problem = AgentRunProfile.MountProblem(folder, "/x", readOnly: true, userProfile: Path.Combine(Path.GetTempPath(), "some-profile"));
+
+            Assert.NotNull(problem);
+            Assert.Contains("owner secret file", problem);
+        }
+        finally { Environment.SetEnvironmentVariable(variable, before); }
     }
 
     [Fact]

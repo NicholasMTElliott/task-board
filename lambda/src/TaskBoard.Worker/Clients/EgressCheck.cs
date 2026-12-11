@@ -10,6 +10,12 @@ public interface IEgressCheck
     /// egress proxy runs on it (and on <c>llm-net</c> when <paramref name="needsLlmNet"/>).
     /// </summary>
     Task EnsureAsync(bool needsLlmNet, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// For Claude runs (P3-b): throws <see cref="EgressUnavailableException"/> unless the model gateway container is
+    /// running, healthy, on <c>aiboard-agents</c> and built for the policy version this build expects.
+    /// </summary>
+    Task EnsureModelGatewayAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>
@@ -22,6 +28,13 @@ public sealed class EgressCheck(
     ILogger<EgressCheck>? logger = null) : IEgressCheck
 {
     private readonly ProcessRunnerDelegate _run = processRunner ?? ProcessRunner.RunProcessAsync;
+    /// <summary>The proxy policy this build expects: docker/egress-proxy/policy-version (a test keeps them equal).</summary>
+    public const int RequiredPolicyVersion = 2;
+    /// <summary>
+    /// The version squid applied, written inside the container at start and after each reload by scripts/egress-proxy.ps1.
+    /// Not the bind-mounted <c>policy-version</c>, which can change under a running squid.
+    /// </summary>
+    internal const string AppliedPolicyFile = "/run/aiboard-policy-applied";
     internal const string FixUp = "pwsh scripts/egress-proxy.ps1 up";
     internal static readonly string FixLlmNet = $"docker network connect {AgentRunProfile.LlmNetwork} {AgentRunProfile.ProxyContainer}";
 
@@ -66,7 +79,48 @@ public sealed class EgressCheck(
         if (needsLlmNet && !attached.Contains(AgentRunProfile.LlmNetwork))
             throw Unavailable($"the egress proxy is not attached to {AgentRunProfile.LlmNetwork}, so the local model is unreachable. Fix: {FixLlmNet}");
 
+        // A proxy started from an older checkout can still carry a policy that lets Anthropic through (A1).
+        var (policyExit, policyOut, _) = await Docker(
+            [.. new[] { "exec", AgentRunProfile.ProxyContainer, "cat" }, AppliedPolicyFile], cancellationToken);
+        var running = policyExit == 0 && int.TryParse(policyOut.Trim(), out var v) ? v : (int?)null;
+        if (running != RequiredPolicyVersion)
+            throw Unavailable($"the egress proxy runs {(running is null ? "no readable policy version" : $"policy {running}")}; " +
+                              $"this build needs policy {RequiredPolicyVersion}. Run from this checkout: {FixUp}");
+
         logger?.LogDebug("Egress check ok (proxy on {Networks})", string.Join(", ", attached.Order()));
+    }
+
+    public async Task EnsureModelGatewayAsync(CancellationToken cancellationToken)
+    {
+        if (!enabled) return;
+
+        var (exit, stdout, err) = await Docker(
+            ["inspect", AgentRunProfile.ModelGatewayContainer, "--format",
+             "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{index .Config.Labels \"aiboard.policy-version\"}}|{{json .NetworkSettings.Networks}}"],
+            cancellationToken);
+        if (exit != 0)
+            throw Unavailable($"the model gateway {AgentRunProfile.ModelGatewayContainer} does not exist ({First(err)}). " +
+                              $"It needs ~/.aiboard/claude.env, then: {FixUp}");
+
+        var parts = stdout.Trim().Split('|', 4);
+        if (parts.Length != 4 || parts[0] != "true")
+            throw Unavailable($"the model gateway {AgentRunProfile.ModelGatewayContainer} is not running. Fix: {FixUp}");
+        if (parts[1] != "healthy")
+            throw Unavailable($"the model gateway is {(parts[1].Length == 0 ? "not reporting health" : parts[1])}; it is healthy only with a valid " +
+                              $"~/.aiboard/claude.env and model-gw.key. Check: pwsh scripts/egress-proxy.ps1 status; then {FixUp}");
+        if (!int.TryParse(parts[2], out var built) || built != RequiredPolicyVersion)
+            throw Unavailable($"the model gateway image was built for policy {(parts[2].Length == 0 ? "none" : parts[2])}; this build needs {RequiredPolicyVersion}. Fix: {FixUp}");
+
+        try
+        {
+            using var doc = JsonDocument.Parse(parts[3]);
+            if (!doc.RootElement.EnumerateObject().Any(p => p.Name == AgentRunProfile.AgentsNetwork))
+                throw Unavailable($"the model gateway is not on {AgentRunProfile.AgentsNetwork}. Fix: {FixUp}");
+        }
+        catch (JsonException)
+        {
+            throw Unavailable($"could not read the networks of {AgentRunProfile.ModelGatewayContainer}. Fix: {FixUp}");
+        }
     }
 
     /// <summary>

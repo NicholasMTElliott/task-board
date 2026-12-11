@@ -14,12 +14,19 @@ public sealed class DockerClaudeAgentExecutor(
     ILogger<DockerClaudeAgentExecutor> logger,
     DockerClaudeMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null,
-    IEgressCheck? egressCheck = null) : IAgentExecutor
+    IEgressCheck? egressCheck = null,
+    IOptions<ModelGatewayOptions>? gatewayOptions = null) : IAgentExecutor
 {
     private readonly DockerClaudeAgentOptions _options = options.Value;
+    private readonly ModelGatewayOptions _gateway = gatewayOptions?.Value ?? new ModelGatewayOptions();
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
 
     private const string DockerExecutable = "docker";
+
+    /// <summary>Gateway-unavailable runs in a row per card; the next one after this many becomes an ordinary error.</summary>
+    internal const int MaxConsecutiveGatewayRetries = 3;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> GatewayRetries = new();
+    internal static void ResetGatewayRetries() => GatewayRetries.Clear();
 
     // Claude CLI is installed at this path inside the aiboard-sandbox image.
     private const string ContainerClaudeExecutable = "claude";
@@ -39,7 +46,12 @@ public sealed class DockerClaudeAgentExecutor(
     {
         // The internal network and the egress proxy must be in place before any container starts (the card stays
         // in its column when they are not: EgressUnavailableException).
-        if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
+        if (egressCheck is not null)
+        {
+            await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
+            // Claude reaches Anthropic only through the model gateway (P3-b): it must be up before the container starts.
+            await egressCheck.EnsureModelGatewayAsync(cancellationToken);
+        }
 
         var containerName = BuildContainerName(context.TargetCardId);
 
@@ -49,44 +61,27 @@ public sealed class DockerClaudeAgentExecutor(
             context.TargetCardId, context.WorkspacePath,
             context.Model, _options.ImageName, containerName);
 
-        // Token mode: when the setup-token file exists it is read and validated on EVERY run, so a
-        // rotated or broken file takes effect without a restart. This runs outside the mount-build
-        // try below on purpose: an unusable token file never degrades to "no credentials".
-        // Throws ClaudeTokenUnavailableException (the card stays in its column).
-        // The file is resolved and read ONCE here; the mount builder gets this result and never looks again.
-        var auth = ClaudeTokenFile.Resolve(_options);
-        var tokenMode = auth.IsToken;
-        if (tokenMode)
-        {
-            SweepOnce();
-            logger.LogDebug("Claude auth for card {CardId}: token file {Path}", context.TargetCardId, auth.Path);
-        }
+        // Sign-in is always a signed run token for the model gateway; the container never holds a Claude login or the
+        // real token (P3-b, D24). The key is read on every run, so a rotated key needs no restart. A missing or broken
+        // key throws ModelGatewayUnavailableException (the card stays in its column).
+        SweepOnce();
+        var key = ModelGatewayKey.Load(_gateway.KeyFile);
+        var run = new RunCredential(
+            RunTokenIssuer.Issue(key, containerName, context.TargetCardId, project.Id,
+                TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds))),
+            _gateway.Url);
+        logger.LogDebug("Claude auth for card {CardId}: run token for {Gateway}", context.TargetCardId, run.GatewayUrl);
 
-        // Build workspace/credential mount context if a mount builder is available
-        DockerMountContext? mountContext = null;
-        if (mountBuilder is not null)
-        {
-            try
-            {
-                mountContext = await mountBuilder.BuildAsync(
-                    context.WorkspacePath, _options, cancellationToken, auth);
-            }
-            catch (Exception ex)
-            {
-                // Fail closed in token mode: never run an agent without its mounts and token.
-                if (tokenMode) throw;
-                logger.LogWarning(ex,
-                    "Failed to build mount context for card {CardId} — proceeding without workspace mounts",
-                    context.TargetCardId);
-            }
-        }
-
-        if (tokenMode && (mountContext is null || mountContext.EnvFiles.Count == 0))
-        {
-            if (mountContext is not null) await mountContext.DisposeAsync();
+        // Fail closed: never run an agent without its mounts and its run token. Any build failure propagates.
+        if (mountBuilder is null)
             throw new InvalidOperationException(
-                "Token mode needs a token-mode mount context (an env file for the Claude token); " +
-                "refusing to launch the agent without one.");
+                "The Claude executor needs a mount builder (workspace mounts and the run token env file); refusing to launch the agent without one.");
+        var mountContext = await mountBuilder.BuildAsync(context.WorkspacePath, _options, cancellationToken, run);
+        if (mountContext.EnvFiles.Count == 0)
+        {
+            await mountContext.DisposeAsync();
+            throw new InvalidOperationException(
+                "The Claude run needs an env file for its run token; refusing to launch the agent without one.");
         }
 
         try
@@ -163,6 +158,36 @@ public sealed class DockerClaudeAgentExecutor(
             // messages all work on the redacted text.
             stdout = SecretRedactor.Redact(stdout);
             stderr = SecretRedactor.Redact(stderr);
+
+            // The gateway's own errors (error type aiboard_gateway). 401, 429, 502, 503: the gateway or the owner's
+            // setup is not ready, so the card stays and is retried. 403: the gateway refused what the agent sent (a
+            // field, a tool type, a beta): an in-band ERROR naming it, never a role fallback.
+            if (!IsDockerExitCode(exitCode) && (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+                && ModelGatewayErrors.DetectInOutput(stdout, stderr) is { } gatewayError)
+            {
+                logger.LogWarning("Model gateway answered {Status} for card {CardId}: {Message}",
+                    gatewayError.Status, context.TargetCardId, gatewayError.Message);
+                if (gatewayError.Unavailable)
+                {
+                    // Retry later, but not forever: after MaxConsecutiveGatewayRetries in a row the ordinary error path takes over.
+                    var attempts = GatewayRetries.AddOrUpdate(context.TargetCardId, 1, (_, n) => n + 1);
+                    if (attempts > MaxConsecutiveGatewayRetries)
+                    {
+                        GatewayRetries.TryRemove(context.TargetCardId, out _);
+                        throw new InvalidOperationException(
+                            $"The model gateway failed {attempts - 1} runs of this card in a row ({gatewayError.Status}: {gatewayError.Message}). " +
+                            "Giving up so the card goes to Error; fix the gateway (pwsh scripts/egress-proxy.ps1 status) and move it back.");
+                    }
+                    throw new ModelGatewayUnavailableException(
+                        $"The model gateway could not serve the run ({gatewayError.Status}: {gatewayError.Message}). " +
+                        "Check that it is healthy and that ~/.aiboard/claude.env is valid: pwsh scripts/egress-proxy.ps1 status; reconfigure.");
+                }
+                GatewayRetries.TryRemove(context.TargetCardId, out _);
+                return new AgentResult(AgentOutcome.ERROR,
+                    $"The model gateway refused the request ({gatewayError.Status}): {gatewayError.Message}. " +
+                    "A new Claude CLI field or tool may need the gateway allowlist extended (docs/DockerSandbox.md, \"Model gateway\").");
+            }
+            GatewayRetries.TryRemove(context.TargetCardId, out _); // a run with no gateway error ends the streak
 
             if (exitCode != 0)
             {

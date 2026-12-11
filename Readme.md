@@ -26,12 +26,12 @@ Agents execute work in isolated git worktrees.
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
-| [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify; network isolation, egress proxy allowlist, limits |
+| [docs/DockerSandbox.md](docs/DockerSandbox.md) | Claude CLI sandbox: build, enable, verify; network isolation, egress proxy allowlist, the model gateway (setup token, run tokens), limits |
 | [docs/CodexSandbox.md](docs/CodexSandbox.md) | Codex CLI sandbox setup |
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), and P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections) |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections), and P3-b (the model gateway: Claude's only route to Anthropic) |
 
 ---
 
@@ -388,7 +388,7 @@ Press **Ctrl+C twice** to force quit immediately (the card stays in its column; 
 ## Safety Model
 
 - **Agents run only in Docker.** The providers are `docker-claude-cli` (alias `claude-cli`), `docker-codex` and `docker-claude-qwen`. The agent runs inside a hardened container (non-root, no capabilities, read-only root filesystem, memory/CPU/process limits) with a read-only base `.git` and no host filesystem access beyond the worktree.
-- **No network except an allowlist proxy; no Docker socket.** Agent containers sit on the internal network `aiboard-agents`. Their only exit is the `egress-proxy` service: model providers and the npm, NuGet and PyPI registries by default, more hosts in `~/.aiboard/egress/allowlist.txt`. The host, Postgres, the board API and the other stacks are unreachable. Still open: data can leave through an allowed provider or registry, and agents can reach each other (D21). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
+- **No network except two controlled exits; no Docker socket.** Agent containers sit on the internal network `aiboard-agents`. Claude reaches Anthropic only through the `model-gw` model gateway: the container holds a signed per-run token, never your Claude login or token, and the gateway forwards only `POST /v1/messages` with custom tools. Everything else leaves through the `egress-proxy` service: OpenAI and the npm, NuGet and PyPI registries by default, more hosts in `~/.aiboard/egress/allowlist.txt`. The host, Postgres, the board API and the other stacks are unreachable. Still open: data can leave through OpenAI or a package registry, and agents can reach each other (D21, D24). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits" and "Model gateway".
 - Agents cannot transition state directly -- the orchestrator validates all transitions.
 - Manual approval gates block progression until a human moves the card.
 - Automated gate checks (Haiku) validate agent output before state transitions.

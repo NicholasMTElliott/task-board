@@ -19,7 +19,6 @@ public class DockerClaudeAgentOptionsTests
         Assert.Equal("1g", opts.HomeSize);
         Assert.Equal(1000, opts.AgentUid);
         Assert.Equal(1000, opts.AgentGid);
-        Assert.Null(opts.CredentialPath);
         Assert.True(opts.ReuseContainer);
         Assert.Equal("aiboard-run", opts.ContainerNamePrefix);
         Assert.Equal("/mnt/aiboard/prompts", opts.PromptMountPoint);
@@ -65,7 +64,6 @@ public class DockerClaudeAgentOptionsTests
             ["DockerAgents:Claude:AgentUid"] = "1001",
             ["DockerAgents:Claude:AgentGid"] = "1002",
             ["DockerAgents:Claude:ContainerUser"] = "agent",
-            ["DockerAgents:Claude:CredentialPath"] = "/home/user/.claude",
             ["DockerAgents:Claude:PerformanceVolumeOwner"] = "1001:1001",
         };
 
@@ -85,7 +83,6 @@ public class DockerClaudeAgentOptionsTests
         Assert.Equal(1001, opts.AgentUid);
         Assert.Equal(1002, opts.AgentGid);
         Assert.Equal("agent", opts.ContainerUser);
-        Assert.Equal("/home/user/.claude", opts.CredentialPath);
         Assert.Equal("1001:1001", opts.PerformanceVolumeOwner);
     }
 

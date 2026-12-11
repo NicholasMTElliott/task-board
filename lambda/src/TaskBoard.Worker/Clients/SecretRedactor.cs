@@ -34,6 +34,41 @@ internal static class SecretRedactor
         }
     }
 
+    // Short-lived secrets (one run token per container) are kept in a bounded window so the set does not grow for the
+    // life of the worker. The tripwire and the redaction of a run happen while its token is still in the window.
+    internal const int RollingWindow = 256;
+    private static readonly RollingWindowSet Rolling = new(RollingWindow);
+
+    /// <summary>Registers a per-run secret and forgets the oldest per-run secret beyond <see cref="RollingWindow"/>.</summary>
+    internal static void RegisterRolling(string secret)
+    {
+        if (string.IsNullOrEmpty(secret) || secret.Length < MinLength) return;
+        lock (Gate)
+        {
+            if (Array.IndexOf(_secrets, secret) < 0) _secrets = [.. _secrets, secret];
+            foreach (var old in Rolling.Add(secret))
+                _secrets = _secrets.Where(s => !string.Equals(s, old, StringComparison.Ordinal)).ToArray();
+        }
+    }
+
+    /// <summary>The last <c>window</c> distinct values; adding one more returns what fell out. Not thread-safe (the caller locks).</summary>
+    internal sealed class RollingWindowSet(int window)
+    {
+        private readonly Queue<string> _order = new();
+
+        internal IReadOnlyList<string> Add(string value)
+        {
+            _order.Enqueue(value);
+            var evicted = new List<string>();
+            while (_order.Count > window)
+            {
+                var old = _order.Dequeue();
+                if (!_order.Contains(old)) evicted.Add(old);
+            }
+            return evicted;
+        }
+    }
+
     internal static string Redact(string text)
     {
         var secrets = _secrets;

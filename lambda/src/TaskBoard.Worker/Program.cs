@@ -247,16 +247,8 @@ if (dockerMode)
         builder.Configuration.GetSection(DockerClaudeAgentOptions.LegacySectionName));
     builder.Services.Configure<DockerClaudeAgentOptions>(
         builder.Configuration.GetSection(DockerClaudeAgentOptions.SectionName));
-    builder.Services.PostConfigure<DockerClaudeAgentOptions>(opts =>
-    {
-        if (string.IsNullOrEmpty(opts.CredentialPath))
-        {
-            var credPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-            if (Directory.Exists(credPath))
-                opts.CredentialPath = credPath;
-        }
-    });
+    // Claude signs in with a signed run token for the model gateway (P3-b); no host login is ever copied.
+    builder.Services.Configure<ModelGatewayOptions>(builder.Configuration.GetSection(ModelGatewayOptions.SectionName));
     builder.Services.AddSingleton<DockerClaudeAgentExecutor>();
 
     // Claude-CLI-on-Qwen executor (provider key: docker-claude-qwen).
@@ -541,22 +533,20 @@ void LogMissingConfig(string requiredKeys)
         }
     }
 
-    // Claude auth: say which sign-in the Docker Claude executor will use, and refuse a broken token file.
-    // Agent and polling modes only (metrics, diagnose, validation and init never start an agent).
-    if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling"
-        // Docker mode registers the Docker Claude executor whichever Docker executor was selected.
-        && dockerMode)
+    // Claude auth (P3-b, D24): a workflow that names a Claude provider needs a valid claude.env (read only by the model
+    // gateway; checked and registered for redaction here) and a valid run-token key. A docker-codex-only or Qwen-only
+    // workflow starts without them. Agent and polling modes only (metrics, diagnose, validation and init never start an agent).
+    if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" && dockerMode
+        && ModelGatewayStartup.UsesClaude(config))
     {
-        var claudeDockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
         try
         {
-            var claudeAuth = ClaudeTokenFile.Resolve(claudeDockerOpts);
-            if (claudeAuth.IsToken)
-                logger.LogInformation("Claude auth: token file {Path}", claudeAuth.Path);
-            else
-                logger.LogInformation("Claude auth: host login copy (~/.claude)");
+            var tokenPath = ClaudeTokenFile.DefaultPath();
+            ClaudeTokenFile.Load(tokenPath);
+            ModelGatewayKey.Load();
+            logger.LogInformation("Claude auth: model gateway (token file {Path}; agents get signed run tokens)", tokenPath);
         }
-        catch (ClaudeTokenUnavailableException ex)
+        catch (AgentEnvironmentUnavailableException ex)
         {
             logger.LogError("{Message}", ex.Message);
             Environment.ExitCode = 1;
@@ -574,8 +564,8 @@ if (dockerMode)
 {
     var dockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
     logger.LogInformation(
-        "DockerClaudeAgentOptions: ImageName={Image}, Network={Network}, MemoryLimit={Memory}, CredentialPath={Creds}",
-        dockerOpts.ImageName, AgentRunProfile.AgentsNetwork, dockerOpts.MemoryLimit, dockerOpts.CredentialPath);
+        "DockerClaudeAgentOptions: ImageName={Image}, Network={Network}, MemoryLimit={Memory}",
+        dockerOpts.ImageName, AgentRunProfile.AgentsNetwork, dockerOpts.MemoryLimit);
 }
 if (agentExecutorMode == "docker-claude-qwen")
 {

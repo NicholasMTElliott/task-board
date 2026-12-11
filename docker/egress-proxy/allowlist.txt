@@ -1,8 +1,6 @@
 # Hosts agent containers may reach over HTTPS (CONNECT to port 443). One per line; a leading dot = the domain and all subdomains.
 # Add your own hosts in %USERPROFILE%\.aiboard\egress\allowlist.txt, not here (docs/DockerSandbox.md -> Network and limits).
-.anthropic.com
-.claude.ai
-.claude.com
+# Anthropic is not listed: Claude goes through the model gateway (P3-b, D24).
 .openai.com
 .chatgpt.com
 registry.npmjs.org

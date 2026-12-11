@@ -166,8 +166,9 @@ Most operators will only edit a small subset of keys. A complete annotated examp
       // HostDockerSocketPath, ContainerDockerSocketPath, GroupAdd. Agents always run on the internal
       // `aiboard-agents` network behind the egress proxy: docs/DockerSandbox.md -> Network and limits.
       "PromptMountPoint": "/mnt/aiboard/prompts",
-      "CredentialPath": null,                    // auto-detect ~/.claude when null
-      "CredentialMountPoint": null,
+      // Removed (P3-b, D24, startup error if present): TokenFile, CredentialPath, CredentialMountPoint. The container holds
+      // no Claude login or token: it gets a signed run token for the model gateway (docs/DockerSandbox.md -> Model gateway).
+      // The setup token lives in ~/.aiboard/claude.env (AIBOARD_CLAUDE_TOKEN_FILE), read only by the gateway.
       "AdditionalMounts": {},                    // operator mounts; ReadOnly: true required; docker.sock, /run, ~/.aiboard etc. refused
       "PerformanceVolumes": [],                  // opt-in named-volume overlays for hot dependency/cache dirs
       "PerformanceVolumeOwner": "agent:agent"    // owner applied on first volume init; empty disables chown
@@ -484,7 +485,7 @@ There are **three real executors**, all in Docker, plus a stub. All implement `I
 **The two modes** (`AgentExecutorMap`):
 
 - `AgentExecutor` unset or `stub` → every provider key maps to the stub. No Docker needed.
-- `AgentExecutor` = `docker-claude-cli`, `docker-codex` or `docker-claude-qwen` → **Docker mode**. Startup fails fast, naming the mode, if Docker isn't running. All three Docker executors are registered whichever value you picked, and `claude-cli` is an alias of `docker-claude-cli`. So a workflow whose roles use the default `claude-cli` runs Docker Claude under `AgentExecutor=docker-codex` too. That uses your Claude credentials (token file or host login copy), inside the hardened container.
+- `AgentExecutor` = `docker-claude-cli`, `docker-codex` or `docker-claude-qwen` → **Docker mode**. Startup fails fast, naming the mode, if Docker isn't running. All three Docker executors are registered whichever value you picked, and `claude-cli` is an alias of `docker-claude-cli`. So a workflow whose roles use the default `claude-cli` runs Docker Claude under `AgentExecutor=docker-codex` too. That runs Claude through the model gateway (a signed run token in the hardened container; the real token stays in the gateway), so `~/.aiboard/claude.env` and the signing key must exist at startup whenever the workflow names a Claude provider. There is no host-login mode.
 - `AgentExecutor=claude-cli` is accepted with a warning and means `docker-claude-cli`. `AgentExecutor=codex` is refused. There is no auto-detect mode.
 - A provider named by the workflow that no executor serves (for example `stub` in Docker mode) is a startup error that lists it.
 

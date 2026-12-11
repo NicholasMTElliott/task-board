@@ -85,7 +85,9 @@ services:
     profiles: ["agents"]  # a bare `docker compose up -d` never creates or recreates it; scripts/egress-proxy.ps1 passes --profile agents
     restart: unless-stopped
     user: proxy
-    entrypoint: ["/usr/sbin/squid"]
+    # The applied policy version is copied OFF the bind mount at start (and by egress-proxy.ps1 after each reload): the mount can
+    # change under a running squid, this file says what squid actually loaded. EgressCheck reads it.
+    entrypoint: ["/bin/sh", "-c", "cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied && exec /usr/sbin/squid \"$$@\"", "--"]
     command: ["-f", "/etc/aiboard/proxy/squid.conf", "-NYC"]
     volumes:
       - ./docker/egress-proxy:/etc/aiboard/proxy:ro  # config comes from the checkout that ran `up`
@@ -111,6 +113,51 @@ services:
       - agents
       - egress
 
+  # Model gateway (P3-b, D24): the only route from an agent container to Anthropic. Agents get a signed per-run token and
+  # ANTHROPIC_BASE_URL=http://model-gw:8080; this service checks the token, forwards only POST /v1/messages with custom tools,
+  # and swaps in the real Claude token (docker/model-gw, lambda/src/TaskBoard.ModelGateway). Brought up by
+  # scripts/egress-proxy.ps1 (only when ~/.aiboard/claude.env exists), never by board.ps1. Joins `agents` (reachable as `model-gw`)
+  # and `egress` (its own way out to api.anthropic.com; it does not use the proxy).
+  model-gw:
+    build:
+      context: .
+      dockerfile: docker/model-gw/Dockerfile
+      args:
+        SOURCE_HASH: ${AIBOARD_MODEL_GW_SOURCE:-unknown}  # set by scripts/egress-proxy.ps1: it rebuilds only when this changes
+        POLICY_VERSION: ${AIBOARD_POLICY_VERSION:-0}      # docker/egress-proxy/policy-version
+    image: aiboard-model-gw:local
+    container_name: aiboard-model-gw
+    profiles: ["agents"]  # a bare `docker compose up -d` never creates or recreates it
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production  # the upstream override only exists in Development
+    secrets:
+      - claude_token
+      - model_gw_key
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - agents
+      - egress
+
 networks:
   agents:
     name: aiboard-agents  # fixed: the worker passes it to docker run --network
@@ -122,6 +169,10 @@ networks:
 secrets:
   db_password:  # the owner's database password; see scripts/db-password.ps1
     file: ${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}  # default = the owner file, so a bare compose command reads the same file the scripts create
+  claude_token:  # the owner's Claude setup token (claude.env format); read only by model-gw
+    file: ${AIBOARD_CLAUDE_TOKEN_FILE:-${USERPROFILE:-${HOME}}/.aiboard/claude.env}
+  model_gw_key:  # signs the per-run tokens the worker issues and model-gw checks; created by scripts/egress-proxy.ps1
+    file: ${AIBOARD_MODEL_GW_KEY_FILE:-${USERPROFILE:-${HOME}}/.aiboard/model-gw.key}
 
 volumes:
   pgdata:
