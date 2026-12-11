@@ -81,7 +81,27 @@ public class DockerClaudeAgentExecutorTests
         Assert.Contains("--permission-mode", args);
         Assert.Contains("bypassPermissions", args);
         Assert.Contains("--allowedTools", args);
-        Assert.Contains("*", args);
+        Assert.DoesNotContain("*", args);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--allowedTools") + 1]);
+        var disallowed = Array.IndexOf(args, "--disallowedTools");
+        Assert.Equal(["WebFetch", "WebSearch", "--strict-mcp-config"], args[(disallowed + 1)..(disallowed + 4)]);
+        Assert.DoesNotContain("--mcp-config", args);
+    }
+
+    [Fact]
+    public void BuildClaudeArgumentList_RoleToolsAreSent_EmptyListMeansNoTools()
+    {
+        var executor = CreateExecutor();
+        var narrowed = CreateContext() with { BuiltInTools = ["Read", "Grep"] };
+        var args = executor.BuildClaudeArgumentList(narrowed, "/mnt/prompts/sp.md");
+        Assert.Equal("Read,Grep", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Read,Grep", args[Array.IndexOf(args, "--allowedTools") + 1]);
+
+        var none = executor.BuildClaudeArgumentList(CreateContext() with { BuiltInTools = [] }, "/mnt/prompts/sp.md");
+        Assert.Equal("", none[Array.IndexOf(none, "--tools") + 1]);
+        Assert.DoesNotContain("--allowedTools", none);
+        Assert.Contains("--strict-mcp-config", none);
     }
 
     [Fact]
@@ -143,6 +163,10 @@ public class DockerClaudeAgentExecutorTests
         Assert.DoesNotContain("--permission-mode", args);
         Assert.DoesNotContain("bypassPermissions", args);
         Assert.DoesNotContain("--allowedTools", args);
+        // Gates still get the tool list, the web denial and strict MCP; only the permission mode and auto-approve are dropped.
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Contains("--disallowedTools", args);
+        Assert.Contains("--strict-mcp-config", args);
         // Required flags still present
         Assert.Contains("--model", args);
         Assert.Contains("--output-format", args);

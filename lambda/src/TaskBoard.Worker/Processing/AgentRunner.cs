@@ -861,7 +861,8 @@ public sealed partial class AgentRunner(
                         SystemPromptFilePath: systemPromptFilePath,
                         Model: stepRole.Model,
                         ProviderParams: state.ProviderParams,
-                        CommentsFilePath: commentsFilePath);
+                        CommentsFilePath: commentsFilePath,
+                        BuiltInTools: stepRole.EffectiveBuiltInTools);
 
                     var (sr, ms, actualProvider, actualModel) = await ExecuteWithSessionAndRoleFallbackAsync(
                         session, stepRole, context, step.Name, runId, cancellationToken);
@@ -1743,8 +1744,10 @@ public sealed partial class AgentRunner(
         // The gate (and any optional step it requests) sees the full card: every section except this state's
         // optional-step sections, which a re-run gate must not see differently from the first one.
         // The on-disk task file is the full view; only the inline {TaskBody} (below) and the cache inputs use the gate view.
-        var gateSections = SectionReads.GateView(state).Visible(runSections.Ordered);
-        var gateTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
+        // Untrusted sections (R1) are in neither view: a gate never sees outside content.
+        var untrustedKeys = SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered);
+        var gateSections = SectionReads.GateView(state, untrustedKeys).Visible(runSections.Ordered);
+        var gateTaskFile = await rewriteTaskFile(SectionReads.TrustedView(untrustedKeys).Visible(runSections.Ordered));
 
         // Capture diff based on git behavior
         var gitBehavior = state.GitBehavior ?? "discard";
@@ -2179,7 +2182,8 @@ public sealed partial class AgentRunner(
                 {
                     ["permissionMode"] = "none",
                     ["effort"] = "low",
-                });
+                },
+                BuiltInTools: gateRole.EffectiveBuiltInTools);
 
             logger.LogInformation("Running gate check for card {CardId} in state {State}", cardId, state.Name);
             var gateStartedAt = DateTimeOffset.UtcNow;
@@ -2428,8 +2432,10 @@ public sealed partial class AgentRunner(
             var resolvedPrompt = await ResolveTaskPromptFromFileOrInlineAsync(
                 step.TaskPromptFile, step.TaskPrompt, step.Name, worktreePath, targetCard, cancellationToken);
             // The optional reviewer sees the full card inline too: brief plus every section, including earlier optional ones.
+            var optionalVisible = SectionReads.TrustedView(SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered))
+                .Visible(runSections.Ordered);
             resolvedPrompt = resolvedPrompt.Replace(
-                "{TaskBody}", CardDocument.Render(targetCard, SectionReads.FullView.Visible(runSections.Ordered)));
+                "{TaskBody}", CardDocument.Render(targetCard, optionalVisible));
 
             var effectiveParams = MergeProviderParams(state.ProviderParams, step.ProviderParams);
 
@@ -2441,10 +2447,11 @@ public sealed partial class AgentRunner(
                 SystemPromptFilePath: systemPromptFilePath,
                 Model: stepRole.Model,
                 ProviderParams: effectiveParams,
-                CommentsFilePath: commentsFilePath);
+                CommentsFilePath: commentsFilePath,
+                BuiltInTools: stepRole.EffectiveBuiltInTools);
 
             // The optional reviewer sees the full card: every section, including earlier optional ones.
-            var optionalTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
+            var optionalTaskFile = await rewriteTaskFile(optionalVisible);
 
             var optionalStepStartedAt = DateTimeOffset.UtcNow;
             var (result, optionalSessionExecMs, optionalActualProvider, optionalActualModel) =
@@ -3057,7 +3064,8 @@ public sealed partial class AgentRunner(
             SystemPromptFilePath: systemPromptPath,
             Model: mergeRole.Model,
             ProviderParams: mergeResolution.ProviderParams,
-            CommentsFilePath: null);
+            CommentsFilePath: null,
+            BuiltInTools: mergeRole.EffectiveBuiltInTools);
 
         logger.LogInformation("Running merge resolution agent for card {CardId}", cardId);
         var mergeExecutor = executorResolver.Resolve(mergeRole.Provider);

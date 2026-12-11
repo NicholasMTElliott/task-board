@@ -563,11 +563,8 @@ public sealed class DockerClaudeAgentExecutor(
             args.AddRange(["--model", context.Model]);
         }
 
-        if (context.ProviderParams?.TryGetValue("permissionMode", out var pm) != true
-            || !string.Equals(pm, "none", StringComparison.OrdinalIgnoreCase))
-        {
-            args.AddRange(["--permission-mode", "bypassPermissions", "--allowedTools", "*"]);
-        }
+        // Explicit built-in tool list, never "*" (P3-2, D18).
+        ClaudeToolFlags.Add(args, context);
 
         var schema = context.SchemaOverride ?? AgentSchemas.OutcomeSchema;
         args.AddRange([

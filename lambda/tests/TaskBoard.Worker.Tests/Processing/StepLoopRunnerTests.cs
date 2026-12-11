@@ -125,6 +125,35 @@ public class StepLoopRunnerTests : IAsyncLifetime
         return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events) { Hook = hook };
     }
 
+    private sealed class ToolsRecorder(IAgentExecutor inner, List<IReadOnlyList<string>?> seen) : IAgentExecutor
+    {
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            seen.Add(context.BuiltInTools);
+            return inner.ExecuteAsync(context, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_AgentCall_CarriesTheRolesBuiltInTools()
+    {
+        var seen = new List<IReadOnlyList<string>?>();
+        var ctx = await TryCreateAsync(inner => new ToolsRecorder(inner, seen));
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Tools", "One file."), ct);
+        await ctx.Steps.ProposeContractAsync(long.Parse(cardId), [
+            new StepSpec("Add the file", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "md", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(long.Parse(cardId), "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Equal([BuiltInToolPolicy.Default], seen);
+    }
+
     [Fact]
     public async Task StepLoop_AutoAccepts_PresentsFlagged_CyclesOnReject_AndCompletes()
     {

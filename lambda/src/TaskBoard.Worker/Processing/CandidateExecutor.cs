@@ -782,7 +782,8 @@ public sealed class CandidateExecutor(
             SystemPromptFilePath: request.SystemPromptFilePath,
             Model: model,
             ProviderParams: providerParams,
-            CommentsFilePath: candidateCommentsFilePath);
+            CommentsFilePath: candidateCommentsFilePath,
+            BuiltInTools: role.EffectiveBuiltInTools);
 
         // Mirror CLAUDE.md ↔ AGENTS.md so this candidate's provider has the
         // project init file regardless of which name the repo committed.
@@ -1130,7 +1131,8 @@ public sealed class CandidateExecutor(
             Model: evaluatorRole.Model,
             ProviderParams: request.StateProviderParams,
             CommentsFilePath: request.CommentsFilePath,
-            SchemaOverride: SchemaForProvider(evaluatorRole.Provider));
+            SchemaOverride: SchemaForProvider(evaluatorRole.Provider),
+            BuiltInTools: evaluatorRole.EffectiveBuiltInTools);
 
         // Walk the evaluator role's fallback chain. Like the AgentRunner
         // wrapper, this goes direct (no session) per attempt — evaluator never

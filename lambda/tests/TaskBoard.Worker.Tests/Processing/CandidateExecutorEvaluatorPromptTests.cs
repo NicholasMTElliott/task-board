@@ -258,6 +258,8 @@ public class CandidateExecutorEvaluatorPromptTests : IDisposable
             ?? throw new InvalidOperationException("Evaluator was not invoked.");
         Assert.NotNull(ctx.SchemaOverride);
         Assert.Equal(AgentSchemas.EvaluatorOutcomeSchema, ctx.SchemaOverride);
+        // P3-2: the evaluator role's built-in tools (here the default list) reach the executor.
+        Assert.Equal(TaskBoard.Worker.Models.BuiltInToolPolicy.Default, ctx.BuiltInTools);
     }
 
     [Fact]

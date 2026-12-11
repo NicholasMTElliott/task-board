@@ -347,7 +347,8 @@ public sealed partial class StepLoopRunner(
         var executor = executorResolver.Resolve(role.Provider);
         var agentContext = new AgentExecutionContext(
             cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
-            File.Exists(commentsFile) ? commentsFile : null);
+            File.Exists(commentsFile) ? commentsFile : null,
+            BuiltInTools: role.EffectiveBuiltInTools);
         var result = await SecretTripwire.GuardAgentCallAsync(
             worktree, logger, () => executor.ExecuteAsync(agentContext, ct), ct);
 

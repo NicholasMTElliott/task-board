@@ -21,6 +21,8 @@ public static class WorkflowConfigValidator
     /// </summary>
     private static void ValidateRoleFallback(string roleId, WorkflowRole role, List<string> errors)
     {
+        errors.AddRange(BuiltInToolPolicy.Validate(roleId, role.BuiltInTools));
+
         if (role.Fallbacks is { Count: > 0 } fallbacks)
         {
             for (var i = 0; i < fallbacks.Count; i++)

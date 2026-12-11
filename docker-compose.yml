@@ -70,7 +70,7 @@ services:
         BASE_IMAGE: node:22-slim
         AGENT_UID: 1000
         AGENT_GID: 1000
-        CLAUDE_CLI_VERSION: latest
+        CLAUDE_CLI_VERSION: 2.1.126  # same pin as scripts/build-sandbox.ps1 and the Dockerfile
     image: aiboard-agent-sandbox:latest
     profiles:
       - build

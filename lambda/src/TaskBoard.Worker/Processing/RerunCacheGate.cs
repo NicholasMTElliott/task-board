@@ -122,6 +122,8 @@ public sealed class RerunCacheGate(
                 provider = role.Provider,
                 model = role.Model,
                 systemPromptFile = role.SystemPromptFile,
+                // null when unset, so caches written before P3-2 still hit.
+                builtInTools = role.BuiltInTools,
             },
             stateProviderParams,
         };

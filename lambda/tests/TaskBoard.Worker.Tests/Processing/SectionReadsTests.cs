@@ -153,10 +153,11 @@ public class SectionReadsTests
     }
 
     [Fact]
-    public void FullView_ShowsEverything()
+    public void TrustedView_ShowsEverything_ExceptUntrustedKeys()
     {
         var all = Card("other", "a", "optional:ux_review");
 
-        Assert.Equal(["other", "a", "optional:ux_review"], Keys(SectionReads.FullView.Visible(all)));
+        Assert.Equal(["other", "a", "optional:ux_review"], Keys(SectionReads.TrustedView().Visible(all)));
+        Assert.Equal(["other", "optional:ux_review"], Keys(SectionReads.TrustedView(new HashSet<string> { "a" }).Visible(all)));
     }
 }
