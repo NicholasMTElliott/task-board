@@ -41,12 +41,12 @@ public sealed class GitWorkspaceManager(
     int gitTimeoutSeconds = 30)
 {
     /// <summary>Directory under the worktree base that holds the fresh worktrees of untrusted runs (P3-2).</summary>
-    internal const string UntrustedWorktreeDir = "aiboard-untrusted";
+    internal const string IsolatedRunDir = "aiboard-untrusted";
 
     /// <summary>True when the path is inside an untrusted run's worktree directory.</summary>
     internal static bool IsUntrustedWorktree(string? path) =>
         !string.IsNullOrEmpty(path)
-        && path.Replace('\\', '/').Split('/').Contains(UntrustedWorktreeDir, StringComparer.OrdinalIgnoreCase);
+        && path.Replace('\\', '/').Split('/').Contains(IsolatedRunDir, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Deletes <c>{base}/aiboard-untrusted/*</c> directories last written more than <paramref name="maxAge"/> ago: leftovers of a
@@ -59,7 +59,7 @@ public sealed class GitWorkspaceManager(
         try
         {
             var basePath = worktreeBasePath ?? (repoPath + "-worktrees");
-            var dir = Path.GetFullPath(Path.Combine(basePath, UntrustedWorktreeDir));
+            var dir = Path.GetFullPath(Path.Combine(basePath, IsolatedRunDir));
             if (!Directory.Exists(dir)) return 0;
             var cutoff = DateTime.UtcNow - maxAge;
             foreach (var child in Directory.EnumerateDirectories(dir))
@@ -329,7 +329,7 @@ public sealed class GitWorkspaceManager(
         string repoPath, string cardId, CancellationToken cancellationToken)
     {
         var basePath = worktreeBasePath ?? (repoPath + "-worktrees");
-        var fullPath = Path.GetFullPath(Path.Combine(basePath, UntrustedWorktreeDir, $"{cardId}-{Guid.NewGuid().ToString("N")[..8]}"));
+        var fullPath = Path.GetFullPath(Path.Combine(basePath, IsolatedRunDir, $"{cardId}-{Guid.NewGuid().ToString("N")[..8]}"));
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
 
         var startPoint = "HEAD";

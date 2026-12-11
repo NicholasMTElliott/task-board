@@ -356,7 +356,7 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
         var result = await rig.Runner(Config()).ExecuteAsync(target, _project, rig.Repo, ct);
 
         Assert.Equal(AgentOutcome.ERROR, result.Outcome);
-        Assert.Equal(AgentRunner.UntrustedStepQuestionsDetail, result.ErrorDetail);
+        Assert.Equal(AgentRunner.IsolatedStepQuestionsDetail, result.ErrorDetail);
         Assert.Equal("Error", (await rig.Board.GetCardAsync(target, ct)).ColumnId);
         Assert.Equal(0, await CountAsync("SELECT count(*) FROM card_question WHERE card_id = $1", long.Parse(target)));
         Assert.Equal(0, await CountAsync("SELECT count(*) FROM board_comment WHERE card_id = $1", long.Parse(target)));

@@ -210,7 +210,8 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
         }
         var run = new List<string>
         {
-            "run", "-i", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent:exec",
+            "run", "-i", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp", // uid/gid as AgentRunProfile: the pinned CLI (2.1.126) exits silently when it can't write its home.
+            "--tmpfs", "/home/agent:exec,uid=1000,gid=1000",
             "--cap-drop", "ALL", ClaudeImage, "claude",
         };
         run.AddRange(flags);

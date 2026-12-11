@@ -71,7 +71,7 @@ public sealed partial class AgentRunner(
     }
 
     private ICardEvents _events => _untrustedRun.Value is { } run ? new UntrustedCardEvents(_eventStore, run.CardId) : _eventStore;
-    internal const string UntrustedStepQuestionsDetail =
+    internal const string IsolatedStepQuestionsDetail =
         "An untrusted step can't ask questions. Edit the brief and move the card back.";
     private const string GateCheckStepName = "gate_check";
 
@@ -929,7 +929,7 @@ public sealed partial class AgentRunner(
                     lastResult = lastResult with
                     {
                         Outcome = AgentOutcome.ERROR,
-                        Detail = UntrustedStepQuestionsDetail,
+                        Detail = IsolatedStepQuestionsDetail,
                         Questions = null,
                     };
                 }

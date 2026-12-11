@@ -142,13 +142,13 @@ public static class WorkflowConfigValidator
                 }
 
                 // Reads of an untrusted key by a step with slots or candidates would put it in front of several agents.
-                if (step.SectionKey is { } untrustedKey)
+                if (step.SectionKey is { } fencedKey)
                 {
                     foreach (var (otherId, other) in config.States)
                     foreach (var reader in other.Steps ?? [])
-                        if ((reader.Reads?.Contains(untrustedKey) ?? false)
+                        if ((reader.Reads?.Contains(fencedKey) ?? false)
                             && (reader.Candidates is { Count: > 0 } || reader.Slots is { Count: > 0 }))
-                            errors.Add($"{where} state '{otherId}' step '{reader.Name}' reads '{untrustedKey}' but uses candidates or slots; an untrusted section can only be read by a single-agent step.");
+                            errors.Add($"{where} state '{otherId}' step '{reader.Name}' reads '{fencedKey}' but uses candidates or slots; an untrusted section can only be read by a single-agent step.");
                 }
             }
 
