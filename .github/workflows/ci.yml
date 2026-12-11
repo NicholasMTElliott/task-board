@@ -24,9 +24,17 @@ jobs:
       - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7  # v5
         with:
           dotnet-version: '10.0.x'
-      - name: Start Postgres and migrate
+      - name: Database password file
+        run: echo "AIBOARD_DB_PASSWORD_FILE=$RUNNER_TEMP/aiboard-db/db-password" >> "$GITHUB_ENV"
+      - name: Start Postgres
+        run: docker compose up -d --wait postgres
+      # The matrix needs a fresh volume (seed password) and ends with the file and the database in step.
+      - name: Prove db-password.ps1 (fresh volume, lost file, rotate, no leaks)
+        shell: pwsh
+        run: pwsh scripts/test-db-password.ps1 -SecretPath "$env:AIBOARD_DB_PASSWORD_FILE"
+      - name: Set the password and migrate
         run: |
-          docker compose up -d postgres
+          pwsh scripts/db-password.ps1 ensure
           docker compose run --rm migrate
       - name: Start the egress proxy
         shell: pwsh
@@ -53,9 +61,12 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Start Postgres and migrate
+      - name: Database password file
+        run: echo "AIBOARD_DB_PASSWORD_FILE=$RUNNER_TEMP/aiboard-db/db-password" >> "$GITHUB_ENV"
+      - name: Start Postgres, set the password and migrate
         run: |
-          docker compose up -d postgres
+          docker compose up -d --wait postgres
+          pwsh scripts/db-password.ps1 ensure
           docker compose run --rm migrate
       # Build first so Playwright's webServer start (dotnet run) does not spend its timeout compiling.
       - run: dotnet build lambda/src/TaskBoard.Api --configuration Debug
@@ -129,10 +140,16 @@ jobs:
           mk no-token;     rm "$base/no-token/cloudflare-tunnel.token"; check no-token 1
           mk utf16-env;    good_env | iconv -f UTF-8 -t UTF-16 > "$base/utf16-env/board.env"; check utf16-env 1
           exit $fail
-      - name: Build the image and start the API
+      - name: Start Postgres, set the password and migrate
         run: |
+          echo "AIBOARD_DB_PASSWORD_FILE=$RUNNER_TEMP/aiboard-db/db-password" >> "$GITHUB_ENV"
+          export AIBOARD_DB_PASSWORD_FILE="$RUNNER_TEMP/aiboard-db/db-password"
           docker compose -f docker-compose.yml -f docker-compose.board.yml config --quiet
-          docker compose -f docker-compose.yml -f docker-compose.board.yml up -d --build --wait --wait-timeout 120 api
+          docker compose -f docker-compose.yml -f docker-compose.board.yml up -d --wait postgres
+          pwsh scripts/db-password.ps1 ensure
+          docker compose -f docker-compose.yml -f docker-compose.board.yml run --rm migrate
+      - name: Build the image and start the API
+        run: docker compose -f docker-compose.yml -f docker-compose.board.yml up -d --build --wait --wait-timeout 120 api
       - name: Assert the container is locked down and the board is closed to anonymous users
         run: |
           set -eu
@@ -151,6 +168,17 @@ jobs:
           [ "$(docker logs aiboard-api 2>&1 | grep -ci 'dev login enabled')" = 0 ]
           [ -z "$(docker port aiboard-api)" ]
           [ "$(docker inspect aiboard-api --format '{{.HostConfig.ReadonlyRootfs}}')" = true ]
+          # The password is a compose secret file, never in the container environment.
+          [ "$(docker inspect aiboard-api --format '{{json .Config.Env}}' | grep -ci 'password=')" = 0 ]
+          [ "$(docker inspect aiboard-api --format '{{json .Config.Env}}' | grep -c 'Database__PasswordFile=/run/secrets/db_password')" = 1 ]
+          # The API signed in with it: its LISTEN connection shows up in pg_stat_activity.
+          n=0
+          for i in $(seq 1 30); do
+            n=$(docker exec aiboard-postgres psql -X -U aiboard -d aiboard -tA -c "select count(*) from pg_stat_activity where application_name like 'aiboard-api-live-%'")
+            [ "$n" -ge 1 ] && break
+            sleep 1
+          done
+          [ "$n" -ge 1 ]
           docker compose -f docker-compose.yml -f docker-compose.board.yml config --format json | jq -e '.services.cloudflared.networks | keys == ["edge"]'
       - name: API log on failure
         if: failure()

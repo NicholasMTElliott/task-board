@@ -50,3 +50,6 @@ web/playwright-report/
 
 # Default owner egress dir when AIBOARD_EGRESS_DIR is unset (compose needs a path to parse)
 .local-egress/
+
+# Default password file when AIBOARD_DB_PASSWORD_FILE is unset (compose needs a path to parse; never holds a real password)
+.local-db/

@@ -20,8 +20,11 @@ services:
       DOTNET_ENVIRONMENT: Production
       Urls: http://0.0.0.0:8080
       AllowedHosts: ${AIBOARD_ALLOWED_HOSTS:?run scripts/board.ps1}
-      Database__ConnectionString: Host=postgres;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard
+      Database__ConnectionString: Host=postgres;Port=5432;Database=aiboard;Username=aiboard
+      Database__PasswordFile: /run/secrets/db_password
       Artifacts__Root: /data/artifacts
+    secrets:
+      - db_password
     volumes:
       - ${AIBOARD_ARTIFACTS:?run scripts/board.ps1}:/data/artifacts:ro
     read_only: true

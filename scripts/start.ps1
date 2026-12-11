@@ -276,7 +276,9 @@ try {
     }
     Push-Location $root
     try {
-        $out = docker compose up -d postgres 2>&1 | ForEach-Object { "$_" }
+        # The compose secret db_password reads this file; db-password.ps1 ensure creates it and sets the database password.
+        if ([string]::IsNullOrWhiteSpace($env:AIBOARD_DB_PASSWORD_FILE)) { $env:AIBOARD_DB_PASSWORD_FILE = (Join-Path $HOME '.aiboard/db-password') -replace '\\', '/' }
+        $out = docker compose up -d --wait postgres 2>&1 | ForEach-Object { "$_" }
         if ($LASTEXITCODE -ne 0) {
             if ($out -match 'already in use|is already in use by container') {
                 Stop-Script 'Another aiboard stack is running. Stop it there with `docker compose down`.'
@@ -287,6 +289,8 @@ try {
             $out | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
             Stop-Script 'docker compose up failed.'
         }
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') ensure
+        if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password is not in place. Fix the message above and run again.' }
         if ($apiInDocker) { Write-Host '    The board runs in Docker (aiboard-api): migrations are applied by scripts/board.ps1 up. Skipping them.' }
         else { Invoke-Native 'Migrations (docker compose run --rm migrate)' { docker compose run --rm migrate } | Out-Null }
     }
