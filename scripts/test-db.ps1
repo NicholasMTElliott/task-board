@@ -32,7 +32,7 @@ $composeProject = 'task-board'
 
 function Stop-Script([string]$text) { Write-Host "ERROR: $text" -ForegroundColor Red; exit 1 }
 
-if ($Name -eq 'aiboard') { Stop-Script 'Refusing the live database name.' }
+if ($Name -cnotmatch '\A[a-z0-9_]+\z' -or $Name -ceq 'aiboard') { throw "Refusing database name '$Name': only lower-case letters, digits and '_' are allowed, and never the live name." }
 
 $running = (& docker inspect -f '{{.State.Running}}' $container 2>$null)
 if ($LASTEXITCODE -ne 0 -or "$running".Trim() -ne 'true') { Stop-Script "$container is not running. Start the board's Postgres first (pwsh scripts/start.ps1 or board.ps1 up); this script never starts it." }

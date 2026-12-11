@@ -250,6 +250,8 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
     [InlineData(AgentKind.Claude, "narrow")]
     [InlineData(AgentKind.Claude, "none")]
     [InlineData(AgentKind.ClaudeQwen, "default")]
+    [InlineData(AgentKind.ClaudeQwen, "narrow")]
+    [InlineData(AgentKind.ClaudeQwen, "none")]
     public async Task ToolsProof_InitLineHasExactlyTheAllowedBuiltInTools_NoWebNoSubagentNoMcp(AgentKind kind, string shape)
     {
         if (!fx.Available) return;

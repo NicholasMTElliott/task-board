@@ -172,7 +172,7 @@ To narrow a role, name only what it needs:
 "roles": { "code_reviewer": { "model": "claude-sonnet-4-6", "systemPromptFile": "prompts/code_reviewer.md", "builtInTools": ["Read", "Grep", "Glob"] } }
 ```
 
-Codex has no built-in tool list like Claude's, so `builtInTools` is only validated for it. The Codex executor always passes `-c web_search="disabled"` (no hosted web search, which the Codex CLI would otherwise offer) and `-c mcp_servers={}` (no MCP servers from the staged `~/.codex/config.toml`). Both are checked against the CLI binary's strings only; the first real Codex card checks the run log for any `web_search_call` event.
+Codex has no built-in tool list like Claude's, so `builtInTools` is only validated for it. The Codex executor always passes `-c web_search="disabled"` (no hosted web search, which the Codex CLI would otherwise offer) and `-c mcp_servers={}`. Because a `-c` override may be merged with the config file instead of replacing it, the staged copy of `~/.codex/config.toml` that each run mounts is also written without any `[mcp_servers]` table or `mcp_servers` key (your own file is never changed). So there are two layers: the file the agent reads has no MCP servers, and the flag asks for none. The two `-c` flags are checked against the CLI binary's strings only; the first real Codex card checks the run log for any `web_search_call` event and for MCP tool calls.
 
 Proof: `AgentIsolationTests.ToolsProof_*` runs the real image with the real builder's flags on `--network none` with no credentials and reads the first `init` line the CLI prints: its `tools` list is exactly the allowed set (plus the CLI's own `StructuredOutput`) and `mcp_servers` is empty.
 

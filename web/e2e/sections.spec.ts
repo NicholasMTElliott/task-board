@@ -396,4 +396,18 @@ test.describe("Card sections", () => {
     await expect(research.locator(".section-meta").first()).toContainText("From outside · not checked");
     await owner.screenshot({ path: "test-results/screens/p32-untrusted-section.png", fullPage: true });
   });
+
+  test("a history entry written during an untrusted run carries the same outside tag, in words", async ({ owner, seed }) => {
+    const id = await seed.card("Research history", "Designed");
+    await seed.event(id, "step", "Worker note about the design.", { step: "create_design", state: "Ready for Design", outcome: "COMPLETE" });
+    await seed.event(id, "step", "Found three pages.", { step: "research", state: "Ready for Research", outcome: "COMPLETE", untrusted: true });
+    await owner.goto(fullUrl(seed, id));
+
+    const entries = owner.locator("ol.history > li");
+    await expect(entries).toHaveCount(2);
+    const outside = entries.filter({ hasText: "Found three pages." });
+    await expect(outside.locator(".h-meta")).toContainText("From outside · not checked");
+    await expect(entries.filter({ hasText: "Worker note" }).getByText("From outside")).toHaveCount(0);
+    expect(await axeBoth(owner)).toEqual([]);
+  });
 });

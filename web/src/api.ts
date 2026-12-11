@@ -47,6 +47,8 @@ export type HistoryEntry = {
   kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean;
   /** The run-log event id; null for a person's comment. */
   eventId: number | null; state: string | null; outcome: string | null;
+  /** Written during an untrusted step's run (outside content); never shown to a later agent. */
+  untrusted?: boolean;
 };
 /**
  * Which events are the proof for the decision the card waits on, resolved by the server from the workflow.

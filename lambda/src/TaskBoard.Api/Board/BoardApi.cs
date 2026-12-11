@@ -22,7 +22,7 @@ public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset 
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
 /// <summary><c>EventId</c> is the <c>card_event</c> id (null for a comment); <c>State</c> and <c>Outcome</c> are what the worker recorded.</summary>
 public sealed record HistoryEntryDto(string Kind, string? Step, string Author, string Body, DateTimeOffset CreatedAt, bool IsAgent,
-    long? EventId = null, string? State = null, string? Outcome = null);
+    long? EventId = null, string? State = null, string? Outcome = null, bool Untrusted = false);
 public sealed record CardRefDto(string Id, string? Title, string? Column = null);
 /// <summary>
 /// A prerequisite of the card. <c>Satisfied</c> uses the worker's rule (<c>DependencySatisfaction</c>) with the workflow's
@@ -351,7 +351,7 @@ public static partial class BoardApi
         var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
         var records = await events.ListAsync(cardId, ct);
         foreach (var e in records)
-            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome)));
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome, e.Untrusted)));
         return (rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList(), records);
     }
 

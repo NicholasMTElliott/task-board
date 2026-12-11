@@ -610,6 +610,15 @@ var workspacePath = workspacePathRaw is not null ? CliDefinitions.ResolvePath(wo
 // ── 9. Mode dispatch ─────────────────────────────────────────────────────────
 var mode = builder.Configuration["Mode"]?.ToLowerInvariant();
 
+// P3-2: untrusted runs use a fresh worktree each; delete leftovers (a crash, a failed removal, a kept secret-leak worktree) after 24 h.
+if (mode is "agent" or "polling" && !string.IsNullOrWhiteSpace(workspacePath))
+{
+    var swept = await host.Services.GetRequiredService<GitWorkspaceManager>()
+        .SweepStaleUntrustedWorktreesAsync(workspacePath, TimeSpan.FromHours(24), CancellationToken.None);
+    if (swept > 0)
+        logger.LogInformation("Removed {Count} stale untrusted worktree(s)", swept);
+}
+
 if (mode == "agent")
 {
     var cardId = builder.Configuration["CardId"];

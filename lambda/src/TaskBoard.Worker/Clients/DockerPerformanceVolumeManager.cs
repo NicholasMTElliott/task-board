@@ -11,6 +11,9 @@ internal static class DockerPerformanceVolumeManager
     {
         if (options.PerformanceVolumes is not { Count: > 0 })
             return [];
+        // An untrusted run's worktree is unique and short-lived (P3-2): no persistent volume of dependencies may carry state into it.
+        if (TaskBoard.Worker.Processing.GitWorkspaceManager.IsUntrustedWorktree(worktreePath))
+            return [];
 
         return options.PerformanceVolumes
             .Where(p => !string.IsNullOrWhiteSpace(p))

@@ -414,7 +414,7 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
 }
 ```
 
-`builtInTools` (P3-2, D18) is the role's built-in tool list. Claude-family executors send it as `--tools` (and `--allowedTools`), with web tools denied and no MCP servers; they never send `*`. Allowed names: `Bash, Read, Write, Edit, Glob, Grep, NotebookEdit` (case-sensitive). The validator rejects hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, ...), unknown names and duplicates. Codex has no matching list: the field is only validated for it, and the Codex executor always disables web search and MCP servers. Setting the field changes the step's rerun-cache key. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Which tools an agent has".
+`builtInTools` (P3-2, D18) is the role's built-in tool list. Claude-family executors send it as `--tools` (and `--allowedTools`), with web tools denied and no MCP servers; they never send `*`. Allowed names: `Bash, Read, Write, Edit, Glob, Grep, NotebookEdit` (case-sensitive). The validator rejects hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, ...), unknown names and duplicates. Codex has no matching list: the field is only validated for it, and the Codex executor always disables web search (`-c web_search="disabled"`) and MCP servers (`-c mcp_servers={}` plus a staged `config.toml` stripped of every `mcp_servers` table). Setting the field changes the step's rerun-cache key. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Which tools an agent has".
 
 The `provider` field is what makes per-role executor selection work — you can have an `implementer` role on `docker-claude-qwen` (free local Qwen) and a `senior_engineer` role on `claude-cli` (paid Anthropic) in the same workflow.
 

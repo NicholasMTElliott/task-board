@@ -78,6 +78,16 @@ public class UntrustedSectionTests
             Assert.True(stored["findings"].Untrusted);
             Assert.Equal("owner", stored["findings"].UpdatedKind);
             Assert.False(stored["design"].Untrusted);
+
+            // history entries carry the event's flag
+            var events = new TaskBoard.Board.Events.PgCardEvents(db, Options.Create(new DbBoardOptions { Project = project }));
+            await events.AddAsync(new TaskBoard.Board.Events.CardEvent(card, "step", "from outside", Untrusted: true), default);
+            await events.AddAsync(new TaskBoard.Board.Events.CardEvent(card, "step", "from the worker"), default);
+            var after = await http.GetFromJsonAsync<JsonElement>($"/api/projects/{project}/cards/{card}");
+            var history = after.GetProperty("history").EnumerateArray()
+                .ToDictionary(h => h.GetProperty("body").GetString()!, h => h.GetProperty("untrusted").GetBoolean());
+            Assert.True(history["from outside"]);
+            Assert.False(history["from the worker"]);
         }
         finally
         {

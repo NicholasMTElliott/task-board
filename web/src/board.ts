@@ -176,6 +176,8 @@ export type Chunk = {
   title: string; kind: string; text: string; author: string; when: Date; isAgent: boolean; eventId: number | null;
   /** The workflow state the run was in (a run note from a failed run names where it failed); null for people's comments. */
   state: string | null;
+  /** From an untrusted step's run (outside content): the history line says so in words. */
+  untrusted?: boolean;
 };
 
 /** One history chunk per entry. The server says what it is: kind "comment" is a person, anything else is the worker's run log. */
@@ -202,7 +204,7 @@ export function toChunk(e: HistoryEntry): Chunk {
     rate_limit_notice: "Rate limited",
     cross_card_notification: "Note from another card",
   };
-  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null, state: e.state ?? null };
+  return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null, state: e.state ?? null, untrusted: e.untrusted === true };
 }
 
 /** Consecutive identical lines become one line followed by "… (repeated N times)" (N = how many there were). */

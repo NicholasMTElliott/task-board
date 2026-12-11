@@ -53,17 +53,24 @@ public sealed partial class AgentRunner(
         public string CardId { get; } = cardId;
         public string RepoPath { get; } = repoPath;
         public string WorktreePath { get; } = worktreePath;
+        /// <summary>True once removal succeeded.</summary>
         public bool Removed { get; set; }
+        /// <summary>The leftover warning was posted; don't post it again on a later attempt.</summary>
+        public bool Warned { get; set; }
+        /// <summary>A secret leak (or AIBOARD_PRESERVE_WORKTREE): the worktree stays for the owner to inspect.</summary>
+        public bool Keep { get; set; }
     }
 
     /// <summary>Flags every event written during an untrusted run, so none of it reaches a later agent's history.</summary>
-    private sealed class UntrustedCardEvents(ICardEvents inner) : ICardEvents
+    internal sealed class UntrustedCardEvents(ICardEvents inner, string cardId) : ICardEvents
     {
-        public Task AddAsync(CardEvent e, CancellationToken ct) => inner.AddAsync(e with { Untrusted = true }, ct);
+        // Only the run's own card: a parent's progress event (written by a transition) is the worker's own text.
+        public Task AddAsync(CardEvent e, CancellationToken ct) =>
+            inner.AddAsync(e.CardId == cardId ? e with { Untrusted = true } : e, ct);
         public Task<IReadOnlyList<CardEventRecord>> ListAsync(string cardId, CancellationToken ct) => inner.ListAsync(cardId, ct);
     }
 
-    private ICardEvents _events => _untrustedRun.Value is null ? _eventStore : new UntrustedCardEvents(_eventStore);
+    private ICardEvents _events => _untrustedRun.Value is { } run ? new UntrustedCardEvents(_eventStore, run.CardId) : _eventStore;
     internal const string UntrustedStepQuestionsDetail =
         "An untrusted step can't ask questions. Edit the brief and move the card back.";
     private const string GateCheckStepName = "gate_check";
@@ -740,7 +747,8 @@ public sealed partial class AgentRunner(
                 //       or not the advisory was injected.
                 if (!cacheHit)
                 {
-                    if (isExistingBranch && stepIndex == 0)
+                    // An untrusted run has a fresh detached worktree: there is no prior branch state to review.
+                    if (isExistingBranch && stepIndex == 0 && !untrustedRunState)
                     {
                         resolvedPrompt += "\n\nNote: This task has been worked on previously. A branch with prior changes already exists. " +
                             "Review the existing state of the codebase and any changes already made before beginning new work. " +
@@ -1432,10 +1440,12 @@ public sealed partial class AgentRunner(
             if (ex is SecretLeakException)
             {
                 // The Claude token was found in the worktree: no partial commit, no cleanup. The worktree
-                // stays so the owner can inspect it (the file is on the owner's own disk).
+                // stays so the owner can inspect it (the file is on the owner's own disk). An untrusted run's fresh worktree too.
+                if (_untrustedRun.Value is { } leaked)
+                    leaked.Keep = true;
                 logger.LogWarning(
                     "Keeping the worktree of card {CardId} for inspection at {WorktreePath}; nothing was committed",
-                    cardId, Path.GetFullPath(gitWorkspaceManager.ResolveWorktreePath(workspacePath, branchName)));
+                    cardId, Path.GetFullPath(_untrustedRun.Value?.WorktreePath ?? gitWorkspaceManager.ResolveWorktreePath(workspacePath, branchName)));
             }
             // For commit-capable stages, try to record error in worktree
             else if (gitBehavior is "commit_and_push" or "commit_only")
@@ -1753,19 +1763,26 @@ public sealed partial class AgentRunner(
     /// </summary>
     private async Task RemoveUntrustedWorktreeAsync(UntrustedRun run, CancellationToken cancellationToken)
     {
-        if (run.Removed) return;
-        run.Removed = true;
+        if (run.Removed || run.Keep) return;
+        // Cleanup is never cancelled: a leftover is the leak this guards against.
+        _ = cancellationToken;
         bool gone;
         try
         {
-            gone = await gitWorkspaceManager.RemoveDetachedWorktreeAsync(run.RepoPath, run.WorktreePath, cancellationToken);
+            gone = await gitWorkspaceManager.RemoveDetachedWorktreeAsync(run.RepoPath, run.WorktreePath, CancellationToken.None);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to remove the untrusted worktree {Path}", run.WorktreePath);
             gone = false;
         }
-        if (gone) return;
+        if (gone)
+        {
+            run.Removed = true;
+            return;
+        }
+        if (run.Warned) return;
+        run.Warned = true;
 
         try
         {

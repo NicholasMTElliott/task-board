@@ -361,7 +361,9 @@ public sealed record OptionalStepDefinition(
     /// Operators set this to <c>false</c> for review-only specialists whose
     /// verdict belongs in comments rather than the description.
     /// </summary>
-    bool? WritesDescriptionSection = null);
+    bool? WritesDescriptionSection = null,
+    /// <summary>Only parsed so the validator can refuse it: <c>untrusted</c> is allowed on main steps only.</summary>
+    bool Untrusted = false);
 
 public sealed record WorkflowState(
     string Name,
@@ -616,4 +618,6 @@ public sealed record GateCheckConfig(
     // same threshold whether or not the workflow JSON sets rerun.diff. The
     // gate-check field is preserved as the per-gate override path.
     int MaxDiffChars = 51_200,
-    int MaxRetries = 2);
+    int MaxRetries = 2,
+    /// <summary>Only parsed so the validator can refuse it: <c>untrusted</c> is allowed on main steps only.</summary>
+    bool Untrusted = false);

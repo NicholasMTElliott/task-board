@@ -681,6 +681,7 @@ function HistoryItem({ chunk }: { chunk: Chunk }) {
         <span className="h-title">{chunk.title}</span>
         <span className="h-meta">
           {chunk.author}, <time dateTime={chunk.when.toISOString()}>{chunk.when.toLocaleString()}</time>
+          {chunk.untrusted && <> · <span className="section-outside">From outside · not checked</span></>}
         </span>
       </div>
       {/* Agent output is untrusted (prompt injection): plain text only, never HTML. */}

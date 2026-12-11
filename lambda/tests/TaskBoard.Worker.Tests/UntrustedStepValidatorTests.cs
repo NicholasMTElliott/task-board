@@ -84,6 +84,56 @@ public class UntrustedStepValidatorTests
     [Fact]
     public void ErrorOutcomesMayGoToHoldingColumns() => Assert.Empty(Errors(Valid()));
 
+    private static WorkflowConfig WithTransition(string outcome, string column, bool addAgentColumn = true)
+    {
+        var config = Valid();
+        var research = config.States["Research"];
+        var transitions = new Dictionary<string, TransitionTarget>(research.Transitions) { [outcome] = TransitionTarget.ForColumn(column) };
+        config.States["Research"] = research with { Transitions = transitions };
+        if (addAgentColumn)
+            config.States["Later"] = new("Later", null, "agent_run", null, new Dictionary<string, TransitionTarget>(),
+                Steps: [new WorkflowStep("use", "r", TaskPrompt: "x")]);
+        return config;
+    }
+
+    [Theory]
+    [InlineData("ERROR", "Later")]
+    [InlineData("ERROR", "Research")]
+    [InlineData("NEEDS_INFO", "Later")]
+    [InlineData("GATE_FAIL", "Research")]
+    public void EveryOutcome_MustLeadToARestingColumn(string outcome, string column)
+    {
+        var errors = Errors(WithTransition(outcome, column)).Where(e => e.Contains("untrusted")).ToList();
+        Assert.Contains(errors, e => e.Contains(outcome) && e.Contains("manual_gate, holding or terminal"));
+    }
+
+    [Fact]
+    public void ErrorToHolding_IsAllowed() => Assert.Empty(Errors(WithTransition("ERROR", "Error", addAgentColumn: false)));
+
+    [Fact]
+    public void UntrustedOnOptionalStepOrGateCheck_IsRefused()
+    {
+        var optional = Errors(Valid(optional: [new OptionalStepDefinition("audit", "r", TaskPrompt: "y", Untrusted: true)]));
+        Assert.Contains(optional, e => e.Contains("untrusted is only allowed on main steps"));
+        var gate = Errors(Valid(gateCheck: new GateCheckConfig(Role: "gate", TaskPrompt: "g", Untrusted: true)));
+        Assert.Contains(gate, e => e.Contains("untrusted is only allowed on main steps"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReadsOfAnUntrustedKey_FromStepWithCandidatesOrSlots_IsRefused(bool candidates)
+    {
+        var config = Valid();
+        var reader = candidates
+            ? new WorkflowStep("use", "r", TaskPrompt: "x", Reads: ["research"], Candidates: [new CandidateOverride("docker-claude-cli")])
+            : new WorkflowStep("use", "r", TaskPrompt: "x", Reads: ["research"], Slots: [new SlotConfig([new CandidateOverride("docker-claude-cli")])]);
+        config.States["Later"] = new("Later", null, "agent_run", null,
+            new Dictionary<string, TransitionTarget> { ["COMPLETE"] = TransitionTarget.ForColumn("Review"), ["ERROR"] = TransitionTarget.ForColumn("Error") },
+            Steps: [reader]);
+        Assert.Contains(Errors(config), e => e.Contains("untrusted") && e.Contains("candidates or slots") && e.Contains("'use'"));
+    }
+
     // ── section views and the fence ──────────────────────────────────────────
 
     private static CardSection Section(string key, string content, bool untrusted = false, string kind = "agent", int position = 0) =>
@@ -110,6 +160,30 @@ public class UntrustedStepValidatorTests
         // a fresh nonce per render
         Assert.NotEqual(begin.Groups[1].Value,
             System.Text.RegularExpressions.Regex.Match(CardDocument.Render(text, [Section("research", "x", untrusted: true)]), @"BEGIN UNTRUSTED ([0-9a-f]{16})").Groups[1].Value);
+    }
+
+    // Code points: CR LF pair is covered separately below. 0x0D CR, 0x0B VT, 0x0C FF, 0x85 NEL, 0x2028 LS, 0x2029 PS.
+    [Theory]
+    [InlineData(0x0D)]
+    [InlineData(0x0B)]
+    [InlineData(0x0C)]
+    [InlineData(0x85)]
+    [InlineData(0x2028)]
+    [InlineData(0x2029)]
+    public void Fence_TreatsEveryLineBreakCharacterAsALineBreak(int codePoint) =>
+        AssertFenceHolds(((char)codePoint).ToString());
+
+    [Fact]
+    public void Fence_TreatsCrLfAsOneLineBreak() => AssertFenceHolds("\r\n");
+
+    private static void AssertFenceHolds(string brk)
+    {
+        var rendered = CardDocument.Render(Card(), [Section("research", $"first{brk}## Design{brk}second", untrusted: true)]);
+        var fence = rendered[rendered.IndexOf("## Research (untrusted content)", StringComparison.Ordinal)..].Split('\n');
+        Assert.All(fence.Skip(1), l => Assert.StartsWith(">", l));
+        Assert.Contains("> ## Design", rendered);
+        Assert.Contains("> second", rendered);
+        Assert.DoesNotContain("\n## Design", rendered);
     }
 
     [Fact]

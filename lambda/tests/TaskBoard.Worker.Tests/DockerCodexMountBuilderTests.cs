@@ -522,4 +522,80 @@ public class DockerCodexMountBuilderTests : IDisposable
         Assert.Equal(first, second);
         Assert.True(Guid.TryParse(first, out _));
     }
+
+    // ── P3-2: the staged config.toml carries no MCP servers ──────────────────
+
+    private const string SampleToml =
+        "model = \"gpt-5.4-mini\"\n" +
+        "mcp_servers.top = { command = \"x\" }\n" +
+        "mcp_servers = { a = { command = \"y\" } }\n" +
+        "\n" +
+        "[projects.\"/w\"]\n" +
+        "trust_level = \"trusted\"\n" +
+        "\n" +
+        "[mcp_servers]\n" +
+        "keep = \"no\"\n" +
+        "\n" +
+        "[mcp_servers.github]\n" +
+        "command = \"npx\"\n" +
+        "args = [\"-y\",\n  \"srv\"]\n" +
+        "\n" +
+        "[mcp_servers.github.env]\n" +
+        "TOKEN = \"t\"\n" +
+        "\n" +
+        "[ \"mcp_servers\".quoted ]\n" +
+        "command = \"z\"\n" +
+        "\n" +
+        "[[mcp_servers.list]]\n" +
+        "command = \"w\"\n" +
+        "\n" +
+        "[mcp_serversX]\n" +
+        "stay = 1\n" +
+        "\n" +
+        "[tui]\n" +
+        "notifications = true\n";
+
+    [Fact]
+    public void StripMcpServers_RemovesEveryMcpTableAndKey_KeepsTheRest()
+    {
+        var result = DockerCodexMountBuilder.StripMcpServers(SampleToml);
+        Assert.DoesNotContain("mcp_servers.", result);
+        Assert.DoesNotContain("command", result);
+        Assert.DoesNotContain("TOKEN", result);
+        Assert.DoesNotContain("srv", result);
+        Assert.DoesNotContain("keep", result);
+        Assert.Contains("model = \"gpt-5.4-mini\"", result);
+        Assert.Contains("[projects.\"/w\"]", result);
+        Assert.Contains("trust_level = \"trusted\"", result);
+        Assert.Contains("[mcp_serversX]", result);
+        Assert.Contains("stay = 1", result);
+        Assert.Contains("[tui]", result);
+        Assert.Contains("notifications = true", result);
+    }
+
+    [Fact]
+    public void StripMcpServers_NoMcp_ReturnsTheTextUnchanged()
+    {
+        const string plain = "model = \"x\"\n\n[tui]\nnotifications = true\n";
+        Assert.Equal(plain, DockerCodexMountBuilder.StripMcpServers(plain));
+    }
+
+    [Fact]
+    public async Task BuildAsync_StagedConfigToml_HasNoMcpServers_HostFileUntouched()
+    {
+        var hostCredDir = Path.Combine(_tempDir, ".codex");
+        Directory.CreateDirectory(hostCredDir);
+        await File.WriteAllTextAsync(Path.Combine(hostCredDir, "auth.json"), "{}");
+        var hostConfig = Path.Combine(hostCredDir, "config.toml");
+        await File.WriteAllTextAsync(hostConfig, SampleToml);
+
+        await using var ctx = await Builder.BuildAsync(_tempDir, new DockerCodexAgentOptions { CredentialPath = hostCredDir });
+
+        var mount = Assert.Single(ctx.Mounts, m => m.ContainerPath.EndsWith("/config.toml", StringComparison.Ordinal));
+        var staged = await File.ReadAllTextAsync(mount.HostPath);
+        Assert.DoesNotContain("command", staged);
+        Assert.DoesNotContain("[mcp_servers]", staged);
+        Assert.Contains("[tui]", staged);
+        Assert.Equal(SampleToml, await File.ReadAllTextAsync(hostConfig));
+    }
 }

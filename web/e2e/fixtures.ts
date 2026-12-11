@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { ARTIFACTS, DEV_KEY, DEV_USER, PORT } from "../playwright.config";
+import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, scratchDatabase } from "../playwright.config";
 
 export const DEV_USER_NAME = DEV_USER;
 
@@ -37,7 +37,7 @@ function dbConfig(): pg.ClientConfig {
   }
   if (!/^[A-Za-z0-9_-]{43}$/.test(text)) throw new Error(`The database password file ${file} is not 43 characters of A-Z a-z 0-9 - _ (no newline).`);
   // TASKBOARD_TEST_PG_DATABASE = a scratch database from scripts/test-db.ps1 (playwright.config.ts points the API at it too).
-  return { host: "localhost", port: 5432, database: process.env.TASKBOARD_TEST_PG_DATABASE?.trim() || "aiboard", user: "aiboard", password: text };
+  return { host: "localhost", port: 5432, database: scratchDatabase() ?? "aiboard", user: "aiboard", password: text };
 }
 
 export type StepSeed = {
@@ -123,10 +123,10 @@ export class Seed {
 
   /** A run-log entry the way the worker writes it (card_event); the UI titles it from kind + step. */
   async event(cardId: string, kind: string, body: string,
-    o: { step?: string; state?: string; outcome?: string; runId?: string; data?: Record<string, string> } = {}) {
+    o: { step?: string; state?: string; outcome?: string; runId?: string; data?: Record<string, string>; untrusted?: boolean } = {}) {
     await this.db.query(
-      "INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, author, body, data, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, clock_timestamp())",
-      [cardId, kind, o.state ?? null, o.step ?? null, o.runId ?? null, o.outcome ?? null, "aiboard-agent", body, JSON.stringify(o.data ?? {})],
+      "INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, author, body, data, untrusted, created_at_utc) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, clock_timestamp())",
+      [cardId, kind, o.state ?? null, o.step ?? null, o.runId ?? null, o.outcome ?? null, "aiboard-agent", body, JSON.stringify(o.data ?? {}), o.untrusted ?? false],
     );
   }
 

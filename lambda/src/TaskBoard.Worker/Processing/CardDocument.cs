@@ -46,11 +46,20 @@ internal static class CardDocument
             sb.Append("## ").Append(section.Title).Append(" (untrusted content)\n");
             sb.Append("> ").Append(SectionReads.UntrustedFenceLine).Append('\n');
             sb.Append("> BEGIN UNTRUSTED ").Append(nonce).Append('\n');
-            foreach (var line in section.Content.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n', ' ', '\t').Split('\n'))
+            foreach (var line in NormaliseLineBreaks(section.Content).TrimEnd('\n', ' ', '\t').Split('\n'))
                 sb.Append(line.Length == 0 ? ">" : "> " + line).Append('\n');
             sb.Append("> END UNTRUSTED ").Append(nonce);
         }
 
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Every character a reader may treat as a line break becomes a plain LF (CRLF, CR, VT, FF, NEL, LS, PS), so each one starts
+    /// a quoted line instead of ending a fence line unquoted.
+    /// </summary>
+    internal static string NormaliseLineBreaks(string text) =>
+        text.Replace("\r\n", "\n")
+            .Replace('\r', '\n').Replace('\v', '\n').Replace('\f', '\n')
+            .Replace((char)0x0085, '\n').Replace((char)0x2028, '\n').Replace((char)0x2029, '\n');
 }

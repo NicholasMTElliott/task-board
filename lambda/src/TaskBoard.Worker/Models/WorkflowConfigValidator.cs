@@ -129,9 +129,41 @@ public static class WorkflowConfigValidator
                     if (targets.Count == 0 || targets.Any(t => !string.Equals(t.GateType, GateTypes.ManualGate, StringComparison.OrdinalIgnoreCase)))
                         errors.Add($"{where} COMPLETE must lead to an owner gate: column '{completeColumn}' has to be a manual_gate column (no agent may pick the card up straight after outside content was read).");
                 }
+
+                // Every other outcome (ERROR, NEEDS_INFO, GATE_FAIL, anything else) must also stop at a column no agent polls.
+                foreach (var (outcome, target) in state.Transitions)
+                {
+                    if (string.Equals(outcome, TransitionKeys.Complete, StringComparison.OrdinalIgnoreCase)) continue;
+                    var column = target?.Column;
+                    if (string.IsNullOrWhiteSpace(column)) continue;
+                    var landing = config.FindStatesByColumn(column);
+                    if (landing.Any(t => !IsRestingGate(t.GateType)))
+                        errors.Add($"{where} {outcome} leads to column '{column}', which an agent could pick up. Every outcome of an untrusted state must lead to a column whose states are manual_gate, holding or terminal.");
+                }
+
+                // Reads of an untrusted key by a step with slots or candidates would put it in front of several agents.
+                if (step.SectionKey is { } untrustedKey)
+                {
+                    foreach (var (otherId, other) in config.States)
+                    foreach (var reader in other.Steps ?? [])
+                        if ((reader.Reads?.Contains(untrustedKey) ?? false)
+                            && (reader.Candidates is { Count: > 0 } || reader.Slots is { Count: > 0 }))
+                            errors.Add($"{where} state '{otherId}' step '{reader.Name}' reads '{untrustedKey}' but uses candidates or slots; an untrusted section can only be read by a single-agent step.");
+                }
             }
+
+            foreach (var opt in state.OptionalSteps ?? [])
+                if (opt.Untrusted)
+                    errors.Add($"State '{stateId}' optional step '{opt.Name}': untrusted is only allowed on main steps.");
+            if (state.GateCheck is { Untrusted: true })
+                errors.Add($"State '{stateId}' gateCheck: untrusted is only allowed on main steps.");
         }
     }
+
+    private static bool IsRestingGate(string? gateType) =>
+        string.Equals(gateType, GateTypes.ManualGate, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(gateType, GateTypes.Holding, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(gateType, GateTypes.Terminal, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Section rules (B5): every main step's <see cref="WorkflowStep.SectionKey"/> is a valid key and unique across the
