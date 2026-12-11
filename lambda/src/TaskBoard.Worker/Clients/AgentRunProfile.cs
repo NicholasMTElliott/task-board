@@ -194,13 +194,15 @@ public static class AgentRunProfile
         }
         // The database password file, when AIBOARD_DB_PASSWORD_FILE puts it outside ~/.aiboard: its folder is off limits too.
         // The file may be named by the argument, the resolved Database:PasswordFile (set at startup) or the variable.
+        // The message never names this folder, so nothing derived from it reaches a log.
+        var protectedDirs = new List<string>();
         foreach (var file in new[] { protectedFile, ProtectedFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable) })
         {
             if (string.IsNullOrWhiteSpace(file)) continue;
             try
             {
                 if (Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } dir)
-                    foreach (var p in Forms(dir, out _)) forbidden.Add(p);
+                    protectedDirs.AddRange(Forms(dir, out _));
             }
             catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { }
         }
@@ -213,6 +215,8 @@ public static class AgentRunProfile
                 if (Overlaps(form, f))
                     return $"'{hostPath}' is, contains or sits under '{f}', which agents must not see.";
             }
+            if (protectedDirs.Any(d => Overlaps(form, d)))
+                return $"'{hostPath}' is, contains or sits under the database password file's folder, which agents must not see.";
         }
         return null;
     }
