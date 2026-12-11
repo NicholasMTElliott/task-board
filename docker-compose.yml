@@ -7,7 +7,7 @@ services:
     restart: unless-stopped  # the Docker board (docker-compose.board.yml) comes back after a reboot, so the database must too
     environment:
       POSTGRES_USER: aiboard
-      POSTGRES_PASSWORD: aiboard
+      POSTGRES_PASSWORD: aiboard  # seeds a brand-new volume only; scripts/db-password.ps1 ensure replaces it with the owner's secret
       POSTGRES_DB: aiboard
     ports:  # loopback only
       - "127.0.0.1:5432:5432"
@@ -28,10 +28,12 @@ services:
         condition: service_healthy
     volumes:
       - ./db/migrations:/flyway/sql:ro
+    secrets:
+      - db_password  # run scripts/db-password.ps1 ensure first; a hand-run `compose run migrate` needs the file
+    entrypoint: ["sh", "-c", "[ -f /run/secrets/db_password ] && [ -s /run/secrets/db_password ] || { echo 'ERROR: /run/secrets/db_password is missing, empty or a folder. Run: pwsh scripts/db-password.ps1 ensure' >&2; exit 1; }; FLYWAY_PASSWORD=\"$$(cat /run/secrets/db_password)\" exec flyway \"$$@\"", "--"]
     command:
       - -url=jdbc:postgresql://postgres:5432/aiboard
       - -user=aiboard
-      - -password=aiboard
       - -locations=filesystem:/flyway/sql
       - -connectRetries=5
       - migrate
@@ -54,6 +56,8 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
+    secrets:
+      - db_password
 
   # Build-only service for the agent sandbox image.
   # Run: docker compose --profile build build agent-sandbox
@@ -114,6 +118,10 @@ networks:
     enable_ipv6: false
   egress:
     name: aiboard-egress
+
+secrets:
+  db_password:  # the owner's database password; see scripts/db-password.ps1
+    file: ${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}  # default = the owner file, so a bare compose command reads the same file the scripts create
 
 volumes:
   pgdata:

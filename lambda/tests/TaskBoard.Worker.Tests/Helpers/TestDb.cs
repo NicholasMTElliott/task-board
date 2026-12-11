@@ -5,9 +5,7 @@ namespace TaskBoard.Worker.Tests.Helpers;
 /// <summary>Shared access to the docker-compose Postgres for DB tests (override with TASKBOARD_TEST_PG_CONNECTION).</summary>
 internal static class TestDb
 {
-    public static string ConnectionString { get; } =
-        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-        ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
+    public static string ConnectionString => TestDatabase.ConnectionString;
 
     /// <summary>True when AIBOARD_TEST_REQUIRE_DB=1: an unreachable database fails the test instead of skipping it (CI).</summary>
     public static bool RequireDb => Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1";

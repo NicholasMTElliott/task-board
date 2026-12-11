@@ -315,7 +315,7 @@ public class LiveStreamTests
         await using (db)
         {
             var hub = new LiveHub(Microsoft.Extensions.Options.Options.Create(new LiveOptions { ReconnectSeconds = 1, ListenerName = "live-first-listen-" + Guid.NewGuid().ToString("N")[..8] }),
-                f.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(),
+                f.Services.GetRequiredService<TaskBoard.Board.ResolvedDatabase>(),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<LiveHub>.Instance);
             var sub = hub.TryOpen(db.Project)!;
             Assert.False(hub.Listening); // a hello written now says live:false

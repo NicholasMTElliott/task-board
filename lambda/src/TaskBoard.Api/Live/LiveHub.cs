@@ -97,15 +97,14 @@ public sealed class LiveHub : BackgroundService
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<LiveSubscriber, byte>> _subscribers = new();
     private int _streams;
 
-    public LiveHub(IOptions<LiveOptions> options, IConfiguration configuration, ILogger<LiveHub> logger)
+    public LiveHub(IOptions<LiveOptions> options, TaskBoard.Board.ResolvedDatabase database, ILogger<LiveHub> logger)
     {
         _options = options.Value;
         _logger = logger;
         ApplicationName = string.IsNullOrWhiteSpace(_options.ListenerName)
             ? $"aiboard-api-live-{Environment.ProcessId}-{Guid.NewGuid().ToString("N")[..8]}"
             : _options.ListenerName;
-        var cs = configuration["Database:ConnectionString"] ?? throw new InvalidOperationException("Database:ConnectionString is required.");
-        _connectionString = new NpgsqlConnectionStringBuilder(cs)
+        _connectionString = new NpgsqlConnectionStringBuilder(database.ConnectionString)
         {
             Pooling = false,
             KeepAlive = 10,

@@ -29,9 +29,7 @@ public class PgCardEventsTests : IAsyncLifetime
         await _ds.DisposeAsync();
     }
 
-    private static string ConnectionString =>
-        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-        ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
+    private static string ConnectionString => Helpers.TestDatabase.ConnectionString;
 
     private sealed record Ctx(DbTaskBoardClient Board, PgCardEvents Events, string Project, IOptions<DbBoardOptions> Options);
 

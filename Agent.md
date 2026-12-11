@@ -129,7 +129,10 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 
   // === Database (board tables, run + step tracking, metrics) — required ===
   "Database": {
-    "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
+    "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard",
+    // The password is not here. It is read from Database:PasswordFile, else AIBOARD_DB_PASSWORD_FILE, else ~/.aiboard/db-password
+    // (created by `pwsh scripts/db-password.ps1 ensure`). A `Password=` in the string wins, but keep it out of git and out of --db-connection.
+    "PasswordFile": null
   },
 
   // === Board ===
@@ -806,7 +809,7 @@ Setup: `pwsh scripts/start.ps1 -Workspace <repo> [-Project <slug>] [-Executor <k
 
 Facts that hold regardless:
 
-- Postgres comes up with `docker compose up -d postgres`. Apply migrations with `docker compose run --rm migrate`.
+- Postgres comes up with `docker compose up -d --wait postgres`. Then run `pwsh scripts/db-password.ps1 ensure` (creates the password file and sets the database password), and apply migrations with `docker compose run --rm migrate`.
 - The worker needs `DbBoard:Project` and `Database:ConnectionString`. The project row is created on first card.
 - Per-project config lives in the project repo's `.aiboard/` (§4). Keep runtime files out of git:
 

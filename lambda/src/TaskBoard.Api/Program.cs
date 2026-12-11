@@ -24,9 +24,10 @@ builder.Services.AddAuthorizationBuilder()
         .RequireAssertion(ctx => access.IsAllowed(ctx.User))
         .Build());
 
-var connectionString = builder.Configuration["Database:ConnectionString"]
-    ?? throw new InvalidOperationException("Database:ConnectionString is required.");
-builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connectionString));
+// The password comes from a file, never from git (docs/WebBoard.md, "Database password").
+var database = TaskBoard.Board.DatabaseConnection.Resolve(builder.Configuration);
+builder.Services.AddSingleton(database);
+builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(database.ConnectionString));
 builder.Services.TryAddSingleton(TimeProvider.System);
 builder.Services.Configure<TaskBoard.Api.Live.LiveOptions>(builder.Configuration.GetSection(TaskBoard.Api.Live.LiveOptions.SectionName));
 builder.Services.AddSingleton<TaskBoard.Api.Live.LiveHub>();
@@ -51,6 +52,22 @@ if (!devLogin && (!access.IsConfigured || access.AllowedEmails.Length == 0))
         $"{AccessOptions.SectionName}:TeamDomain, :Audience and :AllowedEmails are required " +
         "(DevUser is allowed only in Development).");
 _ = app.Services.GetRequiredService<WorkflowColumns>(); // fail at startup if the workflow file is missing
+
+// A wrong or missing password fails here with a message that says what to do. An unreachable database does not:
+// the API starts and its queries fail until Postgres is back.
+try
+{
+    using var probeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    await using var probe = await app.Services.GetRequiredService<NpgsqlDataSource>().OpenConnectionAsync(probeTimeout.Token);
+}
+catch (Exception e) when (database.Describe(e) is { } message)
+{
+    throw new InvalidOperationException(message);
+}
+catch (Exception e) when (e is NpgsqlException or TimeoutException or OperationCanceledException or System.Net.Sockets.SocketException)
+{
+    app.Logger.LogWarning("The database is not reachable yet ({Type}). The API starts anyway.", e.GetType().Name);
+}
 
 app.Use(async (ctx, next) =>
 {

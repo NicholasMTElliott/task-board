@@ -384,8 +384,18 @@ builder.Services.AddSingleton<CompletionRunner>();
 builder.Services.AddSingleton<PollingRunner>();
 
 // ── Database services (Database:ConnectionString is required; checked by StartupConfigValidator) ──
-var dbConnectionString = builder.Configuration.GetSection(DatabaseOptions.SectionName)["ConnectionString"]
-    ?? throw new InvalidOperationException("Database:ConnectionString is required.");
+// The password comes from a file, never from git (docs/WebBoard.md, "Database password"). A password read from a file is
+// registered with the redactor, so the secret tripwire guards it in agent output and commits.
+TaskBoard.Board.ResolvedDatabase database;
+try { database = TaskBoard.Board.DatabaseConnection.Resolve(builder.Configuration, onSecret: SecretRedactor.Register); }
+catch (TaskBoard.Board.DatabasePasswordException e)
+{
+    Console.Error.WriteLine(e.Message);
+    Environment.ExitCode = 1;
+    return;
+}
+var dbConnectionString = database.ConnectionString;
+AgentRunProfile.ProtectedFile = database.PasswordFile; // the mount guard refuses its folder
 builder.Services.AddSingleton(NpgsqlDataSource.Create(dbConnectionString));
 builder.Services.AddSingleton<IRunStore, PgRunStore>();
 builder.Services.AddSingleton<IDependencyWaitStore, PgDependencyWaitStore>();
@@ -500,7 +510,7 @@ void LogMissingConfig(string requiredKeys)
             string.Join(" ", orphanedContainers));
     }
 
-    var (pgOk, pgError) = await PrerequisiteValidator.ValidatePostgresAsync(dbConnectionString);
+    var (pgOk, pgError) = await PrerequisiteValidator.ValidatePostgresAsync(dbConnectionString, database: database);
     if (!pgOk)
     {
         logger.LogError("PostgreSQL connection failed: {Error}", pgError);

@@ -365,7 +365,9 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 
 ## 7. Open items
 
-- Agent containers must not reach Postgres or the API. **Closed in P3-1a** (agents are on the internal `aiboard-agents` network behind the egress proxy), except the dev DB still uses the password `aiboard`/`aiboard`: give it a non-default password in its own small stage (owner decision 3).
+- Agent containers must not reach Postgres or the API. **Closed in P3-1a** (agents are on the internal `aiboard-agents` network behind the egress proxy). **The default DB password is closed in P3-1c** (D22): the role has a random password in `~/.aiboard/db-password`, managed by `scripts/db-password.ps1`.
+- Grafana still signs in as `admin`/`admin` (loopback only). Give it a real password from a secret file too.
+- Local tests run against the owner's live database (one `pgdata` for every checkout). A scratch database for tests would remove the risk of a test touching live data.
 - **Closed in P3-1a:** a Qwen agent container reached the internet and the services on `llm-net`. Now only the egress proxy is attached to `llm-net`, and it allows `llama-server`/`llm-proxy` on port 8080 only. The proxy must be detached before the local-LLM stack is taken down (docs/DockerSandbox.md).
 - A target repo's tracked `.aiboard/appsettings.json` is loaded as a config layer when the worker's working directory is that repo, so an agent that edits it could set `DockerAgents:*` keys (limits, `AdditionalMounts`, image). The `start.ps1` path runs the worker from this repo and does not load it. Refuse that layer for security keys later.
 - Agents on `aiboard-agents` can reach each other (concurrent cards, candidates). Accepted in D21; per-run networks later.

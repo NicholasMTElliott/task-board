@@ -111,7 +111,7 @@ public static class PrerequisiteValidator
     /// Returns success/failure with an error message on failure.
     /// </summary>
     public static async Task<(bool Success, string? Error)> ValidatePostgresAsync(
-        string connectionString, CancellationToken cancellationToken = default)
+        string connectionString, CancellationToken cancellationToken = default, TaskBoard.Board.ResolvedDatabase? database = null)
     {
         try
         {
@@ -124,6 +124,8 @@ public static class PrerequisiteValidator
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (database?.Describe(ex) is { } passwordProblem)
+                return (false, passwordProblem);
             return (false,
                 $"Cannot connect to PostgreSQL. " +
                 $"Ensure the database is running (docker compose up -d). Detail: {ex.Message}");

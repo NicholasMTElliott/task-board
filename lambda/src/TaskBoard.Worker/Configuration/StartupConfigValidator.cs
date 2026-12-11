@@ -248,7 +248,7 @@ public static class StartupConfigValidator
             var host = mount["HostPath"] ?? "";
             var container = mount["ContainerPath"] ?? "";
             var readOnly = bool.TryParse(mount["ReadOnly"], out var ro) && ro;
-            if (AgentRunProfile.MountProblem(host, container, readOnly) is { } problem)
+            if (AgentRunProfile.MountProblem(host, container, readOnly, protectedFile: config["Database:PasswordFile"]) is { } problem)
                 findings.Add(new Finding(Severity.Error, mount.Path, $"{mount.Path}: {problem}"));
         }
     }

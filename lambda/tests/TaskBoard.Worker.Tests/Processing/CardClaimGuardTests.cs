@@ -37,8 +37,7 @@ public class CardClaimGuardTests : IAsyncLifetime
     {
         try
         {
-            _ds = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-                ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true");
+            _ds = NpgsqlDataSource.Create(TaskBoard.Worker.Tests.Helpers.TestDatabase.ConnectionString);
             await using var cmd = _ds.CreateCommand("SELECT claim_token FROM board_card LIMIT 1");
             await cmd.ExecuteScalarAsync();
         }

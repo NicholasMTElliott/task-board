@@ -11,7 +11,8 @@
   Values are never printed, except PublicOrigin. Setup and the dashboard steps:
   docs/WebBoard.md, "Publish it (Cloudflare, board in Docker)".
 
-  up      Validate the files, build the API image, then stop the API, start Postgres (if needed), migrate, start the
+  up      Validate the files, build the API image, then stop the API, start Postgres (if needed), make sure the database
+          password and its file agree (scripts/db-password.ps1 ensure; creates ~/.aiboard/db-password on first run), migrate, start the
           API, recreate and start the tunnel container, and prove the tunnel connected (a "Registered tunnel
           connection" log line within 60 s). Exit 1 otherwise; the tunnel container keeps retrying until
           `board.ps1 down`.
@@ -173,6 +174,9 @@ function Invoke-ComposeChecked([string]$what, [string[]]$composeArgs) {
 $env:AIBOARD_HOME = $configDir
 $env:AIBOARD_ARTIFACTS = $artifacts
 $env:AIBOARD_ALLOWED_HOSTS = 'localhost'
+# The database password file (compose secret db_password); same rule as the worker and the API. See docs/WebBoard.md, "Database password".
+if ([string]::IsNullOrWhiteSpace($env:AIBOARD_DB_PASSWORD_FILE)) { $env:AIBOARD_DB_PASSWORD_FILE = Join-Path $HOME '.aiboard/db-password' }
+$env:AIBOARD_DB_PASSWORD_FILE = ConvertTo-ComposePath $env:AIBOARD_DB_PASSWORD_FILE
 
 switch ($Action) {
     'up' {
@@ -194,6 +198,10 @@ switch ($Action) {
             Stop-Script "A host worker (aiboard, pid $($workers[0].Id)) is running. Migrations assume no worker: stop it (Ctrl+C in its window), or pass -Force."
         }
 
+        # A bad password file must not leave the board down: check it before anything is stopped.
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') validate
+        if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password file is not usable. Nothing was stopped.' }
+
         # Build first, so a build failure leaves the running board untouched.
         Write-Step 'Building the API image (the running board stays up until it is built)'
         Invoke-ComposeChecked 'Building the API image' @('build', 'api')
@@ -201,6 +209,15 @@ switch ($Action) {
         Write-Step 'Stopping the API, migrating, starting the API'
         Invoke-ComposeChecked 'Stopping the API' @('stop', 'api')
         Invoke-ComposeChecked 'Starting Postgres' @('up', '-d', '--wait', 'postgres')
+        # First slot after the API stops: the API never runs against a changed password.
+        Write-Step 'Checking the database password'
+        # Grafana is tolerated: it keeps running, and needs `docker compose -p task-board up -d grafana` afterwards
+        # to pick up the secret (see the hint below).
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') ensure -Tolerate aiboard-grafana
+        if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password is not in place. Fix the message above and run again.' }
+        if ((& docker inspect aiboard-grafana --format '{{.State.Running}}' 2>$null) -eq 'true') {
+            Write-Host '    Grafana is running. If its dashboards show a database error, recreate it: docker compose -p task-board up -d grafana' -ForegroundColor Yellow
+        }
         Invoke-ComposeChecked 'Migrations' @('run', '--rm', 'migrate')
         Invoke-ComposeChecked 'Starting the API' @('up', '-d', '--wait', '--wait-timeout', '120', 'api')
 

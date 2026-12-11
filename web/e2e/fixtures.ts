@@ -3,6 +3,7 @@ import AxeBuilder from "@axe-core/playwright";
 import pg from "pg";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { ARTIFACTS, DEV_KEY, DEV_USER, PORT } from "../playwright.config";
@@ -12,7 +13,31 @@ export const DEV_USER_NAME = DEV_USER;
 // Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
 // tests can stage any board state without running agents. Deleted after each test.
 
-const DB = process.env.TASKBOARD_TEST_PG_CONNECTION ?? "postgres://aiboard:aiboard@localhost:5432/aiboard";
+// Connection: TASKBOARD_TEST_PG_CONNECTION wins (a postgres:// URL, or the Npgsql form the .NET tests use). Otherwise the
+// password comes from AIBOARD_DB_PASSWORD_FILE, else ~/.aiboard/db-password, the same file the API resolves for itself.
+// Nothing in git holds a password. Errors name the file, never its content.
+function dbConfig(): pg.ClientConfig {
+  const explicit = process.env.TASKBOARD_TEST_PG_CONNECTION;
+  if (explicit) {
+    if (/^postgres(ql)?:\/\//i.test(explicit)) return { connectionString: explicit };
+    const kv = Object.fromEntries(
+      explicit.split(";").map((p) => p.trim()).filter(Boolean).map((p) => {
+        const i = p.indexOf("=");
+        return [p.slice(0, i).trim().toLowerCase(), p.slice(i + 1).trim()];
+      }),
+    );
+    return { host: kv.host, port: kv.port ? Number(kv.port) : 5432, database: kv.database, user: kv.username ?? kv.user, password: kv.password };
+  }
+  const file = process.env.AIBOARD_DB_PASSWORD_FILE?.trim() || path.join(os.homedir(), ".aiboard", "db-password");
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    throw new Error(`No database password: cannot read ${file}. Run: pwsh scripts/db-password.ps1 ensure`);
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(text)) throw new Error(`The database password file ${file} is not 43 characters of A-Z a-z 0-9 - _ (no newline).`);
+  return { host: "localhost", port: 5432, database: "aiboard", user: "aiboard", password: text };
+}
 
 export type StepSeed = {
   title: string;
@@ -51,7 +76,7 @@ export class Seed {
   private constructor(private db: pg.Client) {}
 
   static async open(): Promise<Seed> {
-    const db = new pg.Client({ connectionString: DB });
+    const db = new pg.Client(dbConfig());
     await db.connect();
     const s = new Seed(db);
     await db.query("INSERT INTO board_project (project_id, name) VALUES ($1, $2)", [s.project, "E2E " + s.project]);
@@ -152,7 +177,7 @@ export class Seed {
    * (`{project} {card} {L|D}`) and a stop function. Other projects' changes (other tests, a dev board) are ignored.
    */
   async ui(): Promise<{ payloads: string[]; stop: () => Promise<void> }> {
-    const client = new pg.Client({ connectionString: DB });
+    const client = new pg.Client(dbConfig());
     await client.connect();
     const payloads: string[] = [];
     client.on("notification", (m) => {
@@ -323,7 +348,7 @@ export function samplePng(width = 160, height = 90, rgb: [number, number, number
 export async function killLiveListener(): Promise<number> {
   const name = process.env.AIBOARD_E2E_LISTENER;
   if (!name) throw new Error("AIBOARD_E2E_LISTENER is not set; the e2e API's listener can't be told apart from another one.");
-  const db = new pg.Client({ connectionString: DB });
+  const db = new pg.Client(dbConfig());
   await db.connect();
   try {
     const r = await db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()", [name]);
