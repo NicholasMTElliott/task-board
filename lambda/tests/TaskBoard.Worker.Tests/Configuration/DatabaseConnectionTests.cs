@@ -208,8 +208,8 @@ public sealed class DatabaseConnectionTests : IDisposable
     {
         var inside = Path.Combine(_dir, "secrets");
         var file = Path.Combine(inside, "db-password");
-        Assert.NotNull(AgentRunProfile.MountProblem(inside, "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), dbPasswordFile: file));
-        Assert.NotNull(AgentRunProfile.MountProblem(Path.Combine(inside, "sub"), "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), dbPasswordFile: file));
-        Assert.Null(AgentRunProfile.MountProblem(Path.Combine(_dir, "elsewhere"), "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), dbPasswordFile: file));
+        Assert.NotNull(AgentRunProfile.MountProblem(inside, "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), protectedFile: file));
+        Assert.NotNull(AgentRunProfile.MountProblem(Path.Combine(inside, "sub"), "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), protectedFile: file));
+        Assert.Null(AgentRunProfile.MountProblem(Path.Combine(_dir, "elsewhere"), "/mnt/x", true, userProfile: Path.Combine(_dir, "home"), protectedFile: file));
     }
 }

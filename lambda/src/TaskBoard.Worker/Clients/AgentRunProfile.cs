@@ -151,8 +151,8 @@ public static class AgentRunProfile
 
     // ── AdditionalMounts guard ───────────────────────────────────────────────────────────────────────────────
 
-    /// <summary>The password file the worker resolved (<c>Database:PasswordFile</c> or the variable), set once at startup, so the mount guard also protects its folder.</summary>
-    internal static string? ConfiguredPasswordFile { get; set; }
+    /// <summary>The database password file the worker resolved (<c>Database:PasswordFile</c> or the variable), set once at startup, so the mount guard also protects its folder. Holds a path, never the value.</summary>
+    internal static string? ProtectedFile { get; set; }
 
     /// <summary>Throws when an operator mount breaks the rules (see <see cref="MountProblem"/>).</summary>
     public static void ValidateAdditionalMounts(DockerAgentOptionsBase o, string? userProfile = null)
@@ -169,7 +169,7 @@ public static class AgentRunProfile
     /// sit under /var/run, /run, any docker.sock*, the Docker engine named pipe, or the user profile's .aiboard,
     /// .claude, .codex or .ssh; the container path may not name a Docker socket.
     /// </summary>
-    public static string? MountProblem(string hostPath, string containerPath, bool readOnly, string? userProfile = null, string? dbPasswordFile = null)
+    public static string? MountProblem(string hostPath, string containerPath, bool readOnly, string? userProfile = null, string? protectedFile = null)
     {
         if (string.IsNullOrWhiteSpace(hostPath) || string.IsNullOrWhiteSpace(containerPath)) return null; // skipped later as incomplete
         if (!readOnly)
@@ -194,12 +194,12 @@ public static class AgentRunProfile
         }
         // The database password file, when AIBOARD_DB_PASSWORD_FILE puts it outside ~/.aiboard: its folder is off limits too.
         // The file may be named by the argument, the resolved Database:PasswordFile (set at startup) or the variable.
-        foreach (var passwordFile in new[] { dbPasswordFile, ConfiguredPasswordFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable) })
+        foreach (var file in new[] { protectedFile, ProtectedFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable) })
         {
-            if (string.IsNullOrWhiteSpace(passwordFile)) continue;
+            if (string.IsNullOrWhiteSpace(file)) continue;
             try
             {
-                if (Path.GetDirectoryName(Path.GetFullPath(passwordFile)) is { Length: > 0 } dir)
+                if (Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } dir)
                     foreach (var p in Forms(dir, out _)) forbidden.Add(p);
             }
             catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { }
