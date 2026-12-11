@@ -13,14 +13,14 @@ public class DockerClaudeAgentExecutorContractTests : AgentExecutorContractTests
             ImageName = "aiboard-test:latest",
             TimeoutSeconds = 30,
             MaxBudgetUsd = 1.00m,
+            RunSecretsRoot = Path.Combine(TestAssemblyInit.FixtureDir, "run-secrets"),
         });
-        // No mount builder → the executor proceeds without workspace mounts,
-        // which is fine for the contract tests that only exercise the post-process branches.
+        // The executor refuses to run without a mount builder (the run token env file): the real builder, a fake docker.
         return new DockerClaudeAgentExecutor(
             options,
             Helpers.TestProject.Key,
             NullLogger<DockerClaudeAgentExecutor>.Instance,
-            mountBuilder: null,
+            mountBuilder: new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance),
             processRunner: processRunner);
     }
 

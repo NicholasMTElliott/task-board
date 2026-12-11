@@ -32,30 +32,11 @@ public sealed class DockerClaudeAgentOptions : DockerAgentOptionsBase
     /// <summary>Maximum Claude CLI budget per container invocation.</summary>
     public decimal MaxBudgetUsd { get; set; } = 10.00m;
 
-    /// <summary>
-    /// Host path to the Claude CLI credential directory (e.g., <c>~/.claude/</c>).
-    /// When null, <see cref="DockerClaudeMountBuilder"/> auto-detects by probing <c>~/.claude/</c>.
-    /// Set explicitly if credentials are stored in a non-standard location.
-    /// </summary>
-    public string? CredentialPath { get; set; }
+    // No credential options: since P3-b (D24) the container never holds a Claude login or the real token.
+    // CredentialPath, CredentialMountPoint and TokenFile were removed; StartupConfigValidator names the replacement.
 
     /// <summary>
-    /// Container path where Claude credentials are mounted.
-    /// Defaults to <see cref="DockerClaudeMountBuilder.DefaultCredentialMountPoint"/> (<c>/home/agent/.claude</c>),
-    /// which matches the <c>agent</c> user in the aiboard-agent-sandbox image.
-    /// </summary>
-    public string? CredentialMountPoint { get; set; }
-
-    /// <summary>
-    /// Path to the Claude setup-token file (one line, <c>CLAUDE_CODE_OAUTH_TOKEN=...</c>).
-    /// Null (default) = <c>%USERPROFILE%/.aiboard/claude.env</c>. Empty = token mode off.
-    /// When the resolved file exists, the container signs in with that token and gets no copy
-    /// of the host <c>~/.claude</c> login. When it is missing, the host-login copy is used.
-    /// </summary>
-    public string? TokenFile { get; set; }
-
-    /// <summary>
-    /// Directory for the per-run secret staging folders (env file with the token). Null (default) =
+    /// Directory for the per-run secret staging folders (env file with the run token). Null (default) =
     /// <c>%LOCALAPPDATA%/aiboard/run-secrets</c>. Tests set a private temp directory.
     /// </summary>
     public string? RunSecretsRoot { get; set; }

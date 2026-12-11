@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TaskBoard.Board\TaskBoard.Board.csproj" />
+    <ProjectReference Include="..\TaskBoard.RunTokens\TaskBoard.RunTokens.csproj" />
   </ItemGroup>
 
   <!-- Restore implicit usings that were provided by Microsoft.NET.Sdk.Web -->

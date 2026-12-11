@@ -194,7 +194,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var workspace = ctx.Mounts.FirstOrDefault(
@@ -211,7 +211,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var workspace = ctx.Mounts.First(
@@ -232,7 +232,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var gitMount = ctx.Mounts.FirstOrDefault(
@@ -253,7 +253,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var gitOverride = ctx.Mounts.FirstOrDefault(
@@ -273,7 +273,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // Find the temp .git override file
@@ -295,7 +295,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
         // Graceful degradation: worktree has no .git file
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         Assert.Contains(ctx.Mounts,
@@ -305,271 +305,53 @@ public class DockerClaudeMountBuilderTests : IDisposable
             m => m.ContainerPath == DockerMountBuilderBase.BaseGitMountPoint);
     }
 
-    // ── BuildAsync — credential mount ────────────────────────────────────────
+    // ── BuildAsync — Claude config mount (P3-b: a throwaway synthetic ~/.claude, never the host's) ──
 
     [Fact]
-    public async Task BuildAsync_WithExistingCredentialPath_IncludesCredentialMount()
+    public async Task BuildAsync_Always_MountsASyntheticClaudeConfig_NotTheHostLogin()
     {
-        var credDir = Path.Combine(_tempDir, "creds");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, ".credentials.json"), "{\"token\":\"abc\"}");
+        await using var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
 
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
-
-        var credMount = ctx.Mounts.FirstOrDefault(
-            m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-        Assert.NotNull(credMount);
-        // Staged RW copy — the CLI needs to create session-env/ at runtime.
-        Assert.False(credMount.ReadOnly);
-        // Host path must NOT be the original source — it is a per-run staged copy.
-        Assert.NotEqual(
-            DockerMountBuilderBase.NormalizeHostPath(credDir),
-            credMount.HostPath);
-        Assert.Contains("aiboard-claude-", credMount.HostPath);
+        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
+        // RW: the CLI creates session-env/ at runtime. The directory is a per-run throwaway.
+        Assert.False(config.ReadOnly);
+        Assert.Contains("aiboard-claude-config-", config.HostPath);
+        var dir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
+        Assert.Equal(["settings.json"], Directory.GetFileSystemEntries(dir).Select(Path.GetFileName).ToArray());
+        Assert.Contains("hasCompletedOnboarding", File.ReadAllText(Path.Combine(dir, "settings.json")));
+        // Nothing of the host's ~/.claude.json is ever staged.
+        Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.EndsWith(".claude.json", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task BuildAsync_StagedCredentialCopy_ContainsSourceFiles()
+    public async Task BuildAsync_ConfigDirectory_IsDeletedOnDispose()
     {
-        var credDir = Path.Combine(_tempDir, "creds-copy");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, ".credentials.json"), "{\"token\":\"xyz\"}");
-        File.WriteAllText(Path.Combine(credDir, "settings.json"), "{\"theme\":\"dark\"}");
+        var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
+        var dir = ctx.Mounts.First(m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint)
+            .HostPath.Replace('/', Path.DirectorySeparatorChar);
+        Assert.True(Directory.Exists(dir));
 
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
+        await ctx.DisposeAsync();
 
-        var credMount = ctx.Mounts.First(
-            m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-        // HostPath uses forward slashes (Docker); convert back to native for File.Exists.
-        var stagedHostPath = credMount.HostPath.Replace('/', Path.DirectorySeparatorChar);
-
-        Assert.True(File.Exists(Path.Combine(stagedHostPath, ".credentials.json")));
-        Assert.True(File.Exists(Path.Combine(stagedHostPath, "settings.json")));
-        Assert.Equal("{\"token\":\"xyz\"}",
-            File.ReadAllText(Path.Combine(stagedHostPath, ".credentials.json")));
+        Assert.False(Directory.Exists(dir));
     }
 
     [Fact]
-    public async Task BuildAsync_StagedCredentialCopy_ExcludesLargeSubdirs()
+    public async Task BuildAsync_WithoutARunCredential_WritesNoEnvFile()
     {
-        var credDir = Path.Combine(_tempDir, "creds-excludes");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, ".credentials.json"), "{}");
-        // Subdirs that should be excluded from the staged copy.
-        Directory.CreateDirectory(Path.Combine(credDir, "projects"));
-        File.WriteAllText(Path.Combine(credDir, "projects", "huge.log"), "noise");
-        Directory.CreateDirectory(Path.Combine(credDir, "shell-snapshots"));
-        File.WriteAllText(Path.Combine(credDir, "shell-snapshots", "snap.txt"), "noise");
-        Directory.CreateDirectory(Path.Combine(credDir, "todos"));
-        File.WriteAllText(Path.Combine(credDir, "todos", "t.md"), "noise");
-        // Subdir that SHOULD be copied.
-        Directory.CreateDirectory(Path.Combine(credDir, "plugins"));
-        File.WriteAllText(Path.Combine(credDir, "plugins", "p.json"), "{}");
+        await using var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
 
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
-
-        var credMount = ctx.Mounts.First(
-            m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-        var stagedHostPath = credMount.HostPath.Replace('/', Path.DirectorySeparatorChar);
-
-        Assert.True(File.Exists(Path.Combine(stagedHostPath, ".credentials.json")));
-        Assert.True(Directory.Exists(Path.Combine(stagedHostPath, "plugins")));
-        Assert.False(Directory.Exists(Path.Combine(stagedHostPath, "projects")));
-        Assert.False(Directory.Exists(Path.Combine(stagedHostPath, "shell-snapshots")));
-        Assert.False(Directory.Exists(Path.Combine(stagedHostPath, "todos")));
-    }
-
-    [Fact]
-    public async Task BuildAsync_StagedCredentialCopy_DeletedOnDispose()
-    {
-        var credDir = Path.Combine(_tempDir, "creds-dispose");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, ".credentials.json"), "{}");
-
-        string stagedHostPath;
-        var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
-        try
-        {
-            var credMount = ctx.Mounts.First(
-                m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-            stagedHostPath = credMount.HostPath.Replace('/', Path.DirectorySeparatorChar);
-            Assert.True(Directory.Exists(stagedHostPath));
-        }
-        finally
-        {
-            await ctx.DisposeAsync();
-        }
-
-        // After disposal, the staged temp directory must be gone — agent writes must
-        // not leak into the user's home on subsequent runs.
-        Assert.False(Directory.Exists(stagedHostPath));
-        // And the host source directory must be untouched.
-        Assert.True(File.Exists(Path.Combine(credDir, ".credentials.json")));
-    }
-
-    [Fact]
-    public async Task BuildAsync_WithCustomCredentialMountPoint_UsesConfiguredContainerPath()
-    {
-        var credDir = Path.Combine(_tempDir, "creds-custom");
-        Directory.CreateDirectory(credDir);
-
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions
-            {
-                CredentialPath = credDir,
-                CredentialMountPoint = "/home/custom/.claude",
-            },
-            CancellationToken.None);
-
-        Assert.Contains(ctx.Mounts, m => m.ContainerPath == "/home/custom/.claude");
-        Assert.DoesNotContain(ctx.Mounts,
-            m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-    }
-
-    [Fact]
-    public async Task BuildAsync_WithNonExistentCredentialPath_NoCredentialMount()
-    {
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "/this/path/does/not/exist" },
-            CancellationToken.None);
-
-        Assert.DoesNotContain(ctx.Mounts,
-            m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-    }
-
-    // ── BuildAsync — ~/.claude.json mount (downstream issue #9 regression guard) ───
-    //
-    // Claude CLI 2.x looks for $HOME/.claude.json (a FILE at the home root,
-    // sibling of the .claude/ directory). When this isn't mounted into the
-    // container, the CLI hard-fails with "Claude configuration file not found
-    // at: /home/agent/.claude.json" before any prompt processing.
-    // These tests pin the mount behaviour.
-
-    [Fact]
-    public async Task BuildAsync_WithExplicitCredentialPath_AlsoMountsClaudeJsonSibling()
-    {
-        var credDir = Path.Combine(_tempDir, ".claude");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, "settings.json"), "{}");
-        // Sibling .claude.json file lives at the credential dir's parent.
-        var jsonPath = Path.Combine(_tempDir, ".claude.json");
-        await File.WriteAllTextAsync(jsonPath, "{\"oauthAccessToken\":\"test\"}");
-
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
-
-        var jsonMount = Assert.Single(ctx.Mounts, m => m.ContainerPath == "/home/agent/.claude.json");
-        Assert.False(jsonMount.ReadOnly,
-            "claude.json must be RW so the CLI's auth refresh can write to the staged copy");
-        // Mount should point at a STAGED copy in temp, not the host file directly.
-        Assert.NotEqual(NormalizeForwardSlashes(jsonPath), jsonMount.HostPath);
-        Assert.Contains("aiboard-claude-json-", jsonMount.HostPath);
-    }
-
-    [Fact]
-    public async Task BuildAsync_NoSiblingClaudeJson_DoesNotMountFile()
-    {
-        var credDir = Path.Combine(_tempDir, ".claude");
-        Directory.CreateDirectory(credDir);
-        File.WriteAllText(Path.Combine(credDir, "settings.json"), "{}");
-        // Deliberately no .claude.json sibling — fresh-install host shape.
-
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None);
-
-        Assert.DoesNotContain(ctx.Mounts,
-            m => m.ContainerPath.EndsWith(".claude.json", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task BuildAsync_HostClaudeJsonNotMutated_StagedCopyIsTarget()
-    {
-        var credDir = Path.Combine(_tempDir, ".claude");
-        Directory.CreateDirectory(credDir);
-        var hostJsonPath = Path.Combine(_tempDir, ".claude.json");
-        const string original = "{\"hostFingerprint\":\"do-not-touch\"}";
-        await File.WriteAllTextAsync(hostJsonPath, original);
-
-        string? stagedHostPath;
-        await using (var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = credDir },
-            CancellationToken.None))
-        {
-            var mount = ctx.Mounts.Single(m => m.ContainerPath == "/home/agent/.claude.json");
-            stagedHostPath = mount.HostPath; // Forward-slash form — same content though.
-            // Mutate the staged copy as a stand-in for the in-container CLI's auth refresh.
-            // The staged path is a forward-slash version; convert back for File.* APIs.
-            var diskPath = stagedHostPath.Replace('/', Path.DirectorySeparatorChar);
-            await File.WriteAllTextAsync(diskPath, "{\"agentMutation\":\"ok\"}");
-        }
-
-        // Host must be untouched.
-        Assert.Equal(original, await File.ReadAllTextAsync(hostJsonPath));
-        // Staged temp file must be cleaned up on dispose.
-        Assert.NotNull(stagedHostPath);
-        var stagedDisk = stagedHostPath!.Replace('/', Path.DirectorySeparatorChar);
-        Assert.False(File.Exists(stagedDisk), "staged claude.json copy should be deleted on context dispose");
-    }
-
-    [Fact]
-    public async Task BuildAsync_CustomCredentialMountPoint_DerivesMatchingClaudeJsonPath()
-    {
-        var credDir = Path.Combine(_tempDir, ".claude");
-        Directory.CreateDirectory(credDir);
-        await File.WriteAllTextAsync(Path.Combine(_tempDir, ".claude.json"), "{}");
-
-        await using var ctx = await Builder.BuildAsync(
-            _tempDir,
-            new DockerClaudeAgentOptions
-            {
-                CredentialPath = credDir,
-                CredentialMountPoint = "/opt/claude-creds",
-            },
-            CancellationToken.None);
-
-        // Sibling-of-dir layout preserved: dir at /opt/claude-creds → file at /opt/claude-creds.json
-        Assert.Contains(ctx.Mounts, m => m.ContainerPath == "/opt/claude-creds.json");
-        Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath == "/home/agent/.claude.json");
-    }
-
-    [Theory]
-    [InlineData("/home/agent/.claude", "/home/agent/.claude.json")]
-    [InlineData("/home/agent/.claude/", "/home/agent/.claude.json")]
-    [InlineData("/opt/agent-creds", "/opt/agent-creds.json")]
-    public void DeriveClaudeJsonContainerPath_StripsTrailingSlash_AppendsJson(string mount, string expected)
-    {
-        Assert.Equal(expected, DockerClaudeMountBuilder.DeriveClaudeJsonContainerPath(mount));
+        Assert.Empty(ctx.EnvFiles);
     }
 
     [Theory]
     [InlineData("/home/agent/.claude", "/home/agent")]
     [InlineData("/home/agent/.claude/", "/home/agent")]
     [InlineData("/claude", "/")]
-    public void ParentOfCredentialMount_ReturnsHomeParent(string mount, string expected)
+    public void ParentOfConfigMount_ReturnsHomeParent(string mount, string expected)
     {
-        Assert.Equal(expected, DockerClaudeMountBuilder.ParentOfCredentialMount(mount));
+        Assert.Equal(expected, DockerClaudeMountBuilder.ParentOfConfigMount(mount));
     }
-
-    private static string NormalizeForwardSlashes(string p) => p.Replace('\\', '/');
 
     // ── BuildAsync — environment variables ──────────────────────────────────
 
@@ -578,7 +360,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         Assert.True(ctx.EnvironmentVariables.TryGetValue("GIT_OPTIONAL_LOCKS", out var value));
@@ -590,7 +372,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         Assert.Equal("1", ctx.EnvironmentVariables["GIT_CONFIG_COUNT"]);
@@ -599,19 +381,15 @@ public class DockerClaudeMountBuilderTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_SetsHomeToCredentialMountParent()
+    public async Task BuildAsync_SetsHomeToTheConfigMountParent()
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions
-            {
-                CredentialPath = "nonexistent-path",
-                CredentialMountPoint = "/opt/claude-creds",
-            },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         Assert.True(ctx.EnvironmentVariables.TryGetValue("HOME", out var home));
-        Assert.Equal("/opt", home);
+        Assert.Equal("/home/agent", home);
     }
 
     // ── DockerMountContext.TranslatePath ─────────────────────────────────────
@@ -621,7 +399,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var subPath = Path.Combine(_tempDir, ".aiboard", "tasks", "42-feature.md");
@@ -636,7 +414,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var result = ctx.TranslatePath(_tempDir);
@@ -649,7 +427,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var result = ctx.TranslatePath("/some/completely/different/path/file.md");
@@ -665,7 +443,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // TranslatePath should handle backslash normalization
@@ -683,7 +461,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var result = ctx.TranslatePath(similar);
@@ -705,7 +483,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
         DockerMount? gitOverrideMount;
         var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         gitOverrideMount = ctx.Mounts.FirstOrDefault(
@@ -724,7 +502,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
     {
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // First dispose
@@ -747,7 +525,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var args = executor.BuildDockerArgumentList("test-container", "/host/prompts", [], ctx);
@@ -768,7 +546,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var args = executor.BuildDockerArgumentList("test-container", "/host/prompts", [], ctx);
@@ -786,7 +564,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             _tempDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         var args = executor.BuildDockerArgumentList("test-container", "/host/prompts", [], ctx);
@@ -859,7 +637,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestProject.Key,
             NullLogger<AgentRunner>.Instance,
-            dockerOptions: new DockerClaudeAgentOptions { ReuseContainer = true, CredentialPath = "nonexistent-path" },
+            dockerOptions: new DockerClaudeAgentOptions { ReuseContainer = true },
             mountBuilder: Builder);
 
         // Act
@@ -901,7 +679,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // Build docker args: mount context volumes + run git log
@@ -939,7 +717,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // Try to write to the base .git mount — should fail due to :ro
@@ -980,7 +758,7 @@ public class DockerClaudeMountBuilderTests : IDisposable
 
         await using var ctx = await Builder.BuildAsync(
             worktreeDir,
-            new DockerClaudeAgentOptions { CredentialPath = "nonexistent-path" },
+            new DockerClaudeAgentOptions(),
             CancellationToken.None);
 
         // Check if the file is readable inside the container

@@ -1,28 +1,26 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using TaskBoard.RunTokens;
 using TaskBoard.Worker.Clients;
 
 namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
-/// The Docker Claude executor in token mode: argv shape, redaction, per-run validation, fail closed.
-/// A fake process runner stands in for docker. Each test has its own unique fake token.
+/// The Docker Claude executor and the model gateway (P3-b): the container gets a signed run token and the gateway
+/// address, never a login or the real token; argv shape, redaction, per-run key, fail closed, gateway errors.
+/// A fake process runner stands in for docker.
 /// </summary>
 public class DockerClaudeAgentExecutorTokenTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tokexec-" + Guid.NewGuid().ToString("N"));
-    private readonly string _token = "sk-test-" + Guid.NewGuid().ToString("N");
     private readonly string _workspace;
-    private readonly string _tokenFile;
     private readonly CapturingLogger<DockerClaudeAgentExecutor> _log = new();
 
     public DockerClaudeAgentExecutorTokenTests()
     {
         _workspace = Path.Combine(_dir, "ws");
         Directory.CreateDirectory(_workspace);
-        _tokenFile = Path.Combine(_dir, "claude.env");
-        File.WriteAllText(_tokenFile, $"CLAUDE_CODE_OAUTH_TOKEN={_token}\n");
         File.WriteAllText(Path.Combine(_workspace, "system.md"), "# System");
     }
 
@@ -35,17 +33,17 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         TargetCardId: "42", TargetCardTitle: "Test", WorkspacePath: _workspace, TaskPrompt: "do the thing",
         SystemPromptFilePath: Path.Combine(_workspace, "system.md"), Model: "claude-sonnet-4-6");
 
-    private DockerClaudeAgentExecutor Executor(ProcessRunnerDelegate runner) =>
+    private DockerClaudeAgentExecutor Executor(
+        ProcessRunnerDelegate runner, ModelGatewayOptions? gateway = null, IEgressCheck? egress = null, int timeoutSeconds = 30) =>
         new(Options.Create(new DockerClaudeAgentOptions
             {
                 ImageName = "aiboard-test:latest",
-                TimeoutSeconds = 30,
-                TokenFile = _tokenFile,
-                CredentialPath = Path.Combine(_dir, "no-host-claude"),
+                TimeoutSeconds = timeoutSeconds,
                 RunSecretsRoot = SecretsRoot, // private: never the real %LOCALAPPDATA% staging root
             }),
             Helpers.TestProject.Key, _log,
-            new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner);
+            new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner, egress,
+            Options.Create(gateway ?? new ModelGatewayOptions()));
 
     private static string CompleteStdout(string detail) =>
         "{\"type\":\"result\",\"structured_output\":{\"outcome\":\"COMPLETE\",\"detail\":\"" + detail + "\"}}";
@@ -57,50 +55,116 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
             return Task.FromResult((exit, stdout, stderr));
         };
 
+    private static string EnvFileOf(string[] args) => args[Array.IndexOf(args, "--env-file") + 1];
+
+    /// <summary>The run token the executor issued, read from the env file docker would read.</summary>
+    private static string RunTokenOf(string[] args) =>
+        File.ReadAllLines(EnvFileOf(args)).First(l => l.StartsWith("CLAUDE_CODE_OAUTH_TOKEN=", StringComparison.Ordinal))[24..];
+
+    /// <summary>A runner whose answer depends on the run token of that run (the token is unknown in advance).</summary>
+    private static ProcessRunnerDelegate WithToken(Func<string, (int Exit, string Stdout, string Stderr)> reply, Action<string[], string>? seen = null) =>
+        (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) =>
+        {
+            if (args[0] != "run") return Task.FromResult((0, "", ""));
+            var token = RunTokenOf(args);
+            seen?.Invoke(args, token);
+            return Task.FromResult(reply(token));
+        };
+
+    private static ProcessRunnerDelegate ThrowingWithToken(Func<string, Exception> make) =>
+        (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) =>
+            args[0] == "run" ? throw make(RunTokenOf(args)) : Task.FromResult((0, "", ""));
+
+    private static byte[] CurrentKey() => RunTokenKeyFile.Read(ModelGatewayKey.DefaultPath());
+
+    // ── what the container gets ──
+
     [Fact]
-    public async Task Run_PassesAnEnvFileAndNeverTheTokenOnTheCommandLine()
+    public async Task Run_PassesAnEnvFileWithASignedRunToken_AndTheGatewayAddress()
     {
         string[]? captured = null;
         string? envFileContent = null;
         var executor = Executor(Fixed(0, CompleteStdout("ok"), "", args =>
         {
             captured = args;
-            var i = Array.IndexOf(args, "--env-file");
-            if (i >= 0) envFileContent = File.ReadAllText(args[i + 1]); // docker reads it while the run is live
+            envFileContent = File.ReadAllText(EnvFileOf(args)); // docker reads it while the run is live
         }));
 
         var result = await executor.ExecuteAsync(Context(), CancellationToken.None);
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-        Assert.NotNull(captured);
         var flag = Array.IndexOf(captured!, "--env-file");
         Assert.True(flag >= 0, "argv has --env-file");
         Assert.True(flag < Array.IndexOf(captured!, "aiboard-test:latest"), "--env-file comes before the image");
-        Assert.DoesNotContain(captured!, a => a.Contains(_token));
-        Assert.Equal($"CLAUDE_CODE_OAUTH_TOKEN={_token}\n", envFileContent);
-        Assert.False(_log.Contains(_token), "no log line holds the token");
+        var lines = envFileContent!.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        Assert.StartsWith("CLAUDE_CODE_OAUTH_TOKEN=aiboard1.", lines[0]);
+        Assert.Equal("ANTHROPIC_BASE_URL=http://model-gw:8080", lines[1]);
     }
 
     [Fact]
-    public async Task Run_NoHostCredentialMounts()
+    public async Task RunToken_IsSignedForTheModelGateway_AndNamesTheRun()
     {
         string[]? captured = null;
-        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", a => captured = a));
+        string? token = null;
+        var executor = Executor(WithToken(_ => (0, CompleteStdout("ok"), ""), (args, t) => { captured = args; token = t; }), timeoutSeconds: 600);
+        var before = DateTimeOffset.UtcNow;
+
+        await executor.ExecuteAsync(Context(), CancellationToken.None);
+
+        var verdict = RunToken.Verify(CurrentKey(), token, RunClaims.ModelAudience, DateTimeOffset.UtcNow);
+        Assert.True(verdict.Ok, verdict.Reason);
+        var claims = verdict.Claims!;
+        Assert.Equal("claude", claims.Provider);
+        Assert.Equal(42, claims.Card);
+        Assert.Equal(Helpers.TestProject.Key.Id, claims.Project);
+        Assert.Equal(captured![Array.IndexOf(captured, "--name") + 1], claims.Run);
+        // Expires with the run: the hard timeout plus ten minutes.
+        Assert.InRange(claims.Exp, before.AddSeconds(600 + 590), DateTimeOffset.UtcNow.AddSeconds(600 + 610));
+        // Useless at the tool gateway.
+        Assert.Equal(RunToken.WrongAudience, RunToken.Verify(CurrentKey(), token, RunClaims.ToolsAudience, DateTimeOffset.UtcNow).Reason);
+    }
+
+    [Fact]
+    public async Task Run_NeverTheTokenOnTheCommandLine_NorInLogs()
+    {
+        string[]? captured = null;
+        string? token = null;
+        var executor = Executor(WithToken(_ => (0, CompleteStdout("ok"), ""), (args, t) => { captured = args; token = t; }));
+
+        await executor.ExecuteAsync(Context(), CancellationToken.None);
+
+        Assert.DoesNotContain(captured!, a => a.Contains(token!));
+        Assert.DoesNotContain(captured!, a => a.StartsWith("ANTHROPIC_BASE_URL", StringComparison.Ordinal));
+        Assert.False(_log.Contains(token!), "no log line holds the run token");
+    }
+
+    [Fact]
+    public async Task Run_NoHostCredentialMounts_NoRealToken()
+    {
+        string[]? captured = null;
+        string? envFileContent = null;
+        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", a =>
+        {
+            captured = a;
+            envFileContent = File.ReadAllText(EnvFileOf(a));
+        }));
 
         await executor.ExecuteAsync(Context(), CancellationToken.None);
 
         Assert.DoesNotContain(captured!, a => a.Contains(".claude.json"));
-        Assert.DoesNotContain(captured!, a => a.Contains("no-host-claude"));
+        Assert.DoesNotContain(captured!, a => a.Contains(TestAssemblyInit.FixtureDir));
+        // The real token file is read at startup only; its value is in no argument and not in the env file.
+        var realToken = File.ReadAllText(ClaudeTokenFile.DefaultPath()).Split('=', 2)[1].Trim();
+        Assert.DoesNotContain(captured!, a => a.Contains(realToken));
+        Assert.DoesNotContain(realToken, envFileContent!);
     }
 
     [Fact]
     public async Task Run_EnvFileIsDeletedAfterTheRun()
     {
         string? envFile = null;
-        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", args =>
-        {
-            envFile = args[Array.IndexOf(args, "--env-file") + 1];
-        }));
+        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", args => envFile = EnvFileOf(args)));
 
         await executor.ExecuteAsync(Context(), CancellationToken.None);
 
@@ -109,120 +173,197 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
     }
 
     [Fact]
+    public async Task Run_HasNoDockerSocketAndNoHostMountsBeyondTheWorkspaceAndPrompts()
+    {
+        string[]? captured = null;
+        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", a => captured = a));
+
+        await executor.ExecuteAsync(Context(), CancellationToken.None);
+
+        Assert.DoesNotContain(captured!, a => a.Contains("docker.sock"));
+        Assert.DoesNotContain(captured!, a => a.Contains(".aiboard") && a.Contains(":/"));
+    }
+
+    // ── redaction of the run token ──
+
+    [Fact]
     public async Task Run_TokenInStdoutAndStderr_IsRedactedInResultAndLogs()
     {
-        var stdout =
-            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"my token is " + _token + "\"}]}}\n" +
-            "{\"type\":\"result\",\"structured_output\":{\"outcome\":\"NEEDS_INFO\",\"detail\":\"found " + _token + "\"," +
-            "\"questions\":[{\"question\":\"Is " + _token + " ok?\"}]}}";
-        var executor = Executor(Fixed(0, stdout, "warning " + _token));
+        string? token = null;
+        var executor = Executor(WithToken(t =>
+        {
+            token = t;
+            var stdout =
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"my token is " + t + "\"}]}}\n" +
+                "{\"type\":\"result\",\"structured_output\":{\"outcome\":\"NEEDS_INFO\",\"detail\":\"found " + t + "\"," +
+                "\"questions\":[{\"question\":\"Is " + t + " ok?\"}]}}";
+            return (0, stdout, "warning " + t);
+        }));
 
         var result = await executor.ExecuteAsync(Context(), CancellationToken.None);
 
         Assert.Contains("[REDACTED]", result.Detail);
-        Assert.DoesNotContain(_token, result.Detail);
-        Assert.DoesNotContain(_token, result.ConversationLog ?? "");
+        Assert.DoesNotContain(token!, result.Detail);
+        Assert.DoesNotContain(token!, result.ConversationLog ?? "");
         Assert.NotNull(result.Questions);
-        Assert.All(result.Questions!, q => Assert.DoesNotContain(_token, q.Question));
+        Assert.All(result.Questions!, q => Assert.DoesNotContain(token!, q.Question));
         Assert.Contains(result.Questions!, q => q.Question.Contains("[REDACTED]"));
-        Assert.False(_log.Contains(_token), "no captured log line holds the token");
+        Assert.False(_log.Contains(token!), "no captured log line holds the token");
     }
 
     [Fact]
     public async Task Run_NonZeroExit_ThrownMessageIsRedacted()
     {
-        var executor = Executor(Fixed(1, "out " + _token, "err " + _token));
+        string? token = null;
+        var executor = Executor(WithToken(t => { token = t; return (1, "out " + t, "err " + t); }));
 
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
 
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(token!, ex.Message);
         Assert.Contains("[REDACTED]", ex.Message);
-        Assert.False(_log.Contains(_token), "no captured log line holds the token");
+        Assert.False(_log.Contains(token!), "no captured log line holds the token");
     }
 
     [Fact]
     public async Task Run_RateLimitedStderrWithToken_MessageIsRedacted()
     {
-        var executor = Executor(Fixed(1, "", "rate limit hit for " + _token));
+        string? token = null;
+        var executor = Executor(WithToken(t => { token = t; return (1, "", "rate limit hit for " + t); }));
 
         var ex = await Assert.ThrowsAsync<RateLimitException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
 
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(token!, ex.Message);
     }
 
     [Fact]
     public async Task Run_TimeoutWithTokenInPartialStderr_MessageIsRedacted()
     {
-        // Only the agent run times out; the follow-up docker stop / rm calls (also through this fake) succeed.
-        ProcessRunnerDelegate runner = (_, args, _, _, _, _, _, _, _) =>
-            args[0] == "run"
-                ? throw new TimeoutException("Docker agent timed out after 30s. Partial stderr: leaked " + _token)
-                : Task.FromResult((0, "", ""));
-        var executor = Executor(runner);
+        string? token = null;
+        var executor = Executor(ThrowingWithToken(t =>
+        {
+            token = t;
+            return new TimeoutException("Docker agent timed out after 30s. Partial stderr: leaked " + t);
+        }));
 
         var ex = await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
 
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(token!, ex.Message);
         Assert.Contains("[REDACTED]", ex.Message);
-        Assert.False(_log.Contains(_token), "no captured log line holds the token");
+        Assert.False(_log.Contains(token!), "no captured log line holds the token");
     }
 
     [Fact]
     public async Task Run_InactivityTimeoutWithToken_KeepsTheTypeAndRedacts()
     {
-        ProcessRunnerDelegate runner = (_, args, _, _, _, _, _, _, _) =>
-            args[0] == "run"
-                ? throw new InactivityTimeoutException("no output; partial stderr " + _token, 7)
-                : Task.FromResult((0, "", ""));
-        var executor = Executor(runner);
+        string? token = null;
+        var executor = Executor(ThrowingWithToken(t =>
+        {
+            token = t;
+            return new InactivityTimeoutException("no output; partial stderr " + t, 7);
+        }));
 
         var ex = await Assert.ThrowsAsync<InactivityTimeoutException>(
             () => executor.ExecuteAsync(Context(), CancellationToken.None));
 
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(token!, ex.Message);
         Assert.Equal(7, ex.InactivitySeconds);
     }
 
     [Fact]
-    public async Task PerRunValidation_BreakingTheFileBetweenRuns_SecondRunThrowsNamingThePath()
+    public async Task Run_JsonUnicodeEscapeHidingTheToken_IsRedactedAfterParsing()
     {
-        var calls = 0;
-        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", _ => calls++));
+        // One character of the token written as a JSON escape: the literal pass on stdout cannot see it,
+        // parsing restores it, and the decoded-text pass must remove it.
+        string? token = null;
+        var executor = Executor(WithToken(t =>
+        {
+            token = t;
+            var hidden = "\\u0061" + t[1..]; // 'a' as a
+            var stdout =
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"log " + hidden + "\"}]}}\n" +
+                "{\"type\":\"result\",\"structured_output\":{\"outcome\":\"NEEDS_INFO\",\"detail\":\"found " + hidden + "\"," +
+                "\"questions\":[{\"question\":\"ok " + hidden + "?\",\"options\":[{\"label\":\"" + hidden + "\"," +
+                "\"description\":\"d " + hidden + "\"}]}]," +
+                "\"section_update\":{\"strategy\":\"replace\",\"content\":\"c " + hidden + "\"}}}";
+            return (0, stdout, "");
+        }));
 
-        await executor.ExecuteAsync(Context(), CancellationToken.None);
-        File.WriteAllText(_tokenFile, $"CLAUDE_CODE_OAUTH_TOKEN={_token}\nANTHROPIC_API_KEY=whatever\n");
+        var result = await executor.ExecuteAsync(Context(), CancellationToken.None);
 
-        var ex = await Assert.ThrowsAsync<ClaudeTokenUnavailableException>(
-            () => executor.ExecuteAsync(Context(), CancellationToken.None));
+        Assert.DoesNotContain(token!, result.Detail);
+        Assert.DoesNotContain(token!, result.ConversationLog ?? "");
+        Assert.All(result.Questions!, q =>
+        {
+            Assert.DoesNotContain(token!, q.Question);
+            Assert.All(q.Options ?? [], o =>
+            {
+                Assert.DoesNotContain(token!, o.Label);
+                Assert.DoesNotContain(token!, o.Description ?? "");
+            });
+        });
+        Assert.DoesNotContain(token!, result.Section?.Content ?? "");
+        Assert.DoesNotContain(token!, result.SectionUpdateJson ?? "");
+        Assert.False(_log.Contains(token!), "no captured log line holds the token");
+    }
 
-        Assert.Contains(_tokenFile, ex.Message);
-        Assert.DoesNotContain(_token, ex.Message);
-        Assert.Equal(1, calls); // docker never started for the second run
+    // ── the key: per run, fail closed ──
+
+    private string WriteKey(string name, string? content = null)
+    {
+        var path = Path.Combine(_dir, name);
+        File.WriteAllText(path, content ?? RunTokenKeyFile.Generate());
+        return path;
     }
 
     [Fact]
-    public async Task PerRunValidation_RotatedTokenIsPickedUpWithoutARestart()
+    public async Task Key_RotatedBetweenRuns_IsPickedUpWithoutARestart()
     {
-        var seen = new List<string>();
-        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", args =>
-            seen.Add(File.ReadAllText(args[Array.IndexOf(args, "--env-file") + 1]))));
+        var keyPath = WriteKey("rot.key");
+        var gateway = new ModelGatewayOptions { KeyFile = keyPath };
+        var tokens = new List<string>();
+        var executor = Executor(WithToken(_ => (0, CompleteStdout("ok"), ""), (_, t) => tokens.Add(t)), gateway);
 
         await executor.ExecuteAsync(Context(), CancellationToken.None);
-        var rotated = "sk-test-" + Guid.NewGuid().ToString("N");
-        File.WriteAllText(_tokenFile, $"CLAUDE_CODE_OAUTH_TOKEN={rotated}\n");
+        var firstKey = RunTokenKeyFile.Read(keyPath);
+        File.WriteAllText(keyPath, RunTokenKeyFile.Generate());
+        var secondKey = RunTokenKeyFile.Read(keyPath);
         await executor.ExecuteAsync(Context(), CancellationToken.None);
 
-        Assert.Equal($"CLAUDE_CODE_OAUTH_TOKEN={_token}\n", seen[0]);
-        Assert.Equal($"CLAUDE_CODE_OAUTH_TOKEN={rotated}\n", seen[1]);
+        Assert.True(RunToken.Verify(firstKey, tokens[0], RunClaims.ModelAudience, DateTimeOffset.UtcNow).Ok);
+        Assert.False(RunToken.Verify(firstKey, tokens[1], RunClaims.ModelAudience, DateTimeOffset.UtcNow).Ok);
+        Assert.True(RunToken.Verify(secondKey, tokens[1], RunClaims.ModelAudience, DateTimeOffset.UtcNow).Ok);
     }
 
-    // A worktree whose .git file needs a temp file, plus an already-cancelled token, makes the mount build
-    // throw. In host-login mode that is a warning followed by "no mounts"; in token mode it must stop the run.
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("short")]
+    [InlineData("newline")]
+    [InlineData("directory")]
+    public async Task Key_Unusable_Throws_NamingThePath_AndDockerNeverStarts(string kind)
+    {
+        var path = kind switch
+        {
+            "missing" => Path.Combine(_dir, "nope.key"),
+            "short" => WriteKey("short.key", "abc"),
+            "newline" => WriteKey("nl.key", RunTokenKeyFile.Generate() + "\n"),
+            _ => Directory.CreateDirectory(Path.Combine(_dir, "a-dir")).FullName,
+        };
+        var calls = 0;
+        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", _ => calls++), new ModelGatewayOptions { KeyFile = path });
+
+        var ex = await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        Assert.Contains(path, ex.Message);
+        Assert.IsAssignableFrom<AgentEnvironmentUnavailableException>(ex);
+        Assert.Equal(0, calls);
+    }
+
+    // A worktree whose .git file needs a temp file, plus an already-cancelled token, makes the mount build throw.
     private void MakeMountBuildFail() =>
         File.WriteAllText(Path.Combine(_workspace, ".git"), "gitdir: /repo/.git/worktrees/x\n");
 
     [Fact]
-    public async Task FailClosed_MountBuildFailureInTokenMode_Throws_AndDockerNeverStarts()
+    public async Task FailClosed_MountBuildFailure_Throws_AndDockerNeverStarts()
     {
         MakeMountBuildFail();
         var calls = 0;
@@ -230,14 +371,13 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => executor.ExecuteAsync(Context(), cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => executor.ExecuteAsync(Context(), cts.Token));
 
         Assert.Equal(0, calls);
     }
 
     [Fact]
-    public async Task FailClosed_FailedTokenModeBuild_LeavesNoSecretsDirectoryBehind()
+    public async Task FailClosed_FailedBuild_LeavesNoSecretsDirectoryBehind()
     {
         MakeMountBuildFail();
         var before = SecretsDirs();
@@ -245,8 +385,7 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => executor.ExecuteAsync(Context(), cts.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => executor.ExecuteAsync(Context(), cts.Token));
 
         Assert.Equal(before, SecretsDirs());
     }
@@ -257,43 +396,11 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         Directory.Exists(SecretsRoot) ? Directory.GetDirectories(SecretsRoot).Length : 0;
 
     [Fact]
-    public async Task Run_JsonUnicodeEscapeHidingTheToken_IsRedactedAfterParsing()
-    {
-        // One character of the token written as a JSON escape: the literal pass on stdout cannot see it,
-        // parsing restores it, and the decoded-text pass must remove it.
-        var hidden = "\\u0073" + _token[1..]; // 's' as s
-        var stdout =
-            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"log " + hidden + "\"}]}}\n" +
-            "{\"type\":\"result\",\"structured_output\":{\"outcome\":\"NEEDS_INFO\",\"detail\":\"found " + hidden + "\"," +
-            "\"questions\":[{\"question\":\"ok " + hidden + "?\",\"options\":[{\"label\":\"" + hidden + "\"," +
-            "\"description\":\"d " + hidden + "\"}]}]," +
-            "\"section_update\":{\"strategy\":\"replace\",\"content\":\"c " + hidden + "\"}}}";
-        var executor = Executor(Fixed(0, stdout, ""));
-
-        var result = await executor.ExecuteAsync(Context(), CancellationToken.None);
-
-        Assert.DoesNotContain(_token, result.Detail);
-        Assert.DoesNotContain(_token, result.ConversationLog ?? "");
-        Assert.All(result.Questions!, q =>
-        {
-            Assert.DoesNotContain(_token, q.Question);
-            Assert.All(q.Options ?? [], o =>
-            {
-                Assert.DoesNotContain(_token, o.Label);
-                Assert.DoesNotContain(_token, o.Description ?? "");
-            });
-        });
-        Assert.DoesNotContain(_token, result.Section?.Content ?? "");
-        Assert.DoesNotContain(_token, result.SectionUpdateJson ?? "");
-        Assert.False(_log.Contains(_token), "no captured log line holds the token");
-    }
-
-    [Fact]
-    public async Task TokenMode_WithoutAMountBuilder_Throws_NeverLaunchesWithoutMounts()
+    public async Task WithoutAMountBuilder_Throws_NeverLaunchesWithoutMounts()
     {
         var calls = 0;
         var executor = new DockerClaudeAgentExecutor(
-            Options.Create(new DockerClaudeAgentOptions { ImageName = "x:latest", TimeoutSeconds = 30, TokenFile = _tokenFile, RunSecretsRoot = SecretsRoot }),
+            Options.Create(new DockerClaudeAgentOptions { ImageName = "x:latest", TimeoutSeconds = 30, RunSecretsRoot = SecretsRoot }),
             Helpers.TestProject.Key, _log, null, Fixed(0, CompleteStdout("ok"), "", _ => calls++));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
@@ -301,38 +408,103 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         Assert.Equal(0, calls);
     }
 
-    [Fact]
-    public async Task TokenFileThatIsADirectory_Throws_NotHostLogin()
-    {
-        var dir = Path.Combine(_dir, "token-is-a-dir");
-        Directory.CreateDirectory(dir);
-        var calls = 0;
-        var executor = new DockerClaudeAgentExecutor(
-            Options.Create(new DockerClaudeAgentOptions { ImageName = "x:latest", TimeoutSeconds = 30, TokenFile = dir, RunSecretsRoot = SecretsRoot }),
-            Helpers.TestProject.Key, _log,
-            new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance),
-            Fixed(0, CompleteStdout("ok"), "", _ => calls++));
+    // ── the gateway must be up ──
 
-        await Assert.ThrowsAsync<ClaudeTokenUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    private sealed class GatewayDown : IEgressCheck
+    {
+        public Task EnsureAsync(bool needsLlmNet, CancellationToken ct) => Task.CompletedTask;
+        public Task EnsureModelGatewayAsync(CancellationToken ct) => throw new EgressUnavailableException("the model gateway is not running");
+    }
+
+    [Fact]
+    public async Task GatewayCheckFailure_StopsTheRun_BeforeDockerStarts()
+    {
+        var calls = 0;
+        var executor = Executor(Fixed(0, CompleteStdout("ok"), "", _ => calls++), egress: new GatewayDown());
+
+        await Assert.ThrowsAsync<EgressUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
 
         Assert.Equal(0, calls);
     }
 
-    [Fact]
-    public async Task RealChildProcess_PartialStderrWithToken_TimeoutMessageIsRedacted()
+    // ── the gateway's own errors ──
+
+    private const string Gw401 = "API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"unauthorized: expired\"}}";
+    private const string Gw503 = "API Error: 503 {\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"the model gateway has no usable Claude token or signing key\"}}";
+    private const string Gw502 = "API Error: 502 {\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"the upstream request failed (HttpRequestException)\"}}";
+    private const string Gw403 = "API Error: 403 {\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"top-level field 'mcp_servers' is not allowed\"}}";
+
+    [Theory]
+    [InlineData(Gw401)]
+    [InlineData(Gw503)]
+    [InlineData(Gw502)]
+    public async Task GatewayUnavailable_401_502_503_StayInTheColumn_AsAnEnvironmentProblem(string stderr)
     {
-        // The real ProcessRunner, a harmless child (pwsh) that writes the fake token to stderr and then
+        var executor = Executor(Fixed(1, "", stderr));
+
+        var ex = await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        Assert.IsAssignableFrom<AgentEnvironmentUnavailableException>(ex);
+        Assert.Contains("egress-proxy.ps1", ex.Message);
+    }
+
+    [Fact]
+    public async Task GatewayErrorInsideStreamJson_WithEscapedQuotes_IsRecognised()
+    {
+        var stdout = "{\"type\":\"result\",\"is_error\":true,\"result\":\"" + Gw401.Replace("\"", "\\\"") + "\"}";
+        var executor = Executor(Fixed(1, stdout, ""));
+
+        await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GatewayRefusal_403_IsAnInBandError_NamingTheField()
+    {
+        var executor = Executor(Fixed(1, "", Gw403));
+
+        var result = await executor.ExecuteAsync(Context(), CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Contains("mcp_servers", result.Detail);
+    }
+
+    [Fact]
+    public async Task GatewayMessageWithoutAStatus_IsMappedFromItsText()
+    {
+        var bare = "{\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"unauthorized: bad-signature\"}}";
+        var executor = Executor(Fixed(1, "", bare));
+
+        await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task OrdinaryFailures_AreNotMistakenForGatewayErrors()
+    {
+        var executor = Executor(Fixed(1, "", "API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"x\"}}"));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        Assert.IsNotType<ModelGatewayUnavailableException>(ex);
+    }
+
+    // ── a real child process: the timeout message carries partial stderr ──
+
+    [Fact]
+    public async Task RealChildProcess_PartialStderrWithSecret_TimeoutMessageIsRedacted()
+    {
+        // The real ProcessRunner, a harmless child (pwsh) that writes a registered secret to stderr and then
         // sleeps past a short timeout. The timeout message carries the partial stderr.
         var pwsh = FindOnPath(OperatingSystem.IsWindows() ? "pwsh.exe" : "pwsh");
         if (pwsh is null) return; // no PowerShell on this machine: nothing to run
-        SecretRedactor.Register(_token);
-        var script = $"[Console]::Error.WriteLine('partial {_token}'); [Console]::Error.Flush(); Start-Sleep -Seconds 60";
+        var secret = "run-secret-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(secret);
+        var script = $"[Console]::Error.WriteLine('partial {secret}'); [Console]::Error.Flush(); Start-Sleep -Seconds 60";
 
         var ex = await Assert.ThrowsAsync<TimeoutException>(() => ProcessRunner.RunProcessAsync(
             pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], _dir, timeoutSeconds: 8,
             CancellationToken.None, agentName: "test child"));
 
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(secret, ex.Message);
         Assert.Contains("[REDACTED]", ex.Message);
     }
 
@@ -342,50 +514,24 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
             .Select(d => { try { return Path.Combine(d, exe); } catch { return ""; } })
             .FirstOrDefault(File.Exists);
 
-    [Fact]
-    public async Task HostLoginMode_MountBuildFailure_StillProceedsWithoutMounts()
-    {
-        MakeMountBuildFail();
-        var calls = 0;
-        var executor = new DockerClaudeAgentExecutor(
-            Options.Create(new DockerClaudeAgentOptions { ImageName = "aiboard-test:latest", TimeoutSeconds = 30, TokenFile = "" }),
-            Helpers.TestProject.Key, _log,
-            new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance),
-            Fixed(0, CompleteStdout("ok"), "", _ => calls++));
-        using var cts = new CancellationTokenSource();
-        cts.Cancel();
-
-        var result = await executor.ExecuteAsync(Context(), cts.Token);
-
-        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
-        Assert.Equal(1, calls);
-    }
+    // ── the other Claude-family executor is untouched ──
 
     [Fact]
-    public async Task QwenExecutor_NeverGetsAnEnvFile_EvenWhenATokenFileExists()
+    public async Task QwenExecutor_NeverGetsAnEnvFile()
     {
-        var previous = ClaudeTokenFile.DefaultPathOverride;
-        ClaudeTokenFile.DefaultPathOverride = _tokenFile;
-        try
-        {
-            string[]? captured = null;
-            var qwen = new DockerClaudeQwenAgentExecutor(
-                Options.Create(new DockerClaudeQwenAgentOptions { ImageName = "aiboard-cq-test:latest", TimeoutSeconds = 30 }),
-                Helpers.TestProject.Key,
-                NullLogger<DockerClaudeQwenAgentExecutor>.Instance,
-                new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance),
-                Fixed(0, CompleteStdout("ok"), "", a => captured = a));
+        string[]? captured = null;
+        var qwen = new DockerClaudeQwenAgentExecutor(
+            Options.Create(new DockerClaudeQwenAgentOptions { ImageName = "aiboard-cq-test:latest", TimeoutSeconds = 30 }),
+            Helpers.TestProject.Key,
+            NullLogger<DockerClaudeQwenAgentExecutor>.Instance,
+            new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance),
+            Fixed(0, CompleteStdout("ok"), "", a => captured = a));
 
-            await qwen.ExecuteAsync(Context(), CancellationToken.None);
+        await qwen.ExecuteAsync(Context(), CancellationToken.None);
 
-            Assert.NotNull(captured);
-            Assert.DoesNotContain("--env-file", captured!);
-            Assert.DoesNotContain(captured!, a => a.Contains(_token));
-        }
-        finally
-        {
-            ClaudeTokenFile.DefaultPathOverride = previous;
-        }
+        Assert.NotNull(captured);
+        Assert.DoesNotContain("--env-file", captured!);
+        Assert.DoesNotContain(captured!, a => a.Contains("model-gw"));
     }
 
     [Fact]

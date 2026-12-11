@@ -28,6 +28,12 @@ public static class AgentRunProfile
     /// <summary>Proxy address as agents see it (the compose service name resolves on <see cref="AgentsNetwork"/>).</summary>
     public const string ProxyUrl = "http://egress-proxy:3128";
 
+    /// <summary>Container name of the model gateway (docker-compose.yml, scripts/egress-proxy.ps1).</summary>
+    public const string ModelGatewayContainer = "aiboard-model-gw";
+
+    /// <summary>The gateway's compose service name, which resolves on <see cref="AgentsNetwork"/>.</summary>
+    public const string ModelGatewayHost = "model-gw";
+
     /// <summary>
     /// Nothing answers here (TEST-NET-1, RFC 5737). With it as the only upstream, Docker's embedded resolver still
     /// answers container names but cannot forward an outside name anywhere.
@@ -73,8 +79,10 @@ public static class AgentRunProfile
 
         foreach (var name in new[] { "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy" })
             args.AddRange(["-e", $"{name}={ProxyUrl}"]);
+        // Claude reaches the model gateway directly on the agents network; it must not go through the proxy (P3-b).
+        var noProxy = kind == AgentKind.Claude ? $"localhost,127.0.0.1,{ModelGatewayHost}" : "localhost,127.0.0.1";
         foreach (var name in new[] { "NO_PROXY", "no_proxy" })
-            args.AddRange(["-e", $"{name}=localhost,127.0.0.1"]);
+            args.AddRange(["-e", $"{name}={noProxy}"]);
 
         // The Qwen builder sets this one itself, behind its DisableNonessentialTraffic option.
         if (kind == AgentKind.Claude)
@@ -196,7 +204,14 @@ public static class AgentRunProfile
         // The file may be named by the argument, the resolved Database:PasswordFile (set at startup) or the variable.
         // The message never names this folder, so nothing derived from it reaches a log.
         var protectedDirs = new List<string>();
-        foreach (var file in new[] { protectedFile, ProtectedFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable) })
+        // The folders of the other owner secret files (Claude token file, gateway key file) when their variables or the
+        // test seams put them outside ~/.aiboard (A4).
+        foreach (var file in new[]
+                 {
+                     protectedFile, ProtectedFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable),
+                     Environment.GetEnvironmentVariable(ClaudeTokenFile.PathVariable),
+                     Environment.GetEnvironmentVariable(ModelGatewayKey.PathVariable),
+                 })
         {
             if (string.IsNullOrWhiteSpace(file)) continue;
             try
@@ -216,7 +231,7 @@ public static class AgentRunProfile
                     return $"'{hostPath}' is, contains or sits under '{f}', which agents must not see.";
             }
             if (protectedDirs.Any(d => Overlaps(form, d)))
-                return $"'{hostPath}' is, contains or sits under the database password file's folder, which agents must not see.";
+                return $"'{hostPath}' is, contains or sits under the folder of an owner secret file (database password, Claude token, gateway key), which agents must not see.";
         }
         return null;
     }

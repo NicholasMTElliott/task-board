@@ -241,7 +241,33 @@ public static class StartupConfigValidator
             AddAdditionalMountFindings(findings, config, section);
         }
 
+        AddModelGatewayFindings(findings, config);
+
         return findings;
+    }
+
+    /// <summary>Claude options removed in P3-b (D24): the container holds no Claude login and never the real token.</summary>
+    internal static readonly string[] RemovedClaudeCredentialOptions = { "TokenFile", "CredentialPath", "CredentialMountPoint" };
+
+    private static void AddModelGatewayFindings(List<Finding> findings, IConfiguration config)
+    {
+        var claude = config.GetSection(DockerClaudeAgentOptions.SectionName);
+        foreach (var name in RemovedClaudeCredentialOptions)
+        {
+            if (!claude.GetChildren().Any(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase))) continue;
+            findings.Add(new Finding(Severity.Error, $"{DockerClaudeAgentOptions.SectionName}:{name}",
+                $"{DockerClaudeAgentOptions.SectionName}:{name} was removed in P3-b (D24): Claude agents get a signed run token for the model gateway and never a login or the real token. " +
+                $"The gateway reads the setup token from ~/.aiboard/claude.env; move that file with the {ClaudeTokenFile.PathVariable} environment variable. Remove the setting."));
+        }
+
+        var gateway = config.GetSection(ModelGatewayOptions.SectionName);
+        var url = gateway["Url"];
+        if (!string.IsNullOrWhiteSpace(url) && !string.Equals(url.Trim(), ModelGatewayOptions.DefaultUrl, StringComparison.Ordinal))
+            findings.Add(new Finding(Severity.Error, $"{ModelGatewayOptions.SectionName}:Url",
+                $"{ModelGatewayOptions.SectionName}:Url must be {ModelGatewayOptions.DefaultUrl} (the compose service on the agents network); got '{url}'."));
+        if (gateway.GetChildren().Any(c => string.Equals(c.Key, nameof(ModelGatewayOptions.KeyFile), StringComparison.OrdinalIgnoreCase)))
+            findings.Add(new Finding(Severity.Error, $"{ModelGatewayOptions.SectionName}:KeyFile",
+                $"{ModelGatewayOptions.SectionName}:KeyFile is not a setting: the run-token key path comes only from the {ModelGatewayKey.PathVariable} environment variable or ~/.aiboard/model-gw.key."));
     }
 
     /// <summary>Option names removed in P3-1 (agents always run on the internal network behind the egress proxy).</summary>

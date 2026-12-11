@@ -4,25 +4,23 @@ using TaskBoard.Worker.Clients;
 namespace TaskBoard.Worker.Tests.Clients;
 
 /// <summary>
-/// Token mode of <see cref="DockerClaudeMountBuilder"/>: the setup token reaches the container through
-/// an env file, and no host credentials are mounted.
+/// The run credential of <see cref="DockerClaudeMountBuilder"/> (P3-b): the signed run token and the gateway address
+/// reach the container through an env file, and no host credentials are mounted.
 /// </summary>
 public class DockerClaudeMountBuilderTokenTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tokmount-" + Guid.NewGuid().ToString("N"));
-    private readonly string _token = "sk-test-" + Guid.NewGuid().ToString("N");
+    private readonly string _value = "aiboard1.test-" + Guid.NewGuid().ToString("N") + ".sig";
     private readonly string _worktree;
-    private readonly string _hostClaudeDir;
     private readonly DockerClaudeMountBuilder _builder = new(NullLogger<DockerClaudeMountBuilder>.Instance);
 
     public DockerClaudeMountBuilderTokenTests()
     {
         _worktree = Path.Combine(_dir, "worktree");
-        _hostClaudeDir = Path.Combine(_dir, "host-claude");
         Directory.CreateDirectory(_worktree);
-        Directory.CreateDirectory(_hostClaudeDir);
-        // A fake host login that must NOT reach the container in token mode.
-        File.WriteAllText(Path.Combine(_hostClaudeDir, "credentials.json"), "{\"host\":\"fake-host-login\"}");
+        // A fake host login that must NEVER reach the container.
+        Directory.CreateDirectory(Path.Combine(_dir, "host-claude"));
+        File.WriteAllText(Path.Combine(_dir, "host-claude", "credentials.json"), "{\"host\":\"fake-host-login\"}");
         File.WriteAllText(Path.Combine(_dir, ".claude.json"), "{\"host\":\"fake-host-config\"}");
     }
 
@@ -31,30 +29,23 @@ public class DockerClaudeMountBuilderTokenTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch { }
     }
 
-    private string TokenFile()
-    {
-        var path = Path.Combine(_dir, "claude.env");
-        File.WriteAllText(path, $"CLAUDE_CODE_OAUTH_TOKEN={_token}\n");
-        return path;
-    }
-
     // A private staging root: no test touches the real %LOCALAPPDATA%\aiboard\run-secrets.
     private string SecretsRoot => Path.Combine(_dir, "run-secrets");
 
-    private DockerClaudeAgentOptions Options(string? tokenFile) =>
-        new() { CredentialPath = _hostClaudeDir, TokenFile = tokenFile, RunSecretsRoot = SecretsRoot };
+    private DockerClaudeAgentOptions Options() => new() { RunSecretsRoot = SecretsRoot };
+
+    private RunCredential Run() => new(_value, "http://model-gw:8080");
 
     [Fact]
-    public async Task TokenMode_BuildFailsAfterSecretStagingStarted_LeavesNoDirectoryBehind()
+    public async Task BuildFailsAfterSecretStagingStarted_LeavesNoDirectoryBehind()
     {
-        // The worktree has no .git file, so the workspace mounts succeed. The cancelled token then makes the
-        // env file write fail AFTER the secrets directory exists.
-        var tokenFile = TokenFile();
+        // The worktree has no .git file, so the workspace mounts succeed. The cancelled token then makes a later write
+        // fail; whatever was staged must be gone.
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => _builder.BuildAsync(_worktree, Options(tokenFile), cts.Token));
+            () => _builder.BuildAsync(_worktree, Options(), cts.Token, Run()));
 
         Assert.True(!Directory.Exists(SecretsRoot) || Directory.GetDirectories(SecretsRoot).Length == 0,
             "the half-staged secrets directory was removed");
@@ -76,78 +67,54 @@ public class DockerClaudeMountBuilderTokenTests : IDisposable
     }
 
     [Fact]
-    public async Task PassedInAuth_IsUsedWithoutAnotherLookup()
+    public async Task Run_WritesOneEnvFileWithTheRunTokenAndTheGatewayAddress()
     {
-        // The options point at a file that no longer exists, but the executor already decided: use that decision.
-        var tokenFile = TokenFile();
-        var auth = ClaudeTokenFile.Resolve(Options(tokenFile));
-        File.Delete(tokenFile);
-
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(tokenFile), CancellationToken.None, auth);
-
-        Assert.Single(ctx.EnvFiles);
-        Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains("host-claude"));
-    }
-
-    [Fact]
-    public async Task PassedInHostLogin_IsNotOverriddenByAFileThatAppearedLater()
-    {
-        var tokenFile = TokenFile();
-        await using var ctx = await _builder.BuildAsync(
-            _worktree, Options(tokenFile), CancellationToken.None, ClaudeAuth.HostLogin);
-
-        Assert.Empty(ctx.EnvFiles);
-    }
-
-    [Fact]
-    public async Task TokenMode_WritesOneEnvFileWithExactlyOneLfLine()
-    {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
 
         var envFile = Assert.Single(ctx.EnvFiles);
-        Assert.Equal($"CLAUDE_CODE_OAUTH_TOKEN={_token}\n", File.ReadAllText(envFile));
+        Assert.Equal($"CLAUDE_CODE_OAUTH_TOKEN={_value}\nANTHROPIC_BASE_URL=http://model-gw:8080\n", File.ReadAllText(envFile));
         Assert.Equal(0, File.ReadAllBytes(envFile).Count(b => b == (byte)'\r'));
     }
 
     [Fact]
-    public async Task TokenMode_TokenNeverInEnvironmentVariablesOrMounts()
+    public async Task Run_ValueNeverInEnvironmentVariablesOrMounts()
     {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
 
-        Assert.DoesNotContain(ctx.EnvironmentVariables, kv => kv.Key.Contains("TOKEN") || kv.Value.Contains(_token));
-        Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains(_token) || m.ContainerPath.Contains(_token));
+        Assert.DoesNotContain(ctx.EnvironmentVariables, kv => kv.Key.Contains("TOKEN") || kv.Value.Contains(_value));
+        Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains(_value) || m.ContainerPath.Contains(_value));
     }
 
     [Fact]
-    public async Task TokenMode_NoHostClaudeDirOrClaudeJsonMounted()
+    public async Task Run_NoHostClaudeDirOrClaudeJsonMounted()
     {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
 
         Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains("host-claude"));
         Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.EndsWith(".claude.json"));
-        // The one config mount is a synthetic staged dir at the credential mount point.
-        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
+        // The one config mount is a synthetic staged dir.
+        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
         Assert.False(config.ReadOnly);
     }
 
     [Fact]
-    public async Task TokenMode_SyntheticConfigDirHasOnboardingAndNoCredentialsFile()
+    public async Task Run_SyntheticConfigDirHasOnboardingAndNoCredentialsFile()
     {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
 
-        var config = ctx.Mounts.Single(m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
+        var config = ctx.Mounts.Single(m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
         var hostDir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
         Assert.True(File.Exists(Path.Combine(hostDir, "settings.json")));
         Assert.Contains("hasCompletedOnboarding", File.ReadAllText(Path.Combine(hostDir, "settings.json")));
         Assert.False(File.Exists(Path.Combine(hostDir, "credentials.json")));
         Assert.DoesNotContain(Directory.EnumerateFiles(hostDir, "*", SearchOption.AllDirectories),
-            f => File.ReadAllText(f).Contains(_token) || File.ReadAllText(f).Contains("fake-host-login"));
+            f => File.ReadAllText(f).Contains(_value) || File.ReadAllText(f).Contains("fake-host-login"));
     }
 
     [Fact]
-    public async Task TokenMode_DisposeDeletesTheEnvFileAndItsDirectory()
+    public async Task Run_DisposeDeletesTheEnvFileAndItsDirectory()
     {
-        var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
         var envFile = Assert.Single(ctx.EnvFiles);
         var secretsDir = Path.GetDirectoryName(envFile)!;
         Assert.True(File.Exists(envFile));
@@ -159,44 +126,16 @@ public class DockerClaudeMountBuilderTokenTests : IDisposable
     }
 
     [Fact]
-    public async Task TokenMode_HomeStillPointsAtTheCredentialMountParent()
+    public async Task Run_HomePointsAtTheConfigMountParent()
     {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(TokenFile()));
+        await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
         Assert.Equal("/home/agent", ctx.EnvironmentVariables["HOME"]);
     }
 
-    [Theory]
-    [InlineData(null)]       // default path: the test assembly points it at a file that does not exist
-    [InlineData("")]         // off
-    public async Task NoTokenFile_OrOff_KeepsTheHostLoginCopy(string? tokenFile)
-    {
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(tokenFile));
-
-        Assert.Empty(ctx.EnvFiles);
-        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.DefaultCredentialMountPoint);
-        var hostDir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
-        Assert.True(File.Exists(Path.Combine(hostDir, "credentials.json")), "the staged copy of the host login");
-        Assert.Contains(ctx.Mounts, m => m.ContainerPath.EndsWith(".claude.json"));
-    }
-
     [Fact]
-    public async Task EmptyTokenFileSetting_EvenWhenAFileExists_UsesHostLogin()
+    public void RunCredential_ToStringNeverPrintsTheValue()
     {
-        TokenFile();
-        await using var ctx = await _builder.BuildAsync(_worktree, Options(""));
-        Assert.Empty(ctx.EnvFiles);
-    }
-
-    [Fact]
-    public async Task BrokenTokenFile_ThrowsAndStagesNothing()
-    {
-        var bad = Path.Combine(_dir, "bad.env");
-        File.WriteAllText(bad, $"CLAUDE_CODE_OAUTH_TOKEN={_token}\nANTHROPIC_API_KEY=x\n");
-
-        var ex = await Assert.ThrowsAsync<ClaudeTokenUnavailableException>(
-            () => _builder.BuildAsync(_worktree, Options(bad)));
-
-        Assert.Contains(bad, ex.Message);
-        Assert.DoesNotContain(_token, ex.Message);
+        Assert.DoesNotContain(_value, Run().ToString());
+        Assert.Contains("model-gw", Run().ToString());
     }
 }

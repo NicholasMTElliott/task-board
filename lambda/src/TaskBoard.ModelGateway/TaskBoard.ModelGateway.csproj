@@ -13,6 +13,11 @@
     <InternalsVisibleTo Include="TaskBoard.ModelGateway.Tests" />
   </ItemGroup>
 
+  <!-- HttpClient would add a traceparent header to every upstream request; only allowlisted headers may leave. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Net.Http.EnableActivityPropagation" Value="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\TaskBoard.RunTokens\TaskBoard.RunTokens.csproj" />
   </ItemGroup>

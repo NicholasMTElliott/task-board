@@ -260,14 +260,14 @@ public class AgentRunnerSecretLeakTests : IDisposable
     }
 
     [Fact]
-    public async Task InvalidTokenFileAtRunTime_CardStaysInItsColumn_NotError()
+    public async Task InvalidKeyFileAtRunTime_CardStaysInItsColumn_NotError()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "leak-tokfile-" + Guid.NewGuid().ToString("N")[..8]);
+        var dir = Path.Combine(Path.GetTempPath(), "leak-keyfile-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
         try
         {
-            var tokenFile = Path.Combine(dir, "claude.env");
-            File.WriteAllText(tokenFile, "ANTHROPIC_API_KEY=not-allowed-here\n");
+            var keyFile = Path.Combine(dir, "model-gw.key");
+            File.WriteAllText(keyFile, "not-a-key\n");
             var calls = 0;
             ProcessRunnerDelegate runner = (_, _, _, _, _, _, _, _, _) =>
             {
@@ -275,15 +275,16 @@ public class AgentRunnerSecretLeakTests : IDisposable
                 return Task.FromResult((0, "{}", ""));
             };
             var docker = new DockerClaudeAgentExecutor(
-                Options.Create(new DockerClaudeAgentOptions { TokenFile = tokenFile, TimeoutSeconds = 30 }),
+                Options.Create(new DockerClaudeAgentOptions { TimeoutSeconds = 30 }),
                 TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance,
-                new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner);
+                new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner,
+                gatewayOptions: Options.Create(new ModelGatewayOptions { KeyFile = keyFile }));
             var agentRunner = Runner(docker, Config("discard", withGate: false));
 
-            var ex = await Assert.ThrowsAsync<ClaudeTokenUnavailableException>(
+            var ex = await Assert.ThrowsAsync<ModelGatewayUnavailableException>(
                 () => agentRunner.ExecuteAsync(CardId, BoardId, _repo, CancellationToken.None));
 
-            Assert.Contains(tokenFile, ex.Message);
+            Assert.Contains(keyFile, ex.Message);
             Assert.Equal(0, calls); // docker never started
             await _board.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
         }
@@ -303,6 +304,7 @@ public class AgentRunnerSecretLeakTests : IDisposable
 
         Assert.False(RoleInvoker.ShouldFallback(new SecretLeakException("x"), all));
         Assert.False(RoleInvoker.ShouldFallback(new ClaudeTokenUnavailableException("x"), all));
+        Assert.False(RoleInvoker.ShouldFallback(new ModelGatewayUnavailableException("x"), all));
         Assert.True(RoleInvoker.ShouldFallback(new InvalidOperationException("x"), all)); // control
     }
 

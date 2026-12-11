@@ -10,13 +10,16 @@ public class EgressCheckTests
 {
     private const string Networks = "{\"aiboard-agents\":{},\"aiboard-egress\":{}}";
 
-    /// <summary>Fake docker: network inspect answer + proxy inspect answer.</summary>
+    private static readonly (int, string, string) PolicyOk = (0, "2\n", "");
+
+    /// <summary>Fake docker: network inspect answer + proxy inspect answer + the proxy's policy version (docker exec cat).</summary>
     private static ProcessRunnerDelegate Docker(
-        (int, string, string) network, (int, string, string) proxy, List<string[]>? calls = null) =>
+        (int, string, string) network, (int, string, string) proxy, List<string[]>? calls = null,
+        (int, string, string)? policy = null) =>
         (exe, args, _, _, _, _, _, _, _) =>
         {
             calls?.Add(args);
-            return Task.FromResult(args[0] == "network" ? network : proxy);
+            return Task.FromResult(args[0] == "network" ? network : args[0] == "exec" ? policy ?? PolicyOk : proxy);
         };
 
     private static readonly (int, string, string) InternalNet = (0, "true false\n", "");
@@ -96,6 +99,108 @@ public class EgressCheckTests
         await Check(withLlm).EnsureAsync(needsLlmNet: true, CancellationToken.None);
     }
 
+    // ── the proxy must run the policy this build expects (P3-b A1) ──
+
+    [Fact]
+    public void RequiredPolicyVersion_IsTwo_TheVersionThatDropsAnthropicFromTheProxyList() =>
+        Assert.Equal(2, EgressCheck.RequiredPolicyVersion);
+
+    [Theory]
+    [InlineData("1\n")]
+    [InlineData("3\n")]
+    [InlineData("two")]
+    [InlineData("")]
+    public async Task ProxyWithAnotherPolicyVersion_Throws_WithTheFix(string answer)
+    {
+        var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+            Check(Docker(InternalNet, (0, $"true|{Networks}", ""), policy: (0, answer, ""))).EnsureAsync(false, CancellationToken.None));
+
+        Assert.Contains("policy", ex.Message);
+        Assert.Contains("pwsh scripts/egress-proxy.ps1 up", ex.Message);
+    }
+
+    [Fact]
+    public async Task ProxyWhoseVersionCannotBeRead_Throws()
+    {
+        var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+            Check(Docker(InternalNet, (0, $"true|{Networks}", ""), policy: (1, "", "cat: no such file"))).EnsureAsync(false, CancellationToken.None));
+
+        Assert.Contains("no readable policy version", ex.Message);
+    }
+
+    [Fact]
+    public async Task PolicyVersion_IsReadFromTheRunningProxy_NotFromThisCheckout()
+    {
+        var calls = new List<string[]>();
+        await Check(Docker(InternalNet, (0, $"true|{Networks}", ""), calls)).EnsureAsync(false, CancellationToken.None);
+
+        var exec = Assert.Single(calls, c => c[0] == "exec");
+        Assert.Equal(["exec", "aiboard-egress-proxy", "cat", "/etc/aiboard/proxy/policy-version"], exec);
+    }
+
+    // ── the model gateway (Claude runs) ──
+
+    private const string GwNets = "{\"aiboard-agents\":{},\"aiboard-egress\":{}}";
+
+    private static ProcessRunnerDelegate Gateway((int, string, string) answer, List<string[]>? calls = null) =>
+        (exe, args, _, _, _, _, _, _, _) => { calls?.Add(args); return Task.FromResult(answer); };
+
+    [Fact]
+    public async Task Gateway_RunningHealthyOnAgentsWithThePolicy_Passes()
+    {
+        await Check(Gateway((0, $"true|healthy|2|{GwNets}\n", ""))).EnsureModelGatewayAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Gateway_Disabled_RunsNothing()
+    {
+        var calls = new List<string[]>();
+        await Check(Gateway((1, "", "boom"), calls), enabled: false).EnsureModelGatewayAsync(CancellationToken.None);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task Gateway_Missing_ThrowsNamingTheContainerAndTheFix()
+    {
+        var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+            Check(Gateway((1, "", "Error: No such object: aiboard-model-gw"))).EnsureModelGatewayAsync(CancellationToken.None));
+
+        Assert.Contains("aiboard-model-gw", ex.Message);
+        Assert.Contains("claude.env", ex.Message);
+        Assert.Contains("pwsh scripts/egress-proxy.ps1 up", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("false|healthy|2", "not running")]
+    [InlineData("true|unhealthy|2", "unhealthy")]
+    [InlineData("true|starting|2", "starting")]
+    [InlineData("true||2", "not reporting health")]
+    [InlineData("true|healthy|1", "policy 1")]
+    [InlineData("true|healthy|", "policy none")]
+    public async Task Gateway_NotRunningHealthyOrOnAnOldPolicy_Throws(string head, string expectedPart)
+    {
+        var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+            Check(Gateway((0, $"{head}|{GwNets}", ""))).EnsureModelGatewayAsync(CancellationToken.None));
+
+        Assert.Contains(expectedPart, ex.Message);
+    }
+
+    [Fact]
+    public async Task Gateway_NotOnTheAgentsNetwork_Throws()
+    {
+        var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
+            Check(Gateway((0, "true|healthy|2|{\"aiboard-egress\":{}}", ""))).EnsureModelGatewayAsync(CancellationToken.None));
+
+        Assert.Contains("aiboard-agents", ex.Message);
+    }
+
+    [Fact]
+    public async Task Gateway_DockerFailure_BecomesEgressUnavailable()
+    {
+        ProcessRunnerDelegate run = (_, _, _, _, _, _, _, _, _) => throw new TimeoutException("boom");
+        await Assert.ThrowsAsync<EgressUnavailableException>(() => Check(run).EnsureModelGatewayAsync(CancellationToken.None));
+    }
+
     [Theory]
     [InlineData(typeof(TimeoutException))]
     [InlineData(typeof(System.ComponentModel.Win32Exception))]
@@ -104,12 +209,12 @@ public class EgressCheckTests
     [InlineData(typeof(CliInfrastructureException))]
     public async Task AnyDockerCallFailure_BecomesEgressUnavailable_OnEitherCall(Type exceptionType)
     {
-        foreach (var failOn in new[] { "network", "inspect" })
+        foreach (var failOn in new[] { "network", "inspect", "exec" })
         {
             ProcessRunnerDelegate run = (_, args, _, _, _, _, _, _, _) =>
                 args[0] == failOn
                     ? throw (Exception)Activator.CreateInstance(exceptionType, "boom")!
-                    : Task.FromResult(args[0] == "network" ? InternalNet : (0, $"true|{Networks}", ""));
+                    : Task.FromResult(args[0] == "network" ? InternalNet : args[0] == "exec" ? PolicyOk : (0, $"true|{Networks}", ""));
 
             var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
                 Check(run).EnsureAsync(false, CancellationToken.None));
@@ -144,7 +249,7 @@ public class EgressCheckTests
         var spawned = 0;
         ProcessRunnerDelegate run = (_, _, _, _, _, _, _, _, _) => { spawned++; return Task.FromResult((0, "", "")); };
         var executor = new DockerClaudeAgentExecutor(
-            Options.Create(new DockerClaudeAgentOptions { TokenFile = "" }),
+            Options.Create(new DockerClaudeAgentOptions()),
             Helpers.TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance,
             mountBuilder: null, processRunner: run, egressCheck: new FailingCheck());
 
