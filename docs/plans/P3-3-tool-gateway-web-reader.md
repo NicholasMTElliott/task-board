@@ -83,9 +83,85 @@ Phase 3b research track, slices R2 + R3 of [P3-research-and-tool-services.md](P3
 | 4 | Worker: role `tools`, validator, token, `--mcp-config`, empty scratch folder, ingestion, V42, `EgressCheck` | validator table; executor arg/env tests; ingestion test with a fake `docker exec`; scratch folder has no `.git` and no repo files. **Integration (CI + local, credential-free):** real sandbox CLI (2.1.126) with the executor's args on `aiboard-agents` reaches `tool-gw` (`init.mcp_servers = [aiboard: connected]`, tools = allowed set). |
 | 5 | Real proof (owner-approved Claude usage) + docs | A stub-free run on a scratch project: a research-shaped untrusted step (Haiku) with `web_search` + `web_fetch` asks for one real page; the card shows `tool` events, the page text artifact, and the section is fenced for a reader step. Docs: new `docs/ToolServices.md` (README index), DockerSandbox, Agent.md (role `tools`), Roadmap, Decisions, memory bank. |
 
+## Review amendments (Fable, 2026-12-11: "needs changes"). Binding: where they differ from the text above, these win.
+
+**B1. Small tokens; seeds out of band (H1).** Tool token claims: `v, aud:"tools", run (agent_run id), container, card, project, exp, tools[], budget{}, seedsSha`. Before the container starts, the worker runs `docker exec -i aiboard-tool-gw /app/aiboard-tool-gw seed <container>` with the raw brief URLs (≤ 20, ≤ 2048 chars each) on stdin. The gateway canonicalises them (B6), writes `{container}.seeds`, and checks `seedsSha` on first use. Test: a maximum-claims token passes Kestrel's default header limits and fits one env-file line.
+
+**B2. A real no-repo mode (H2).** `UntrustedWorkspace` = plain directory `{base}/aiboard-untrusted/{card}-{guid8}`, `hasRepo=false`:
+- No git call at all in this mode (sha capture, pre-step merge, discard check, worktree add/remove, cleanup). Removal = a recursive directory delete (links never followed). Worker git calls set `GIT_CEILING_DIRECTORIES` to the parent of the folder being worked on.
+- `SecretTripwire.AfterAgentAsync` in this mode enumerates the whole folder (fail-closed), not `git status`.
+- The mount builder mounts only the folder at `/workspace` (no `.git`, no `.git` override, no git env), no `AdditionalMounts`, no `PerformanceVolumes`, and only the role's own system prompt file (not the prompts directory).
+- The task file holds the target card's brief plus sections named in `reads` only (fenced if untrusted); no context cards, no Agent History or comments file.
+- P3-2's `UntrustedSectionProofTests` are updated to this mode; a test asserts the folder has no `.git` and no repo file, and a fake `git` on PATH is never called.
+- Residual (Risks): the brief itself is in the container.
+
+**B3. The reader's egress is separate and pinned (H3, M1, M2).**
+- New non-internal network `aiboard-reader-egress` (no IPv6); only `web-reader` and `searxng` join it. Neither is on `aiboard-egress` (where `model-gw` and squid live).
+- Reader `SocketsHttpHandler`: `UseProxy=false`, `Proxy=null`, `UseCookies=false`, `AllowAutoRedirect=false`, HTTP/1.1 only, a new handler per fetch, `AutomaticDecompression=None` with our own gzip-only streaming decoder (cap 5 MB decompressed and 5 MB compressed), `MaxResponseHeadersLength` 64 KB, no custom certificate callback. A test sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` in the environment and proves they're ignored.
+- One `CancellationTokenSource` of 30 s covers connect, headers and body; 45 s total across redirects.
+- Host rules: refuse any host where `Uri.HostNameType != Dns`. At least 2 labels and an alphabetic TLD. Refuse `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`, `host.docker.internal`. Host compared as punycode (`IdnHost`).
+- **IPv4 only:** resolve A and AAAA; refuse if any answer is blocked; connect only to an A answer. Blocked v4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4, 255.255.255.255, plus every subnet of the reader's own interfaces. Blocked v6 answers (any → refuse the host): everything except 2000::/3, and inside it 2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20, 64:ff9b::/96, 64:ff9b:1::/48. The filter is a pure function; `ConnectCallback` takes injectable resolver and connector delegates.
+- Charset allowlist utf-8, windows-1252, iso-8859-1, utf-16 (others decode as utf-8); `<meta charset>` ignored; NUL and other control characters (except tab and newline) stripped. HTML parse with a depth cap (256) and a 2 s CPU budget.
+- Listeners bind to the `aiboard-tools` interface address only.
+- Second layer: R4's red-team rows fetch every sibling service and each bridge gateway from the reader's position (all refused). Host firewall rules are out of scope on Docker Desktop.
+
+**B4. State, caps and parallel calls (H4, L3).**
+- Per-run lock in the gateway (calls run one at a time per run).
+- Before returning a result, the gateway appends the URLs it grants (search results, page links) to `{container}.grants` and counts to `{container}.state`. A restart rebuilds from those files.
+- Budgets key on the `run` claim (agent_run id), so fallbacks don't get a fresh budget.
+- Hard cap 60 calls per run, allowed and denied together. Past it: one final `call cap` line, then every call is denied without logging.
+- Each log line carries `callId` (uuid from the gateway); ingestion uses `ON CONFLICT (call_id) DO NOTHING`.
+- Card history gets **one** `tool` event per run: a summary list of the calls (capped at 60 lines), not one event per call. `tool_call` rows hold the detail.
+
+**B5. Ingestion (M6).**
+- The gateway's `export <container>` subcommand writes a framed, size-capped export to stdout: log ≤ 1 MB, each text ≤ 200 KB, ids validated. It replaces `cat`.
+- Container regex `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`. Text sha `^[0-9a-f]{64}$`, re-hashed by the worker.
+- `\u0000` is stripped before jsonb. Every logged URL and query passes `SecretRedactor` before any DB write; a hit → `SecretLeakException`.
+- Ingestion runs in `finally` (timeout and cancel paths included). A startup sweep ingests leftover runs. `tool_call` rows are written unfenced; the summary event is skipped if the claim is lost.
+- The gateway deletes a run's files after `export --ack`.
+- `tool_call` stores both `run_id` and `container`.
+
+**B6. One canonical URL function (M3).** `TaskBoard.RunTokens.UrlCanonical.Canonical(string) → string | reject`:
+- Lowercase scheme and punycode host; drop the default port and the fragment; keep the path and query as given apart from `System.Uri`'s documented normalisation.
+- Reject: userinfo, a port other than 80/443, an IP literal, length > 2048, a non-http(s) scheme.
+- The gateway uses it for every set insert and lookup and sends the canonical string; the reader refuses input where `Canonical(x) != x`.
+- Tests: `%2e%2e`, `%41` vs `A`, IDN vs punycode, `HTTP://EX.com:443/`, backslashes, fragment-only difference, userinfo.
+
+**B7. Queries and seeds are leak channels too (M4).** `web_search` query ≤ 200 chars. Every query and every URL is in the card's summary event. Seeds come only from the card's brief (written by a person; the API marks agent-created cards, so a card whose `created_by` is the agent user gets no seeds). The seed list is shown at the owner gate in R4. Risks below say so.
+
+**B8. Keys and scan (M5, L6).** Separate key `~/.aiboard/tools.key` for `aud: tools` tokens. `tool-gw` holds only that key, never `model-gw.key`. The reader key (B3 header) is `~/.aiboard/web-reader.key`. Both are registered with `SecretRedactor`, and their folder is refused by `MountProblem`. Gateway scan covers the presented token and any `aiboard1.` string, raw, hex and base64 at all 3 alignments, percent-decoded. The worker-side `SecretRedactor` pass (B5) covers the worker's real secrets.
+
+**B9. MCP details (M7).**
+- A JSON array body → JSON-RPC error -32600 (batches unsupported). A notification → 202, empty body.
+- Denials are tool results with `isError: true` and a plain reason; JSON-RPC errors are for protocol faults only.
+- `initialize` replies with `2025-11-25` if the client offers it, else the newest version we support.
+- `maxChars` ≤ 40,000 (default 20,000).
+- Tool roles require `bypassPermissions`, and the executor adds `mcp__aiboard__<tool>` names to `--allowedTools`. The validator refuses `permissionMode=none` on a tool role.
+
+**B10. Tests that reach the claims (M8).**
+- Reader `TestAllowCidrs` option works only in Development; compose forces Production and startup refuses the option otherwise.
+- CI positive row, no internet: P3-b's `fake-anthropic` fixture is scripted to emit a `tool_use` for `mcp__aiboard__web_fetch` → real CLI 2.1.126 → `tool-gw` → reader (Development, test CIDR) → a fixture origin container serving an HTML page. Assert the gateway log line, the ingested `tool_call` row, the summary event and the text artifact.
+- A second fixture page triggers the call cap and a no-provenance denial.
+- SearXNG gets a start-only check in CI.
+
+**B11. Validator and executor scope (M9).** Tool roles:
+- provider `docker-claude-cli`/`claude-cli` only, with no fallback to another provider;
+- no `Bash` or `NotebookEdit` (any tool, `echo` included);
+- state `gitBehavior: discard`;
+- used only by untrusted steps.
+The env file and `--mcp-config` are added in `DockerClaudeAgentExecutor` only.
+
+**B12. Smaller items (L1, L2, L4, L5).**
+- V42: look up the V34 kind constraint name in `pg_constraint` before dropping and re-adding it; `tool_call.card_id` FK to `board_card` with cascade; `CardEventKind.Tool`; `kind=tool` events are always untrusted; the UI title for `tool` is "Web tools" (Playwright check).
+- `/healthz` chains: gateway → reader → SearXNG.
+- Order inside the gateway: token → allowlist → call cap → budget → canonical → provenance → scan, then the reader. robots.txt ≤ 500 KB.
+- The slice 4 integration row asserts no squid log line for `tool-gw` (proves `NO_PROXY`).
+
+**R4 (P3-4) must include:** the Research states and `prompts/researcher.md`; UI sources list and seeds at the gate; an injected fixture page; reader-side targets (every sibling service, bridge gateways, `192.168.65.254`, metadata, `host.docker.internal:9333`); a live DNS-rebinding row; a query-exfil row; a call-flood row; the domain-fronting row (P3-b A9); a non-allowed tool name (replaces the Tripo row); "no git, no repo files" (replaces the commit row); the token row stays (`Read /proc/self/environ` sees the run tokens only).
+
 ## Risks
 
-- A GET-only research agent can still leak what it knows through URLs it fetches and through timing (accepted, D18). Its container holds no repo and no real credential; URLs need provenance; tokens are scanned; every URL is on the card.
+- A GET-only research agent can still leak what it knows through URLs it fetches, through search queries (≤ 200 chars each, ≤ budget) sent to public engines from the owner's IP, and through timing (accepted, D18). What it knows is the card's brief and the sections it reads; its container holds no repo and no real credential; URLs need provenance; tokens are scanned; every query and URL is on the card.
 - SearXNG queries public engines from the owner's IP; engines may rate-limit or block. Search results are data, not a guarantee.
 - HTML-to-text quality is basic; good enough for research notes, not a browser.
 - The reader is new network-facing code: the test table is the guard, and the reader never sees credentials.
