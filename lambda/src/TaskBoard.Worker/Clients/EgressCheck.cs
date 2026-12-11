@@ -30,6 +30,11 @@ public sealed class EgressCheck(
     private readonly ProcessRunnerDelegate _run = processRunner ?? ProcessRunner.RunProcessAsync;
     /// <summary>The proxy policy this build expects: docker/egress-proxy/policy-version (a test keeps them equal).</summary>
     public const int RequiredPolicyVersion = 2;
+    /// <summary>
+    /// The version squid applied, written inside the container at start and after each reload by scripts/egress-proxy.ps1.
+    /// Not the bind-mounted <c>policy-version</c>, which can change under a running squid.
+    /// </summary>
+    internal const string AppliedPolicyFile = "/run/aiboard-policy-applied";
     internal const string FixUp = "pwsh scripts/egress-proxy.ps1 up";
     internal static readonly string FixLlmNet = $"docker network connect {AgentRunProfile.LlmNetwork} {AgentRunProfile.ProxyContainer}";
 
@@ -76,7 +81,7 @@ public sealed class EgressCheck(
 
         // A proxy started from an older checkout can still carry a policy that lets Anthropic through (A1).
         var (policyExit, policyOut, _) = await Docker(
-            ["exec", AgentRunProfile.ProxyContainer, "cat", "/etc/aiboard/proxy/policy-version"], cancellationToken);
+            [.. new[] { "exec", AgentRunProfile.ProxyContainer, "cat" }, AppliedPolicyFile], cancellationToken);
         var running = policyExit == 0 && int.TryParse(policyOut.Trim(), out var v) ? v : (int?)null;
         if (running != RequiredPolicyVersion)
             throw Unavailable($"the egress proxy runs {(running is null ? "no readable policy version" : $"policy {running}")}; " +

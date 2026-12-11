@@ -88,7 +88,7 @@ internal static class RunTokenIssuer
         var expires = (clock ?? TimeProvider.System).GetUtcNow() + runLimit + TimeSpan.FromMinutes(10);
         var issued = RunToken.Issue(key, new RunClaims(RunClaims.ModelAudience, run, card, project, "claude", expires));
         // The tripwire and the output redaction then catch it in files, events and commits.
-        SecretRedactor.Register(issued);
+        SecretRedactor.RegisterRolling(issued);
         return issued;
     }
 }
@@ -113,7 +113,56 @@ internal static partial class ModelGatewayErrors
     [GeneratedRegex("""\{\s*"type"\s*:\s*"error"\s*,\s*"error"\s*:\s*\{\s*"type"\s*:\s*"aiboard_gateway"\s*,\s*"message"\s*:\s*"(?<message>[^"]*)""")]
     private static partial Regex WithoutStatus();
 
-    /// <summary>Null when the text holds no gateway error. The text is stderr and stdout joined.</summary>
+    /// <summary>
+    /// Looks only at the CLI's own error surfaces, never at anything an agent can write: stderr; the stream-json
+    /// <c>result</c> event when <c>is_error</c> is true (its <c>result</c> text); and events the CLI marks
+    /// <c>is_api_error_message</c> (their message text). <c>assistant</c> text, <c>user</c> events and tool results
+    /// are ignored, so an agent that echoes the marker (or this repo's source) is not a gateway error.
+    /// </summary>
+    internal static Hit? DetectInOutput(string? stdout, string? stderr)
+    {
+        if (Detect(stderr) is { } fromStderr) return fromStderr;
+        if (string.IsNullOrEmpty(stdout) || !stdout.Contains(Marker, StringComparison.Ordinal)) return null;
+
+        foreach (var raw in stdout.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line[0] != '{' || !line.Contains(Marker, StringComparison.Ordinal)) continue;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                var type = root.TryGetProperty("type", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() : null;
+
+                string? surface = null;
+                if (type == "result" && Flag(root, "is_error") && root.TryGetProperty("result", out var result)
+                    && result.ValueKind == System.Text.Json.JsonValueKind.String)
+                    surface = result.GetString();
+                else if (Flag(root, "is_api_error_message") && type != "user")
+                    surface = MessageText(root);
+
+                if (surface is not null && Detect(surface) is { } hit) return hit;
+            }
+            catch (System.Text.Json.JsonException) { /* not an event line */ }
+        }
+        return null;
+    }
+
+    private static bool Flag(System.Text.Json.JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.True;
+
+    private static string? MessageText(System.Text.Json.JsonElement root)
+    {
+        if (!root.TryGetProperty("message", out var message) || message.ValueKind != System.Text.Json.JsonValueKind.Object
+            || !message.TryGetProperty("content", out var content) || content.ValueKind != System.Text.Json.JsonValueKind.Array)
+            return null;
+        return string.Join("\n", content.EnumerateArray()
+            .Where(b => b.ValueKind == System.Text.Json.JsonValueKind.Object && b.TryGetProperty("text", out var tx) && tx.ValueKind == System.Text.Json.JsonValueKind.String)
+            .Select(b => b.GetProperty("text").GetString()));
+    }
+
+    /// <summary>Null when the text holds no gateway error. Low-level matcher; use <see cref="DetectInOutput"/> on CLI output.</summary>
     internal static Hit? Detect(string? text)
     {
         if (string.IsNullOrEmpty(text) || !text.Contains(Marker, StringComparison.Ordinal)) return null;

@@ -78,6 +78,24 @@ public static class RequestPolicy
     /// <summary>Parses and checks the body. <paramref name="model"/> is the model name for the log (cleaned), when seen.</summary>
     public static Refusal? CheckBody(ReadOnlyMemory<byte> body, out string? model)
     {
+        string? seen = null;
+        try
+        {
+            var refusal = CheckBodyCore(body, out seen);
+            model = seen;
+            return refusal;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException)
+        {
+            // A name or string that is not valid text (a lone surrogate escape such as "\ud800", bad UTF-8) makes the
+            // JSON reader throw when it is read. That is a bad body, not a gateway failure.
+            model = null;
+            return new Refusal(StatusCodes.Status400BadRequest, "refused-body", "the body holds a string that is not valid text");
+        }
+    }
+
+    private static Refusal? CheckBodyCore(ReadOnlyMemory<byte> body, out string? model)
+    {
         model = null;
         JsonDocument doc;
         try

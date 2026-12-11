@@ -48,6 +48,14 @@ jobs:
       - name: Start the egress proxy and the model gateway
         shell: pwsh
         run: pwsh scripts/egress-proxy.ps1 up
+      # The gateway holds the real Claude token, so its container settings are part of the proof, not just its code.
+      - name: Model gateway container is hardened
+        run: |
+          docker inspect aiboard-model-gw --format '{{.HostConfig.ReadonlyRootfs}}|{{json .HostConfig.CapDrop}}|{{.Config.User}}|{{json .HostConfig.PortBindings}}|{{.HostConfig.Privileged}}|{{json .HostConfig.SecurityOpt}}' | tee gw-inspect.txt
+          grep -q '^true|\["ALL"\]|[^|]\+|{}|false|\["no-new-privileges\(:true\)\?"\]$' gw-inspect.txt || { echo "gateway container is not hardened as expected"; exit 1; }
+          user=$(docker inspect aiboard-model-gw --format '{{.Config.User}}'); [ "$user" != "root" ] && [ "$user" != "0" ] || { echo "gateway runs as root"; exit 1; }
+          # EXPOSEd 8080/tcp is listed by docker ps; only a published port shows an arrow.
+          docker ps --filter name=aiboard-model-gw --format '{{.Ports}}' | grep -q -- '->' && { echo "gateway publishes a port"; exit 1; } || true
       - name: Build the sandbox images
         shell: pwsh
         run: |

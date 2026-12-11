@@ -129,13 +129,15 @@ public class EgressCheckTests
     }
 
     [Fact]
-    public async Task PolicyVersion_IsReadFromTheRunningProxy_NotFromThisCheckout()
+    public async Task PolicyVersion_IsTheOneSquidApplied_NotTheBindMountedFile()
     {
         var calls = new List<string[]>();
         await Check(Docker(InternalNet, (0, $"true|{Networks}", ""), calls)).EnsureAsync(false, CancellationToken.None);
 
         var exec = Assert.Single(calls, c => c[0] == "exec");
-        Assert.Equal(["exec", "aiboard-egress-proxy", "cat", "/etc/aiboard/proxy/policy-version"], exec);
+        // Off the mount: the mounted file can change under a running squid, this one is written at start and after a reload.
+        Assert.Equal(["exec", "aiboard-egress-proxy", "cat", "/run/aiboard-policy-applied"], exec);
+        Assert.DoesNotContain(exec, a => a.StartsWith("/etc/aiboard/proxy"));
     }
 
     // ── the model gateway (Claude runs) ──

@@ -14,8 +14,19 @@ public sealed class GatewayOptions
     /// <summary>Test override only: any value other than the default is refused outside Development.</summary>
     public string AnthropicUpstream { get; set; } = DefaultUpstream;
 
+    /// <summary>Requests forwarded at the same time.</summary>
     public int MaxConcurrent { get; set; } = 8;
-    public int MaxBodyBytes { get; set; } = 32 * 1024 * 1024;
+
+    /// <summary>Requests of one run (run token claim) at the same time, under <see cref="MaxConcurrent"/>.</summary>
+    public int MaxPerRun { get; set; } = 3;
+
+    /// <summary>Bodies parsed at the same time: parsing is the memory peak.</summary>
+    public int MaxValidating { get; set; } = 2;
+
+    /// <summary>The whole body must arrive within this many seconds (408 otherwise).</summary>
+    public int BodyReadSeconds { get; set; } = 60;
+
+    public int MaxBodyBytes { get; set; } = 16 * 1024 * 1024;
 
     /// <summary>Upstream read idle limit.</summary>
     public int IdleTimeoutSeconds { get; set; } = 600;
@@ -29,6 +40,7 @@ public sealed class GatewayOptions
         if (!isDevelopment && !string.Equals(upstream.AbsoluteUri.TrimEnd('/'), DefaultUpstream, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException($"ModelGateway:AnthropicUpstream may differ from {DefaultUpstream} only in Development.");
         if (MaxConcurrent < 1) throw new InvalidOperationException("ModelGateway:MaxConcurrent must be at least 1.");
+        if (MaxPerRun < 1 || MaxValidating < 1 || BodyReadSeconds < 1) throw new InvalidOperationException("ModelGateway: MaxPerRun, MaxValidating and BodyReadSeconds must be at least 1.");
         if (MaxBodyBytes < 1024) throw new InvalidOperationException("ModelGateway:MaxBodyBytes is too small.");
         if (IdleTimeoutSeconds < 1) throw new InvalidOperationException("ModelGateway:IdleTimeoutSeconds must be at least 1.");
     }

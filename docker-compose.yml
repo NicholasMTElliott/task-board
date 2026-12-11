@@ -85,7 +85,9 @@ services:
     profiles: ["agents"]  # a bare `docker compose up -d` never creates or recreates it; scripts/egress-proxy.ps1 passes --profile agents
     restart: unless-stopped
     user: proxy
-    entrypoint: ["/usr/sbin/squid"]
+    # The applied policy version is copied OFF the bind mount at start (and by egress-proxy.ps1 after each reload): the mount can
+    # change under a running squid, this file says what squid actually loaded. EgressCheck reads it.
+    entrypoint: ["/bin/sh", "-c", "cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied && exec /usr/sbin/squid \"$$@\"", "--"]
     command: ["-f", "/etc/aiboard/proxy/squid.conf", "-NYC"]
     volumes:
       - ./docker/egress-proxy:/etc/aiboard/proxy:ro  # config comes from the checkout that ran `up`
@@ -140,7 +142,7 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
-    mem_limit: 512m
+    mem_limit: 768m
     logging:
       driver: json-file
       options:

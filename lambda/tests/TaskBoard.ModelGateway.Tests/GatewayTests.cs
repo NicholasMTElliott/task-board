@@ -408,12 +408,174 @@ public class GatewayTests
         var first = Send(f, Post(GoodBody, f.Token()));
         while (true) { lock (f.Seen) { if (f.Seen.Count > 0) break; } await Task.Delay(10); }
 
-        var (status, body, _) = await Send(f, Post(GoodBody, f.Token()));
+        var (status, body, response) = await Send(f, Post(GoodBody, f.Token()));
         Assert.Equal((HttpStatusCode)429, status);
         Assert.Equal("aiboard_gateway", ErrorType(body));
+        // The one gateway answer worth retrying: the worker's retry-later handling, and the CLI's own, see "retry".
+        Assert.Equal("true", response.Headers.GetValues("x-should-retry").Single());
+        Assert.Equal("5", response.Headers.GetValues("retry-after").Single());
 
         gate.SetResult();
         Assert.Equal(HttpStatusCode.OK, (await first).Status);
+    }
+
+    [Fact]
+    public async Task PerRunCap_OneRunCannotHoldTheGateway_AnotherRunStillPasses()
+    {
+        using var f = new GatewayFactory(settings: new() { ["ModelGateway:MaxPerRun"] = "1" });
+        var gate = new TaskCompletionSource();
+        f.Upstream = async (_, _) =>
+        {
+            await gate.Task;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        };
+        var first = Send(f, Post(GoodBody, f.Token(run: "run-a")));
+        while (true) { lock (f.Seen) { if (f.Seen.Count > 0) break; } await Task.Delay(10); }
+
+        var (status, _, response) = await Send(f, Post(GoodBody, f.Token(run: "run-a")));
+        Assert.Equal((HttpStatusCode)429, status);
+        Assert.Equal("5", response.Headers.GetValues("retry-after").Single());
+
+        var other = Send(f, Post(GoodBody, f.Token(run: "run-b")));
+        while (true) { lock (f.Seen) { if (f.Seen.Count > 1) break; } await Task.Delay(10); }
+        gate.SetResult();
+        Assert.Equal(HttpStatusCode.OK, (await first).Status);
+        Assert.Equal(HttpStatusCode.OK, (await other).Status);
+
+        // The count came back down: run-a may send again.
+        f.Upstream = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+        Assert.Equal(HttpStatusCode.OK, (await Send(f, Post(GoodBody, f.Token(run: "run-a")))).Status);
+    }
+
+    [Fact]
+    public async Task ARefusedBody_NeverTakesAForwardingSlot()
+    {
+        // One slot, held by a request that waits upstream; bad bodies are still answered as bad bodies (403), not 429.
+        using var f = new GatewayFactory(settings: new() { ["ModelGateway:MaxConcurrent"] = "1" });
+        var gate = new TaskCompletionSource();
+        f.Upstream = async (_, _) =>
+        {
+            await gate.Task;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        };
+        var first = Send(f, Post(GoodBody, f.Token()));
+        while (true) { lock (f.Seen) { if (f.Seen.Count > 0) break; } await Task.Delay(10); }
+
+        var (status, _, _) = await Send(f, Post("{\"mcp_servers\":[]}", f.Token()));
+        Assert.Equal(HttpStatusCode.Forbidden, status);
+
+        gate.SetResult();
+        await first;
+    }
+
+    [Fact]
+    public async Task SlowBody_Is408_GatewayShaped()
+    {
+        using var f = new GatewayFactory(settings: new() { ["ModelGateway:BodyReadSeconds"] = "1" });
+        // A sender that never finishes its body (the test filter swaps the request body for a stream that stalls until cancelled).
+        var (status, body, response) = await Send(f, Post(GoodBody, f.Token(), r => r.Headers.TryAddWithoutValidation("x-test-body-fault", "stall")));
+
+        Assert.Equal(HttpStatusCode.RequestTimeout, status);
+        Assert.Equal("aiboard_gateway", ErrorType(body));
+        Assert.Equal("false", response.Headers.GetValues("x-should-retry").Single());
+        Assert.Empty(f.Seen);
+    }
+
+    [Fact]
+    public async Task ChunkedBodyOverTheLimit_Is413()
+    {
+        using var f = new GatewayFactory(settings: new() { ["ModelGateway:MaxBodyBytes"] = "2048" });
+        var big = new MemoryStream(Encoding.UTF8.GetBytes("{\"model\":\"" + new string('a', 5000) + "\"}"));
+        var request = Post("", f.Token());
+        request.Content = new StreamContent(new NonSeekable(big));
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        request.Headers.TransferEncodingChunked = true;
+
+        var (status, _, _) = await Send(f, request);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, status);
+        Assert.Empty(f.Seen);
+    }
+
+    [Fact]
+    public async Task KestrelBodyLimitOnAChunkedBody_Is413_NotAnUpstreamFailure()
+    {
+        using var f = new GatewayFactory();
+        var (status, body, _) = await Send(f, Post(GoodBody, f.Token(), r => r.Headers.TryAddWithoutValidation("x-test-body-fault", "413")));
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, status);
+        Assert.Equal("aiboard_gateway", ErrorType(body));
+        Assert.Contains("\"verdict\":\"refused-body\"", f.Log.ToString());
+        Assert.DoesNotContain("upstream-error", f.Log.ToString());
+        Assert.Empty(f.Seen);
+    }
+
+    [Theory]
+    [InlineData("{\"\\ud800\":1}")]
+    [InlineData("{\"model\":\"\\ud800\"}")]
+    [InlineData("{\"messages\":[{\"role\":\"user\",\"content\":\"\\udc00\"}],\"metadata\":{\"\\ud83d\":1}}")]
+    public async Task LoneSurrogates_AreABadBody_400_NotAGatewayFailure(string body)
+    {
+        using var f = new GatewayFactory();
+        var (status, text, response) = await Send(f, Post(body, f.Token()));
+
+        Assert.Equal(HttpStatusCode.BadRequest, status);
+        Assert.Equal("aiboard_gateway", ErrorType(text));
+        Assert.Equal("false", response.Headers.GetValues("x-should-retry").Single());
+        Assert.Contains("\"verdict\":\"refused-body\"", f.Log.ToString());
+        Assert.DoesNotContain("\"verdict\":\"forwarded\"", f.Log.ToString());
+        Assert.Empty(f.Seen);
+    }
+
+    [Fact]
+    public async Task AnUnforeseenFailure_Is500_GatewayShaped_AndNeverLoggedAsForwarded()
+    {
+        using var f = new GatewayFactory();
+        f.Upstream = (_, _) => throw new InvalidOperationException("surprise");
+
+        var (status, body, _) = await Send(f, Post(GoodBody, f.Token()));
+
+        Assert.Equal(HttpStatusCode.InternalServerError, status);
+        Assert.Equal("aiboard_gateway", ErrorType(body));
+        Assert.DoesNotContain("\"verdict\":\"forwarded\"", f.Log.ToString());
+        Assert.Contains("\"verdict\":\"error\"", f.Log.ToString());
+    }
+
+    [Fact]
+    public async Task UpstreamFailure_IsLoggedAsAnUpstreamError_NotForwarded()
+    {
+        using var f = new GatewayFactory();
+        f.Upstream = (_, _) => throw new HttpRequestException("boom");
+
+        await Send(f, Post(GoodBody, f.Token()));
+
+        Assert.DoesNotContain("\"verdict\":\"forwarded\"", f.Log.ToString());
+        Assert.Contains("\"verdict\":\"upstream-error\"", f.Log.ToString());
+    }
+
+    [Fact]
+    public void Defaults_AreTheReviewedLimits()
+    {
+        var o = new GatewayOptions();
+        Assert.Equal(16 * 1024 * 1024, o.MaxBodyBytes);
+        Assert.Equal(8, o.MaxConcurrent);
+        Assert.Equal(3, o.MaxPerRun);
+        Assert.Equal(2, o.MaxValidating);
+        Assert.Equal(60, o.BodyReadSeconds);
+    }
+
+    private sealed class NonSeekable(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, Math.Min(count, 512));
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // ---- log ----

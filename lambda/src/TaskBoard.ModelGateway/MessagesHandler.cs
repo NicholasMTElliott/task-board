@@ -22,7 +22,12 @@ public sealed class MessagesHandler(
     private static readonly string[] ForwardedResponseHeaders = ["request-id", "retry-after", "x-should-retry"];
 
     private readonly GatewayOptions _options = options.Value;
+    // Forwarding slots (held only from the upstream call to the end of the answer).
     private readonly SemaphoreSlim _inFlight = new(options.Value.MaxConcurrent, options.Value.MaxConcurrent);
+    // Parsing a body into a JsonDocument is the memory peak: only a few at a time.
+    private readonly SemaphoreSlim _validation = new(options.Value.MaxValidating, options.Value.MaxValidating);
+    // Requests per run token claim `run` (from the first byte read to the end of the answer).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _perRun = new();
 
     public async Task HandleAsync(HttpContext context)
     {
@@ -32,8 +37,10 @@ public sealed class MessagesHandler(
         string? model = null;
         long requestBytes = 0, responseBytes = 0;
         var status = 0;
-        var verdict = "forwarded";
+        // Becomes "forwarded" only once the upstream has answered; anything that ends otherwise is an error.
+        var verdict = "error";
         string? reason = null;
+        var runCounted = false;
 
         async Task Refuse(Refusal r)
         {
@@ -61,12 +68,14 @@ public sealed class MessagesHandler(
             }
             claims = authClaims;
 
-            if (!_inFlight.Wait(0))
+            // One run may not hold the gateway: a few requests at a time per run token.
+            if (_perRun.AddOrUpdate(claims.Run, 1, (_, n) => n + 1) > _options.MaxPerRun)
             {
-                await Refuse(new Refusal(429, "refused-limit", "too many requests in flight"));
+                _perRun.AddOrUpdate(claims.Run, 0, (_, n) => n - 1);
+                await Refuse(RetryLater("too many requests in flight for this run"));
                 return;
             }
-            entered = true;
+            runCounted = true;
 
             if (RequestPolicy.CheckHeaders(request) is { } headerRefusal) { await Refuse(headerRefusal); return; }
 
@@ -75,7 +84,28 @@ public sealed class MessagesHandler(
                 await Refuse(new Refusal(413, "refused-body", "the body is larger than the limit"));
                 return;
             }
-            body = await PooledBody.ReadAsync(request.Body, _options.MaxBodyBytes, context.RequestAborted);
+
+            // The whole body must arrive within the deadline (a slow sender must not hold memory for long).
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted))
+            {
+                deadline.CancelAfter(TimeSpan.FromSeconds(_options.BodyReadSeconds));
+                try
+                {
+                    body = await PooledBody.ReadAsync(request.Body, _options.MaxBodyBytes, request.ContentLength, deadline.Token);
+                }
+                catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+                {
+                    await Refuse(new Refusal(408, "refused-body", "the request body did not arrive in time"));
+                    return;
+                }
+                // Kestrel enforces its own limit on a chunked body: a BadHttpRequestException (an IOException) is not an upstream failure.
+                catch (Microsoft.AspNetCore.Http.BadHttpRequestException ex)
+                {
+                    await Refuse(new Refusal(ex.StatusCode == 408 ? 408 : 413, "refused-body",
+                        ex.StatusCode == 408 ? "the request body did not arrive in time" : "the body is larger than the limit"));
+                    return;
+                }
+            }
             if (body is null)
             {
                 await Refuse(new Refusal(413, "refused-body", "the body is larger than the limit"));
@@ -83,7 +113,20 @@ public sealed class MessagesHandler(
             }
             requestBytes = body.Length;
 
-            if (RequestPolicy.CheckBody(body.Memory, out model) is { } bodyRefusal) { await Refuse(bodyRefusal); return; }
+            // Parsing is the memory peak: a small gate, taken only now that the bytes are in hand.
+            await _validation.WaitAsync(context.RequestAborted);
+            Refusal? bodyRefusal;
+            try { bodyRefusal = RequestPolicy.CheckBody(body.Memory, out model); }
+            finally { _validation.Release(); }
+            if (bodyRefusal is not null) { await Refuse(bodyRefusal); return; }
+
+            // The forwarding slot comes last, so a body that is refused never occupies one.
+            if (!_inFlight.Wait(0))
+            {
+                await Refuse(RetryLater("too many requests in flight"));
+                return;
+            }
+            entered = true;
 
             using var forward = new HttpRequestMessage(HttpMethod.Post, UpstreamUri(request.QueryString.Value));
             forward.Content = new ReadOnlyMemoryContent(body.Memory);
@@ -111,6 +154,7 @@ public sealed class MessagesHandler(
             using (response)
             {
                 status = (int)response.StatusCode;
+                verdict = "forwarded";
                 context.Response.StatusCode = status;
                 if (response.Content.Headers.ContentType is { } ct) context.Response.ContentType = ct.ToString();
                 foreach (var name in ForwardedResponseHeaders)
@@ -138,9 +182,20 @@ public sealed class MessagesHandler(
             if (context.Response.HasStarted) context.Abort();
             else await WriteGatewayErrorAsync(context.Response, 502, "the upstream request failed");
         }
+        catch (Exception ex)
+        {
+            // Anything unforeseen is a gateway-shaped 500, never a Kestrel 500 page and never logged as forwarded.
+            verdict = "error";
+            reason = ex.GetType().Name;
+            status = 500;
+            if (context.Response.HasStarted) context.Abort();
+            else await WriteGatewayErrorAsync(context.Response, 500, "the gateway failed to handle the request");
+        }
         finally
         {
             if (entered) _inFlight.Release();
+            if (runCounted && claims is not null) _perRun.AddOrUpdate(claims.Run, 0, (_, n) => n - 1);
+            if (claims is not null && _perRun.TryGetValue(claims.Run, out var left) && left <= 0) _perRun.TryRemove(new KeyValuePair<string, int>(claims.Run, left));
             body?.Dispose();
             log.Write(new LogEntry(verdict, reason, status == 0 ? context.Response.StatusCode : status, request.Method,
                 request.Path.Value ?? "", claims?.Run, claims?.Card, claims?.Project, model,
@@ -219,12 +274,17 @@ public sealed class MessagesHandler(
         return (verdict.Claims, "ok");
     }
 
+    private static Refusal RetryLater(string message) => new(StatusCodes.Status429TooManyRequests, "refused-limit", message);
+
     internal static async Task WriteGatewayErrorAsync(HttpResponse response, int status, string message)
     {
         if (response.HasStarted) return;
         response.StatusCode = status;
         response.ContentType = "application/json";
-        response.Headers["x-should-retry"] = "false";
+        // 429 is the one gateway answer that is worth retrying at once; everything else says do not.
+        var retryable = status == StatusCodes.Status429TooManyRequests;
+        response.Headers["x-should-retry"] = retryable ? "true" : "false";
+        if (retryable) response.Headers["retry-after"] = "5";
         await response.WriteAsync(JsonSerializer.Serialize(new
         {
             type = "error",
@@ -237,14 +297,31 @@ public sealed class MessagesHandler(
 internal sealed class PooledBody : IDisposable
 {
     private byte[] _buffer;
-    private PooledBody(byte[] buffer, int length) { _buffer = buffer; Length = length; }
+    private readonly bool _pooled;
+    private PooledBody(byte[] buffer, int length, bool pooled = true) { _buffer = buffer; Length = length; _pooled = pooled; }
 
     public int Length { get; }
     public ReadOnlyMemory<byte> Memory => _buffer.AsMemory(0, Length);
 
-    /// <summary>Null when the body is longer than <paramref name="max"/>.</summary>
-    public static async Task<PooledBody?> ReadAsync(Stream stream, int max, CancellationToken ct)
+    /// <summary>
+    /// Null when the body is longer than <paramref name="max"/>. With a declared <paramref name="contentLength"/> the buffer
+    /// is exactly that size (a pool bucket could be twice as large); a chunked body grows in pooled steps up to the cap.
+    /// </summary>
+    public static async Task<PooledBody?> ReadAsync(Stream stream, int max, long? contentLength, CancellationToken ct)
     {
+        if (contentLength is { } declared && declared >= 0 && declared <= max)
+        {
+            var exact = GC.AllocateUninitializedArray<byte>((int)declared);
+            var got = 0;
+            while (got < exact.Length)
+            {
+                var n = await stream.ReadAsync(exact.AsMemory(got), ct);
+                if (n == 0) break;
+                got += n;
+            }
+            return new PooledBody(exact, got, pooled: false);
+        }
+
         // Read at most max + 1 bytes: the extra byte is how "too large" is told from "exactly the limit".
         var cap = (long)max + 1;
         byte[]? buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -281,6 +358,6 @@ internal sealed class PooledBody : IDisposable
     {
         var b = _buffer;
         _buffer = null!;
-        if (b is not null) ArrayPool<byte>.Shared.Return(b);
+        if (b is not null && _pooled) ArrayPool<byte>.Shared.Return(b);
     }
 }

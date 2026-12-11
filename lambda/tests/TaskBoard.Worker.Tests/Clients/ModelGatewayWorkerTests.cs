@@ -146,6 +146,82 @@ public class ModelGatewayWorkerTests : IDisposable
         else Assert.Equal(502, hit!.Value.Status); // marker seen but no readable object: treated as unavailable, retried
     }
 
+    // ── only the CLI's own error surfaces count (M2) ──
+
+    private const string Obj = "{\\\"type\\\":\\\"error\\\",\\\"error\\\":{\\\"type\\\":\\\"aiboard_gateway\\\",\\\"message\\\":\\\"unauthorized: expired\\\"}}";
+
+    [Fact]
+    public void DetectInOutput_ResultEventWithIsError_Counts()
+    {
+        var stdout = "{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 401 " + Obj + "\"}";
+        Assert.Equal(401, ModelGatewayErrors.DetectInOutput(stdout, "")!.Value.Status);
+    }
+
+    [Fact]
+    public void DetectInOutput_ApiErrorMessageEvent_Counts()
+    {
+        var stdout = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"API Error: 503 " + Obj + "\"}]},\"is_api_error_message\":true}";
+        Assert.Equal(503, ModelGatewayErrors.DetectInOutput(stdout, "")!.Value.Status);
+    }
+
+    [Fact]
+    public void DetectInOutput_Stderr_Counts()
+    {
+        var plain = "API Error: 502 {\"type\":\"error\",\"error\":{\"type\":\"aiboard_gateway\",\"message\":\"x\"}}";
+        Assert.Equal(502, ModelGatewayErrors.DetectInOutput("", plain)!.Value.Status);
+    }
+
+    [Theory]
+    [InlineData("user")]        // a tool result: whatever a Bash command printed
+    [InlineData("assistant")]   // the model's own text
+    [InlineData("system")]
+    public void DetectInOutput_AgentControlledEvents_AreIgnored(string type)
+    {
+        var content = type == "user"
+            ? "[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"" + Obj + "\"}]"
+            : "[{\"type\":\"text\",\"text\":\"" + Obj + "\"}]";
+        var stdout = "{\"type\":\"" + type + "\",\"message\":{\"content\":" + content + "}}";
+        Assert.Null(ModelGatewayErrors.DetectInOutput(stdout, ""));
+    }
+
+    [Fact]
+    public void DetectInOutput_ResultEventThatIsNotAnError_IsIgnored()
+    {
+        var stdout = "{\"type\":\"result\",\"is_error\":false,\"result\":\"I printed " + Obj + "\"}";
+        Assert.Null(ModelGatewayErrors.DetectInOutput(stdout, ""));
+    }
+
+    [Fact]
+    public void DetectInOutput_AUserEventCannotImpersonateTheFlag()
+    {
+        var stdout = "{\"type\":\"user\",\"is_api_error_message\":true,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"" + Obj + "\"}]}}";
+        Assert.Null(ModelGatewayErrors.DetectInOutput(stdout, ""));
+    }
+
+    // ── run tokens do not pile up in the redactor (L2) ──
+
+    [Fact]
+    public void RollingWindow_ForgetsTheOldest_KeepsTheNewest()
+    {
+        var set = new SecretRedactor.RollingWindowSet(3);
+        Assert.Empty(set.Add("a"));
+        Assert.Empty(set.Add("b"));
+        Assert.Empty(set.Add("c"));
+        Assert.Equal(["a"], set.Add("d"));
+        Assert.Equal(["b"], set.Add("d"));
+        Assert.Equal(["c"], set.Add("e"));
+        Assert.Empty(set.Add("f")); // the older "d" falls out, but a second "d" is still inside: not forgotten
+    }
+
+    [Fact]
+    public void RunTokens_AreRegisteredRolling_AndRedactedWhileInTheWindow()
+    {
+        var token = "aiboard1.rolling-" + Guid.NewGuid().ToString("N") + ".sig";
+        SecretRedactor.RegisterRolling(token);
+        Assert.Equal("x [REDACTED] y", SecretRedactor.Redact($"x {token} y"));
+        Assert.Equal(256, SecretRedactor.RollingWindow);
+    }
+
     // ── startup rules ──
 
     [Theory]

@@ -166,6 +166,10 @@ public class EgressProxyConfigTests
         Assert.Contains("rotate-key", script);
         Assert.Contains("the model gateway is not started", script);
         Assert.Contains("--force-recreate", script);
+        // M1: the script reads and writes the applied version in /run, never the bind-mounted file.
+        Assert.Contains("cat /run/aiboard-policy-applied", script);
+        Assert.Contains("cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied", script);
+        Assert.DoesNotContain("cat /etc/aiboard/proxy/policy-version", script);
     }
 
     [Fact]
@@ -194,6 +198,8 @@ public class EgressProxyConfigTests
         Assert.Contains("./docker/egress-proxy:/etc/aiboard/proxy:ro", svc);
         Assert.DoesNotMatch(@"egress-proxy/[a-z.-]+\.(conf|txt):", svc);
         Assert.Contains("\"-f\", \"/etc/aiboard/proxy/squid.conf\"", svc);
+        // The applied policy version is copied off the mount at start (M1), then squid takes over as PID 1.
+        Assert.Contains("cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied && exec /usr/sbin/squid", svc);
         Assert.Contains("pids_limit:", svc);
         Assert.Contains("mem_limit:", svc);
         Assert.Matches(@"networks:\n\s+- agents\n\s+- egress", svc);
@@ -222,7 +228,7 @@ public class EgressProxyConfigTests
         Assert.DoesNotContain("cap_add", svc);
         Assert.Contains("no-new-privileges", svc);
         Assert.Contains("pids_limit:", svc);
-        Assert.Contains("mem_limit: 512m", svc);
+        Assert.Contains("mem_limit: 768m", svc);
         Assert.Contains("ASPNETCORE_ENVIRONMENT: Production", svc);
         Assert.Matches(@"max-size: ""10m""", svc);
         Assert.Matches(@"networks:\n\s+- agents\n\s+- egress", svc);

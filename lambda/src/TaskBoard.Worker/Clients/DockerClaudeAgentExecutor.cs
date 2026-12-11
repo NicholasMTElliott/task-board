@@ -23,6 +23,11 @@ public sealed class DockerClaudeAgentExecutor(
 
     private const string DockerExecutable = "docker";
 
+    /// <summary>Gateway-unavailable runs in a row per card; the next one after this many becomes an ordinary error.</summary>
+    internal const int MaxConsecutiveGatewayRetries = 3;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> GatewayRetries = new();
+    internal static void ResetGatewayRetries() => GatewayRetries.Clear();
+
     // Claude CLI is installed at this path inside the aiboard-sandbox image.
     private const string ContainerClaudeExecutable = "claude";
 
@@ -158,18 +163,31 @@ public sealed class DockerClaudeAgentExecutor(
             // setup is not ready, so the card stays and is retried. 403: the gateway refused what the agent sent (a
             // field, a tool type, a beta): an in-band ERROR naming it, never a role fallback.
             if (!IsDockerExitCode(exitCode) && (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-                && ModelGatewayErrors.Detect(stderr + "\n" + stdout) is { } gatewayError)
+                && ModelGatewayErrors.DetectInOutput(stdout, stderr) is { } gatewayError)
             {
                 logger.LogWarning("Model gateway answered {Status} for card {CardId}: {Message}",
                     gatewayError.Status, context.TargetCardId, gatewayError.Message);
                 if (gatewayError.Unavailable)
+                {
+                    // Retry later, but not forever: after MaxConsecutiveGatewayRetries in a row the ordinary error path takes over.
+                    var attempts = GatewayRetries.AddOrUpdate(context.TargetCardId, 1, (_, n) => n + 1);
+                    if (attempts > MaxConsecutiveGatewayRetries)
+                    {
+                        GatewayRetries.TryRemove(context.TargetCardId, out _);
+                        throw new InvalidOperationException(
+                            $"The model gateway failed {attempts - 1} runs of this card in a row ({gatewayError.Status}: {gatewayError.Message}). " +
+                            "Giving up so the card goes to Error; fix the gateway (pwsh scripts/egress-proxy.ps1 status) and move it back.");
+                    }
                     throw new ModelGatewayUnavailableException(
                         $"The model gateway could not serve the run ({gatewayError.Status}: {gatewayError.Message}). " +
                         "Check that it is healthy and that ~/.aiboard/claude.env is valid: pwsh scripts/egress-proxy.ps1 status; reconfigure.");
+                }
+                GatewayRetries.TryRemove(context.TargetCardId, out _);
                 return new AgentResult(AgentOutcome.ERROR,
                     $"The model gateway refused the request ({gatewayError.Status}): {gatewayError.Message}. " +
                     "A new Claude CLI field or tool may need the gateway allowlist extended (docs/DockerSandbox.md, \"Model gateway\").");
             }
+            GatewayRetries.TryRemove(context.TargetCardId, out _); // a run with no gateway error ends the streak
 
             if (exitCode != 0)
             {

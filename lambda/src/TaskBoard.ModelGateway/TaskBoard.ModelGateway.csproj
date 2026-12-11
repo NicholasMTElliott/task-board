@@ -13,6 +13,12 @@
     <InternalsVisibleTo Include="TaskBoard.ModelGateway.Tests" />
   </ItemGroup>
 
+  <!-- The log-level settings ship with the published app only. Copied to the build output they would overwrite the appsettings.json
+       of any project that references this one (the Worker tests do, to read RequestPolicy). -->
+  <ItemGroup>
+    <Content Update="appsettings.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <!-- HttpClient would add a traceparent header to every upstream request; only allowlisted headers may leave. -->
   <ItemGroup>
     <RuntimeHostConfigurationOption Include="System.Net.Http.EnableActivityPropagation" Value="false" />

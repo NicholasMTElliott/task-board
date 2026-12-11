@@ -831,11 +831,8 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
         }
     }
 
-    private static readonly string[] AllowedBodyKeys =
-        ["model", "messages", "system", "max_tokens", "metadata", "stream", "thinking", "tools", "tool_choice", "temperature", "top_p", "top_k",
-         "stop_sequences", "context_management", "output_config"];
-
-    private static string[] RequestPolicyKeys() => AllowedBodyKeys;
+    // The gateway's own allowlist, not a copy of it.
+    private static IReadOnlySet<string> RequestPolicyKeys() => TaskBoard.ModelGateway.RequestPolicy.TopLevelKeys;
 
     // ── row 13: the local-model rule of the SHIPPED squid.conf (A8) ──
     // Tested on a throwaway squid with the repo's real config and a fake model host (aliases llama-server and llm-proxy) on a

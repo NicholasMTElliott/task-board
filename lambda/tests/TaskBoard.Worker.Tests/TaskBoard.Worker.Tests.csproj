@@ -21,6 +21,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\TaskBoard.Worker\TaskBoard.Worker.csproj" />
+    <!-- AgentIsolationTests compares what the real CLI sends with the gateway's own allowlist (RequestPolicy). -->
+    <ProjectReference Include="..\..\src\TaskBoard.ModelGateway\TaskBoard.ModelGateway.csproj" />
   </ItemGroup>
 
   <!-- Versioned CLI stdout fixtures used by *ParserCorpusTests to pin parser

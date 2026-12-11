@@ -127,6 +127,9 @@ function Invoke-SquidParse {
 function Invoke-SquidReload {
     docker exec -u proxy $name squid -k reconfigure 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { Stop-Script 'squid -k reconfigure failed. Is the proxy running? (pwsh scripts/egress-proxy.ps1 up)' }
+    # Squid accepted the config (parse ran first) and re-read it: record the version it now runs, off the bind mount.
+    docker exec -u proxy $name sh -c 'cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { Stop-Script 'Could not record the applied policy version in the proxy.' }
 }
 
 function Invoke-LogRotate([switch]$Force) {
@@ -144,7 +147,8 @@ function Invoke-LogRotate([switch]$Force) {
 function Get-PolicyVersion { return (Get-Content -Raw -LiteralPath (Join-Path $root 'docker/egress-proxy/policy-version')).Trim() }
 
 function Get-RunningPolicyVersion {
-    $v = docker exec $name cat /etc/aiboard/proxy/policy-version 2>$null
+    # The version squid applied (written by the container start and by Invoke-SquidReload), not the bind-mounted file.
+    $v = docker exec $name cat /run/aiboard-policy-applied 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     return ("$v").Trim()
 }
@@ -191,13 +195,30 @@ function Write-KeyFile([string]$path, [string]$text) {
     Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 
+function Test-KeyFolderMode([string]$path) {
+    # The key file itself is 0644 (the non-root gateway must read it), so the folder is what keeps other users out.
+    if ($IsWindows) { return }
+    $dir = Split-Path -Parent $path
+    try {
+        $mode = [IO.File]::GetUnixFileMode($dir)
+        $others = [IO.UnixFileMode]::GroupRead -bor [IO.UnixFileMode]::GroupWrite -bor [IO.UnixFileMode]::GroupExecute -bor
+            [IO.UnixFileMode]::OtherRead -bor [IO.UnixFileMode]::OtherWrite -bor [IO.UnixFileMode]::OtherExecute
+        if (($mode -band $others) -ne 0) {
+            Write-Warning "$dir is accessible to other users ($mode); the run-token key inside it is world-readable. Other users could mint agent tokens. Fix: chmod 700 '$dir'"
+        }
+    }
+    catch { Write-Warning "Could not check the permissions of $dir ($($_.Exception.GetType().Name))." }
+}
+
 function Initialize-KeyFile {
     $path = Get-KeyPath
     if (-not (Test-Path -LiteralPath $path)) {
         Write-KeyFile $path (New-KeyText)
         Write-Host "    Created the run-token key: $path"
+        Test-KeyFolderMode $path
         return $path
     }
+    Test-KeyFolderMode $path
     $problem = Get-KeyFileProblem $path
     if ($problem) { Stop-Script "$path cannot be used: $problem. Delete it and run this script again to create a new one (running agents lose their tokens)." }
     return $path
@@ -294,8 +315,9 @@ function Invoke-ProxyUp {
         $flags = @('--profile', 'agents', 'up', '-d', '--wait', '--wait-timeout', '60')
         # A proxy started from another checkout (or an older one) can carry an old policy: recreate it from this one.
         $running = Get-RunningPolicyVersion
-        if ($null -ne $running -and $running -ne (Get-PolicyVersion)) {
-            Write-Host "    The proxy runs policy $running; this checkout expects $(Get-PolicyVersion). Recreating it."
+        # An existing container that reports no applied version predates the applied-version file: recreate it too.
+        if ($null -ne (Get-ProxyNetworks) -and ($null -eq $running -or $running -ne (Get-PolicyVersion))) {
+            Write-Host "    The proxy runs policy $(if ($running) { $running } else { 'unknown' }); this checkout expects $(Get-PolicyVersion). Recreating it."
             $flags += '--force-recreate'
         }
         $out = docker compose @flags egress-proxy 2>&1 | ForEach-Object { "$_" }

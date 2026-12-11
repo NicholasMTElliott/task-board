@@ -7,7 +7,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(k =>
 {
     k.AddServerHeader = false;
-    k.Limits.MaxRequestBodySize = 32 * 1024 * 1024;
+    k.Limits.MaxRequestBodySize = new GatewayOptions().MaxBodyBytes; // 16 MB; the handler enforces the configured value too
     k.ConfigureEndpointDefaults(o => o.Protocols = HttpProtocols.Http1);
 });
 

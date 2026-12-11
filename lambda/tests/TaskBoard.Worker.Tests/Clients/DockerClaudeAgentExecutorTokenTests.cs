@@ -22,6 +22,7 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         _workspace = Path.Combine(_dir, "ws");
         Directory.CreateDirectory(_workspace);
         File.WriteAllText(Path.Combine(_workspace, "system.md"), "# System");
+        DockerClaudeAgentExecutor.ResetGatewayRetries();
     }
 
     public void Dispose()
@@ -475,6 +476,62 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         var executor = Executor(Fixed(1, "", bare));
 
         await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AgentEchoingTheMarker_InAToolResultOrAssistantText_IsNotAGatewayError()
+    {
+        // An agent can print anything, including this repo's own source: only the CLI's own error surfaces count.
+        var echo = Gw401.Replace("\"", "\\\"");
+        var stdout =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"" + echo + "\"}]}}\n" +
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"" + echo + "\"}]}}\n" +
+            "{\"type\":\"result\",\"is_error\":false,\"result\":\"" + echo + "\"}";
+        var executor = Executor(Fixed(1, stdout, "plain failure"));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        Assert.IsNotType<ModelGatewayUnavailableException>(ex);
+    }
+
+    [Fact]
+    public async Task CliApiErrorMessageEvent_IsAGatewayError()
+    {
+        var stdout = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Failed to authenticate. " +
+                     Gw401.Replace("\"", "\\\"") + "\"}]},\"is_api_error_message\":true,\"api_error_status\":401}";
+        var executor = Executor(Fixed(1, stdout, ""));
+
+        await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GatewayUnavailable_ThreeInARow_ThenTheOrdinaryErrorPath()
+    {
+        var executor = Executor(Fixed(1, "", Gw503));
+        for (var i = 0; i < DockerClaudeAgentExecutor.MaxConsecutiveGatewayRetries; i++)
+            await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+
+        Assert.IsNotType<ModelGatewayUnavailableException>(ex);
+        Assert.IsNotAssignableFrom<AgentEnvironmentUnavailableException>(ex);
+        Assert.Contains("in a row", ex.Message);
+        // The streak starts over after giving up.
+        await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AGoodRun_EndsTheStreak()
+    {
+        var bad = Executor(Fixed(1, "", Gw503));
+        var good = Executor(Fixed(0, CompleteStdout("ok"), ""));
+        for (var i = 0; i < 2; i++)
+            await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => bad.ExecuteAsync(Context(), CancellationToken.None));
+        await good.ExecuteAsync(Context(), CancellationToken.None);
+
+        // Three more are all still "retry later": the streak began again.
+        for (var i = 0; i < DockerClaudeAgentExecutor.MaxConsecutiveGatewayRetries; i++)
+            await Assert.ThrowsAsync<ModelGatewayUnavailableException>(() => bad.ExecuteAsync(Context(), CancellationToken.None));
     }
 
     [Fact]
