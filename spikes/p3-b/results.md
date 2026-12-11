@@ -1,0 +1,27 @@
+# Spike 3b.0: model gateway (2026-12-11)
+
+Setup: `gw.mjs` (node 22, no deps) in a container on `aiboard-egress` + `aiboard-agents`, real token from `--env-file ~/.aiboard/claude.env` (Docker read it; never printed or logged). Agent container: hardened flags as `AgentRunProfile` (internal `aiboard-agents`, dead DNS, read-only root, no caps, tmpfs), `ANTHROPIC_BASE_URL=http://aiboard-spike-gw:8080`, `CLAUDE_CODE_OAUTH_TOKEN=aiboard-run-<32 hex>` (a dummy per-run value, not token-shaped), `NO_PROXY` including the gateway. The gateway checks `Authorization: Bearer <run token>`, replaces it with the real token, forwards to `api.anthropic.com`, and logs header names, `anthropic-beta`, model and tool types only.
+
+## Results
+
+| # | Question | Result |
+|---|---|---|
+| 1 | Claude CLI with a dummy, non-token-shaped `CLAUDE_CODE_OAUTH_TOKEN` + `ANTHROPIC_BASE_URL` | **Works.** 2.1.336 (local compose image) and 2.1.126 (pinned, `scripts/build-sandbox.ps1 -Tag 2.1.126`). No local shape check. `init.apiKeySource = none`. |
+| 1a | Endpoints the CLI calls | Only `POST /v1/messages?beta=true` (streamed, `text/event-stream`). One request per model turn; no `count_tokens`, no other path, in a 1-turn and two multi-turn (Bash + Read) runs. |
+| 1b | Headers | `Authorization: Bearer <token>`; `anthropic-beta` starts with `oauth-2025-04-20` (plus `claude-code-20250219`, `interleaved-thinking-…`, `context-management-…`, prompt caching); `anthropic-version`; `x-app`; `x-claude-code-session-id`; `x-stainless-*`; UA `claude-cli/<v> (external, sdk-cli)`. |
+| 1c | Body | Keys `context_management, max_tokens, messages, metadata, model, stream, system, thinking, tools`. Tools are all custom (no `type` field) and match `--tools` exactly (`Bash`, `Read`). No `mcp_servers` with `--strict-mcp-config`. |
+| 1d | Real token in the container | Never present: the container only had the run token (`env | grep -c TOKEN` = 1, the run token). |
+| 1e | 429 surfaces as a rate limit | Not forced. The upstream `rate_limit_event` stream event passed through unchanged (stream is piped), so the CLI's existing detection sees what it saw before. |
+| 2 | Codex through the gateway | **Not run** (Codex quota until 2026-12-13). |
+| 3 | Bypass from a Bash role (raw `curl` with the run token) | Server tool `web_search_20250305` → **403**; `mcp_servers` → **403**; `GET /v1/models` → **404**; wrong bearer → **401**. Direct `https://api.anthropic.com` through the egress proxy → **reaches Anthropic (401)**: the proxy still tunnels provider domains; P3-b removes them. |
+| 4 | MCP / `--disallowedTools` | See P3-2 (init-line proof). |
+| 5 | Tripo hosts | Dropped (Tripo out of Phase 3, D23). |
+
+Cost of all runs: about $0.05 (Haiku 4.5).
+
+## Consequences for P3-b
+
+- Endpoint allowlist: `POST /v1/messages` (query `beta=true` allowed). `count_tokens` not needed; keep it refused until seen.
+- Tool rule: allow only tool objects with no `type` or `type: "custom"`; refuse any other type and any `mcp_servers`. Fail closed.
+- The run token can be any string; use a signed, expiring token.
+- Streaming must be piped unbuffered (SSE).
