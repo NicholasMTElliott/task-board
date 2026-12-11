@@ -53,6 +53,18 @@ Flags as `BuildClaudeArgumentList` after P3-2: `--model M --permission-mode bypa
 
 Found on the way: .NET's `HttpClient` added a `traceparent` header to upstream requests; the gateway now turns activity propagation off, so only allowlisted headers leave. The CLI reads the lower-case `no_proxy` before `NO_PROXY`: the test overrides both.
 
-## Real proof: pending
+## Real proof (2026-12-11, owner's machine)
 
-One real step on a scratch project with `AgentExecutor=docker-claude-cli` (Haiku) through the running gateway, run by the owner's session after the stage lands. To record here: the card moves; the gateway log shows `forwarded 200` with the run's card id; the agent container's `env` shows only the run token (no `claude.env` value, no `~/.claude` mount); `https://api.anthropic.com` through the proxy is a squid 403.
+Setup: `egress-proxy.ps1 up` from the P3-b checkout (proxy recreated, policy 2 applied, run-token key created, `aiboard-model-gw` built and healthy). Scratch DB `aiboard_p3b`, project `p3b-proof`, a two-commit scratch repo, a one-step workflow (role `docker-claude-cli`, `claude-haiku-4-5-20251001`, `discard`), sandbox image `:latest` (CLI 2.1.336).
+
+| Check | Result |
+|---|---|
+| Card 331 `Ready` → `Done` via `--mode agent` | COMPLETE, detail "Gateway proof card." |
+| Gateway log | 2 × `verdict:"forwarded", status:200, path:"/v1/messages", card:331, project:"p3b-proof", model:"claude-haiku-4-5-20251001"`; no bodies, no token |
+| Agent container env (inspected while running, values masked) | `CLAUDE_CODE_OAUTH_TOKEN` = `aiboard1.…` (231 chars, the run token), `ANTHROPIC_BASE_URL=http://model-gw:8080`, `NO_PROXY`/`no_proxy` include `model-gw`; no other credential variable |
+| `https://api.anthropic.com` through the proxy | squid 403 (`AgentIsolationTests` Row4b, 3 cases, against the owner's proxy) |
+| `AgentIsolationTests` (all rows except `Row1_` and the live-Qwen `Row14`) against the owner's proxy and gateway | 76/76 pass |
+| Cost | $0.034 (17 in / 334 out tokens + cache) |
+| Agent container after the run | removed |
+
+Not inspected live: the container's mounts (covered by `DockerClaudeMountBuilderTokenTests`: synthetic `~/.claude` only).
