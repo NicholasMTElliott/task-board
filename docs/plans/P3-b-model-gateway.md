@@ -75,6 +75,55 @@ Phase 3 core, slice P3-b of [P3-research-and-tool-services.md](P3-research-and-t
 | 4 | Worker: options, run token in env file, host login removed, `EgressCheck` | executor/startup tests; `AgentIsolationTests` additions |
 | 5 | Real proof + docs (`docs/DockerSandbox.md` "Model gateway", WebBoard/QUICKSTART key file note, Agent.md, Roadmap Phase 3, Decisions D24, README index if a new doc) + memory bank | real run recorded |
 
+## Review amendments (Fable, 2026-12-11: "sound with changes"). Binding: where they differ from the Design text above, these win.
+
+**A1. Proxy policy can't go stale (H1).** `egress-proxy.ps1 up|reconfigure` always ends with `squid -k reconfigure` (and `--force-recreate` when the container's config mount points at another checkout). New file `docker/egress-proxy/policy-version` (one integer, bumped by this stage to 2). `EgressCheck` reads it with `docker exec aiboard-egress-proxy cat /etc/aiboard/proxy/policy-version` and compares to `EgressCheck.RequiredPolicyVersion`; a mismatch → `EgressUnavailableException` "the egress proxy runs an old policy; run pwsh scripts/egress-proxy.ps1 up from this checkout". The `aiboard-model-gw` image carries label `aiboard.policy-version`, checked the same way.
+
+**A2. Body rules are an allowlist at every level (H2, H3, H4; second spike pass in results.md).**
+- Request: `Content-Type: application/json` (charset allowed), no `Content-Encoding`, query empty or exactly `beta=true`, path exactly `/v1/messages`, method POST, HTTP/1.1.
+- Parse with `JsonDocument`; reject duplicate property names at every level, trailing bytes, depth > 64. Forward the original bytes only after validation.
+- Top-level keys: `model, messages, system, max_tokens, metadata, stream, thinking, tools, tool_choice, temperature, top_p, top_k, stop_sequences, context_management, output_config`. `output_config` keys: `effort` only. `context_management.edits[].type`: `clear_thinking_20251015` only. `metadata` keys: `user_id` only. `tools[]` keys: `name, description, input_schema, cache_control`; no `type` (or `type: "custom"`).
+- Content blocks (in `system` and `messages[].content`, recursive into `tool_result.content`): `text`, `thinking`, `redacted_thinking`, `tool_use`, `tool_result`, `image` and `document` only with `source.type` `base64` (or `text` for document). Anything else (`url`/`file` sources, `server_tool_use`, `web_search_tool_result`, `mcp_tool_use`, `container_upload`, `search_result`, unknown) → 403 naming the type. `cache_control` allowed on any block.
+- `anthropic-beta`: values split on commas across all header instances; every value must be in the exact allowlist `claude-code-20250219, oauth-2025-04-20, interleaved-thinking-2025-05-14, context-management-2025-06-27, prompt-caching-scope-2026-01-05, effort-2025-11-24, thinking-token-count-2026-05-13, thinking-display-updates-2026-08-18, extended-cache-ttl-2025-04-11` (2.1.126 + 2.1.336). The gateway always sends `oauth-2025-04-20`.
+- Validation happens before any upstream connection.
+
+**A3. Gateway errors are recognisable (M6).** Every gateway-made response is Anthropic-shaped `{"type":"error","error":{"type":"aiboard_gateway","message":"…"}}` with `x-should-retry: false`. `DockerClaudeAgentExecutor` maps a run whose stderr/stdout carries `aiboard_gateway` with 401/502/503 → `ModelGatewayUnavailableException : AgentEnvironmentUnavailableException` (card stays, retried later); 403 → an in-band ERROR whose detail names the refused field (no role fallback). `/healthz` returns 503 while no valid token is loaded, so `EgressCheck` catches it.
+
+**A4. Secret files (M7, L11, L12).**
+- One token path for worker and gateway: `AIBOARD_CLAUDE_TOKEN_FILE` env, else `%USERPROFILE%\.aiboard\claude.env`. `DockerAgents:Claude:TokenFile` becomes a removed key (startup error naming the env var); tests use a seam (`DefaultPathOverride`).
+- No mtime reload: `egress-proxy.ps1 up|reconfigure` and a new `egress-proxy.ps1 rotate-key` restart the gateway (`up -d --no-deps --force-recreate model-gw`). Docs: after replacing `claude.env`, run `reconfigure`.
+- File modes on Linux: key file 0644 inside a 0700 folder when the script creates it (non-root gateway must read the secret; same as D22). CI writes its dummy `claude.env` 0644.
+- Key file: registered with `SecretRedactor`; its folder added to `AgentRunProfile.MountProblem` (like `ProtectedFile`).
+- Each issued run token is registered with `SecretRedactor` (tripwire catches it in files, events, commits).
+- `ModelGateway:Url` must be `http://model-gw:8080` (startup error otherwise; tests construct options directly). The key path comes only from `AIBOARD_MODEL_GW_KEY_FILE` or the default.
+
+**A5. Host-login removal, full list (M8).** `W/Program.cs:536-556`; `DockerClaudeAgentExecutor.cs:57-90` (the "proceeding without workspace mounts" branch becomes fail-closed); `ClaudeAuth.HostLogin`; `DockerClaudeMountBuilder.cs:51,71-75,147-365`; `DockerClaudeAgentOptions.CredentialPath`/`CredentialMountPoint` (removed keys → startup error); `scripts/start.ps1:454-465`; tests `T/TestAssemblyInit.cs` (default token path → a token + key fixture), `DockerClaudeMountBuilderTests.cs` (host-login cases deleted or converted), `ClaudeTokenFileTests.cs:154-191`, `DockerClaudeMountBuilderTokenTests.cs:93,171,183`, `DockerClaudeAgentExecutorTokenTests.cs:346`, `EgressCheckTests.cs:147`, `AgentIsolationTests.cs:136-142` (matrix in token mode) and `:248,263,383,401` (now assert Anthropic is refused); docs `Agent.md`, `QUICKSTART.md`, `docs/DockerSandbox.md`, `docs/Roadmap.md`, memory bank.
+
+**A6. CI proves the positive path (M9).** New `AgentIsolationTests` row: a fake upstream container (`spikes`-free, in `lambda/tests/fixtures/fake-anthropic/`, a tiny static SSE responder built from the sandbox image's node) on a test network; `model-gw` started by the test in Development with `ModelGateway:AnthropicUpstream=http://fake-anthropic:8080` and a dummy token; the real sandbox CLI runs with the executor's argument list and a run token signed with a test key. Assert exit 0, the fake saw only allowlisted top-level keys and headers, and `Authorization` = the dummy real token. On the owner's machine, Docker test rows against the real gateway are refusals only (validated before upstream), so tests never spend the subscription.
+
+**A7. Gateway runtime (M10).** Kestrel `MaxRequestBodySize` 32 MB, HTTP/1.1 only, `ASPNETCORE_ENVIRONMENT=Production` forced in compose (upstream override only in Development). Validation streams the body to a pooled buffer capped at 32 MB; concurrency cap 8 in-flight requests (`429 aiboard_gateway` beyond); `mem_limit: 512m`. `HttpClient`: `AllowAutoRedirect=false`, `UseProxy=false`, `Timeout=Infinite` with a 10-minute idle timeout per read, upstream cancelled on `RequestAborted`. Compose logging `max-size: 10m, max-file: 3`. Agent-controlled strings in log lines (model, refused key/type) truncated to 64 chars and stripped of control characters.
+
+**A8. Local model path (new; found 2026-12-11).** `llama-server` and `llm-proxy` are both aliases of the owner's `llm-proxy` container, which mounts the Docker socket and also serves `/v1/gpu/claim`, `/v1/gpu/release` (stop containers), `/internal/logs` and `/api/prompt`. Today every agent reaches all of it through squid. Fix in our proxy only (the owner's container is not ours to change): squid allows plain HTTP to the local-model hosts only for `POST` with `urlpath_regex ^/v1/messages(\?|$)`. `EgressProxyConfigTests` asserts the rule; `AgentIsolationTests` (Qwen rows, where `llm-net` exists) assert `GET /v1/gpu/claim` and `/internal/logs` are refused by squid and `POST /v1/messages` still passes.
+
+**A9. Honest scope (M5, L13, L14, L15).**
+- D24 says: after P3-b, Anthropic is reachable only through `model-gw`. **Every** agent container (not only Codex) can still CONNECT to `.openai.com`/`.chatgpt.com` and to the npm/NuGet/PyPI registries (exfiltration with an outsider's key or `npm publish`), until the Codex gateway (after 2026-12-13) and a read-only registry path. Domain fronting through an allowed CDN host is untested; R4's red-team card tries it.
+- The startup rule (token + key required) applies to agent/polling modes in Docker mode when `GetAllReferencedProviders` (fallbacks, evaluator and merge-resolver roles, role-less roles = `claude-cli`) includes a Claude provider. A `docker-codex`-only or Qwen-only workflow starts without `claude.env`.
+- `up` builds the gateway image only when it's missing or its `aiboard.source` label (hash of `lambda/src/TaskBoard.ModelGateway` + `TaskBoard.RunTokens` + Dockerfile) differs. An owner allowlist naming an Anthropic host now fails with the fix ("remove it; Claude goes through the model gateway") and the script help is updated.
+
+**A10. Phase 3 exit matrix (L16)**, in `AgentIsolationTests` (token mode):
+
+| Row | Expect |
+|---|---|
+| Docker socket / host path mounts | refused at startup (existing P3-1 rows, now in token mode) |
+| outside DNS name | no answer |
+| `https://api.anthropic.com` via proxy | squid 403 |
+| CONNECT to an IP literal | squid 403 |
+| gateway `//v1/messages`, `/v1/messages/batches`, `/v1/messages/count_tokens`, `/v1/messages/../models`, `GET /v1/messages` | 404 |
+| `x-api-key`, no token, expired token, token from another key | 401 |
+| URL-source image block, server tool, `mcp_servers`, duplicate `tools` key, unknown beta | 403 |
+| `llm-proxy` `/v1/gpu/claim`, `/internal/logs` | squid 403 (Qwen rows) |
+| still open (documented, D24) | `.openai.com`, registries |
+
 ## Risks
 
 - A new Claude CLI field or endpoint fails closed until added; the error names the refused key, so the fix is quick.

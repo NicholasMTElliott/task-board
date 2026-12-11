@@ -19,6 +19,22 @@ Setup: `gw.mjs` (node 22, no deps) in a container on `aiboard-egress` + `aiboard
 
 Cost of all runs: about $0.05 (Haiku 4.5).
 
+## Capture with the executor's real flags (2.1.126, second pass)
+
+Flags as `BuildClaudeArgumentList` after P3-2: `--model M --permission-mode bypassPermissions --tools … --allowedTools … --disallowedTools WebFetch WebSearch --strict-mcp-config --verbose --output-format stream-json --no-session-persistence --json-schema <outcome schema> --max-budget-usd 1 [--effort E] --print`. Each run: Read a file, return structured output. All three succeeded (`structured_output` returned).
+
+| Model / effort | Top-level keys | Notes |
+|---|---|---|
+| `claude-opus-4-6` / max | `context_management, max_tokens, messages, metadata, model, output_config, stream, system, thinking, tools` | `output_config = {effort:"max"}`, `thinking = {type:"adaptive"}`, `max_tokens 64000` |
+| `claude-sonnet-4-6` / medium | same | `output_config = {effort:"medium"}` |
+| `claude-haiku-4-5-20251001` / none | same minus `output_config` | `thinking = {type:"enabled", budget_tokens}` |
+
+- `--json-schema` adds no body field (the CLI enforces it with a custom tool). `metadata.user_id` is a JSON string with device and session ids.
+- `context_management.edits[].type = clear_thinking_20251015`.
+- Content block types seen in `messages`/`system`: `text`, `thinking`, `tool_use`, `tool_result`. Tool objects: `name, description, input_schema` only.
+- `anthropic-beta` on 2.1.126: `claude-code-20250219, oauth-2025-04-20, interleaved-thinking-2025-05-14, context-management-2025-06-27, prompt-caching-scope-2026-01-05`, plus `effort-2025-11-24` when effort is set. 2.1.336 also sends `thinking-token-count-2026-05-13, thinking-display-updates-2026-08-18, extended-cache-ttl-2025-04-11`.
+- Cost of this pass: $0.17.
+
 ## Consequences for P3-b
 
 - Endpoint allowlist: `POST /v1/messages` (query `beta=true` allowed). `count_tokens` not needed; keep it refused until seen.

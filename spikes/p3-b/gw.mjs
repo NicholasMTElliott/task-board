@@ -34,6 +34,19 @@ http.createServer((req, res) => {
       entry.toolTypes = Array.isArray(parsed.tools) ? [...new Set(parsed.tools.map((t) => t.type ?? 'custom'))] : null;
       entry.toolNames = Array.isArray(parsed.tools) ? parsed.tools.map((t) => t.name).slice(0, 60) : null;
       entry.mcpServers = parsed.mcp_servers !== undefined;
+      // Capture pass: nested keys of every non-message field, and every content block type.
+      entry.nested = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k === 'messages' || k === 'tools' || k === 'system') continue;
+        if (v && typeof v === 'object') entry.nested[k] = JSON.stringify(v).slice(0, 300);
+        else entry.nested[k] = v;
+      }
+      const blockTypes = new Set();
+      const walk = (blocks) => { if (!Array.isArray(blocks)) return; for (const b of blocks) { if (!b || typeof b !== 'object') continue; blockTypes.add(b.type + (b.source ? `:${b.source.type}` : '')); if (Array.isArray(b.content)) walk(b.content); } };
+      walk(parsed.system);
+      for (const m of parsed.messages ?? []) walk(typeof m.content === 'string' ? [{ type: 'string' }] : m.content);
+      entry.blockTypes = [...blockTypes];
+      entry.toolKeys = Array.isArray(parsed.tools) ? [...new Set(parsed.tools.flatMap((t) => Object.keys(t)))] : null;
     }
     if (!ALLOW.has(url.pathname) || req.method !== 'POST') { log({ ...entry, verdict: 'refused-path' }); res.writeHead(404); return res.end('{"error":"not allowed"}'); }
     if (entry.auth !== 'run-token') { log({ ...entry, verdict: 'refused-auth' }); res.writeHead(401); return res.end('{"error":"bad token"}'); }
