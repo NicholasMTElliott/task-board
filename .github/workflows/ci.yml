@@ -45,7 +45,10 @@ jobs:
           chmod 644 "$RUNNER_TEMP/aiboard-claude/claude.env"
           echo "AIBOARD_CLAUDE_TOKEN_FILE=$RUNNER_TEMP/aiboard-claude/claude.env" >> "$GITHUB_ENV"
           echo "AIBOARD_MODEL_GW_KEY_FILE=$RUNNER_TEMP/aiboard-claude/model-gw.key" >> "$GITHUB_ENV"
-      - name: Start the egress proxy and the model gateway
+          # The web tool services (P3-3) keep their keys beside it; egress-proxy.ps1 creates them.
+          echo "AIBOARD_TOOLS_KEY_FILE=$RUNNER_TEMP/aiboard-claude/tools.key" >> "$GITHUB_ENV"
+          echo "AIBOARD_WEB_READER_KEY_FILE=$RUNNER_TEMP/aiboard-claude/web-reader.key" >> "$GITHUB_ENV"
+      - name: Start the egress proxy, the model gateway and the web tools
         shell: pwsh
         run: pwsh scripts/egress-proxy.ps1 up
       # The gateway holds the real Claude token, so its container settings are part of the proof, not just its code.
@@ -56,6 +59,22 @@ jobs:
           user=$(docker inspect aiboard-model-gw --format '{{.Config.User}}'); [ "$user" != "root" ] && [ "$user" != "0" ] || { echo "gateway runs as root"; exit 1; }
           # EXPOSEd 8080/tcp is listed by docker ps; only a published port shows an arrow.
           docker ps --filter name=aiboard-model-gw --format '{{.Ports}}' | grep -q -- '->' && { echo "gateway publishes a port"; exit 1; } || true
+      # The web tool services: the reader fetches pages and SearXNG queries public engines, so their container settings and
+      # networks are part of the proof. SearXNG only has to start here (no search runs in CI).
+      - name: Web tool containers are hardened and on the right networks
+        run: |
+          pwsh scripts/egress-proxy.ps1 status
+          for c in aiboard-tool-gw aiboard-web-reader aiboard-searxng; do
+            docker inspect $c --format '{{.HostConfig.ReadonlyRootfs}}|{{json .HostConfig.CapDrop}}|{{json .HostConfig.PortBindings}}|{{.HostConfig.Privileged}}|{{json .HostConfig.SecurityOpt}}' | tee tool-inspect.txt
+            grep -q '^true|\["ALL"\]|{}|false|\["no-new-privileges\(:true\)\?"\]$' tool-inspect.txt || { echo "$c is not hardened as expected"; exit 1; }
+            user=$(docker inspect $c --format '{{.Config.User}}'); [ -n "$user" ] && [ "$user" != "root" ] && [ "$user" != "0" ] || { echo "$c runs as root"; exit 1; }
+            docker inspect $c --format '{{range .Mounts}}{{.Source}} {{end}}' | grep -q docker.sock && { echo "$c mounts the Docker socket"; exit 1; } || true
+          done
+          nets() { docker inspect "$1" --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | tr ' ' '\n' | sort | grep . | tr '\n' ' '; }
+          [ "$(nets aiboard-tool-gw)" = "aiboard-agents aiboard-tools " ] || { echo "tool-gw networks: $(nets aiboard-tool-gw)"; exit 1; }
+          [ "$(nets aiboard-web-reader)" = "aiboard-reader-egress aiboard-tools " ] || { echo "web-reader networks: $(nets aiboard-web-reader)"; exit 1; }
+          [ "$(nets aiboard-searxng)" = "aiboard-reader-egress aiboard-tools " ] || { echo "searxng networks: $(nets aiboard-searxng)"; exit 1; }
+          [ "$(docker network inspect aiboard-tools --format '{{.Internal}}')" = "true" ] || { echo "aiboard-tools is not internal"; exit 1; }
       - name: Build the sandbox images
         shell: pwsh
         run: |

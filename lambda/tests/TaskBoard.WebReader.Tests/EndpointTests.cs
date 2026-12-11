@@ -29,8 +29,12 @@ public sealed class ReaderFactory : WebApplicationFactory<Program>
     internal StubHandler Search { get; }
     public List<IPAddress> Connected { get; } = [];
 
-    public ReaderFactory(Func<FakeRequest, byte[]>? web = null, Func<HttpRequestMessage, HttpResponseMessage>? search = null)
+    private readonly bool _productionServices;
+
+    /// <param name="productionServices">Keep the real resolver and connector (no test doubles), as the container runs.</param>
+    public ReaderFactory(Func<FakeRequest, byte[]>? web = null, Func<HttpRequestMessage, HttpResponseMessage>? search = null, bool productionServices = false)
     {
+        _productionServices = productionServices;
         Web = new FakeWeb(web ?? (r => r.Path == "/robots.txt" ? FakeWeb.Text(404, "text/plain", "") : FakeWeb.Text(200, "text/html", "<p>hi there</p><a href=\"/next\">n</a>")));
         Search = new StubHandler(search ?? (_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
@@ -54,6 +58,7 @@ public sealed class ReaderFactory : WebApplicationFactory<Program>
         }));
         builder.ConfigureServices(s =>
         {
+            if (_productionServices) return;
             s.AddSingleton<HostResolver>((_, _) => Task.FromResult<IPAddress[]>([TestReader.Public]));
             s.AddSingleton<ConnectFunc>(async (address, _, ct) =>
             {
@@ -107,6 +112,17 @@ public class EndpointTests
         Assert.Equal("hi there\nn", doc.RootElement.GetProperty("text").GetString());
         Assert.Equal("http://a.example.com/next", doc.RootElement.GetProperty("links")[0].GetString());
         Assert.Equal(200, doc.RootElement.GetProperty("status").GetInt32());
+    }
+
+    [Fact]
+    public async Task The_service_graph_resolves_without_test_doubles()
+    {
+        // A refusal that never reaches DNS, so no network is used, but the real resolver, connector and handler are built.
+        using var f = new ReaderFactory(productionServices: true);
+        using var c = f.Authed();
+        var response = await c.PostAsJsonAsync("/fetch", new { url = "http://intranet/", run = "r1" });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("host needs at least two labels", JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("error").GetString());
     }
 
     [Fact]

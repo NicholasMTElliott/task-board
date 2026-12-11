@@ -42,8 +42,9 @@ builder.Services.AddSingleton(sp =>
     var allowed = o.TestAllowCidrs.Select(Cidr.Parse).ToList();
     return new AddressFilter(blocked, allowed);
 });
-builder.Services.AddSingleton(sp => sp.GetService<HostResolver>() ?? SafeConnect.SystemResolver);
-builder.Services.AddSingleton(sp => sp.GetService<ConnectFunc>() ?? SafeConnect.SystemConnector);
+// Tests register their own resolver and connector after these (the last registration wins).
+builder.Services.AddSingleton<HostResolver>(SafeConnect.SystemResolver);
+builder.Services.AddSingleton<ConnectFunc>(SafeConnect.SystemConnector);
 builder.Services.AddSingleton<SafeConnect>();
 builder.Services.AddSingleton<PageFetcher>();
 builder.Services.AddSingleton(sp => new SearchClient(

@@ -61,6 +61,9 @@ internal sealed class GatewayFactory : WebApplicationFactory<Program>
     /// <summary>Leave the folder behind on dispose (a test that simulates a restart reuses it).</summary>
     public bool KeepDir { get; set; }
 
+    /// <summary>Keep the gateway's own HTTP handler instead of the fake reader (the container's service graph).</summary>
+    public bool RealHandler { get; set; }
+
     public GatewayFactory(string? dir = null, string? keyText = null)
     {
         Dir = dir ?? Directory.CreateTempSubdirectory("aiboard-toolgw-test-").FullName;
@@ -85,7 +88,7 @@ internal sealed class GatewayFactory : WebApplicationFactory<Program>
             foreach (var (k, v) in Extra) settings[k] = v;
             c.AddInMemoryCollection(settings);
         });
-        builder.ConfigureServices(s => s.AddSingleton<HttpMessageHandler>(Reader));
+        builder.ConfigureServices(s => { if (!RealHandler) s.AddSingleton<HttpMessageHandler>(Reader); });
     }
 
     public string Seed(string container, params string[] urls)

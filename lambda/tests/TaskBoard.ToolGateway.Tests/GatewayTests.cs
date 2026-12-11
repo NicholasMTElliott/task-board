@@ -178,6 +178,14 @@ public class GatewayTests
     }
 
     [Fact]
+    public async Task The_service_graph_resolves_without_test_doubles()
+    {
+        using var f = new GatewayFactory { RealHandler = true };
+        using var c = f.Client(f.Token());
+        Assert.Equal("hi", (await GatewayFactory.Call(c, "echo", new { text = "hi" })).Text);
+    }
+
+    [Fact]
     public async Task Echo_text_over_1000_characters_is_denied()
     {
         using var f = new GatewayFactory();

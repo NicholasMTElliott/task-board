@@ -1,7 +1,8 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-  The agents' way out: the egress proxy and the model gateway (compose services egress-proxy and model-gw).
+  The agents' way out: the egress proxy and the model gateway (compose services egress-proxy and model-gw), plus the web tool
+  services (tool-gw, web-reader, searxng).
 
 .DESCRIPTION
   Agent containers run on the internal network `aiboard-agents` (docs/DockerSandbox.md, "Network and limits"). Two services are
@@ -15,19 +16,25 @@
                  (local Qwen). Then the gateway: creates ~/.aiboard/model-gw.key when missing, builds the gateway image when its
                  source changed, starts it. The gateway starts only when ~/.aiboard/claude.env exists (a missing secret source
                  makes Docker create a folder there); without it you get a warning and Claude runs wait.
+                 Then the web tools (P3-3): creates ~/.aiboard/tools.key and ~/.aiboard/web-reader.key when missing, creates the
+                 internal network aiboard-tools, builds the tool gateway and web reader images when their source changed, pulls the
+                 pinned SearXNG image when missing, starts SearXNG, the web reader and the tool gateway (in that order). A failure
+                 there is a warning: Claude runs without web tools keep working.
     reconfigure  check the owner file, test the config, tell squid to reload, restart the gateway (it reads claude.env and the
-                 key only at start: run this after replacing claude.env)
+                 key only at start: run this after replacing claude.env), recreate the web tool services
     rotate       rotate the access log now (squid keeps 5 old files)
     rotate-key   replace the run-token key and restart the gateway. Running agents lose their tokens: refuses while agent
                  containers run unless -Force
-    status       print the proxy and gateway state; exit 1 when the proxy is not usable, or the gateway is not healthy while
-                 claude.env exists
+    status       print the proxy, gateway and web tool states; exit 1 when the proxy is not usable, the gateway is not healthy while
+                 claude.env exists, or a web tool service is not healthy
     check        validate the owner allowlist only (no Docker)
   The owner dir (default ~/.aiboard/egress) is mounted read-only as a directory; allowlist.txt in it is optional.
   Owner file rules: one host name per line, at least two labels (example.com, or .example.com for the domain and its subdomains),
   an alphabetic last label, no IP addresses, no bare public suffix (.com, co.uk), and no Anthropic host (anthropic.com, claude.ai,
   claude.com and their subdomains: Claude goes through the model gateway). A line that overlaps a shipped entry is harmless.
-  Secret files (never printed): ~/.aiboard/claude.env (AIBOARD_CLAUDE_TOKEN_FILE), ~/.aiboard/model-gw.key (AIBOARD_MODEL_GW_KEY_FILE).
+  Secret files (never printed): ~/.aiboard/claude.env (AIBOARD_CLAUDE_TOKEN_FILE), ~/.aiboard/model-gw.key (AIBOARD_MODEL_GW_KEY_FILE),
+  ~/.aiboard/tools.key (AIBOARD_TOOLS_KEY_FILE, signs tool tokens), ~/.aiboard/web-reader.key (AIBOARD_WEB_READER_KEY_FILE, the header key
+  between tool-gw and web-reader).
   The proxy mounts its configuration (docker/egress-proxy) from the checkout that ran `up`.
   Never run `docker compose down` while the proxy is attached to llm-net: detach it first (`docker network disconnect llm-net aiboard-egress-proxy`).
 
@@ -226,13 +233,15 @@ function Initialize-KeyFile {
 
 # --- model gateway ---
 
-function Get-GatewaySourceHash {
-    # Hash of everything the image is built from: the gateway project, the run-token library and the Dockerfile.
+function Get-GatewaySourceHash { return Get-SourceHash @('lambda/src/TaskBoard.ModelGateway', 'lambda/src/TaskBoard.RunTokens') 'docker/model-gw/Dockerfile' }
+
+function Get-SourceHash([string[]]$dirs, [string]$dockerfile) {
+    # Hash of everything an image is built from: its project, the run-token library and the Dockerfile.
     $files = @()
-    foreach ($d in 'lambda/src/TaskBoard.ModelGateway', 'lambda/src/TaskBoard.RunTokens') {
+    foreach ($d in $dirs) {
         $files += Get-ChildItem -LiteralPath (Join-Path $root $d) -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](bin|obj)[\\/]' }
     }
-    $files += Get-Item -LiteralPath (Join-Path $root 'docker/model-gw/Dockerfile')
+    $files += Get-Item -LiteralPath (Join-Path $root $dockerfile)
     $lines = $files | ForEach-Object {
         $rel = [IO.Path]::GetRelativePath($root, $_.FullName).Replace('\', '/')
         # Line ends differ between a Windows and a Linux checkout; hash the text without CR.
@@ -303,6 +312,152 @@ function Start-Gateway([switch]$Recreate) {
     Write-Host "    Model gateway running ($gatewayName)."
 }
 
+# --- tool services (P3-3): tool-gw, web-reader, searxng ---
+
+$toolsNetwork = 'aiboard-tools'
+$searxngImage = 'searxng/searxng@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e'
+# Start order matters: the gateway's health needs the reader, the reader's needs SearXNG.
+$toolServices = @(
+    @{ Service = 'searxng'; Container = 'aiboard-searxng' },
+    @{ Service = 'web-reader'; Container = 'aiboard-web-reader' },
+    @{ Service = 'tool-gw'; Container = 'aiboard-tool-gw' }
+)
+
+function Get-ToolsKeyPath {
+    if ($env:AIBOARD_TOOLS_KEY_FILE) { return $env:AIBOARD_TOOLS_KEY_FILE }
+    return Join-Path $aiboardHome 'tools.key'
+}
+
+function Get-ReaderKeyPath {
+    if ($env:AIBOARD_WEB_READER_KEY_FILE) { return $env:AIBOARD_WEB_READER_KEY_FILE }
+    return Join-Path $aiboardHome 'web-reader.key'
+}
+
+function Initialize-OwnKeyFile([string]$path, [string]$label) {
+    # Same rules and file format as the run-token key: created when missing, refused when malformed.
+    if (-not (Test-Path -LiteralPath $path)) {
+        Write-KeyFile $path (New-KeyText)
+        Write-Host "    Created the ${label}: $path"
+        Test-KeyFolderMode $path
+        return $path
+    }
+    Test-KeyFolderMode $path
+    $problem = Get-KeyFileProblem $path
+    if ($problem) { Stop-Script "$path cannot be used: $problem. Delete it and run this script again to create a new one (running agents lose their tokens)." }
+    return $path
+}
+
+function Initialize-ToolsNetwork {
+    # The reader must know the subnet of the tools network when it starts, so the script (not compose) owns the network:
+    # internal (no route out), no IPv6. Returns the IPv4 subnet.
+    $fmt = '{{.Internal}} {{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}} {{end}}'
+    $out = docker network inspect $toolsNetwork --format $fmt 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        docker network create --internal $toolsNetwork 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Script "Could not create the network $toolsNetwork." }
+        $out = docker network inspect $toolsNetwork --format $fmt 2>$null
+    }
+    $parts = @("$out".Trim() -split '\s+')
+    if ($parts.Count -lt 3 -or $parts[0] -ne 'true') { Stop-Script "The network $toolsNetwork is not internal, so the web reader's neighbours would have a route out. Remove it (docker network rm $toolsNetwork) and run this script again." }
+    if ($parts[1] -ne 'false') { Stop-Script "The network $toolsNetwork has IPv6 enabled. Remove it (docker network rm $toolsNetwork) and run this script again." }
+    $subnet = $parts | Select-Object -Skip 2 | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+/\d+$' } | Select-Object -First 1
+    if (-not $subnet) { Stop-Script "The network $toolsNetwork has no IPv4 subnet." }
+    return $subnet
+}
+
+function Get-ContainerState([string]$container) {
+    $s = docker inspect $container --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return "$s".Trim()
+}
+
+function Test-ContainerStale([string]$container, [string[]]$files) {
+    # A service reads its files only at start: a file newer than the container's start means it runs old content.
+    $started = docker inspect $container --format '{{.State.StartedAt}}' 2>$null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $at = [DateTimeOffset]::Parse("$started".Trim(), [Globalization.CultureInfo]::InvariantCulture)
+    foreach ($f in $files) { if ((Get-Item -LiteralPath $f).LastWriteTimeUtc -gt $at.UtcDateTime) { return $true } }
+    return $false
+}
+
+function Build-ImageIfStale([string]$service, [string]$image, [string]$source, [string]$policy) {
+    $haveSource = docker image inspect $image --format '{{index .Config.Labels "aiboard.source"}}' 2>$null
+    $havePolicy = docker image inspect $image --format '{{index .Config.Labels "aiboard.policy-version"}}' 2>$null
+    if ($LASTEXITCODE -eq 0 -and "$haveSource".Trim() -eq $source -and "$havePolicy".Trim() -eq $policy) { return $true }
+    Write-Host "    Building the $service image..."
+    $out = docker compose --profile agents build $service 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) {
+        $out | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
+        Write-Warning "The $service image did not build."
+        return $false
+    }
+    return $true
+}
+
+function Start-ToolServices([switch]$Recreate) {
+    # A failure here is a warning, not an exit: Claude runs without web tools keep working, and a run that needs the tools
+    # fails closed in the worker's egress check with the fix command.
+    foreach ($s in $toolServices) {
+        $project = docker inspect $s.Container --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $project -ne 'task-board') {
+            $from = if ($project) { "compose project '$project'" } else { 'no compose project' }
+            Stop-Script "A container named $($s.Container) already exists ($from). Remove it first: docker rm -f $($s.Container)"
+        }
+    }
+    $subnet = Initialize-ToolsNetwork
+    $toolsKey = Initialize-OwnKeyFile (Get-ToolsKeyPath) 'tool-token key'
+    $readerKey = Initialize-OwnKeyFile (Get-ReaderKeyPath) 'web reader key'
+    $policy = Get-PolicyVersion
+    $gwSource = Get-SourceHash @('lambda/src/TaskBoard.ToolGateway', 'lambda/src/TaskBoard.RunTokens') 'docker/tool-gw/Dockerfile'
+    $readerSource = Get-SourceHash @('lambda/src/TaskBoard.WebReader', 'lambda/src/TaskBoard.RunTokens') 'docker/web-reader/Dockerfile'
+    # The same paths compose mounts, so the files checked here are the files the services read.
+    $env:AIBOARD_TOOLS_KEY_FILE = $toolsKey
+    $env:AIBOARD_WEB_READER_KEY_FILE = $readerKey
+    $env:AIBOARD_TOOLS_SUBNET = $subnet
+    $env:AIBOARD_POLICY_VERSION = $policy
+    $env:AIBOARD_TOOL_GW_SOURCE = $gwSource
+    $env:AIBOARD_WEB_READER_SOURCE = $readerSource
+    Push-Location $root
+    try {
+        docker image inspect $searxngImage *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host '    Pulling the pinned SearXNG image...'
+            docker pull $searxngImage 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not pull the SearXNG image; web tools are not started.'; return }
+        }
+        if (-not (Build-ImageIfStale 'web-reader' 'aiboard-web-reader:local' $readerSource $policy)) { return }
+        if (-not (Build-ImageIfStale 'tool-gw' 'aiboard-tool-gw:local' $gwSource $policy)) { return }
+
+        $settings = Join-Path $root 'docker/searxng/settings.yml'
+        $files = @{
+            'searxng'    = @($settings)
+            'web-reader' = @($readerKey)
+            'tool-gw'    = @($toolsKey, $readerKey)
+        }
+        foreach ($s in $toolServices) {
+            $state = Get-ContainerState $s.Container
+            $force = $Recreate -or (Test-ContainerStale $s.Container $files[$s.Service])
+            # SearXNG gets a new random secret on every compose up, which compose treats as a change: leave a healthy one alone.
+            if ($s.Service -eq 'searxng' -and $state -eq 'running healthy' -and -not $force) { continue }
+            if ($s.Service -eq 'searxng') { $env:AIBOARD_SEARXNG_SECRET = New-KeyText }
+            $flags = @('--profile', 'agents', 'up', '-d', '--no-deps', '--wait', '--wait-timeout', '90')
+            if ($force) { $flags += '--force-recreate' }
+            $out = docker compose @flags $s.Service 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) {
+                $out | Select-Object -Last 20 | ForEach-Object { Write-Host "    $_" }
+                docker logs --tail 20 $s.Container 2>&1 | ForEach-Object { Write-Host "    $_" }
+                Write-Warning "$($s.Service) did not become healthy; web tools are not available until it does (pwsh scripts/egress-proxy.ps1 status)."
+                return
+            }
+        }
+        Write-Host '    Web tools running (aiboard-tool-gw, aiboard-web-reader, aiboard-searxng).'
+    }
+    finally {
+        Remove-Item Env:\AIBOARD_SEARXNG_SECRET -ErrorAction SilentlyContinue
+        Pop-Location
+    }
+}
+
 function Invoke-ProxyUp {
     $project = docker inspect $name --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>$null
     if ($LASTEXITCODE -eq 0 -and $project -ne 'task-board') {
@@ -359,6 +514,7 @@ switch ($Action) {
         Invoke-ProxyUp
         Write-Host "    Egress proxy running. Owner allowlist: $(Join-Path $Dir 'allowlist.txt')"
         Start-Gateway
+        Start-ToolServices
         $global:LASTEXITCODE = 0   # a non-fatal warning above must not leak a non-zero code to callers (start.ps1)
         exit 0
     }
@@ -376,6 +532,7 @@ switch ($Action) {
         }
         Write-Host '    Egress proxy reloaded.'
         Start-Gateway -Recreate
+        Start-ToolServices -Recreate
         $global:LASTEXITCODE = 0
     }
     'rotate' { Invoke-LogRotate -Force }
@@ -401,6 +558,12 @@ switch ($Action) {
         $gw = Get-GatewayState
         Write-Host "    gateway: $(if ($gw) { $gw } else { 'not running' })"
         if ((Test-Path -LiteralPath (Get-ClaudeTokenPath) -PathType Leaf) -and $gw -ne 'running healthy') { $bad = $true }
+        foreach ($s in $toolServices) {
+            $state = Get-ContainerState $s.Container
+            $label = "$($s.Service):".PadRight(11)
+            Write-Host "    $label $(if ($state) { $state } else { 'not running' })"
+            if ($state -ne 'running healthy') { $bad = $true }
+        }
         if ($bad) { exit 1 }
     }
 }

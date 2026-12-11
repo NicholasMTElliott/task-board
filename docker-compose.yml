@@ -158,6 +158,133 @@ services:
       - agents
       - egress
 
+  # Tool gateway (P3-3): MCP tools (web_search, web_fetch) for agent containers. Agents get a signed per-run token and an
+  # MCP config pointing at http://tool-gw:8080/mcp. No internet: it joins `agents` (where agents reach it) and `tools`
+  # (where it reaches the web reader). Holds the tool-token key and the reader key, never the model key or any database
+  # credential. docker/tool-gw, lambda/src/TaskBoard.ToolGateway. Brought up by scripts/egress-proxy.ps1.
+  tool-gw:
+    build:
+      context: .
+      dockerfile: docker/tool-gw/Dockerfile
+      args:
+        SOURCE_HASH: ${AIBOARD_TOOL_GW_SOURCE:-unknown}
+        POLICY_VERSION: ${AIBOARD_POLICY_VERSION:-0}
+    image: aiboard-tool-gw:local
+    container_name: aiboard-tool-gw
+    profiles: ["agents"]
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+    secrets:
+      - tools_key
+      - web_reader_key
+    volumes:
+      - tool_logs:/var/log/aiboard-tools  # call logs and fetched page texts until the worker has collected them
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 10s
+    networks:
+      - agents
+      - tools
+
+  # Web reader (P3-3): the only code that fetches web pages. Listens on the `tools` network only (WebReader__ListenSubnet is the
+  # subnet of aiboard-tools, set by scripts/egress-proxy.ps1) and reaches the internet through `reader-egress`, which no
+  # other service shares. docker/web-reader, lambda/src/TaskBoard.WebReader.
+  web-reader:
+    build:
+      context: .
+      dockerfile: docker/web-reader/Dockerfile
+      args:
+        SOURCE_HASH: ${AIBOARD_WEB_READER_SOURCE:-unknown}
+        POLICY_VERSION: ${AIBOARD_POLICY_VERSION:-0}
+    image: aiboard-web-reader:local
+    container_name: aiboard-web-reader
+    profiles: ["agents"]
+    restart: unless-stopped
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production  # the test allow list only exists in Development
+      WebReader__ListenSubnet: ${AIBOARD_TOOLS_SUBNET:-}  # empty makes the reader refuse to start in Production
+      WebReader__SearxngUrl: http://searxng:8080
+    secrets:
+      - web_reader_key
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 10s
+    networks:
+      - tools
+      - reader-egress
+
+  # SearXNG (P3-3, D23): the search backend behind the web reader. Self-hosted; queries public engines from the owner's IP.
+  # Digest-pinned. Settings (read-only directory mount) in docker/searxng.
+  searxng:
+    image: searxng/searxng@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e
+    container_name: aiboard-searxng
+    profiles: ["agents"]
+    restart: unless-stopped
+    user: "977:977"  # the image's own service user; the entrypoint then has nothing to drop
+    environment:
+      SEARXNG_SECRET: ${AIBOARD_SEARXNG_SECRET:-}  # random per start (scripts/egress-proxy.ps1)
+    volumes:
+      - ./docker/searxng:/etc/searxng:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+      - /var/cache/searxng:rw,nosuid,nodev,size=32m,uid=977,gid=977
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).status == 200 else 1)"]
+      interval: 5s
+      timeout: 6s
+      retries: 12
+      start_period: 15s
+    networks:
+      - tools
+      - reader-egress
+
 networks:
   agents:
     name: aiboard-agents  # fixed: the worker passes it to docker run --network
@@ -165,6 +292,12 @@ networks:
     enable_ipv6: false
   egress:
     name: aiboard-egress
+  tools:
+    name: aiboard-tools  # internal: tool-gw <-> web-reader <-> searxng. Created by scripts/egress-proxy.ps1 (the reader needs its subnet at start); agents are never on it
+    external: true
+  reader-egress:
+    name: aiboard-reader-egress  # the web reader's and SearXNG's way to the internet; no other service joins it
+    enable_ipv6: false
 
 secrets:
   db_password:  # the owner's database password; see scripts/db-password.ps1
@@ -173,9 +306,15 @@ secrets:
     file: ${AIBOARD_CLAUDE_TOKEN_FILE:-${USERPROFILE:-${HOME}}/.aiboard/claude.env}
   model_gw_key:  # signs the per-run tokens the worker issues and model-gw checks; created by scripts/egress-proxy.ps1
     file: ${AIBOARD_MODEL_GW_KEY_FILE:-${USERPROFILE:-${HOME}}/.aiboard/model-gw.key}
+  tools_key:  # signs the tool tokens the worker issues and tool-gw checks; created by scripts/egress-proxy.ps1
+    file: ${AIBOARD_TOOLS_KEY_FILE:-${USERPROFILE:-${HOME}}/.aiboard/tools.key}
+  web_reader_key:  # the header key tool-gw presents to web-reader; created by scripts/egress-proxy.ps1
+    file: ${AIBOARD_WEB_READER_KEY_FILE:-${USERPROFILE:-${HOME}}/.aiboard/web-reader.key}
 
 volumes:
   pgdata:
   grafana_data:
   egress_logs:
     name: aiboard-egress-logs
+  tool_logs:
+    name: aiboard-tool-logs
