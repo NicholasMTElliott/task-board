@@ -17,13 +17,14 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
         var id = ParseId(e.CardId);
         await using var cmd = dataSource.CreateCommand(
             """
-            INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, attempt, author, body, data, replace_key, created_at_utc)
-            SELECT card_id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp()
+            INSERT INTO card_event (card_id, kind, state_name, step_name, run_id, outcome, attempt, author, body, data, replace_key, untrusted, created_at_utc)
+            SELECT card_id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $14, clock_timestamp()
             FROM board_card WHERE card_id = $1 AND project_id = $2 AND ($13::text IS NULL OR claim_token = $13)
             ON CONFLICT (card_id, replace_key) WHERE replace_key IS NOT NULL DO UPDATE SET
                 kind = EXCLUDED.kind, state_name = EXCLUDED.state_name, step_name = EXCLUDED.step_name,
                 run_id = EXCLUDED.run_id, outcome = EXCLUDED.outcome, attempt = EXCLUDED.attempt,
                 author = EXCLUDED.author, body = EXCLUDED.body, data = EXCLUDED.data,
+                untrusted = card_event.untrusted OR EXCLUDED.untrusted,
                 created_at_utc = clock_timestamp()
             -- a final event is never replaced by a non-final one (stale progress must not undo completion)
             WHERE card_event.data ->> 'final' IS DISTINCT FROM 'true' OR EXCLUDED.data ->> 'final' = 'true'
@@ -47,6 +48,7 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
         // A run holding a claim on this card writes only while the claim is still its own (same statement).
         var fence = ClaimFence.For(id);
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)fence?.Token ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
+        cmd.Parameters.Add(new NpgsqlParameter { Value = e.Untrusted, NpgsqlDbType = NpgsqlDbType.Boolean });
         if (await cmd.ExecuteNonQueryAsync(ct) == 0)
         {
             // 0 rows: the card is not in this project, the claim is no longer ours, or a final event kept its slot (not an error).
@@ -69,7 +71,7 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
         await using var cmd = dataSource.CreateCommand(
             """
             SELECT e.event_id, e.kind, e.state_name, e.step_name, e.run_id, e.outcome, e.attempt, e.author,
-                   e.body, e.data::text, e.created_at_utc, e.replace_key
+                   e.body, e.data::text, e.created_at_utc, e.replace_key, e.untrusted
             FROM card_event e JOIN board_card c ON c.card_id = e.card_id
             WHERE e.card_id = $1 AND c.project_id = $2
             ORDER BY e.created_at_utc, e.event_id
@@ -90,7 +92,8 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
                 reader.IsDBNull(6) ? null : reader.GetInt32(6),
                 reader.GetString(7), reader.GetString(8), data,
                 new DateTimeOffset(reader.GetDateTime(10), TimeSpan.Zero),
-                reader.IsDBNull(11) ? null : reader.GetString(11)));
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.GetBoolean(12)));
         }
         if (list.Count == 0)
         {

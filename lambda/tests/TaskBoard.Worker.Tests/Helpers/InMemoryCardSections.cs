@@ -22,25 +22,25 @@ public sealed class InMemoryCardSections : ICardSections
     public static string HashOf(string storedContent) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(storedContent))).ToLowerInvariant();
 
-    public CardSection Make(string key, string content, int position = 0, string kind = "agent", string by = "seed", string? step = null)
+    public CardSection Make(string key, string content, int position = 0, string kind = "agent", string by = "seed", string? step = null, bool untrusted = false)
     {
         var stored = SectionText.Canonicalize(content);
-        return new CardSection(key, SectionText.Title(key), stored, HashOf(stored), position, by, kind, step, DateTimeOffset.UnixEpoch);
+        return new CardSection(key, SectionText.Title(key), stored, HashOf(stored), position, by, kind, step, DateTimeOffset.UnixEpoch, untrusted);
     }
 
     /// <summary>Puts a section on a card as if written earlier (agent) or by the owner (kind <c>owner</c>).</summary>
-    public CardSection Seed(string cardId, string key, string content, string kind = "agent", string by = "seed", string? step = null)
+    public CardSection Seed(string cardId, string key, string content, string kind = "agent", string by = "seed", string? step = null, bool untrusted = false)
     {
         var list = ListOf(cardId);
         var index = list.FindIndex(s => s.Key == key);
-        var section = Make(key, content, index >= 0 ? list[index].Position : list.Count == 0 ? 0 : list.Max(s => s.Position) + 1, kind, by, step);
+        var section = Make(key, content, index >= 0 ? list[index].Position : list.Count == 0 ? 0 : list.Max(s => s.Position) + 1, kind, by, step, untrusted);
         if (index >= 0) list[index] = section; else list.Add(section);
         return section;
     }
 
-    /// <summary>What the API's owner edit does: replaces the content, marks the section as owner-written.</summary>
+    /// <summary>What the API's owner edit does: replaces the content, marks the section as owner-written. The untrusted flag stays.</summary>
     public CardSection OwnerEdit(string cardId, string key, string content) =>
-        Seed(cardId, key, content, kind: "owner", by: "owner@example.com");
+        Seed(cardId, key, content, kind: "owner", by: "owner@example.com", untrusted: Get(cardId, key)?.Untrusted == true);
 
     public void Delete(string cardId, string key) => ListOf(cardId).RemoveAll(s => s.Key == key);
 
@@ -58,14 +58,16 @@ public sealed class InMemoryCardSections : ICardSections
     }
 
     public Task<CardSection?> WriteAgentAsync(
-        string cardId, string key, string content, string author, string? sourceStep, string? runId, CancellationToken ct)
+        string cardId, string key, string content, string author, string? sourceStep, string? runId, CancellationToken ct,
+        bool untrusted = false)
     {
         if (FailWith is not null) throw FailWith;
         if (!SectionText.KeyPattern.IsMatch(key)) throw new ArgumentException($"Section key '{key}' is not valid.");
         if (string.IsNullOrWhiteSpace(content)) return Task.FromResult<CardSection?>(null);
 
         Writes.Add((cardId, key, content, author, sourceStep, runId));
-        return Task.FromResult<CardSection?>(Seed(cardId, key, content, "agent", author, sourceStep));
+        var wasUntrusted = Get(cardId, key)?.Untrusted == true;
+        return Task.FromResult<CardSection?>(Seed(cardId, key, content, "agent", author, sourceStep, untrusted: untrusted || wasUntrusted));
     }
 
     private List<CardSection> ListOf(string cardId)

@@ -131,6 +131,7 @@ The dev-login link is for local use only. Postgres is reachable only from this m
 | "Port 5080 is in use" | Something else holds the port. Free it or pass `-Port 5081`. |
 | Port 5432 in use | Another Postgres is running. Stop it, or stop the old stack with `docker compose down`. |
 | "The database password doesn't match ..." | The file `~/.aiboard/db-password` and the database disagree (for example you deleted the file). Run `pwsh scripts/db-password.ps1 ensure -Reset` (stop the board API and the worker first). |
+| You are testing a new migration and don't want it on your live board | `pwsh scripts/test-db.ps1 -Name aiboard_test` creates and migrates a scratch database in the same Postgres (run it again after adding a migration; `-Reset` starts over). Then set `TASKBOARD_TEST_PG_DATABASE=aiboard_test` before `dotnet test` or `npm run test:e2e`. |
 | Migrations fail | Read the last lines the script prints. `docker compose logs postgres` shows the database side. |
 | "Project '...' is not on the board" | The worker was started for a project that does not exist. Run `start.ps1 -Workspace <repo>`; it creates the project. |
 | "Author identity unknown" / agent commit fails | Set your git identity: `git config --global user.name "Your Name"` and `git config --global user.email you@example.com`. |

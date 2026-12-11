@@ -475,11 +475,8 @@ public sealed class DockerClaudeQwenAgentExecutor(
             "--max-budget-usd", budget.ToString("F2"),
         };
 
-        if (context.ProviderParams?.TryGetValue("permissionMode", out var pm) != true
-            || !string.Equals(pm, "none", StringComparison.OrdinalIgnoreCase))
-        {
-            args.AddRange(["--permission-mode", "bypassPermissions", "--allowedTools", "*"]);
-        }
+        // Explicit built-in tool list, never "*" (P3-2, D18).
+        ClaudeToolFlags.Add(args, context);
 
         args.AddRange([
             "--no-session-persistence",

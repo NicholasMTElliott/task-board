@@ -13,7 +13,9 @@ public sealed record CardSection(
     string UpdatedBy,
     string UpdatedKind,
     string? SourceStep,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    // V41: written by an untrusted step (outside content). Sticky: an owner edit keeps it. See docs/WebBoard.md, Untrusted sections.
+    bool Untrusted = false);
 
 /// <summary>Pure text rules for sections.</summary>
 public static partial class SectionText

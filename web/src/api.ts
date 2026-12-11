@@ -47,6 +47,8 @@ export type HistoryEntry = {
   kind: string; step: string | null; author: string; body: string; createdAt: string; isAgent: boolean;
   /** The run-log event id; null for a person's comment. */
   eventId: number | null; state: string | null; outcome: string | null;
+  /** Written during an untrusted step's run (outside content); never shown to a later agent. */
+  untrusted?: boolean;
 };
 /**
  * Which events are the proof for the decision the card waits on, resolved by the server from the workflow.
@@ -65,6 +67,8 @@ export type CardRef = { id: string; title: string | null; column?: string | null
 export type Section = {
   key: string; title: string; content: string; contentHash: string;
   updatedBy: string; updatedKind: "agent" | "owner"; updatedAt: string;
+  /** Outside content (a step marked untrusted wrote it). Agents see it only if a later step asks for it. */
+  untrusted?: boolean;
 };
 /** A prerequisite of the card; `satisfied` follows the worker's rule. `type` and `working` say what is available on it. */
 export type Blocker = {

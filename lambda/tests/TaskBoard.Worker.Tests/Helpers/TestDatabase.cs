@@ -11,7 +11,19 @@ namespace TaskBoard.Worker.Tests.Helpers;
 /// </summary>
 internal static class TestDatabase
 {
-    private const string Base = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Include Error Detail=true";
+    // TASKBOARD_TEST_PG_DATABASE swaps the database name (a scratch database from scripts/test-db.ps1); the password is unchanged.
+    private static string Base { get; } =
+        $"Host=localhost;Port=5432;Database={DatabaseName()};Username=aiboard;Include Error Detail=true";
+
+    // Lower-case letters, digits and '_' only (it goes into a connection string); the live name is not a scratch database.
+    private static string DatabaseName()
+    {
+        var name = Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_DATABASE")?.Trim();
+        if (string.IsNullOrEmpty(name)) return "aiboard";
+        if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[a-z0-9_]+\z") || name == "aiboard")
+            throw new InvalidOperationException("TASKBOARD_TEST_PG_DATABASE must be a scratch database name (lower-case letters, digits, '_'; not 'aiboard'). Create one with scripts/test-db.ps1.");
+        return name;
+    }
 
     public static string ConnectionString { get; } = Build();
 

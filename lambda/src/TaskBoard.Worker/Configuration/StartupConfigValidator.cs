@@ -55,6 +55,44 @@ public static class StartupConfigValidator
     internal const string UnsafeRemovedMessage =
         "`--unsafe` was removed (P3-1b): host agents no longer exist. Agents run only in Docker.";
 
+    /// <summary>Config key shared with the API: <c>subscription</c> (default) or <c>apiKey</c> (P3-2, D19).</summary>
+    public const string HarnessAuthKey = "Harness:Auth";
+
+    /// <summary>Providers that sign in without a subscription (local Qwen; the stub needs no sign-in).</summary>
+    private static readonly string[] NoSubscriptionProviders = ["docker-claude-qwen", "stub"];
+
+    /// <summary>Null when <c>Harness:Auth</c> is unset or a known value.</summary>
+    internal static string? HarnessAuthValueProblem(IConfiguration config)
+    {
+        var raw = config[HarnessAuthKey];
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return raw.Trim().ToLowerInvariant() is "subscription" or "apikey"
+            ? null
+            : $"{HarnessAuthKey}='{raw}' is not recognized. Accepted values: subscription, apiKey.";
+    }
+
+    internal static bool IsHarnessApiKey(IConfiguration config) =>
+        string.Equals(config[HarnessAuthKey]?.Trim(), "apikey", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <c>Harness:Auth=apiKey</c> in Docker mode is accepted only while every provider the workflow names is local Qwen or the stub:
+    /// API-key auth for Claude and Codex isn't built (D19). Null = fine. Stub mode never signs in, so it is always fine.
+    /// </summary>
+    internal static string? HarnessAuthProblem(IConfiguration config, string normalizedMode, IEnumerable<string> referencedProviders)
+    {
+        if (!IsHarnessApiKey(config) || normalizedMode == "stub") return null;
+        var subscription = referencedProviders
+            .Select(p => p.Trim().ToLowerInvariant())
+            .Where(p => !NoSubscriptionProviders.Contains(p))
+            .Distinct()
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        return subscription.Count == 0
+            ? null
+            : $"Harness:Auth=apiKey, but {string.Join(", ", subscription)} sign in with a subscription; " +
+              "API-key auth for Claude and Codex isn't built yet (D19).";
+    }
+
     /// <summary>
     /// Runs all pre-flight checks against the merged configuration and returns
     /// findings. Does not throw — callers decide how to react.
@@ -111,6 +149,10 @@ public static class StartupConfigValidator
                 "AgentExecutor=claude-cli now means docker-claude-cli: the Claude CLI runs only in Docker (P3-1b). " +
                 "Change the value to docker-claude-cli."));
         }
+
+        // ── Harness:Auth (P3-2, D19) ─────────────────────────────────────────
+        if (HarnessAuthValueProblem(config) is { } harnessAuthValue)
+            findings.Add(new Finding(Severity.Error, HarnessAuthKey, harnessAuthValue));
 
         // ── Unsafe: the host-agent switch is gone ────────────────────────────
         // Config env vars are unprefixed, so an ambient UNSAFE variable also lands here.

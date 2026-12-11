@@ -17,6 +17,16 @@ export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
 process.env.AIBOARD_E2E_LISTENER ??= `aiboard-api-live-e2e-${Math.random().toString(16).slice(2, 10)}`;
 export const LISTENER = process.env.AIBOARD_E2E_LISTENER;
 
+// TASKBOARD_TEST_PG_DATABASE: a scratch database from scripts/test-db.ps1. Lower-case letters, digits and '_' only (it goes into a
+// connection string), never the live `aiboard`; anything else throws. Unset = undefined (the live default).
+export function scratchDatabase(): string | undefined {
+  const name = process.env.TASKBOARD_TEST_PG_DATABASE?.trim();
+  if (!name) return undefined;
+  if (!/^[a-z0-9_]+$/.test(name) || name === "aiboard")
+    throw new Error("TASKBOARD_TEST_PG_DATABASE must be a scratch database name (lower-case letters, digits, '_'; not 'aiboard'). Create one with scripts/test-db.ps1.");
+  return name;
+}
+
 export default defineConfig({
   testDir: "./e2e",
   // Playwright empties its output dir at the start of every run. Keep that to traces and failure
@@ -54,6 +64,10 @@ export default defineConfig({
       LiveUpdates__ReconnectSeconds: "1",
       LiveUpdates__RetryMs: "500",
       LiveUpdates__ListenerName: LISTENER,
+      // A scratch database (scripts/test-db.ps1): the API follows the same name the seeds use. The password still comes from the owner file.
+      ...(scratchDatabase()
+        ? { Database__ConnectionString: `Host=localhost;Port=5432;Database=${scratchDatabase()};Username=aiboard` }
+        : {}),
     },
   },
 });

@@ -208,6 +208,11 @@ public sealed class DockerCodexMountBuilder(ILogger<DockerCodexMountBuilder> log
         CopyDirectoryRecursive(credPath, stagedCredDir, CredentialCopyExcludes, CredentialFileNames);
         tempDirs.Add(stagedCredDir);
 
+        // P3-2: the staged config.toml never carries MCP servers (belt to the -c mcp_servers={} braces: config layers may merge).
+        var stagedConfig = Path.Combine(stagedCredDir, "config.toml");
+        if (File.Exists(stagedConfig))
+            File.WriteAllText(stagedConfig, StripMcpServers(File.ReadAllText(stagedConfig)));
+
         // Mount each top-level file from the staged copy as a read-only file
         // mount into the agent-owned credential directory. The directory
         // itself is image-baked (Dockerfile mkdir + chown agent:agent), so
@@ -241,6 +246,65 @@ public sealed class DockerCodexMountBuilder(ILogger<DockerCodexMountBuilder> log
         logger.LogDebug(
             "Codex credential mounts (per-file RO): {CredPath} → {Staged} → {MountPoint} ({FileCount} file(s))",
             credPath, stagedCredDir, credMountPoint, fileCount);
+    }
+
+    /// <summary>
+    /// Removes every <c>[mcp_servers]</c> / <c>[mcp_servers.*]</c> (and <c>[[...]]</c>) table and every top-level
+    /// <c>mcp_servers</c> / <c>mcp_servers.x</c> key from a Codex <c>config.toml</c>. Line-based: a header line starts a section;
+    /// a dropped section ends at the next header. Everything else is kept byte for byte.
+    /// </summary>
+    internal static string StripMcpServers(string toml)
+    {
+        var lines = toml.Replace("\r\n", "\n").Split('\n');
+        var kept = new List<string>(lines.Length);
+        var inMcp = false;        // inside a dropped table
+        var inTable = false;      // inside any table (so a key line is not top level)
+        var depth = 0;            // open [ / { of a dropped top-level value that spans lines
+        foreach (var line in lines)
+        {
+            if (depth > 0)
+            {
+                depth = Math.Max(0, depth + BracketDelta(line));
+                continue;
+            }
+            var t = line.TrimStart();
+            if (t.StartsWith('['))
+            {
+                var name = t.TrimStart('[');
+                var end = name.IndexOf(']');
+                name = (end >= 0 ? name[..end] : name).Replace(" ", "").Replace("\t", "").Replace("\"", "").Replace("'", "");
+                inTable = true;
+                inMcp = name == "mcp_servers" || name.StartsWith("mcp_servers.", StringComparison.Ordinal);
+                if (inMcp) continue;
+                kept.Add(line);
+                continue;
+            }
+            if (inMcp) continue;
+            if (!inTable && IsMcpKey(t))
+            {
+                depth = Math.Max(0, BracketDelta(line));
+                continue;
+            }
+            kept.Add(line);
+        }
+        return string.Join("\n", kept);
+    }
+
+    private static bool IsMcpKey(string trimmedLine)
+    {
+        var compact = trimmedLine.Replace("\"", "").Replace("'", "");
+        if (!compact.StartsWith("mcp_servers", StringComparison.Ordinal)) return false;
+        var rest = compact["mcp_servers".Length..].TrimStart();
+        return rest.StartsWith('=') || rest.StartsWith('.');
+    }
+
+    private static int BracketDelta(string line)
+    {
+        var eq = line.IndexOf('=');
+        var value = eq >= 0 ? line[(eq + 1)..] : line;
+        var hash = value.IndexOf('#');
+        if (hash >= 0) value = value[..hash];
+        return value.Count(c => c is '[' or '{') - value.Count(c => c is ']' or '}');
     }
 
     private static readonly HashSet<string> CredentialCopyExcludes = new(StringComparer.OrdinalIgnoreCase)

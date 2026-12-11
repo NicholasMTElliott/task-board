@@ -275,6 +275,19 @@ public sealed record WorkflowConfig(
     }
 
     /// <summary>
+    /// Section keys written by steps marked <c>untrusted</c> (R1). A section row can also carry the flag itself.
+    /// </summary>
+    public HashSet<string> UntrustedSectionKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var state in States.Values)
+            foreach (var step in state.Steps ?? [])
+                if (step.Untrusted && step.SectionKey is { } key)
+                    keys.Add(key);
+        return keys;
+    }
+
+    /// <summary>
     /// Returns every distinct provider key referenced anywhere in the config —
     /// across <see cref="Roles"/>, every state's steps / gate check / optional
     /// steps, AND every step's <see cref="WorkflowStep.Candidates"/> override.
@@ -348,7 +361,9 @@ public sealed record OptionalStepDefinition(
     /// Operators set this to <c>false</c> for review-only specialists whose
     /// verdict belongs in comments rather than the description.
     /// </summary>
-    bool? WritesDescriptionSection = null);
+    bool? WritesDescriptionSection = null,
+    /// <summary>Only parsed so the validator can refuse it: <c>untrusted</c> is allowed on main steps only.</summary>
+    bool Untrusted = false);
 
 public sealed record WorkflowState(
     string Name,
@@ -425,7 +440,13 @@ public sealed record WorkflowStep(
     /// Sections this step reads (keys). Null = everything visible (see <c>SectionReads</c>); an explicit
     /// list limits both what the step sees and what the rerun cache hashes.
     /// </summary>
-    List<string>? Reads = null)
+    List<string>? Reads = null,
+    /// <summary>
+    /// P3-2 (R1): the step reads outside content (the future research step). Its section is untrusted: no later agent sees it
+    /// unless a step names it in <c>reads</c>, and then only inside a warning fence. Its events and step results stay out of
+    /// every later agent's history. The validator limits where such a step may sit.
+    /// </summary>
+    bool Untrusted = false)
 {
     /// <summary>Key of the section this step writes, or null when it writes none.</summary>
     [JsonIgnore]
@@ -570,7 +591,16 @@ public sealed record WorkflowRole(
     /// exceptions only; an agent's in-band ERROR verdict is an
     /// <see cref="AgentResult"/> and does not use this mechanism.
     /// </summary>
-    List<FailureReason>? FallbackOn = null);
+    List<FailureReason>? FallbackOn = null,
+    /// <summary>
+    /// Built-in tools the agent may use (JSON <c>builtInTools</c>). Null = <see cref="BuiltInToolPolicy.Default"/>;
+    /// an empty list = no tools. Never <c>*</c>; web and hosted tools are refused by the validator (P3-2, D18).
+    /// </summary>
+    List<string>? BuiltInTools = null)
+{
+    /// <summary>The list an agent run gets: the role's own, else the default.</summary>
+    public IReadOnlyList<string> EffectiveBuiltInTools => BuiltInTools ?? BuiltInToolPolicy.Default;
+}
 
 public sealed record PollingConfig(
     List<string>? PriorityOrder = null);
@@ -588,4 +618,6 @@ public sealed record GateCheckConfig(
     // same threshold whether or not the workflow JSON sets rerun.diff. The
     // gate-check field is preserved as the per-gate override path.
     int MaxDiffChars = 51_200,
-    int MaxRetries = 2);
+    int MaxRetries = 2,
+    /// <summary>Only parsed so the validator can refuse it: <c>untrusted</c> is allowed on main steps only.</summary>
+    bool Untrusted = false);

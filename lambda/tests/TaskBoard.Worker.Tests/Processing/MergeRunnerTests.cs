@@ -283,6 +283,38 @@ public class MergeRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task ExecuteAsync_ConflictResolver_GetsItsRolesBuiltInTools()
+    {
+        SetupBareRepoWithWorkBranch();
+        AddConflictingChangeToMain();
+        SetupBoardCards(AcceptedCol);
+        var seen = new List<IReadOnlyList<string>?>();
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                var ctx = call.Arg<AgentExecutionContext>();
+                seen.Add(ctx.BuiltInTools);
+                File.WriteAllText(Path.Combine(ctx.WorkspacePath, "feature.txt"), "resolved\n");
+                return new AgentResult(AgentOutcome.COMPLETE, "resolved");
+            });
+        var config = _config with
+        {
+            Roles = new Dictionary<string, WorkflowRole>
+            {
+                ["merge_resolver"] = new("claude-sonnet-4-6", "You are a merge resolver.", new List<string>(), BuiltInTools: ["Read", "Edit"]),
+            },
+        };
+        var runner = new MergeRunner(_boardClient, _gitManager, config, new AgentIdentity("Agent", "TestMachine"),
+            Substitute.For<ICrossReferenceResolver>(), ResolverFor(executor), NullLogger<MergeRunner>.Instance, cardEvents: _events);
+
+        var result = await runner.ExecuteAsync(CardId, BoardId, _workspaceDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.Equal([["Read", "Edit"]], seen);
+    }
+
+    [Fact]
     public async Task ExecuteAsync_TokenInTheCardTitle_NothingIsCommittedOrPushed()
     {
         SetupBareRepoWithWorkBranch();

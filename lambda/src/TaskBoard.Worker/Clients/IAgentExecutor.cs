@@ -14,7 +14,9 @@ public sealed record AgentExecutionContext(
     string? Model,
     IReadOnlyDictionary<string, string>? ProviderParams = null,
     string? CommentsFilePath = null,
-    string? SchemaOverride = null);
+    string? SchemaOverride = null,
+    // Built-in tools from the role (P3-2). Null (tests building a context by hand) = BuiltInToolPolicy.Default, never "*".
+    IReadOnlyList<string>? BuiltInTools = null);
 
 public sealed record AgentResult(
     AgentOutcome Outcome,

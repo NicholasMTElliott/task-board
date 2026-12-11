@@ -92,6 +92,50 @@ public class AgentRunnerOptionalStepsTests : IDisposable
             e => e.Body.Contains("Optional Step: security_audit") && e.Step == "security_audit");
     }
 
+    // ── P3-2: every call site passes its own role's built-in tools ─────
+
+    [Fact]
+    public async Task EveryAgentCall_CarriesItsRolesBuiltInTools_AndTheDefaultWhenUnset()
+    {
+        var seen = new List<(string Who, IReadOnlyList<string>? Tools)>();
+        var executor = Substitute.For<IAgentExecutor>();
+        executor.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var ctx = ci.Arg<AgentExecutionContext>();
+                var isGate = ctx.ProviderParams?.TryGetValue("permissionMode", out var pm) == true && pm == "none";
+                if (ctx.TaskPrompt.Contains("implement the feature"))
+                {
+                    seen.Add(("step", ctx.BuiltInTools));
+                    return new AgentResult(AgentOutcome.COMPLETE, "Implementation done.");
+                }
+                if (isGate)
+                {
+                    seen.Add(("gate", ctx.BuiltInTools));
+                    return new AgentResult(AgentOutcome.COMPLETE, "PASS", RequestedSteps: ["security_audit"]);
+                }
+                seen.Add(("optional", ctx.BuiltInTools));
+                return new AgentResult(AgentOutcome.COMPLETE, "ok");
+            });
+        var baseConfig = BuildConfigWithOptionalSteps();
+        var roles = new Dictionary<string, WorkflowRole>(baseConfig.Roles)
+        {
+            ["senior_engineer"] = baseConfig.Roles["senior_engineer"] with { BuiltInTools = ["Read"] },
+            ["gate_checker"] = baseConfig.Roles["gate_checker"] with { BuiltInTools = [] },
+            // specialist_reviewer sets none: the default list
+        };
+        var runner = CreateRunner(executor, baseConfig with { Roles = roles });
+        SetupBoardCards();
+
+        var result = await runner.ExecuteAsync(TargetCardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.Equal(["step", "gate", "optional"], seen.Select(s => s.Who));
+        Assert.Equal(["Read"], seen[0].Tools);
+        Assert.Equal(Array.Empty<string>(), seen[1].Tools);
+        Assert.Equal(BuiltInToolPolicy.Default, seen[2].Tools);
+    }
+
     // ── Gate pass + empty requested steps → skips optional steps ─────
 
     [Fact]

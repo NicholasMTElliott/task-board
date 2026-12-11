@@ -554,6 +554,10 @@ public sealed class DockerCodexAgentExecutor(
                 useFullAuto, sandbox ?? "(unset)");
         }
 
+        // P3-2 (D18): no hosted web search and no MCP servers from the staged ~/.codex/config.toml. Codex has no built-in
+        // tool list like Claude's, so context.BuiltInTools is not used here. Unproven until a real Codex run.
+        args.AddRange(["-c", "web_search=\"disabled\"", "-c", "mcp_servers={}"]);
+
         // Read prompt from stdin
         args.Add("-");
 

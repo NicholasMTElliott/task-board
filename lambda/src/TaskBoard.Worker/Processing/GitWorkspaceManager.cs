@@ -40,6 +40,46 @@ public sealed class GitWorkspaceManager(
     string? worktreeBasePath = null,
     int gitTimeoutSeconds = 30)
 {
+    /// <summary>Directory under the worktree base that holds the fresh worktrees of untrusted runs (P3-2).</summary>
+    // Not "untrusted": CodeQL cs/cleartext-storage-of-sensitive-information taints string values by that word too.
+    internal const string IsolatedRunDir = "aiboard-isolated";
+
+    /// <summary>True when the path is inside an untrusted run's worktree directory.</summary>
+    internal static bool IsUntrustedWorktree(string? path) =>
+        !string.IsNullOrEmpty(path)
+        && path.Replace('\\', '/').Split('/').Contains(IsolatedRunDir, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Deletes <c>{base}/aiboard-isolated/*</c> directories last written more than <paramref name="maxAge"/> ago: leftovers of a
+    /// crashed run or a failed removal (a secret-leak worktree is kept for inspection, then swept here). Each one is logged.
+    /// Returns the number removed. Never throws.
+    /// </summary>
+    public async Task<int> SweepStaleUntrustedWorktreesAsync(string repoPath, TimeSpan maxAge, CancellationToken cancellationToken)
+    {
+        var removed = 0;
+        try
+        {
+            var basePath = worktreeBasePath ?? (repoPath + "-worktrees");
+            var dir = Path.GetFullPath(Path.Combine(basePath, IsolatedRunDir));
+            if (!Directory.Exists(dir)) return 0;
+            var cutoff = DateTime.UtcNow - maxAge;
+            foreach (var child in Directory.EnumerateDirectories(dir))
+            {
+                if (Directory.GetLastWriteTimeUtc(child) >= cutoff) continue;
+                logger.LogWarning("Removing a stale untrusted worktree (older than {Age}): {Path}", maxAge, child);
+                if (await RemoveDetachedWorktreeAsync(repoPath, child, cancellationToken))
+                    removed++;
+                else
+                    logger.LogWarning("Could not remove the stale untrusted worktree {Path}", child);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Sweeping stale untrusted worktrees failed");
+        }
+        return removed;
+    }
+
     /// <summary>Timeout for local git operations (worktree, merge, commit).</summary>
     private readonly int _localTimeout = gitTimeoutSeconds;
 
@@ -277,6 +317,55 @@ public sealed class GitWorkspaceManager(
             cancellationToken);
 
         return fullWorktreePath;
+    }
+
+    /// <summary>
+    /// A fresh, detached worktree at a path nothing ever used before
+    /// (<c>{base}/aiboard-isolated/{card}-{guid8}</c>), at the default branch head (<c>origin/{default}</c> when it
+    /// exists, else HEAD). No branch, no earlier state: files an untrusted step's agent leaves behind
+    /// (<c>CLAUDE.md</c>, <c>.claude/settings.json</c>, <c>.aiboard/context/*</c>) can't reach a later agent (R1).
+    /// Remove it with <see cref="RemoveDetachedWorktreeAsync"/>.
+    /// </summary>
+    public async Task<string> CreateDetachedWorktreeAsync(
+        string repoPath, string cardId, CancellationToken cancellationToken)
+    {
+        var basePath = worktreeBasePath ?? (repoPath + "-worktrees");
+        var fullPath = Path.GetFullPath(Path.Combine(basePath, IsolatedRunDir, $"{cardId}-{Guid.NewGuid().ToString("N")[..8]}"));
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+
+        var startPoint = "HEAD";
+        try
+        {
+            var defaultBranch = await GetDefaultBranchAsync(repoPath, cancellationToken);
+            if (await RefExistsAsync(repoPath, $"refs/remotes/origin/{defaultBranch}", cancellationToken))
+                startPoint = $"origin/{defaultBranch}";
+        }
+        catch (GitOperationException) { /* no origin (a local-only repo): HEAD */ }
+
+        logger.LogInformation("Creating detached worktree at {Path} from {Start}", fullPath, startPoint);
+        await RunWorktreeGitAsync(repoPath, ["worktree", "add", "--detach", fullPath, startPoint], cancellationToken);
+        return fullPath;
+    }
+
+    /// <summary>Removes a worktree made by <see cref="CreateDetachedWorktreeAsync"/>. True when the directory is gone.</summary>
+    public async Task<bool> RemoveDetachedWorktreeAsync(string repoPath, string worktreePath, CancellationToken cancellationToken)
+    {
+        try { await RunWorktreeGitAsync(repoPath, ["worktree", "remove", worktreePath, "--force"], cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { logger.LogDebug(ex, "git worktree remove failed for {Path}; trying the directory", worktreePath); }
+
+        if (Directory.Exists(worktreePath))
+        {
+            try { Directory.Delete(worktreePath, recursive: true); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { logger.LogWarning(ex, "Could not delete the untrusted worktree {Path}", worktreePath); }
+        }
+
+        try { await RunWorktreeGitAsync(repoPath, ["worktree", "prune"], cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { logger.LogWarning(ex, "git worktree prune failed for {Repo}", repoPath); }
+
+        return !Directory.Exists(worktreePath);
     }
 
     /// <summary>

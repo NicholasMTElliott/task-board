@@ -483,7 +483,8 @@ public sealed class MergeRunner(
                 SystemPromptFilePath: systemPromptPath,
                 Model: mergeRole.Model,
                 ProviderParams: mergeResolution.ProviderParams,
-                CommentsFilePath: null);
+                CommentsFilePath: null,
+                BuiltInTools: mergeRole.EffectiveBuiltInTools);
 
             logger.LogInformation("Running merge resolution agent for card {CardId} ({ConflictCount} conflicts)",
                 cardId, conflictFiles.Count);

@@ -51,6 +51,7 @@ if (!devLogin && (!access.IsConfigured || access.AllowedEmails.Length == 0))
     throw new InvalidOperationException(
         $"{AccessOptions.SectionName}:TeamDomain, :Audience and :AllowedEmails are required " +
         "(DevUser is allowed only in Development).");
+HarnessAuth.EnsureAllowed(builder.Configuration, access); // D19: one person per subscription
 _ = app.Services.GetRequiredService<WorkflowColumns>(); // fail at startup if the workflow file is missing
 
 // A wrong or missing password fails here with a message that says what to do. An unreachable database does not:

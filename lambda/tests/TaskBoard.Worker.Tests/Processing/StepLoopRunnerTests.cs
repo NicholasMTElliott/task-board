@@ -50,11 +50,12 @@ public class StepLoopRunnerTests : IAsyncLifetime
         /// <summary>Runs when the (fake) check starts, i.e. mid-attempt.</summary>
         public Func<Task>? OnCheck { get => Hook!.OnCheck; set => Hook!.OnCheck = value; }
         public CheckHook? Hook { get; init; }
+        public TaskBoard.Board.Sections.PgCardSections? Sections { get; init; }
     }
 
     private sealed class CheckHook { public Func<Task>? OnCheck; }
 
-    private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null)
+    private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null, bool withSections = false)
     {
         try
         {
@@ -111,9 +112,11 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var questions = new TaskBoard.Board.Questions.PgQuestionStore(_ds);
         var recorder = new QuestionRecorder(questions, artifactStore, NullLogger<QuestionRecorder>.Instance);
         var events = new PgCardEvents(_ds, Options.Create(new DbBoardOptions { Project = project }));
+        var dbOptions = Options.Create(new DbBoardOptions { Project = project });
+        var sectionStore = withSections ? new TaskBoard.Board.Sections.PgCardSections(_ds, dbOptions, NullLogger<TaskBoard.Board.Sections.PgCardSections>.Instance) : null;
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance,
-            questionRecorder: recorder, cardEvents: events);
+            questionRecorder: recorder, cardEvents: events, cardSections: sectionStore);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
@@ -122,7 +125,71 @@ public class StepLoopRunnerTests : IAsyncLifetime
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<AgentRunner>.Instance,
             stepStore: steps, questionRecorder: recorder, cardEvents: events);
-        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events) { Hook = hook };
+        return new Ctx(runner, board, steps, agent, repo, commands, agents, questions, project, events) { Hook = hook, Sections = sectionStore };
+    }
+
+    private sealed class TaskFileRecorder(IAgentExecutor inner, List<string> seen) : IAgentExecutor
+    {
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            var tasks = Path.Combine(context.WorkspacePath, ".aiboard", "tasks");
+            foreach (var f in Directory.Exists(tasks) ? Directory.GetFiles(tasks, "*.md") : [])
+                seen.Add(File.ReadAllText(f));
+            return inner.ExecuteAsync(context, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_TaskFile_LeavesOutUntrustedSections()
+    {
+        var seen = new List<string>();
+        var ctx = await TryCreateAsync(inner => new TaskFileRecorder(inner, seen), withSections: true);
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Untrusted", "One file."), ct);
+        await ctx.Sections!.WriteAgentAsync(cardId, "design", "TRUSTED-DESIGN-TEXT", "x", "design", "r0", ct);
+        await ctx.Sections.WriteAgentAsync(cardId, "research", "UNTRUSTED-RESEARCH-TEXT", "x", "research", "r0", ct, untrusted: true);
+        await ctx.Steps.ProposeContractAsync(long.Parse(cardId), [
+            new StepSpec("Add the file", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "md", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(long.Parse(cardId), "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.NotEmpty(seen);
+        Assert.All(seen, t => Assert.DoesNotContain("UNTRUSTED-RESEARCH-TEXT", t));
+        Assert.Contains(seen, t => t.Contains("TRUSTED-DESIGN-TEXT"));
+    }
+
+    private sealed class ToolsRecorder(IAgentExecutor inner, List<IReadOnlyList<string>?> seen) : IAgentExecutor
+    {
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            seen.Add(context.BuiltInTools);
+            return inner.ExecuteAsync(context, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_AgentCall_CarriesTheRolesBuiltInTools()
+    {
+        var seen = new List<IReadOnlyList<string>?>();
+        var ctx = await TryCreateAsync(inner => new ToolsRecorder(inner, seen));
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+
+        var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Tools", "One file."), ct);
+        await ctx.Steps.ProposeContractAsync(long.Parse(cardId), [
+            new StepSpec("Add the file", ["shall create stub-steps/1.txt"], "test -f stub-steps/1.txt", "md", false),
+        ], ct);
+        await ctx.Steps.SetContractStatusAsync(long.Parse(cardId), "approved", ct);
+        await ctx.Board.MoveCardToColumnAsync(cardId, "Steps", ct);
+
+        await ctx.Runner.ExecuteAsync(cardId, "x", ctx.Repo, ct);
+
+        Assert.Equal([BuiltInToolPolicy.Default], seen);
     }
 
     [Fact]

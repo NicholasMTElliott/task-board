@@ -37,6 +37,15 @@ public sealed class AccessOptions
     /// <summary>Optional fixed dev-login key; a random one is generated per run when empty.</summary>
     public string? DevKey { get; init; }
 
+    /// <summary>
+    /// The people who can sign in: <see cref="AllowedEmails"/>, trimmed, case-insensitively distinct, blanks dropped.
+    /// Service-token common names count too (conservative). <see cref="DevUser"/> does not: dev login is loopback-only
+    /// in Development and the same person.
+    /// </summary>
+    public IReadOnlyList<string> People() =>
+        AllowedEmails.Select(e => e?.Trim() ?? "").Where(e => e.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
     public string Issuer => "https://" + TeamDomain.Trim().TrimEnd('/').Replace("https://", "", StringComparison.OrdinalIgnoreCase);
 
     public Uri CertsUri => new(Issuer + "/cdn-cgi/access/certs");

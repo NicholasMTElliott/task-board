@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Tests.Helpers;
 
 namespace TaskBoard.Worker.Tests.Clients;
@@ -186,6 +187,44 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     }
 
     public Task<(int Exit, string Out)> ProbeAsync(AgentKind kind, string script) => ProbeAsync(kind, script, []);
+
+    /// <summary>
+    /// P3-2 effective-tools proof. Runs the real image with the real builder's CLI flags (<c>--tools</c>, <c>--disallowedTools</c>,
+    /// <c>--strict-mcp-config</c>) on <c>--network none</c>, with no credential, no env file and no mount, and returns the first
+    /// <c>system/init</c> line the CLI prints. The CLI prints it before it needs a login, so no model call happens.
+    /// </summary>
+    public async Task<JsonElement> InitLineAsync(AgentKind kind, IReadOnlyList<string>? tools)
+    {
+        var context = new AgentExecutionContext("1", "t", "/workspace", "x", "/mnt/p/system.md", "claude-sonnet-4-6", BuiltInTools: tools);
+        var cli = kind == AgentKind.Claude
+            ? new DockerClaudeAgentExecutor(Options.Create(new DockerClaudeAgentOptions()), TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance)
+                .BuildClaudeArgumentList(context, "/mnt/p/system.md")
+            : new DockerClaudeQwenAgentExecutor(Options.Create(new DockerClaudeQwenAgentOptions()), TestProject.Key, NullLogger<DockerClaudeQwenAgentExecutor>.Instance)
+                .BuildClaudeArgumentList(context, "claude-sonnet-4-6", "/mnt/p/system.md");
+        // No system prompt file in this probe (nothing is mounted).
+        var flags = new List<string>();
+        for (var i = 0; i < cli.Length; i++)
+        {
+            if (cli[i] == "--append-system-prompt-file") { i++; continue; }
+            flags.Add(cli[i]);
+        }
+        var run = new List<string>
+        {
+            "run", "-i", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp", // uid/gid as AgentRunProfile: the pinned CLI (2.1.126) exits silently when it can't write its home.
+            "--tmpfs", "/home/agent:exec,uid=1000,gid=1000",
+            "--cap-drop", "ALL", ClaudeImage, "claude",
+        };
+        run.AddRange(flags);
+        var (_, stdout, stderr) = await ProcessRunner.RunProcessAsync(
+            "docker", run.ToArray(), Directory.GetCurrentDirectory(), 120, CancellationToken.None, stdinData: "hi", agentName: "tools probe");
+        foreach (var line in stdout.Split('\n'))
+        {
+            if (!line.StartsWith("{\"type\":\"system\",\"subtype\":\"init\"", StringComparison.Ordinal)) continue;
+            using var doc = JsonDocument.Parse(line);
+            return doc.RootElement.Clone();
+        }
+        throw new InvalidOperationException("No init line from the CLI. stdout: " + stdout[..Math.Min(500, stdout.Length)] + " stderr: " + stderr[..Math.Min(500, stderr.Length)]);
+    }
 }
 
 public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<AgentIsolationFixture>
@@ -204,6 +243,32 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
 
     private static string Line(string output, string needle) =>
         output.Split('\n').FirstOrDefault(l => l.Contains(needle)) ?? "";
+
+    // ── P3-2: the tools the CLI really ends up with ─────────────────────────
+
+    [Theory]
+    [InlineData(AgentKind.Claude, "default")]
+    [InlineData(AgentKind.Claude, "narrow")]
+    [InlineData(AgentKind.Claude, "none")]
+    [InlineData(AgentKind.ClaudeQwen, "default")]
+    [InlineData(AgentKind.ClaudeQwen, "narrow")]
+    [InlineData(AgentKind.ClaudeQwen, "none")]
+    public async Task ToolsProof_InitLineHasExactlyTheAllowedBuiltInTools_NoWebNoSubagentNoMcp(AgentKind kind, string shape)
+    {
+        if (!fx.Available) return;
+        IReadOnlyList<string>? tools = shape switch { "narrow" => ["Read", "Grep"], "none" => [], _ => null };
+        var expected = (tools ?? BuiltInToolPolicy.Default).OrderBy(t => t, StringComparer.Ordinal).ToArray();
+
+        var init = await fx.InitLineAsync(kind, tools);
+
+        // StructuredOutput is the CLI's own tool for --json-schema, not a built-in the role chose.
+        var actual = init.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!)
+            .Where(t => t != "StructuredOutput").OrderBy(t => t, StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected, actual);
+        foreach (var banned in new[] { "WebFetch", "WebSearch", "Task", "Agent" })
+            Assert.DoesNotContain(banned, actual);
+        Assert.Equal(0, init.GetProperty("mcp_servers").GetArrayLength());
+    }
 
     // ── row 1 ───────────────────────────────────────────────────────────────
 

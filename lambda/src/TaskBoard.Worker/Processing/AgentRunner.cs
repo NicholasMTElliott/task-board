@@ -40,7 +40,39 @@ public sealed partial class AgentRunner(
     // Agent output about the card lives in card sections, not in the description. Null (tests only) = no sections.
     ICardSections? cardSections = null)
 {
-    private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
+    private readonly ICardEvents _eventStore = cardEvents ?? NullCardEvents.Instance;
+
+    /// <summary>
+    /// Set for the whole run of a state that holds an untrusted step (R1): the fresh worktree to remove at the end.
+    /// While set, every event the run writes carries the untrusted flag (<see cref="_events"/>).
+    /// </summary>
+    private static readonly AsyncLocal<UntrustedRun?> _untrustedRun = new();
+
+    private sealed class UntrustedRun(string repoPath, string worktreePath, string cardId)
+    {
+        public string CardId { get; } = cardId;
+        public string RepoPath { get; } = repoPath;
+        public string WorktreePath { get; } = worktreePath;
+        /// <summary>True once removal succeeded.</summary>
+        public bool Removed { get; set; }
+        /// <summary>The leftover warning was posted; don't post it again on a later attempt.</summary>
+        public bool Warned { get; set; }
+        /// <summary>A secret leak (or AIBOARD_PRESERVE_WORKTREE): the worktree stays for the owner to inspect.</summary>
+        public bool Keep { get; set; }
+    }
+
+    /// <summary>Flags every event written during an untrusted run, so none of it reaches a later agent's history.</summary>
+    internal sealed class UntrustedCardEvents(ICardEvents inner, string cardId) : ICardEvents
+    {
+        // Only the run's own card: a parent's progress event (written by a transition) is the worker's own text.
+        public Task AddAsync(CardEvent e, CancellationToken ct) =>
+            inner.AddAsync(e.CardId == cardId ? e with { Untrusted = true } : e, ct);
+        public Task<IReadOnlyList<CardEventRecord>> ListAsync(string cardId, CancellationToken ct) => inner.ListAsync(cardId, ct);
+    }
+
+    private ICardEvents _events => _untrustedRun.Value is { } run ? new UntrustedCardEvents(_eventStore, run.CardId) : _eventStore;
+    internal const string IsolatedStepQuestionsDetail =
+        "An untrusted step can't ask questions. Edit the brief and move the card back.";
     private const string GateCheckStepName = "gate_check";
 
     private static readonly Regex PlaceholderRegex = PlaceholderPattern();
@@ -128,12 +160,24 @@ public sealed partial class AgentRunner(
         // 3. Resolve branch name (slug-based with prefix reuse)
         var (branchName, isExistingBranch) = await ResolveBranchNameAsync(workspacePath, cardId, targetCard.Title, cancellationToken);
         var gitBehavior = state.GitBehavior ?? "discard";
+        var untrustedRunState = state.Steps.Any(s => s.Untrusted);
 
         try
         {
-            // 4. Create git worktree (isolated working directory for the agent)
-            var worktreePath = await gitWorkspaceManager.CreateWorktreeAsync(
-                workspacePath, branchName, cancellationToken);
+            // 4. Create git worktree (isolated working directory for the agent).
+            // An untrusted step (R1) gets a fresh detached worktree at a path never used before, removed at the end:
+            // nothing its agent leaves behind can reach a later agent.
+            string worktreePath;
+            if (untrustedRunState)
+            {
+                worktreePath = await gitWorkspaceManager.CreateDetachedWorktreeAsync(workspacePath, cardId, cancellationToken);
+                _untrustedRun.Value = new UntrustedRun(workspacePath, worktreePath, cardId);
+            }
+            else
+            {
+                worktreePath = await gitWorkspaceManager.CreateWorktreeAsync(
+                    workspacePath, branchName, cancellationToken);
+            }
             WorktreeLinks.ScrubAiboard(worktreePath, logger); // an earlier run's agent may have left links
 
             // 4a. Merge main branch for existing branches (skip for discard states — changes are thrown away)
@@ -355,7 +399,9 @@ public sealed partial class AgentRunner(
                     worktreePath, targetCard, state.Name, visible, referenceContext,
                     imageMapping.Count > 0 ? imageMapping : null,
                     imageMapping.Count > 0 ? cardId : null,
-                    cancellationToken);
+                    cancellationToken,
+                    // An untrusted section a step named in `reads` shows up here, last, inside the fence.
+                    SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered));
 
             // 5.3 Write comments file for the active card
             string? commentsFilePath = null;
@@ -591,7 +637,8 @@ public sealed partial class AgentRunner(
                 var stepStartedAt = DateTimeOffset.UtcNow;
 
                 // Which sections this step sees (task file) and depends on (cache hash).
-                var stepView = SectionReads.Resolve(state, stepIndex);
+                // Untrusted sections (R1) stay out unless the step names them in `reads`.
+                var stepView = SectionReads.Resolve(state, stepIndex, SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered));
 
                 // 6a. Resolve system prompt file path for this step's role
                 var systemPromptFilePath = await ResolveSystemPromptFileAsync(
@@ -637,7 +684,8 @@ public sealed partial class AgentRunner(
                 // prior COMPLETE.
                 // Contract and code-review steps read the code, not just the card, so an unchanged
                 // card must not short-circuit them (round 2 of a review would otherwise be skipped).
-                if (cacheGate is not null && !step.ProducesContract && !step.ProducesFixes)
+                // An untrusted step reads the outside world: its result goes stale, so it is never cached (R1).
+                if (cacheGate is not null && !step.ProducesContract && !step.ProducesFixes && !step.Untrusted)
                 {
                     string systemPromptContents = "";
                     try
@@ -699,7 +747,8 @@ public sealed partial class AgentRunner(
                 //       or not the advisory was injected.
                 if (!cacheHit)
                 {
-                    if (isExistingBranch && stepIndex == 0)
+                    // An untrusted run has a fresh detached worktree: there is no prior branch state to review.
+                    if (isExistingBranch && stepIndex == 0 && !untrustedRunState)
                     {
                         resolvedPrompt += "\n\nNote: This task has been worked on previously. A branch with prior changes already exists. " +
                             "Review the existing state of the codebase and any changes already made before beginning new work. " +
@@ -861,7 +910,8 @@ public sealed partial class AgentRunner(
                         SystemPromptFilePath: systemPromptFilePath,
                         Model: stepRole.Model,
                         ProviderParams: state.ProviderParams,
-                        CommentsFilePath: commentsFilePath);
+                        CommentsFilePath: commentsFilePath,
+                        BuiltInTools: stepRole.EffectiveBuiltInTools);
 
                     var (sr, ms, actualProvider, actualModel) = await ExecuteWithSessionAndRoleFallbackAsync(
                         session, stepRole, context, step.Name, runId, cancellationToken);
@@ -871,6 +921,18 @@ public sealed partial class AgentRunner(
                     stepActualModel = actualModel;
                 }
                 lastResult = stepResult;
+
+                // R1: an untrusted step can't ask the owner anything. Its questions would be recorded and later copied into an
+                // owner comment (FormatAnswers) that later agents read as authoritative, so NEEDS_INFO becomes ERROR and nothing is recorded.
+                if (step.Untrusted && lastResult.Outcome == AgentOutcome.NEEDS_INFO)
+                {
+                    lastResult = lastResult with
+                    {
+                        Outcome = AgentOutcome.ERROR,
+                        Detail = IsolatedStepQuestionsDetail,
+                        Questions = null,
+                    };
+                }
 
                 // Fast-path hit column is preserved on the schema for V22
                 // metrics back-compat but is no longer populated — the
@@ -910,7 +972,7 @@ public sealed partial class AgentRunner(
                     if (lastResult.Section is not null && ownSectionKey is not null)
                     {
                         sectionWriteFailed = !await WriteSectionAsync(cardId, ownSectionKey, lastResult.Section, step.Name, runId,
-                            runSections, cancellationToken);
+                            runSections, cancellationToken, untrusted: step.Untrusted);
                     }
                     else if (lastResult.Section is not null)
                     {
@@ -931,7 +993,8 @@ public sealed partial class AgentRunner(
                 //        Skipped on cache hit because the cached step didn't run, and the
                 //        prior run's update files already produced their tickets.
                 UpdateProcessingResult updateResult = UpdateProcessingResult.Empty;
-                if (!cacheHit)
+                // R1: an untrusted step creates no cards, comments, relationships or dependencies: its .aiboard/updates/ is ignored.
+                if (!cacheHit && !step.Untrusted)
                 {
                     try
                     {
@@ -1054,9 +1117,12 @@ public sealed partial class AgentRunner(
 
                     // The worker-rendered task file text (never what an agent may have left on disk); a cache hit
                     // reuses the cached step's own stored snapshot.
+                    // A snapshot that holds a fenced untrusted section is not kept: step-history.md would carry it to later agents.
+                    var snapshotHoldsUntrusted = stepView.Visible(runSections.Ordered)
+                        .Any(s => s.Untrusted || workflowConfig.UntrustedSectionKeys().Contains(s.Key));
                     string? taskFileSnapshot = cacheHit
                         ? cacheResult!.Source!.Detail
-                        : taskFileWritten is null ? null : TaskFileManager.ExtractBodyFromTaskFile(taskFileWritten);
+                        : taskFileWritten is null || snapshotHoldsUntrusted ? null : TaskFileManager.ExtractBodyFromTaskFile(taskFileWritten);
 
                     var referenceContent = updateResult.ReferenceContent;
                     if (referenceContent is not null && referenceContent.Length > MaxReferenceContentLength)
@@ -1105,7 +1171,8 @@ public sealed partial class AgentRunner(
                         OutputSummary: cacheHit
                             ? cacheResult!.Source!.OutputSummary
                             : BuildOutputSummary(lastResult),
-                        SectionUpdateJson: lastResult.SectionUpdateJson);
+                        SectionUpdateJson: lastResult.SectionUpdateJson,
+                        Untrusted: step.Untrusted);
                     await SafeDbCallAsync(() => runStore.SaveStepResultAsync(stepRecord, cancellationToken));
                 }
                 await SafeDbCallAsync(() => runStore.UpdateRunProgressAsync(runId, stepIndex + 1, cancellationToken));
@@ -1373,10 +1440,12 @@ public sealed partial class AgentRunner(
             if (ex is SecretLeakException)
             {
                 // The Claude token was found in the worktree: no partial commit, no cleanup. The worktree
-                // stays so the owner can inspect it (the file is on the owner's own disk).
+                // stays so the owner can inspect it (the file is on the owner's own disk). An untrusted run's fresh worktree too.
+                if (_untrustedRun.Value is { } leaked)
+                    leaked.Keep = true;
                 logger.LogWarning(
                     "Keeping the worktree of card {CardId} for inspection at {WorktreePath}; nothing was committed",
-                    cardId, Path.GetFullPath(gitWorkspaceManager.ResolveWorktreePath(workspacePath, branchName)));
+                    cardId, Path.GetFullPath(_untrustedRun.Value?.WorktreePath ?? gitWorkspaceManager.ResolveWorktreePath(workspacePath, branchName)));
             }
             // For commit-capable stages, try to record error in worktree
             else if (gitBehavior is "commit_and_push" or "commit_only")
@@ -1440,6 +1509,13 @@ public sealed partial class AgentRunner(
 
             await SafeDbCallAsync(() => runStore.CompleteRunAsync(runId, AgentOutcome.ERROR, ex.Message, ClassifyFailure(ex), cancellationToken));
             return new AgentRunResult(AgentOutcome.ERROR, ex.Message);
+        }
+        finally
+        {
+            // An untrusted run's fresh worktree goes on every path (removal is idempotent).
+            // Never cancelled: a leftover is the leak this guards against.
+            if (_untrustedRun.Value is { } untrustedRun)
+                await RemoveUntrustedWorktreeAsync(untrustedRun, CancellationToken.None);
         }
         } // using logger scope
     }
@@ -1662,6 +1738,13 @@ public sealed partial class AgentRunner(
     private async Task CleanupWorktreeAsync(
         string repoPath, string branchName, bool deleteBranch, CancellationToken cancellationToken)
     {
+        // An untrusted run has no branch worktree: remove its fresh one (R1).
+        if (_untrustedRun.Value is { } untrusted)
+        {
+            await RemoveUntrustedWorktreeAsync(untrusted, cancellationToken);
+            return;
+        }
+
         try
         {
             await gitWorkspaceManager.RemoveWorktreeAsync(
@@ -1671,6 +1754,45 @@ public sealed partial class AgentRunner(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to clean up worktree for branch {Branch}", branchName);
+        }
+    }
+
+    /// <summary>
+    /// Removes the fresh worktree of an untrusted run (idempotent). A failed removal is a <c>run</c> warning on the card:
+    /// the path is never reused, so a leftover can't reach a later agent either way.
+    /// </summary>
+    private async Task RemoveUntrustedWorktreeAsync(UntrustedRun run, CancellationToken cancellationToken)
+    {
+        if (run.Removed || run.Keep) return;
+        // Cleanup is never cancelled: a leftover is the leak this guards against.
+        _ = cancellationToken;
+        bool gone;
+        try
+        {
+            gone = await gitWorkspaceManager.RemoveDetachedWorktreeAsync(run.RepoPath, run.WorktreePath, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to remove the untrusted worktree {Path}", run.WorktreePath);
+            gone = false;
+        }
+        if (gone)
+        {
+            run.Removed = true;
+            return;
+        }
+        if (run.Warned) return;
+        run.Warned = true;
+
+        try
+        {
+            await PostEventAsync(new CardEvent(run.CardId, CardEventKind.Run,
+                $"The temporary workspace of an untrusted step could not be removed: `{run.WorktreePath}`. Delete it by hand; it is never reused.",
+                Outcome: "warning"), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not post the untrusted-worktree warning");
         }
     }
 
@@ -1743,8 +1865,10 @@ public sealed partial class AgentRunner(
         // The gate (and any optional step it requests) sees the full card: every section except this state's
         // optional-step sections, which a re-run gate must not see differently from the first one.
         // The on-disk task file is the full view; only the inline {TaskBody} (below) and the cache inputs use the gate view.
-        var gateSections = SectionReads.GateView(state).Visible(runSections.Ordered);
-        var gateTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
+        // Untrusted sections (R1) are in neither view: a gate never sees outside content.
+        var untrustedKeys = SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered);
+        var gateSections = SectionReads.GateView(state, untrustedKeys).Visible(runSections.Ordered);
+        var gateTaskFile = await rewriteTaskFile(SectionReads.TrustedView(untrustedKeys).Visible(runSections.Ordered));
 
         // Capture diff based on git behavior
         var gitBehavior = state.GitBehavior ?? "discard";
@@ -2179,7 +2303,8 @@ public sealed partial class AgentRunner(
                 {
                     ["permissionMode"] = "none",
                     ["effort"] = "low",
-                });
+                },
+                BuiltInTools: gateRole.EffectiveBuiltInTools);
 
             logger.LogInformation("Running gate check for card {CardId} in state {State}", cardId, state.Name);
             var gateStartedAt = DateTimeOffset.UtcNow;
@@ -2428,8 +2553,10 @@ public sealed partial class AgentRunner(
             var resolvedPrompt = await ResolveTaskPromptFromFileOrInlineAsync(
                 step.TaskPromptFile, step.TaskPrompt, step.Name, worktreePath, targetCard, cancellationToken);
             // The optional reviewer sees the full card inline too: brief plus every section, including earlier optional ones.
+            var optionalVisible = SectionReads.TrustedView(SectionReads.UntrustedKeys(workflowConfig, runSections.Ordered))
+                .Visible(runSections.Ordered);
             resolvedPrompt = resolvedPrompt.Replace(
-                "{TaskBody}", CardDocument.Render(targetCard, SectionReads.FullView.Visible(runSections.Ordered)));
+                "{TaskBody}", CardDocument.Render(targetCard, optionalVisible));
 
             var effectiveParams = MergeProviderParams(state.ProviderParams, step.ProviderParams);
 
@@ -2441,10 +2568,11 @@ public sealed partial class AgentRunner(
                 SystemPromptFilePath: systemPromptFilePath,
                 Model: stepRole.Model,
                 ProviderParams: effectiveParams,
-                CommentsFilePath: commentsFilePath);
+                CommentsFilePath: commentsFilePath,
+                BuiltInTools: stepRole.EffectiveBuiltInTools);
 
             // The optional reviewer sees the full card: every section, including earlier optional ones.
-            var optionalTaskFile = await rewriteTaskFile(SectionReads.FullView.Visible(runSections.Ordered));
+            var optionalTaskFile = await rewriteTaskFile(optionalVisible);
 
             var optionalStepStartedAt = DateTimeOffset.UtcNow;
             var (result, optionalSessionExecMs, optionalActualProvider, optionalActualModel) =
@@ -3057,7 +3185,8 @@ public sealed partial class AgentRunner(
             SystemPromptFilePath: systemPromptPath,
             Model: mergeRole.Model,
             ProviderParams: mergeResolution.ProviderParams,
-            CommentsFilePath: null);
+            CommentsFilePath: null,
+            BuiltInTools: mergeRole.EffectiveBuiltInTools);
 
         logger.LogInformation("Running merge resolution agent for card {CardId}", cardId);
         var mergeExecutor = executorResolver.Resolve(mergeRole.Provider);
@@ -3164,15 +3293,17 @@ public sealed partial class AgentRunner(
         CancellationToken cancellationToken)
     {
         // Parse the brief and the sections for text references (a design mentions the tickets it touches)
+        // Untrusted text (R1) is not parsed: a #N inside research must not pull another card into a later agent's context.
+        var untrustedKeys = SectionReads.UntrustedKeys(workflowConfig, sections);
         var bodyRefs = await crossReferenceResolver.ParseTextReferencesAsync(
-            CardDocument.Render(targetCard, sections), cancellationToken);
+            CardDocument.Render(targetCard, SectionReads.TrustedView(untrustedKeys).Visible(sections)), cancellationToken);
 
         // Parse comments for text references, then tag them for the cross-references section
         // Agent output (events) is scanned too, so #N mentions in earlier steps still resolve.
         // Candidate events (losers and the evaluator's audit trail) are excluded, same as the comments file
         // TaskFileManager writes: a card mentioned only by a losing candidate must not be pulled in.
         var commentText = string.Join("\n", comments.Select(c => c.Body)
-            .Concat(events.Where(e => e.Kind != CardEventKind.Candidate).Select(e => e.Body)));
+            .Concat(events.Where(e => e.Kind != CardEventKind.Candidate && !e.Untrusted).Select(e => e.Body)));
         var rawCommentRefs = await crossReferenceResolver.ParseTextReferencesAsync(
             commentText, cancellationToken);
         var commentRefs = rawCommentRefs
@@ -3363,7 +3494,7 @@ public sealed partial class AgentRunner(
     /// <returns>False when the write was attempted and failed (the step's result must not be cached); true otherwise, including an intentional <c>leave</c>.</returns>
     private async Task<bool> WriteSectionAsync(
         string cardId, string key, SectionUpdate update, string stepName, string runId,
-        RunSections runSections, CancellationToken cancellationToken)
+        RunSections runSections, CancellationToken cancellationToken, bool untrusted = false)
     {
         if (cardSections is null)
         {
@@ -3377,7 +3508,7 @@ public sealed partial class AgentRunner(
         try
         {
             var written = await cardSections.WriteAgentAsync(
-                cardId, key, content, agentIdentity.DisplayName, stepName, runId, cancellationToken);
+                cardId, key, content, agentIdentity.DisplayName, stepName, runId, cancellationToken, untrusted);
             if (written is not null)
             {
                 runSections.Set(written);
@@ -3535,6 +3666,10 @@ public sealed partial class AgentRunner(
 
     private static bool ShouldIncludeStepResultInAgentContext(StepResultRecord result)
     {
+        // R1: nothing an untrusted step produced reaches a later agent through step-history.md or {StepHistory}.
+        if (result.Untrusted)
+            return false;
+
         if (result.CandidateGroupId is not null || result.CandidateIndex is not null)
             return false;
 

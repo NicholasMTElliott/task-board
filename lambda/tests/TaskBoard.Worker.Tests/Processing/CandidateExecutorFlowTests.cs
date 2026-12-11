@@ -969,6 +969,8 @@ public class CandidateExecutorFlowTests : IDisposable
         {
             Assert.NotNull(ctx.CommentsFilePath);
             Assert.NotEqual(canonicalCommentsPath, ctx.CommentsFilePath);
+            // P3-2: each candidate gets the step role's built-in tools (the default list here).
+            Assert.Equal(TaskBoard.Worker.Models.BuiltInToolPolicy.Default, ctx.BuiltInTools);
             // Candidate worktree path == ctx.WorkspacePath; the comments file
             // must live underneath it (so production-side TaskFileManager.Read
             // finds the file the candidate sees).

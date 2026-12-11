@@ -14,9 +14,10 @@ public interface ICardSections
     /// <c>\0</c> removed, and cut to <see cref="SectionText.MaxLength"/> with a trailing <c>…(truncated)</c> line.
     /// Returns null (no write) when the content is blank. Under a <c>ClaimFence</c> for this card the write is conditional
     /// on the claim (<see cref="TaskBoard.Board.Claims.ClaimLostException"/> when lost). <paramref name="author"/> = agent display name.
+    /// <paramref name="untrusted"/> marks text from an untrusted step; the flag is sticky (stored = old OR new).
     /// </summary>
     Task<CardSection?> WriteAgentAsync(string cardId, string key, string content, string author,
-        string? sourceStep, string? runId, CancellationToken ct);
+        string? sourceStep, string? runId, CancellationToken ct, bool untrusted = false);
 }
 
 public enum OwnerEdit { Saved, Unchanged, NotFound, Stale, Working }

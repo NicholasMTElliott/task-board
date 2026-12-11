@@ -28,10 +28,16 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         var tasksDir = Path.Combine(workspacePath, TasksRelativePath);
         Directory.CreateDirectory(tasksDir);
 
+        // R1: untrusted sections (workflow keys or row flag) are left out of every task file written here;
+        // a step that names one in `reads` gets it later through WriteTaskFileAsync, inside the fence.
+        var untrustedKeys = workflowConfig.UntrustedSectionKeys();
+
         foreach (var card in cards)
         {
             var listName = workflowConfig.ResolveState(card)?.Name ?? "Unknown";
-            IReadOnlyList<CardSection> sections = sectionsByCard.TryGetValue(card.Id, out var s) ? s : [];
+            IReadOnlyList<CardSection> sections = sectionsByCard.TryGetValue(card.Id, out var s)
+                ? s.Where(x => !x.Untrusted && !untrustedKeys.Contains(x.Key)).ToList()
+                : [];
 
             var content = BuildTaskFileContent(card, listName, sections, referenceContext, imageMapping, imageTargetCardId);
             var filePath = GetTaskFilePath(workspacePath, card.Id, card.Title);
@@ -54,9 +60,10 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         ReferenceAnnotationContext? referenceContext = null,
         IReadOnlyDictionary<string, string>? imageMapping = null,
         string? imageTargetCardId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlySet<string>? untrustedKeys = null)
     {
-        var content = BuildTaskFileContent(card, listName, sections, referenceContext, imageMapping, imageTargetCardId);
+        var content = BuildTaskFileContent(card, listName, sections, referenceContext, imageMapping, imageTargetCardId, untrustedKeys);
         var filePath = GetTaskFilePath(workspacePath, card.Id, card.Title);
         Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
         await File.WriteAllTextAsync(filePath, content, Encoding.UTF8, cancellationToken);
@@ -85,9 +92,10 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
     internal static string BuildTaskFileContent(
         BoardCard card, string listName, IReadOnlyList<CardSection> sections,
         ReferenceAnnotationContext? referenceContext = null,
-        IReadOnlyDictionary<string, string>? imageMapping = null, string? imageTargetCardId = null)
+        IReadOnlyDictionary<string, string>? imageMapping = null, string? imageTargetCardId = null,
+        IReadOnlySet<string>? untrustedKeys = null)
     {
-        var body = CardDocument.Render(card, sections);
+        var body = CardDocument.Render(card, sections, untrustedKeys);
 
         if (referenceContext is not null && card.Id == referenceContext.TargetCardId)
         {
@@ -292,7 +300,8 @@ public sealed partial class TaskFileManager(ILogger<TaskFileManager> logger)
         var agentComments = new List<CardComment>();
         foreach (var e in events.OrderBy(e => e.CreatedAt).ThenBy(e => e.Id))
         {
-            if (e.Kind == CardEventKind.Candidate)
+            // Candidate output never reaches a later agent; neither does anything an untrusted step's run wrote (R1).
+            if (e.Kind == CardEventKind.Candidate || e.Untrusted)
                 continue;
 
             var stripped = StripHtmlMarkers(e.Body);

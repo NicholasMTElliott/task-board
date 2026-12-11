@@ -347,7 +347,8 @@ public sealed partial class StepLoopRunner(
         var executor = executorResolver.Resolve(role.Provider);
         var agentContext = new AgentExecutionContext(
             cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
-            File.Exists(commentsFile) ? commentsFile : null);
+            File.Exists(commentsFile) ? commentsFile : null,
+            BuiltInTools: role.EffectiveBuiltInTools);
         var result = await SecretTripwire.GuardAgentCallAsync(
             worktree, logger, () => executor.ExecuteAsync(agentContext, ct), ct);
 
@@ -500,7 +501,8 @@ public sealed partial class StepLoopRunner(
         await File.WriteAllTextAsync(Path.Combine(worktree, StepFiles.StepSpecPath),
             JsonSerializer.Serialize(spec, new JsonSerializerOptions { WriteIndented = true }), ct);
 
-        // The step loop is not cached: the task file shows every section.
+        // The step loop is not cached: the task file shows every trusted section. Untrusted sections (R1) are left out
+        // (WriteAllTaskFilesAsync): the step loop's agent never reads them.
         IReadOnlyList<TaskBoard.Board.Sections.CardSection> cardSectionList =
             cardSections is null ? [] : await cardSections.ListAsync(card.Id, ct);
         await taskFileManager.WriteAllTaskFilesAsync(worktree, [card],

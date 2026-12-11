@@ -36,7 +36,9 @@ public sealed record CardEvent(
     string? Outcome = null,
     int? Attempt = null,
     string? ReplaceKey = null,
-    IReadOnlyDictionary<string, string>? Data = null);
+    IReadOnlyDictionary<string, string>? Data = null,
+    // V41: written during an untrusted step's run; never shown to a later agent (Agent History).
+    bool Untrusted = false);
 
 public sealed record CardEventRecord(
     long Id,
@@ -50,7 +52,8 @@ public sealed record CardEventRecord(
     string Body,
     IReadOnlyDictionary<string, string> Data,
     DateTimeOffset CreatedAt,
-    string? ReplaceKey = null);
+    string? ReplaceKey = null,
+    bool Untrusted = false);
 
 /// <summary>Well-known <see cref="CardEvent.Data"/> keys.</summary>
 public static class CardEventData
