@@ -61,16 +61,14 @@ Agent work happens in a separate git worktree, in a folder next to the repo name
 
 The practice agent writes placeholder output. To use Claude:
 
-1. Give the agents a Claude sign-in. Pick one:
-   - **Setup token (recommended).** Run `claude setup-token`, then put the token in `%USERPROFILE%\.aiboard\claude.env` as one line, `CLAUDE_CODE_OAUTH_TOKEN=<token>`. It lasts about a year. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Sign in with a setup token".
-   - **Host login (fallback).** Run `claude` once on this machine and log in. The login expires after a few days, so you will need to sign in again.
-2. Restart with `-Executor docker-claude-cli`. The script prints a hint about what it found. The worker decides at startup and logs `Claude auth: token file ...` or `Claude auth: host login copy`; it refuses to start if the token file is broken:
+1. Give the agents a Claude setup token. Run `claude setup-token`, then put the token in `%USERPROFILE%\.aiboard\claude.env` as one line, `CLAUDE_CODE_OAUTH_TOKEN=<token>`. It lasts about a year. There is no host-login fallback: Claude agents never see your login or the token itself. They get a signed, short-lived run token for a small **model gateway** that holds the real one. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Model gateway".
+2. Restart with `-Executor docker-claude-cli`. The script refuses to go on without the token file. The worker logs `Claude auth: model gateway ...` at startup and refuses to start if the token file or the signing key (`%USERPROFILE%\.aiboard\model-gw.key`, created for you by the script) is broken:
 
 ```powershell
 pwsh scripts/start.ps1 -Workspace C:\code\practice -Executor docker-claude-cli
 ```
 
-The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` (a few minutes). Claude runs inside that container with the setup token (or, without a token file, a copy of your Claude login); it can only change files in the worktree. The container has no route to your PC or the internet except through an allowlist proxy that `start.ps1` starts for you (model providers and the npm, NuGet and PyPI registries; add more hosts in `%USERPROFILE%\.aiboard\egress\allowlist.txt`, then `pwsh scripts/egress-proxy.ps1 reconfigure`). See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits".
+The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` and the model gateway image `aiboard-model-gw:local` (a few minutes). Claude runs inside the sandbox container and can only change files in the worktree. The container has no route to your PC or the internet except through the gateway (Anthropic only) and an allowlist proxy that `start.ps1` starts for you (OpenAI and the npm, NuGet and PyPI registries; add more hosts in `%USERPROFILE%\.aiboard\egress\allowlist.txt`, then `pwsh scripts/egress-proxy.ps1 reconfigure`). After you replace `claude.env`, run `pwsh scripts/egress-proxy.ps1 reconfigure` too: the gateway reads it only when it starts. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits" and "Model gateway".
 
 The launcher offers only `stub` and `docker-claude-cli`: the board's workflow (`workflow.steps.json`) routes every role to Claude. Other executors need a workflow that routes to them; see [docs/DockerSandbox.md](docs/DockerSandbox.md) and the sibling docs.
 

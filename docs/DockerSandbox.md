@@ -83,8 +83,6 @@ Example (in `appsettings.user.json`):
 | `TmpSize` / `HomeSize` | `512m` / `1g` | Size of the writable tmpfs at `/tmp` and `/home/agent`. |
 | `AgentUid` / `AgentGid` | `1000` / `1000` | Owner of the tmpfs home. Must match the image's `AGENT_UID`/`AGENT_GID` build args. A numeric `ContainerUser` (`1001:1001`) wins. |
 | `ContainerUser` | *(unset)* | Forwarded to `docker run --user` when set. e.g. `1000:1000`. Never root. |
-| `CredentialPath` | *(auto `~/.claude`)* | Source for the per-run staged RW copy mounted into the container (so the Claude CLI can create `session-env/` at runtime). Host `~/.claude/` is never written to by the agent. Large subdirs (`projects`, `shell-snapshots`, `todos`, `history`) are skipped during the copy. |
-| `CredentialMountPoint` | `/home/agent/.claude` | Container-side target for the staged credentials. Matches the `agent` user's home directory in the default sandbox image. |
 | `PromptMountPoint` | `/mnt/aiboard/prompts` | Read-only mount for system-prompt files. |
 | `TimeoutSeconds` | `7200` | Hard wall-clock cap |
 | `InactivityTimeoutSeconds` | `1200` | Stuck detector; kills the process when no stdout/stderr has appeared for N seconds. Set null to disable. |
@@ -101,7 +99,7 @@ Example for Node/Vitest projects on Docker Desktop Windows:
 "PerformanceVolumes": ["node_modules", ".pnpm-store"]
 ```
 
-The options `NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `ContainerDockerSocketPath` and `GroupAdd` no longer exist. A config that still sets one fails at startup with a message naming this change. Agents never get the host network or the Docker socket. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex credential lookup can drift to `/root`.
+The options `NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `ContainerDockerSocketPath` and `GroupAdd` no longer exist. A config that still sets one fails at startup with a message naming this change. So do `TokenFile`, `CredentialPath` and `CredentialMountPoint` on `DockerAgents:Claude`: Claude containers get a signed run token for the [model gateway](#model-gateway) and never a login (P3-b, D24). Agents never get the host network or the Docker socket. Do not run agent CLIs as `root`: Claude CLI rejects bypass-permissions mode under root/sudo, and Codex credential lookup can drift to `/root`.
 
 ---
 
@@ -115,27 +113,28 @@ Agents also never see the database password. The worker passes no environment to
 
 ```
 agent container  ->  aiboard-agents (internal network, no route out)  ->  egress-proxy  ->  allowed hosts only
+                                                                      ->  model-gw  ->  api.anthropic.com   (Claude only, see "Model gateway")
 ```
 
-- **`aiboard-agents`** is an internal Docker network (Docker still assigns it a gateway address, but containers get no route out through it; no IPv6). Only the agent containers and the proxy are on it. Docker's embedded DNS answers container names; any other name has nowhere to be forwarded (the container is started with `--dns 192.0.2.1`, an address nothing answers).
-- **`egress-proxy`** is a Squid proxy (compose service `egress-proxy`, container `aiboard-egress-proxy`) beside Postgres. Agents get `HTTPS_PROXY`/`HTTP_PROXY` pointing at it. Its rules are in `docker/egress-proxy/squid.conf`: HTTPS (port 443 only) to hosts on the allowlist, plain HTTP to the local model hosts on port 8080 only, everything else denied. It does not cache and sends no forwarding headers.
-- **Default allowlist** (`docker/egress-proxy/allowlist.txt`): the model providers (`.anthropic.com`, `.claude.ai`, `.claude.com`, `.openai.com`, `.chatgpt.com`) and the package registries (`registry.npmjs.org`, `api.nuget.org`, `globalcdn.nuget.org`, `pypi.org`, `files.pythonhosted.org`) so agents can install dependencies.
-- **Not reachable:** the host (`host.docker.internal`, gateways), Postgres, the board API, the Cloudflare tunnel, other stacks, cloud metadata addresses. One known gap: agents on `aiboard-agents` can reach each other (concurrent cards, candidates).
+- **`aiboard-agents`** is an internal Docker network (Docker still assigns it a gateway address, but containers get no route out through it; no IPv6). Only the agent containers, the proxy and the model gateway are on it. Docker's embedded DNS answers container names; any other name has nowhere to be forwarded (the container is started with `--dns 192.0.2.1`, an address nothing answers).
+- **`egress-proxy`** is a Squid proxy (compose service `egress-proxy`, container `aiboard-egress-proxy`) beside Postgres. Agents get `HTTPS_PROXY`/`HTTP_PROXY` pointing at it. Its rules are in `docker/egress-proxy/squid.conf`: HTTPS (port 443 only) to hosts on the allowlist; plain HTTP to the local model hosts (`llama-server`, `llm-proxy`) on port 8080 for `POST /v1/messages` only; everything else denied. The local-model rule is that narrow because the owner's `llm-proxy` also serves GPU claim and release (they stop and start containers), logs and a prompt API, and an agent must not reach those. It does not cache and sends no forwarding headers.
+- **Default allowlist** (`docker/egress-proxy/allowlist.txt`): `.openai.com`, `.chatgpt.com` (Codex) and the package registries (`registry.npmjs.org`, `api.nuget.org`, `globalcdn.nuget.org`, `pypi.org`, `files.pythonhosted.org`) so agents can install dependencies. **Anthropic is not on it**: since P3-b Claude reaches Anthropic only through the [model gateway](#model-gateway). The proxy has a policy version (`docker/egress-proxy/policy-version`); the worker refuses to start a container when the running proxy carries another one, and `up` recreates a proxy that does.
+- **Not reachable:** the host (`host.docker.internal`, gateways), Postgres, the board API, the Cloudflare tunnel, other stacks, cloud metadata addresses, Anthropic (except through the gateway). One known gap: agents on `aiboard-agents` can reach each other (concurrent cards, candidates).
 
-Accepted for now, recorded as D21 in [Decisions](Decisions.md): an agent can still send data to an allowed provider under a foreign API key, or publish a package to an allowed registry. A model gateway and a read-only registry path (Phase 3) close that.
+Accepted for now, recorded as D21 and D24 in [Decisions](Decisions.md): **every** agent container, Claude included, can still CONNECT to `.openai.com`/`.chatgpt.com` and to the three package registries. That means an agent can send data to OpenAI under a foreign key, or publish a package to an allowed registry, until a Codex gateway (after 2026-12-13) and a read-only registry path close it. Reaching an allowed host through a CDN with a different `Host` header (domain fronting) is untested; the Phase 3 red-team card tries it.
 
 ### Start the proxy
 
 `pwsh scripts/start.ps1 -Workspace <repo>` starts it for you. By hand:
 
 ```powershell
-pwsh scripts/egress-proxy.ps1 up        # create the owner dir, start the proxy, test its config, attach llm-net if it exists
-pwsh scripts/egress-proxy.ps1 status    # running? on which networks?
+pwsh scripts/egress-proxy.ps1 up        # create the owner dir, start the proxy, test its config, attach llm-net if it exists; then the model gateway
+pwsh scripts/egress-proxy.ps1 status    # proxy and gateway: running? on which networks? which policy?
 ```
 
 The proxy is in the compose profile `agents`, so a bare `docker compose up -d` never creates or recreates it (the script passes `--profile agents`). The Docker board (`scripts/board.ps1`) never touches it. The proxy mounts its configuration (`docker/egress-proxy`) from the checkout that ran `up`: run `up` again from the checkout you want it to follow (for example after moving to a new worktree).
 
-Before every agent run the worker checks that `aiboard-agents` exists and is internal and that the proxy runs on it. If not, the card stays in its column, the claim is released and the worker waits and retries; the log names the command to run. Nothing is sent to Error.
+Before every agent run the worker checks that `aiboard-agents` exists and is internal, that the proxy runs on it with the policy this build expects and, for Claude runs, that the model gateway is running, healthy and on the network. If not, the card stays in its column, the claim is released and the worker waits and retries; the log names the command to run. Nothing is sent to Error.
 
 ### Add a host
 
@@ -145,7 +144,7 @@ Put one host per line in `%USERPROFILE%\.aiboard\egress\allowlist.txt` (create i
 pwsh scripts/egress-proxy.ps1 reconfigure
 ```
 
-The script also refuses a file with a byte order mark or NUL bytes (UTF-16), and runs `squid -k parse` before it reloads (and at the end of `up`). A line that overlaps a shipped entry (`api.anthropic.com` next to `.anthropic.com`, or a duplicate) is harmless: squid starts and reloads normally. The directory (not the file) is mounted into the proxy, read-only, so editors that replace the file are fine. Do not edit `docker/egress-proxy/allowlist.txt` for local needs.
+The script also refuses a file with a byte order mark or NUL bytes (UTF-16), and runs `squid -k parse` before it reloads (and at the end of `up`). It refuses an Anthropic host (`anthropic.com`, `claude.ai`, `claude.com` and their subdomains): remove the line, Claude goes through the model gateway. A line that overlaps a shipped entry (a duplicate, or `api.openai.com` next to `.openai.com`) is harmless: squid starts and reloads normally. The directory (not the file) is mounted into the proxy, read-only, so editors that replace the file are fine. Do not edit `docker/egress-proxy/allowlist.txt` for local needs.
 
 ### Read the proxy log
 
@@ -155,7 +154,7 @@ Every allow and deny is logged:
 docker exec -u proxy aiboard-egress-proxy tail -n 50 /var/log/squid/access.log
 ```
 
-`TCP_TUNNEL/200 CONNECT api.anthropic.com:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`; the healthcheck is not logged. Squid keeps 5 rotated files; `up` rotates the log when it is over 50 MB, and `pwsh scripts/egress-proxy.ps1 rotate` does it on demand. If an agent fails with a network error, look here first, then add the host as above.
+`TCP_TUNNEL/200 CONNECT registry.npmjs.org:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`; the healthcheck is not logged. Squid keeps 5 rotated files; `up` rotates the log when it is over 50 MB, and `pwsh scripts/egress-proxy.ps1 rotate` does it on demand. If an agent fails with a network error, look here first, then add the host as above.
 
 ### Which tools an agent has
 
@@ -259,7 +258,7 @@ If both are `NULL` after a run with `AgentExecutor=docker-claude-cli`, the sessi
 |---|---|---|
 | All steps ran, metrics NULL | Image missing → `TryCreateSessionAsync` returned null, transparent fallback to one `docker run` per call | `.\scripts\build-sandbox.ps1` |
 | Worker logs "docker daemon not available" | Docker not running | Start Docker Desktop / `systemctl start docker` |
-| Container exits 125/126/127 | Docker invocation error (bad mount, bad image) | Check `docker logs`, verify `CredentialPath` |
+| Container exits 125/126/127 | Docker invocation error (bad mount, bad image) | Check `docker logs` and the mounts |
 | Container exits 137 | OOM kill | Raise `MemoryLimit` |
 
 ### 5.5 Sanity toggle
@@ -267,11 +266,31 @@ Confirm both code paths work by flipping `DockerAgents:Claude:ReuseContainer` (l
 
 ---
 
-## Sign in with a setup token
+## Model gateway
 
-By default the container gets a copy of your Claude login from `~/.claude`. That login expires after a few days and needs you to sign in again on the host. A setup token lasts about a year and does not touch your host login. This is the recommended way to run agents.
+Claude agents never talk to Anthropic directly, and they never hold your Claude token. Between the agent container and `api.anthropic.com` sits a small service, the **model gateway** (compose service `model-gw`, container `aiboard-model-gw`, code in `lambda/src/TaskBoard.ModelGateway`). Why it exists: an agent runs code from a model. If the agent could reach Anthropic through the proxy with your token in its environment, a prompt-injected agent could spend your subscription on anything, use Anthropic's hosted tools (web search, code execution, MCP connectors) that bypass the tool list, or send your data out under your own account. Now the agent holds only a short-lived signed token that works at the gateway, and the gateway holds the real token.
 
-### Create the token file
+```
+claude CLI (in the agent container)
+   Authorization: Bearer <signed run token>      ANTHROPIC_BASE_URL=http://model-gw:8080
+        |
+        v   aiboard-agents (internal network)
+   model-gw: checks the token, checks the request, swaps in your real token
+        |
+        v   aiboard-egress
+   https://api.anthropic.com
+```
+
+### What the gateway lets through
+
+- Only `POST /v1/messages` (the CLI adds `?beta=true`). Every other path or method is a 404.
+- A signed run token: `aiboard1.<payload>.<signature>`. The worker issues one per container, signed with a key only the worker and the gateway have. It names the run, the card, the project and the audience (`model`), and expires when the run's hard timeout plus ten minutes is over. A token for another audience (the tool gateway of a later stage), another provider, a wrong key or an expired time is a 401. An `x-api-key` header is a 401.
+- Only what the Claude CLI really sends. The gateway checks the request against allowlists at every level: the top-level fields, the fields of `output_config`, `metadata`, `context_management` and `tools[]`, the content block types, and the `anthropic-beta` values. Only custom tools pass: Anthropic's hosted tools (web search, web fetch, code execution), `mcp_servers`, URL or file image and document sources, and betas such as `mcp-client` or `code-execution` are refused with a 403 that names the field. A duplicate JSON key, trailing bytes, more than 64 levels of nesting, a body over 32 MB or a `Content-Encoding` are refused too. The checks run before any call to Anthropic.
+- A fixed set of headers goes upstream (`anthropic-version`, `anthropic-beta`, `content-type`, `accept`, `user-agent`, `x-app`, `x-claude-code-session-id`, `x-stainless-*`) plus your real token. Responses stream back unbuffered; a 429 and its `retry-after` pass through, so the worker's rate-limit handling is unchanged.
+
+The allowlists are strict on purpose. When a new Claude CLI sends a field or beta the gateway does not know, the run ends with an error that names it (the 403 comes back as an ordinary ERROR on the card). To extend the lists, re-run the spike (`spikes/p3-b/`), add the item to `RequestPolicy` and bump the image. The gateway writes one log line per request (time, run, card, project, model, status, verdict, byte counts, never a body or a token): `docker logs aiboard-model-gw`.
+
+### Set it up
 
 1. Run `claude setup-token` on the host and copy the token it prints.
 2. Create the file `%USERPROFILE%\.aiboard\claude.env` (on Linux and macOS, `~/.aiboard/claude.env`) with one line:
@@ -280,11 +299,15 @@ By default the container gets a copy of your Claude login from `~/.claude`. That
 CLAUDE_CODE_OAUTH_TOKEN=<your token>
 ```
 
-That is all. If the file exists, the worker uses it. If it does not exist at all, the worker falls back to the copy of your host login. A path that is a directory, or a file the worker cannot read, is an error, not a fallback. The startup log says which one it chose and prints the path, never the token (`Claude auth: token file ...` or `Claude auth: host login copy`).
+3. Run `pwsh scripts/start.ps1 -Workspace <repo> -Executor docker-claude-cli`, or by hand `pwsh scripts/egress-proxy.ps1 up`.
+
+`up` also creates the signing key `%USERPROFILE%\.aiboard\model-gw.key` (43 characters; never printed), builds the gateway image when its source changed, and starts the gateway. It starts the gateway only when `claude.env` exists: if the file is missing, Docker would create a folder where the file should be, which breaks it. Without the file you get a warning and Claude runs wait. `AIBOARD_CLAUDE_TOKEN_FILE` and `AIBOARD_MODEL_GW_KEY_FILE` move the two files; the worker and the gateway read the same paths. On Linux the gateway runs as a non-root user, so both files must be readable by it (`up` writes the key mode 0644 inside a 0700 folder when it creates the folder; give `claude.env` mode 0644 too).
+
+**There is no host login any more.** Earlier versions copied your `~/.claude` login into the container when no token file existed. That copy held a real credential the agent could read, so it is gone (D24). A workflow that names a Claude provider needs `claude.env` and the key at startup (`Claude auth: model gateway ...` in the log); a workflow that uses only `docker-codex` or local Qwen starts without them. The options `DockerAgents:Claude:TokenFile`, `CredentialPath` and `CredentialMountPoint` are startup errors that point here.
 
 ### What the file may hold
 
-The format is strict, on purpose:
+The format is strict, on purpose, and the worker and the gateway use the same parser:
 
 - UTF-8, up to 4 KB. A leading byte order mark is fine.
 - Blank lines and lines that start with `#` are ignored.
@@ -292,41 +315,34 @@ The format is strict, on purpose:
 - The value is 20 to 512 characters from `A-Z a-z 0-9 . _ -`. No quotes, no spaces.
 - Any other key is refused, including `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL`. They could point the agent at another service or bill another account.
 
-A file that breaks a rule is refused. The error names the file and the rule. It never repeats any content of the file.
+A file that breaks a rule is refused. The error names the file and the rule. It never repeats any content of the file. The key file must hold exactly 43 characters from `A-Z a-z 0-9 _ -`, no byte order mark and no line end.
 
-### Rotate the token
+### Rotate the token or the key
 
-Replace the line in the file. The worker reads the file at the start of every agent run, so the next run uses the new token. You do not need to restart anything.
+The gateway reads both files only when it starts. After replacing `claude.env`, run `pwsh scripts/egress-proxy.ps1 reconfigure`: it restarts the gateway. To replace the signing key run `pwsh scripts/egress-proxy.ps1 rotate-key`. Agents that are running lose their tokens, so the script refuses while agent containers run unless you pass `-Force`. The worker reads the key at the start of every run, so it needs no restart.
 
-If the file is broken when a run starts, the card stays where it is, the worker logs an error with the path and the rule, and it tries again after a short wait. Fix the file and the card runs on its own.
-
-### Switch back to the host login
-
-Set `TokenFile` to an empty string, for example in `appsettings.user.json`:
-
-```json
-{ "DockerAgents": { "Claude": { "TokenFile": "" } } }
-```
-
-Set it to a path to keep the token file somewhere else. Leave it out to use the default path.
+If the gateway is down, unhealthy (it is healthy only with a valid `claude.env` and key), on an old image or off the network, the card stays where it is, the worker logs the command to run and tries again after a short wait. The same happens when the gateway answers a run with its own error (401, 429, 502, 503). Fix the cause and the card runs on its own. A 403 means the gateway refused what the agent sent; that is an ordinary ERROR on the card, naming the field.
 
 ### How the token reaches the container
 
-The token goes into a small file in a private per-run folder under `%LOCALAPPDATA%\aiboard\run-secrets`. Docker reads that file with `--env-file` and sets `CLAUDE_CODE_OAUTH_TOKEN` inside the container. The token is never on a command line. The worker deletes the folder when the run ends, and removes leftovers older than the hard timeout plus an hour at the next start.
+The worker writes a small file in a private per-run folder under `%LOCALAPPDATA%\aiboard\run-secrets` with two lines: `CLAUDE_CODE_OAUTH_TOKEN=<run token>` and `ANTHROPIC_BASE_URL=http://model-gw:8080`. Docker reads that file with `--env-file`. Neither is ever on a command line. The worker deletes the folder when the run ends, and removes leftovers older than the hard timeout plus an hour at the next start. The CLI accepts any string as its token and sends it as the bearer, which is why this works (the spike, `spikes/p3-b/results.md`).
 
-In this mode the container gets no copy of `~/.claude` and no `.claude.json`. It gets a blank config folder instead. Your host-level Claude settings, `CLAUDE.md` and skills do not reach the container. Project files in the repo still do.
+The container gets no copy of `~/.claude` and no `.claude.json`: a blank config folder instead. Your host-level Claude settings, `CLAUDE.md` and skills do not reach the container. Project files in the repo still do. The proxy bypass (`NO_PROXY`) lists `model-gw`, so the CLI reaches the gateway directly on the internal network.
 
-### What the worker does to keep the token out of your data
+### What the worker does to keep secrets out of your data
 
-- It replaces the token with `[REDACTED]` in everything the agent process prints, in logs, in error messages, and in the parsed result (this also catches a token hidden by a JSON escape).
-- After every agent run, successful or not, it scans the worktree and the card's `.aiboard/` folder for the token. A failed run (rate limit, timeout) is scanned too, and a hit wins over the failure. The run stops with an error naming the file (a relative path, never the content). Nothing is committed, saved to the card or pushed. The worktree stays on disk so you can look at it.
+- It replaces the run token, the signing key and the real token with `[REDACTED]` in everything the agent process prints, in logs, in error messages, and in the parsed result (this also catches a value hidden by a JSON escape). The worker reads `claude.env` at startup only to register the real token for this.
+- After every agent run, successful or not, it scans the worktree and the card's `.aiboard/` folder for those values. A failed run (rate limit, timeout) is scanned too, and a hit wins over the failure. The run stops with an error naming the file (a relative path, never the content). Nothing is committed, saved to the card or pushed. The worktree stays on disk so you can look at it.
 - It checks the decoded text of files the agent wrote and the worker reads (update files, step results, the commit message), so a UTF-16 file cannot hide the token.
 - Before every commit the worker makes, it reads what Git is about to commit (the staged objects, including symlink targets) and the commit message. A hit blocks the commit. If Git cannot supply an object, the commit is refused. Merges are prepared with `--no-commit` and committed through the same check.
 - If the worker cannot set up the mounts in this mode, the run fails. It never runs the agent without them.
 
 ### What this does not protect against
 
-The agent runs with the token in its environment, so it can read it. This is the same exposure as the copied sign-in today. The worker protects against accidents: a token pasted into a file or a message. It does not stop an agent that sends the token over the network on purpose, or hides it in an encoding such as base64. The planned egress proxy (Phase 3) is what limits where an agent can send data. See decision D13 in [Decisions.md](Decisions.md).
+- The real Claude token is in the gateway container, which is yours and which agents reach only through the narrow API above. It is not in any agent container, argument or file the agent can read. The run token an agent holds is useful only at the gateway and only until its run ends.
+- An agent can still spend your subscription on any prompt: that is its job. Limits stay the per-run budget (`MaxBudgetUsd`) and your plan's own limits.
+- Codex keeps a tunnel to `.openai.com`/`.chatgpt.com` until its gateway exists (the spike waits for quota, after 2026-12-13), and every agent container can still reach the package registries (D24).
+- The worker protects against accidents: a value pasted into a file or a message. It does not catch one hidden in an encoding such as base64. See decisions D13 and D24 in [Decisions.md](Decisions.md).
 
 ---
 

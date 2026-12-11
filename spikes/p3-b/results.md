@@ -41,3 +41,18 @@ Flags as `BuildClaudeArgumentList` after P3-2: `--model M --permission-mode bypa
 - Tool rule: allow only tool objects with no `type` or `type: "custom"`; refuse any other type and any `mcp_servers`. Fail closed.
 - The run token can be any string; use a signed, expiring token.
 - Streaming must be piped unbuffered (SSE).
+
+## Built gateway against a fake upstream (2026-12-11, no subscription spent)
+
+`lambda/tests/fixtures/fake-anthropic/server.js` answers `POST /v1/messages` with a StructuredOutput tool call, then a closing text turn. The built gateway image (Development, fake upstream, dummy real token) with the real CLI in the executor's argument list and container profile:
+
+| CLI | Result |
+|---|---|
+| 2.1.126 (pinned, by hand, first pass) | Exit 0, `structured_output` returned. The fake saw `authorization` = the gateway's dummy token only; body keys `context_management, max_tokens, messages, metadata, model, stream, system, thinking, tools`; two requests per run (one tool call, one closing turn). |
+| 2.1.336 (`AgentIsolationTests.Row21`) | Exit 0, `structured_output` returned. Every body key, header name and beta passed the allowlists (A2). |
+
+Found on the way: .NET's `HttpClient` added a `traceparent` header to upstream requests; the gateway now turns activity propagation off, so only allowlisted headers leave. The CLI reads the lower-case `no_proxy` before `NO_PROXY`: the test overrides both.
+
+## Real proof: pending
+
+One real step on a scratch project with `AgentExecutor=docker-claude-cli` (Haiku) through the running gateway, run by the owner's session after the stage lands. To record here: the card moves; the gateway log shows `forwarded 200` with the run's card id; the agent container's `env` shows only the run token (no `claude.env` value, no `~/.claude` mount); `https://api.anthropic.com` through the proxy is a squid 403.
