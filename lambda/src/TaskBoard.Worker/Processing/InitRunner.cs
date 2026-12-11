@@ -107,8 +107,16 @@ internal static class InitRunner
         }
         var target = $"{csb.Host}:{csb.Port}/{csb.Database}"; // never the password
 
+        ResolvedDatabase database;
+        try { database = DatabaseConnection.Resolve(config, onSecret: SecretRedactor.Register); }
+        catch (DatabasePasswordException e)
+        {
+            await error.WriteLineAsync(e.Message);
+            return 1;
+        }
+
         bool created;
-        await using var ds = NpgsqlDataSource.Create(connectionString);
+        await using var ds = NpgsqlDataSource.Create(database.ConnectionString);
         try
         {
             await using (var probe = ds.CreateCommand("SELECT to_regclass('board_project') IS NOT NULL"))
@@ -126,6 +134,11 @@ internal static class InitRunner
         }
         catch (Exception e) when (e is NpgsqlException or System.Net.Sockets.SocketException or TimeoutException or InvalidOperationException)
         {
+            if (database.Describe(e) is { } passwordProblem)
+            {
+                await error.WriteLineAsync(passwordProblem);
+                return 1;
+            }
             await error.WriteLineAsync(
                 $"Postgres is not reachable at {target}. Start it: docker compose up -d postgres, then docker compose run --rm migrate.");
             return 1;

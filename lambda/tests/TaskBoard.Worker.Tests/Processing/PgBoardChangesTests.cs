@@ -29,8 +29,7 @@ public class PgBoardChangesTests : IAsyncLifetime
     /// <summary>False when the database is unreachable (test returns early). Fails if it is up but V32 is missing.</summary>
     private async Task<bool> DbUpAsync()
     {
-        var ds = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-            ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true");
+        var ds = NpgsqlDataSource.Create(TaskBoard.Worker.Tests.Helpers.TestDatabase.ConnectionString);
         bool hasTrigger;
         try
         {

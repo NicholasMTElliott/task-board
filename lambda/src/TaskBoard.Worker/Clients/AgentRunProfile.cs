@@ -166,7 +166,7 @@ public static class AgentRunProfile
     /// sit under /var/run, /run, any docker.sock*, the Docker engine named pipe, or the user profile's .aiboard,
     /// .claude, .codex or .ssh; the container path may not name a Docker socket.
     /// </summary>
-    public static string? MountProblem(string hostPath, string containerPath, bool readOnly, string? userProfile = null)
+    public static string? MountProblem(string hostPath, string containerPath, bool readOnly, string? userProfile = null, string? dbPasswordFile = null)
     {
         if (string.IsNullOrWhiteSpace(hostPath) || string.IsNullOrWhiteSpace(containerPath)) return null; // skipped later as incomplete
         if (!readOnly)
@@ -188,6 +188,17 @@ public static class AgentRunProfile
             foreach (var p in Forms(profile, out _))
                 foreach (var dir in new[] { ".aiboard", ".claude", ".codex", ".ssh" })
                     forbidden.Add($"{p}/{dir}");
+        }
+        // The database password file, when AIBOARD_DB_PASSWORD_FILE puts it outside ~/.aiboard: its folder is off limits too.
+        var passwordFile = dbPasswordFile ?? Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable);
+        if (!string.IsNullOrWhiteSpace(passwordFile))
+        {
+            try
+            {
+                if (Path.GetDirectoryName(Path.GetFullPath(passwordFile)) is { Length: > 0 } dir)
+                    foreach (var p in Forms(dir, out _)) forbidden.Add(p);
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { }
         }
         foreach (var form in forms)
         {

@@ -42,9 +42,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         foreach (var d in _dirs) TryDelete(d);
     }
 
-    private static string ConnectionString =>
-        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-        ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
+    private static string ConnectionString => Helpers.TestDatabase.ConnectionString;
 
     private sealed record Ctx(StepLoopRunner Runner, DbTaskBoardClient Board, PgStepStore Steps, StubAgentExecutor Agent,
         string Repo, List<string> CheckCommands, AgentRunner Agents, TaskBoard.Board.Questions.PgQuestionStore Questions, string Project, PgCardEvents Events)

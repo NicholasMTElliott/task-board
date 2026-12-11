@@ -43,9 +43,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public const string Team = "test-team.cloudflareaccess.com";
     public const string Aud = "aud-1234";
 
-    public static string ConnectionString =>
-        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION")
-        ?? "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard;Include Error Detail=true";
+    public static string ConnectionString => TestDatabase.ConnectionString;
 
     /// <summary>AIBOARD_TEST_REQUIRE_DB=1 (CI): an unusable test database fails the test instead of skipping it.</summary>
     public static void FailIfDbRequired(Exception cause)
