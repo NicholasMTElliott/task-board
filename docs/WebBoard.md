@@ -130,7 +130,7 @@ If the tunnel or Access policy is ever misconfigured, the API still refuses anon
 
 Fastest: `pwsh scripts/start.ps1 -Workspace <repo>` does everything below and more (see [QUICKSTART.md](../QUICKSTART.md)). By hand:
 
-You need Postgres (`docker compose up -d postgres`, then `docker compose run --rm migrate`), the .NET 10 SDK, and Node 22+. When upgrading, stop the worker and the API before running the migration (V34 and V38 convert or backfill data); V38 records `column_entered_utc` with the database's `NOW()`, which is the start time of the migration's transaction.
+You need Postgres (`docker compose up -d --wait postgres`, then `pwsh scripts/db-password.ps1 ensure`, then `docker compose run --rm migrate`), the .NET 10 SDK, and Node 22+. When upgrading, stop the worker and the API before running the migration (V34 and V38 convert or backfill data); V38 records `column_entered_utc` with the database's `NOW()`, which is the start time of the migration's transaction.
 
 ```powershell
 # 1. Build the UI into the API's wwwroot
@@ -174,7 +174,7 @@ The Postgres role `aiboard` has a real password. Before this change every checko
 
 **Where it lives.** One file: `%USERPROFILE%\.aiboard\db-password` (`~/.aiboard/db-password`). Set `AIBOARD_DB_PASSWORD_FILE` to keep it somewhere else. It holds 43 characters of base64url (32 random bytes), with no byte-order mark and no newline. The worker, the API, the .NET tests, Flyway and Grafana all read that one file. Docker gets it as a compose secret, so it is a file inside the container at `/run/secrets/db_password` and never an environment variable.
 
-**How the programs find it.** In this order: a `Password=` in `Database:ConnectionString` (it wins, and the error messages tell you to remove it), then `Database:PasswordFile`, then `AIBOARD_DB_PASSWORD_FILE`, then the owner file. If none exists, Npgsql's own `PGPASSWORD` and pgpass rules apply. A file that is a folder, empty, has a byte-order mark or a newline, or is the wrong length is an error that names the file and never shows its content. Never put a password in `--db-connection`: command-line arguments are visible to every process on the machine.
+**How the programs find it.** In this order: a `Password=` in `Database:ConnectionString` (it wins, and the error messages tell you to remove it), then `Database:PasswordFile`, then `AIBOARD_DB_PASSWORD_FILE`, then the owner file. The owner file wins over `PGPASSWORD` and pgpass: those apply only when none of these sources exists, so a stale `PGPASSWORD` in your shell cannot override the file. A file that is a folder, empty, has a byte-order mark or a newline, or is the wrong length is an error that names the file and never shows its content. Never put a password in `--db-connection`: command-line arguments are visible to every process on the machine.
 
 **Setting it up.** You don't have to do anything. `scripts/start.ps1` and `scripts/board.ps1 up` run `pwsh scripts/db-password.ps1 ensure`, which keeps the file and the database in step:
 
@@ -186,11 +186,11 @@ The Postgres role `aiboard` has a real password. Before this change every checko
 
 `ensure` signs in the only way that proves anything. Inside the container, Postgres trusts its own socket and loopback, so a test over those proves nothing. The script connects to the container's own non-loopback address, where the password is required. It changes the password with `psql` over the trusted socket, sending the SQL on stdin with statement logging off, so the value never appears in an argument, a log or a shell history.
 
-**Rotating it.** `pwsh scripts/db-password.ps1 rotate`. It refuses while `aiboard-api`, `aiboard-grafana` or a host `aiboard` worker is running. With `-Restart` it restarts the containers itself after the change; it never restarts a host worker, so stop that first. `pwsh scripts/db-password.ps1 status` says whether the file exists and signs in, and never prints the value.
+**Rotating it.** `pwsh scripts/db-password.ps1 rotate`. It refuses while `aiboard-api`, `aiboard-grafana`, a host `aiboard` worker or a host API (`aiboard-api`, for example from `dotnet run`) is running. The same refusal applies whenever `ensure` would change the password (the first set on a new volume, or `-Reset`); `start.ps1` therefore will not touch a password under a running board API: run `pwsh scripts/board.ps1 up`, which stops the API first. With `-Restart` it restarts the containers itself after the change; it never restarts a host process, so stop those first, and start a `dotnet run` API again afterwards because it reads the password only once. If `docker ps` fails the script refuses too, since it cannot tell what is running. `pwsh scripts/db-password.ps1 status` says whether the file exists and signs in, and never prints the value.
 
 **Recovering a lost file.** The role can always be reset over the socket, so a lost file is never a lockout: `pwsh scripts/db-password.ps1 ensure -Reset` writes a new file and sets the matching password. It has the same refusals as `rotate`.
 
-**Other checkouts.** Every checkout shares one database and one file. A worktree on an older commit still has the old default password in its tests and migrate step and will fail: rebase it, or set `TASKBOARD_TEST_PG_CONNECTION` (the full connection string wins over the file in the tests). A hand-run `docker compose run --rm migrate` reads `./.local-db/password` unless `AIBOARD_DB_PASSWORD_FILE` is set. If that file is missing, Docker creates a folder in its place and Flyway fails with "the password is an empty string". Use the scripts, which set the path for you.
+**Other checkouts.** Every checkout shares one database and one file. A worktree on an older commit still has the old default password in its tests and migrate step and will fail: rebase it, or set `TASKBOARD_TEST_PG_CONNECTION` (the full connection string wins over the file in the tests). A hand-run `docker compose run --rm migrate` reads the owner file (`~/.aiboard/db-password`, or `AIBOARD_DB_PASSWORD_FILE` when set); run `pwsh scripts/db-password.ps1 ensure` before it. If the file is missing, Docker creates a folder in its place; the migrate step then stops with a message naming `/run/secrets/db_password`.
 
 **Not covered here.** Grafana's `admin`/`admin` login, and the fact that local tests share the live database, are open items in the roadmap. Agents never get the password: see [DockerSandbox.md](DockerSandbox.md), "Network and limits".
 
@@ -298,7 +298,8 @@ All of a card's questions stay expanded; there is no one-at-a-time pager, so you
 The UI has Playwright tests that drive a real browser against the real API and Postgres. They check what matters for this owner: the queue order, that decisions lead with the bottom line, that sending things back requires a note, keyboard use, phone layout, dark mode, and WCAG AA (via axe), including colour contrast.
 
 ```powershell
-docker compose up -d postgres  # Postgres (name the service: the egress proxy is a separate profile)
+docker compose up -d --wait postgres  # Postgres (name the service: the egress proxy is a separate profile)
+pwsh scripts/db-password.ps1 ensure   # the password file the tests and the API read
 cd web
 npm run test:e2e              # builds the UI, starts the API on :5099, runs the tests
 npx playwright show-report    # details and traces for failures

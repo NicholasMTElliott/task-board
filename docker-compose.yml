@@ -30,7 +30,7 @@ services:
       - ./db/migrations:/flyway/sql:ro
     secrets:
       - db_password  # run scripts/db-password.ps1 ensure first; a hand-run `compose run migrate` needs the file
-    entrypoint: ["sh", "-c", "FLYWAY_PASSWORD=\"$$(cat /run/secrets/db_password)\" exec flyway \"$$@\"", "--"]
+    entrypoint: ["sh", "-c", "[ -f /run/secrets/db_password ] && [ -s /run/secrets/db_password ] || { echo 'ERROR: /run/secrets/db_password is missing, empty or a folder. Run: pwsh scripts/db-password.ps1 ensure' >&2; exit 1; }; FLYWAY_PASSWORD=\"$$(cat /run/secrets/db_password)\" exec flyway \"$$@\"", "--"]
     command:
       - -url=jdbc:postgresql://postgres:5432/aiboard
       - -user=aiboard
@@ -120,8 +120,8 @@ networks:
     name: aiboard-egress
 
 secrets:
-  db_password:  # the owner's database password; see scripts/db-password.ps1. The fallback only keeps a bare `up -d postgres` parseable.
-    file: ${AIBOARD_DB_PASSWORD_FILE:-./.local-db/password}
+  db_password:  # the owner's database password; see scripts/db-password.ps1
+    file: ${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}  # default = the owner file, so a bare compose command reads the same file the scripts create
 
 volumes:
   pgdata:

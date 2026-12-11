@@ -50,7 +50,7 @@ function Add-Result([string]$name, [bool]$ok, [string]$detail = '') {
 function Invoke-Script {
     # Runs db-password.ps1 in a child process; returns exit code and keeps the output for the leak check.
     $a = @('-NoProfile', '-File', $script) + $args + @('-Container', $Container, '-ComposeProject', $ComposeProject,
-        '-SecretPath', $SecretPath, '-Consumers', $ConsumerName, '-WorkerProcessName', 'aiboard-no-such-process')
+        '-SecretPath', $SecretPath, '-Consumers', $ConsumerName, '-WorkerProcessName', 'aiboard-no-such-process', '-ApiProcessName', 'aiboard-no-such-api')
     $out = & pwsh @a 2>&1 | ForEach-Object { "$_" }
     [void]$allOutput.AppendLine(($out -join "`n"))
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($out -join "`n") }
@@ -89,12 +89,21 @@ function Test-Published([string]$value) {
 if (Test-Path -LiteralPath $SecretPath) { Write-Host "ERROR: $SecretPath exists; the matrix needs a fresh path." -ForegroundColor Red; exit 2 }
 if (-not (Test-Container $seed)) { Write-Host "ERROR: $Container does not sign in with the seed password; the matrix needs a fresh volume." -ForegroundColor Red; exit 2 }
 
-# A consumer: any container with the name the script watches.
-& docker rm -f $ConsumerName *> $null
-& docker run -d --name $ConsumerName --label aiboard-test=db-password postgres:17 sleep 3600 *> $null
-$consumerStart = (& docker inspect $ConsumerName --format '{{.State.StartedAt}}').Trim()
+function Start-Consumer {
+    # A consumer: any container with the name the script watches.
+    & docker rm -f $ConsumerName *> $null
+    & docker run -d --name $ConsumerName --label aiboard-test=db-password postgres:17 sleep 3600 *> $null
+    return (& docker inspect $ConsumerName --format '{{.State.StartedAt}}').Trim()
+}
 
+$consumerStart = Start-Consumer
 try {
+    # 0. A consumer is running on a fresh volume: ensure must not re-key the database.
+    $r = Invoke-Script ensure
+    Add-Result 'fresh volume with a consumer running: ensure refuses (exit 1)' ($r.Code -eq 1 -and $r.Text -match 'use the password')
+    Add-Result 'refused ensure: no file written, the seed password still works' (-not (Test-Path -LiteralPath $SecretPath) -and (Test-Container $seed))
+    & docker rm -f $ConsumerName *> $null
+
     # 1. Fresh volume.
     $r = Invoke-Script ensure
     Add-Result 'fresh volume: ensure exits 0 and creates the file' ($r.Code -eq 0 -and (Test-Path -LiteralPath $SecretPath -PathType Leaf))
@@ -108,6 +117,11 @@ try {
     # 2. Idempotent.
     $r = Invoke-Script ensure
     Add-Result 'ensure again: exit 0, nothing changes' ($r.Code -eq 0 -and (Test-Container $value))
+
+    # 2b. Right after a restart the server may still be starting: the script waits instead of reporting a mismatch.
+    & docker restart $Container *> $null
+    $r = Invoke-Script status
+    Add-Result 'status right after a container restart waits for the server (no false mismatch)' ($r.Code -eq 0 -and $r.Text -match 'Signs in: yes')
 
     # 3. status never prints the value.
     $r = Invoke-Script status
@@ -137,8 +151,18 @@ try {
     Add-Result 'a container of another compose project is refused' ($LASTEXITCODE -eq 1 -and ($foreign -join ' ') -match 'belongs to compose project')
 
     # 7. Rotate with a consumer running is refused.
+    $consumerStart = Start-Consumer
     $r = Invoke-Script rotate
     Add-Result 'rotate with a consumer running is refused' ($r.Code -eq 1 -and $r.Text -match 'use the password' -and (Test-Container $value))
+
+    # 7b. A tolerated consumer does not block the change (board.ps1 uses this for Grafana) and is not restarted.
+    $r = Invoke-Script rotate -Tolerate $ConsumerName
+    $tol = [IO.File]::ReadAllText($SecretPath)
+    Add-Result '-Tolerate: rotate proceeds, new value works, consumer left alone' ($r.Code -eq 0 -and $tol -ne $value -and (Test-Container $tol) -and -not (Test-Container $value) -and (& docker inspect $ConsumerName --format '{{.State.StartedAt}}').Trim() -eq $consumerStart)
+    $value = $tol
+    # validate checks the file only.
+    $r = Invoke-Script validate
+    Add-Result 'validate: a good file passes without Docker' ($r.Code -eq 0)
 
     # 8. rotate -Restart.
     $r = Invoke-Script rotate -Restart

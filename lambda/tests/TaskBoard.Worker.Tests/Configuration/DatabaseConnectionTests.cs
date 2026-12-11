@@ -187,6 +187,23 @@ public sealed class DatabaseConnectionTests : IDisposable
     }
 
     [Fact]
+    public void StartupValidator_RefusesAMountOfTheFolderOfDatabasePasswordFile()
+    {
+        var folder = Path.Combine(_dir, "secrets");
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["DbBoard:Project"] = "p",
+            ["Database:ConnectionString"] = Base,
+            ["Database:PasswordFile"] = Path.Combine(folder, "db-password"),
+            ["DockerAgents:Claude:AdditionalMounts:x:HostPath"] = folder,
+            ["DockerAgents:Claude:AdditionalMounts:x:ContainerPath"] = "/mnt/x",
+            ["DockerAgents:Claude:AdditionalMounts:x:ReadOnly"] = "true",
+        }).Build();
+        var findings = TaskBoard.Worker.Configuration.StartupConfigValidator.Validate(config);
+        Assert.Contains(findings, f => f.Message.Contains("AdditionalMounts", StringComparison.Ordinal) && f.Message.Contains("must not see", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void MountGuard_RefusesTheFolderOfAPasswordFileKeptElsewhere()
     {
         var inside = Path.Combine(_dir, "secrets");

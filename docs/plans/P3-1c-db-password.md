@@ -156,7 +156,7 @@ rg -n "Password=aiboard|password: aiboard|-password=aiboard|aiboard:aiboard@" -g
 
 1. Stop the host worker if one runs.
 2. `pwsh scripts/board.ps1 up`. It stops the API, runs `ensure` (which creates the file and changes the live password), migrates, and starts the API with the secret. The outage is the usual `board.ps1 up` window, because the image build runs before the API stops.
-3. If `aiboard-grafana` runs: `docker compose -p task-board up -d grafana` (it reads the new provisioning).
+3. If `aiboard-grafana` runs: `board.ps1 up` leaves it running (its old datasource fails until it is recreated) and prints a hint. Recreate it with `docker compose -p task-board up -d grafana`. Compose now defaults the secret to the owner file (`${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}`), so no variable is needed unless the file lives elsewhere; in that case set `AIBOARD_DB_PASSWORD_FILE` in that shell. A plain `docker restart` is not enough: the container was created without the secret.
 4. Check `board.acelyxapps.com`, then start the worker again.
 
 **Recovery:** `docker exec -i aiboard-postgres psql -U aiboard` over the socket always works. A lost file means `ensure -Reset`, never a lockout.

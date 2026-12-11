@@ -20,14 +20,18 @@
   rotate   New value: write a temp file, ALTER ROLE, then move the temp file into place. Same as ensure -Reset.
   status   Whether the file exists and whether it signs in. Never the value. Exit 0 only when it signs in.
 
-  rotate and ensure -Reset refuse while a consumer container (aiboard-api, aiboard-grafana) or a host `aiboard`
-  worker runs. With -Restart the script restarts the running containers after the change. It never restarts a
-  host worker: stop it first.
+  validate Checks the file only (no Docker): a folder or a malformed file exits 1; a missing file is fine.
+
+  Every change of the password (rotate, ensure -Reset, and ensure's first set from the seed password) refuses while
+  a consumer container (aiboard-api, aiboard-grafana), a host `aiboard` worker or a host `aiboard-api` process runs
+  (a `dotnet run` API reads the password once at start: stop it first). With -Restart the script restarts the running
+  containers after the change. -Tolerate names containers to leave alone (scripts/board.ps1 uses it for Grafana,
+  which it recreates itself). It never restarts a host process. For aiboard-api, use scripts/board.ps1 up instead.
 
   Docs: docs/WebBoard.md, "Database password".
 
 .PARAMETER Action
-  ensure (default), rotate or status.
+  ensure (default), rotate, status or validate.
 .PARAMETER Reset
   ensure: replace the password even though nothing signs in (the file was lost). Same as rotate.
 .PARAMETER Restart
@@ -42,11 +46,15 @@
   Containers that read the password. Default aiboard-api, aiboard-grafana.
 .PARAMETER WorkerProcessName
   The host worker's process name. Default aiboard.
+.PARAMETER ApiProcessName
+  The host API's process name. Default aiboard-api.
+.PARAMETER Tolerate
+  Consumer containers that may keep running during a change (not restarted).
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('ensure', 'rotate', 'status')]
+    [ValidateSet('ensure', 'rotate', 'status', 'validate')]
     [string]$Action = 'ensure',
     [switch]$Reset,
     [switch]$Restart,
@@ -55,6 +63,8 @@ param(
     [string]$SecretPath,
     [string[]]$Consumers = @('aiboard-api', 'aiboard-grafana'),
     [string]$WorkerProcessName = 'aiboard',
+    [string]$ApiProcessName = 'aiboard-api',
+    [string[]]$Tolerate = @(),
     [string]$DbUser = 'aiboard',
     [string]$Database = 'aiboard'
 )
@@ -100,8 +110,8 @@ function New-Password {
 }
 
 function Write-SecretFile([string]$path, [string]$value) {
-    # Writes $value to $path with no BOM and no newline. Linux: 0644 file in a 0700 directory of its own, because compose
-    # file secrets are plain bind mounts and the containers run as other uids.
+    # Writes $value to $path with no BOM and no newline. Linux: the file is 0644 (compose file secrets are plain bind
+    # mounts and the containers run as other uids); a folder this script creates is 0700. An existing folder keeps its mode.
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -113,13 +123,28 @@ function Write-SecretFile([string]$path, [string]$value) {
     }
 }
 
+function Wait-Accepting {
+    # On a fresh volume the healthcheck (socket) can pass while the init server is still up. Wait until the server
+    # accepts connections on the container's own address, the route every sign-in test uses.
+    $deadline = (Get-Date).AddSeconds(60)
+    while ($true) {
+        & docker exec $Container sh -c 'set -- $(hostname -i); exec pg_isready -q -h "$1"' *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+        if ((Get-Date) -gt $deadline) { Stop-Script "$Container is not accepting connections (waited 60 s). Check: docker logs $Container" }
+        Start-Sleep -Seconds 1
+    }
+}
+
 function Test-SignIn([string]$value) {
     # True when the role signs in with $value over the container's own address (pg_hba trusts loopback and the socket).
+    # False only when the server refused the password; any other failure stops the script (not a mismatch).
     $old = $env:PGPASSWORD
     try {
         $env:PGPASSWORD = $value
-        & docker exec -e PGPASSWORD $Container sh -c "set -- `$(hostname -i); exec psql -X -h `"`$1`" -U $DbUser -d $Database -c 'select 1'" *> $null
-        return ($LASTEXITCODE -eq 0)
+        $out = & docker exec -e PGPASSWORD $Container sh -c "set -- `$(hostname -i); exec psql -X -h `"`$1`" -U $DbUser -d $Database -c 'select 1'" 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -eq 0) { return $true }
+        if (($out -join "`n") -match 'password authentication failed') { return $false }
+        Stop-Script "Could not connect to $Container to test the password (not a password refusal). Last message: $((($out | Select-Object -Last 1) -replace '\s+', ' '))"
     }
     finally {
         if ($null -eq $old) { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue } else { $env:PGPASSWORD = $old }
@@ -136,19 +161,46 @@ function Set-DatabasePassword([string]$value) {
 
 function Get-RunningConsumers {
     $running = @(& docker ps --format '{{.Names}}' 2>$null | ForEach-Object { "$_" })
-    return @($Consumers | Where-Object { $running -contains $_ })
+    if ($LASTEXITCODE -ne 0) { Stop-Script 'Could not list the running containers (docker ps failed), so this script cannot tell whether a consumer is running. Nothing was changed.' }
+    return @($Consumers | Where-Object { $running -contains $_ -and $Tolerate -notcontains $_ })
 }
 
 function Assert-NoConsumers {
+    # Called before any change of the password. Returns the containers to restart afterwards.
     $workers = @(Get-Process -Name $WorkerProcessName -ErrorAction SilentlyContinue)
     if ($workers.Count -gt 0) {
         Stop-Script "A host worker ($WorkerProcessName, pid $($workers[0].Id)) is running. Stop it (Ctrl+C in its window), then run this again. This script never restarts a host worker."
     }
+    $apis = @(Get-Process -Name $ApiProcessName -ErrorAction SilentlyContinue)
+    if ($apis.Count -gt 0) {
+        Stop-Script "A host API ($ApiProcessName, pid $($apis[0].Id), for example from dotnet run) is running. It reads the password once at start: stop it, then run this again."
+    }
     $running = Get-RunningConsumers
+    if ($running -contains 'aiboard-api' -and -not $Restart) {
+        Stop-Script "The board API container (aiboard-api) is running and would lose its database access. Run ``pwsh scripts/board.ps1 up`` instead: it stops the API, changes the password, migrates and starts the API again."
+    }
     if ($running.Count -gt 0 -and -not $Restart) {
         Stop-Script "These containers use the password: $($running -join ', '). Stop them, or pass -Restart to have this script restart them after the change."
     }
     return $running
+}
+
+function Restart-Consumers([string[]]$names) {
+    foreach ($name in $names) {
+        Write-Step "Restarting $name"
+        & docker restart $name *> $null
+        if ($LASTEXITCODE -ne 0) { Stop-Script "Restarting $name failed (exit $LASTEXITCODE)." }
+    }
+}
+
+if ($Action -eq 'validate') {
+    # File only, no Docker: board.ps1 runs this before it stops the API.
+    if (Test-Path -LiteralPath $SecretPath -PathType Container) { Stop-Script "$SecretPath is a folder, not a file. Remove the folder, then run this again. $docsHint" }
+    if (Test-Path -LiteralPath $SecretPath -PathType Leaf) {
+        $problem = Get-PasswordProblem $SecretPath
+        if ($problem) { Stop-Script "$problem If you lost the right file, run: pwsh scripts/db-password.ps1 ensure -Reset" }
+    }
+    exit 0
 }
 
 # --- Prerequisites ------------------------------------------------------------------------------------------------
@@ -168,6 +220,7 @@ if ("$state".Trim() -ne 'true') { Stop-Script "Container $Container is not runni
 if (Test-Path -LiteralPath $SecretPath -PathType Container) {
     Stop-Script "$SecretPath is a folder, not a file (Docker creates a folder at a missing bind source). Remove the folder, then run this again. $docsHint"
 }
+Wait-Accepting
 $fileExists = Test-Path -LiteralPath $SecretPath -PathType Leaf
 
 function Invoke-Rotate {
@@ -177,20 +230,26 @@ function Invoke-Rotate {
     $dir = Split-Path -Parent $SecretPath
     $tmp = Join-Path $dir ".db-password.$([guid]::NewGuid().ToString('N')).tmp"
     Write-SecretFile $tmp $new
+    # The old value, when the file has one that works, to tell "nothing changed" from "changed, but the exec reported failure".
+    $oldValue = if ($fileExists -and -not (Get-PasswordProblem $SecretPath)) { Read-Password $SecretPath } else { $seedPassword }
     if (-not (Set-DatabasePassword $new)) {
-        Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
-        Stop-Script "Changing the database password failed. Nothing was written to $SecretPath."
+        if (Test-SignIn $new) {
+            Write-Host 'The change command reported an error, but the new password signs in. Continuing.'
+        }
+        elseif (Test-SignIn $oldValue) {
+            Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+            Stop-Script "Changing the database password failed. Nothing was written to $SecretPath."
+        }
+        else {
+            Stop-Script "Changing the database password failed and neither the old nor the new value signs in. The new value is kept in $tmp. Check $Container; recover with ensure -Reset."
+        }
     }
     try { Move-Item -LiteralPath $tmp -Destination $SecretPath -Force }
     catch {
         Stop-Script "The database password changed but moving the new file into place failed. The new password is in $tmp. Move it to $SecretPath by hand."
     }
     if (-not (Test-SignIn $new)) { Stop-Script "The new password does not sign in. Check $Container, then run: pwsh scripts/db-password.ps1 status" }
-    foreach ($name in $running) {
-        Write-Step "Restarting $name"
-        & docker restart $name *> $null
-        if ($LASTEXITCODE -ne 0) { Stop-Script "Restarting $name failed (exit $LASTEXITCODE)." }
-    }
+    Restart-Consumers $running
     Write-Host "The database password was replaced. File: $SecretPath"
 }
 
@@ -221,20 +280,24 @@ switch ($Action) {
             $value = Read-Password $SecretPath
             if (Test-SignIn $value) { Write-Host 'The database password is in place.'; exit 0 }
             if (Test-SignIn $seedPassword) {
+                $running = @(Assert-NoConsumers)
                 Write-Step "Setting the database password from $SecretPath"
                 if (-not (Set-DatabasePassword $value)) { Stop-Script 'Changing the database password failed.' }
                 if (-not (Test-SignIn $value)) { Stop-Script 'The password was set but does not sign in. Run: pwsh scripts/db-password.ps1 status' }
+                Restart-Consumers $running
                 Write-Host 'The database password is in place.'
                 exit 0
             }
             Stop-Script "The database password doesn't match $SecretPath. If you lost the file, run ensure -Reset."
         }
         if (Test-SignIn $seedPassword) {
+            $running = @(Assert-NoConsumers)
             Write-Step "Creating $SecretPath and setting the database password"
             $new = New-Password
             Write-SecretFile $SecretPath $new
             if (-not (Set-DatabasePassword $new)) { Stop-Script "Changing the database password failed. The file $SecretPath is new; run this again." }
             if (-not (Test-SignIn $new)) { Stop-Script 'The password was set but does not sign in. Run: pwsh scripts/db-password.ps1 status' }
+            Restart-Consumers $running
             Write-Host "The database password is in place. File: $SecretPath"
             exit 0
         }

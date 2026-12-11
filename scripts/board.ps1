@@ -198,6 +198,10 @@ switch ($Action) {
             Stop-Script "A host worker (aiboard, pid $($workers[0].Id)) is running. Migrations assume no worker: stop it (Ctrl+C in its window), or pass -Force."
         }
 
+        # A bad password file must not leave the board down: check it before anything is stopped.
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') validate
+        if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password file is not usable. Nothing was stopped.' }
+
         # Build first, so a build failure leaves the running board untouched.
         Write-Step 'Building the API image (the running board stays up until it is built)'
         Invoke-ComposeChecked 'Building the API image' @('build', 'api')
@@ -207,8 +211,13 @@ switch ($Action) {
         Invoke-ComposeChecked 'Starting Postgres' @('up', '-d', '--wait', 'postgres')
         # First slot after the API stops: the API never runs against a changed password.
         Write-Step 'Checking the database password'
-        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') ensure
+        # Grafana is tolerated: it keeps running, and needs `docker compose -p task-board up -d grafana` afterwards
+        # to pick up the secret (see the hint below).
+        & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') ensure -Tolerate aiboard-grafana
         if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password is not in place. Fix the message above and run again.' }
+        if ((& docker inspect aiboard-grafana --format '{{.State.Running}}' 2>$null) -eq 'true') {
+            Write-Host '    Grafana is running. If its dashboards show a database error, recreate it: docker compose -p task-board up -d grafana' -ForegroundColor Yellow
+        }
         Invoke-ComposeChecked 'Migrations' @('run', '--rm', 'migrate')
         Invoke-ComposeChecked 'Starting the API' @('up', '-d', '--wait', '--wait-timeout', '120', 'api')
 

@@ -151,6 +151,9 @@ public static class AgentRunProfile
 
     // ── AdditionalMounts guard ───────────────────────────────────────────────────────────────────────────────
 
+    /// <summary>The password file the worker resolved (<c>Database:PasswordFile</c> or the variable), set once at startup, so the mount guard also protects its folder.</summary>
+    internal static string? ConfiguredPasswordFile { get; set; }
+
     /// <summary>Throws when an operator mount breaks the rules (see <see cref="MountProblem"/>).</summary>
     public static void ValidateAdditionalMounts(DockerAgentOptionsBase o, string? userProfile = null)
     {
@@ -190,9 +193,10 @@ public static class AgentRunProfile
                     forbidden.Add($"{p}/{dir}");
         }
         // The database password file, when AIBOARD_DB_PASSWORD_FILE puts it outside ~/.aiboard: its folder is off limits too.
-        var passwordFile = dbPasswordFile ?? Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable);
-        if (!string.IsNullOrWhiteSpace(passwordFile))
+        // The file may be named by the argument, the resolved Database:PasswordFile (set at startup) or the variable.
+        foreach (var passwordFile in new[] { dbPasswordFile, ConfiguredPasswordFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable) })
         {
+            if (string.IsNullOrWhiteSpace(passwordFile)) continue;
             try
             {
                 if (Path.GetDirectoryName(Path.GetFullPath(passwordFile)) is { Length: > 0 } dir)

@@ -306,7 +306,7 @@ pwsh scripts/start.ps1 -Workspace C:\code\your-repo
 
 It starts Postgres and applies migrations, builds the UI, API and worker, creates the board project for the repo (`--mode init`), starts the API on `127.0.0.1:5080` and a polling worker with the stub agent, and prints the dev-login link. Add `-Executor docker-claude-cli` for real Claude runs. Ctrl+C once lets the worker finish its card. Without `-Workspace` you get the board and no agents.
 
-By hand (what the script does): `docker compose up -d postgres`, `docker compose run --rm migrate`, then the steps in [docs/WebBoard.md](docs/WebBoard.md).
+By hand (what the script does): `docker compose up -d --wait postgres`, `pwsh scripts/db-password.ps1 ensure`, `docker compose run --rm migrate`, then the steps in [docs/WebBoard.md](docs/WebBoard.md).
 
 ### Build the agent sandbox image (optional)
 

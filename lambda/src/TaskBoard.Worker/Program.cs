@@ -395,6 +395,7 @@ catch (TaskBoard.Board.DatabasePasswordException e)
     return;
 }
 var dbConnectionString = database.ConnectionString;
+AgentRunProfile.ConfiguredPasswordFile = database.PasswordFile; // the mount guard refuses its folder
 builder.Services.AddSingleton(NpgsqlDataSource.Create(dbConnectionString));
 builder.Services.AddSingleton<IRunStore, PgRunStore>();
 builder.Services.AddSingleton<IDependencyWaitStore, PgDependencyWaitStore>();
