@@ -129,7 +129,10 @@ Most operators will only edit a small subset of keys. A complete annotated examp
 
   // === Database (board tables, run + step tracking, metrics) — required ===
   "Database": {
-    "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
+    "ConnectionString": "Host=localhost;Port=5432;Database=aiboard;Username=aiboard",
+    // The password is not here. It is read from Database:PasswordFile, else AIBOARD_DB_PASSWORD_FILE, else ~/.aiboard/db-password
+    // (created by `pwsh scripts/db-password.ps1 ensure`). A `Password=` in the string wins, but keep it out of git and out of --db-connection.
+    "PasswordFile": null
   },
 
   // === Board ===

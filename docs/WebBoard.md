@@ -155,7 +155,7 @@ For UI work with hot reload, keep the API running and use `npm run dev` in `web/
 
 ```powershell
 $env:DbBoard__Project = "my-project"
-$env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
+$env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard"   # the password comes from ~/.aiboard/db-password, see "Database password"
 $env:WorkflowConfigPath = "./workflow.steps.json"  # a leading "." means relative to the current directory; run from the repo root
 aiboard --mode polling --project my-project --workspace C:/path/to/repo
 ```
@@ -168,6 +168,32 @@ The worker doesn't poll on a timer. The database tells it the moment a card move
 
 The worker saves step evidence (screenshots, diffs, logs) and the API serves it, so both must use the same folder. By default both use `%LOCALAPPDATA%/aiboard/artifacts` (`~/.local/share/aiboard/artifacts` on Linux). To put it elsewhere, set `Artifacts:Root` to the same **absolute** path on both; a relative path is refused because each process would resolve it differently.
 
+## Database password
+
+The Postgres role `aiboard` has a real password. Before this change every checkout, container and test used `aiboard`/`aiboard`, written into about twenty files, so anything that could reach the database could sign in. Now nothing in git holds a usable password.
+
+**Where it lives.** One file: `%USERPROFILE%\.aiboard\db-password` (`~/.aiboard/db-password`). Set `AIBOARD_DB_PASSWORD_FILE` to keep it somewhere else. It holds 43 characters of base64url (32 random bytes), with no byte-order mark and no newline. The worker, the API, the .NET tests, Flyway and Grafana all read that one file. Docker gets it as a compose secret, so it is a file inside the container at `/run/secrets/db_password` and never an environment variable.
+
+**How the programs find it.** In this order: a `Password=` in `Database:ConnectionString` (it wins, and the error messages tell you to remove it), then `Database:PasswordFile`, then `AIBOARD_DB_PASSWORD_FILE`, then the owner file. If none exists, Npgsql's own `PGPASSWORD` and pgpass rules apply. A file that is a folder, empty, has a byte-order mark or a newline, or is the wrong length is an error that names the file and never shows its content. Never put a password in `--db-connection`: command-line arguments are visible to every process on the machine.
+
+**Setting it up.** You don't have to do anything. `scripts/start.ps1` and `scripts/board.ps1 up` run `pwsh scripts/db-password.ps1 ensure`, which keeps the file and the database in step:
+
+| State | What `ensure` does |
+|---|---|
+| The file's password signs in | Nothing. |
+| A brand-new volume (the seed password `aiboard` still works) | Creates the file if it's missing, then sets the database password from it. |
+| Neither works | Exits 1 and tells you to run `ensure -Reset`. |
+
+`ensure` signs in the only way that proves anything. Inside the container, Postgres trusts its own socket and loopback, so a test over those proves nothing. The script connects to the container's own non-loopback address, where the password is required. It changes the password with `psql` over the trusted socket, sending the SQL on stdin with statement logging off, so the value never appears in an argument, a log or a shell history.
+
+**Rotating it.** `pwsh scripts/db-password.ps1 rotate`. It refuses while `aiboard-api`, `aiboard-grafana` or a host `aiboard` worker is running. With `-Restart` it restarts the containers itself after the change; it never restarts a host worker, so stop that first. `pwsh scripts/db-password.ps1 status` says whether the file exists and signs in, and never prints the value.
+
+**Recovering a lost file.** The role can always be reset over the socket, so a lost file is never a lockout: `pwsh scripts/db-password.ps1 ensure -Reset` writes a new file and sets the matching password. It has the same refusals as `rotate`.
+
+**Other checkouts.** Every checkout shares one database and one file. A worktree on an older commit still has the old default password in its tests and migrate step and will fail: rebase it, or set `TASKBOARD_TEST_PG_CONNECTION` (the full connection string wins over the file in the tests). A hand-run `docker compose run --rm migrate` reads `./.local-db/password` unless `AIBOARD_DB_PASSWORD_FILE` is set. If that file is missing, Docker creates a folder in its place and Flyway fails with "the password is an empty string". Use the scripts, which set the path for you.
+
+**Not covered here.** Grafana's `admin`/`admin` login, and the fact that local tests share the live database, are open items in the roadmap. Agents never get the password: see [DockerSandbox.md](DockerSandbox.md), "Network and limits".
+
 ## Publish it (Cloudflare, board in Docker)
 
 The board server, meaning Postgres, the migrations, the API with the built UI, and the tunnel, runs only in Docker (decision D20). Nothing of it runs on your machine directly. `scripts/board.ps1` is the one command. The worker still runs on the host for now (see "Run agents against it"); moving it into Docker belongs with the sandboxed worker pool in the roadmap.
@@ -177,7 +203,7 @@ The board server, meaning Postgres, the migrations, the API with the built UI, a
 - **One image, no secrets in it.** The API, the built React UI and both workflow files are baked into `aiboard-api:local` (`docker/board-api/Dockerfile`). Pinning the workflow files in the image means the live board does not change when you switch branches in your checkout.
 - **Locked down.** The API container runs in Production mode only (compose forces it), as a non-root user, on a read-only root filesystem, with all Linux capabilities dropped and no published port, so your machine's network doesn't expose it. Anything that can still reach it (other containers on its networks, and agent containers on the host network until Phase 3) needs a valid Access token and an allow-listed email, because the API checks both itself.
 - **Two networks.** The `cloudflared` container sits on a private `edge` network shared only with the API. It can't reach Postgres. The API sits on both `edge` and the default network.
-- **Secrets stay out of the repo.** They live in `%USERPROFILE%\.aiboard\`: `board.env` (the four Access settings) and `cloudflare-tunnel.token` (only the tunnel token, handed to the container as a compose secret file). `board.ps1` rejects any other key in `board.env`, so a stray `ASPNETCORE_ENVIRONMENT=Development` can't turn dev login on.
+- **Secrets stay out of the repo.** They live in `%USERPROFILE%\.aiboard\`: `board.env` (the four Access settings), `cloudflare-tunnel.token` (only the tunnel token, handed to the container as a compose secret file) and `db-password` (see "Database password"; the API gets it the same way). `board.ps1` rejects any other key in `board.env`, so a stray `ASPNETCORE_ENVIRONMENT=Development` can't turn dev login on.
 - **Access is the front door; the API is the second lock.** Cloudflare Access (your email only) comes first. The API still validates the Access token and its own allow-list of emails.
 
 ### One-time setup
@@ -197,7 +223,7 @@ The board server, meaning Postgres, the migrations, the API with the built UI, a
 ### Run it
 
 ```powershell
-pwsh scripts/board.ps1 up        # validate, build the image, stop the API, start Postgres, migrate, start the API, recreate the tunnel container
+pwsh scripts/board.ps1 up        # validate, build the image, stop the API, start Postgres, check the database password, migrate, start the API, recreate the tunnel container
 pwsh scripts/board.ps1 status    # state, health, restarts, artifacts folder, last tunnel connection
 pwsh scripts/board.ps1 down      # stop the API and the tunnel; Postgres keeps running
 ```

@@ -107,7 +107,9 @@ The options `NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `Con
 
 ## Network and limits
 
-Every agent container (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) runs with one hardened profile. Why: an agent runs code from a model. Before this change, containers shared the host network, so a prompt-injected agent could reach your Postgres (user `aiboard`, password `aiboard`), the board API and anything else listening on the PC. Now the only way out is an allowlist proxy.
+Every agent container (`docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) runs with one hardened profile. Why: an agent runs code from a model. Before this change, containers shared the host network, so a prompt-injected agent could reach your Postgres, the board API and anything else listening on the PC. Now the only way out is an allowlist proxy.
+
+Agents also never see the database password. The worker passes no environment to `docker run`. The password file (`~/.aiboard/db-password`, or wherever `AIBOARD_DB_PASSWORD_FILE` points) is never mounted: the `AdditionalMounts` guard refuses `~/.aiboard`, and it also refuses the folder of a password file kept elsewhere. The worker registers the password with its secret redactor, so the secret tripwire catches it if it ever shows up in agent output or a commit.
 
 ### What an agent can reach
 

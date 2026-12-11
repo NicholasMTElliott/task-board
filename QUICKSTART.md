@@ -120,7 +120,7 @@ The first command starts Postgres, the API with the UI and the tunnel, and check
 | `-Smoke` | Scripted check on port 5098 with a temporary repo; exits 0 if a card reaches Designed. CI runs this. |
 | `-WorkerOnly` | Only the worker (needs `-Workspace`, not with `-Smoke`): no UI build, no host API. Pair with `scripts/board.ps1 up`. |
 
-The dev-login link is for local use only. Postgres uses the password `aiboard` and is reachable only from this machine.
+The dev-login link is for local use only. Postgres is reachable only from this machine. The first run creates its password for you: a random value in `~/.aiboard/db-password`, set in the database by `scripts/db-password.ps1 ensure`. Nothing in the repo holds it. To change it or recover a lost file, see "Database password" in [docs/WebBoard.md](docs/WebBoard.md).
 
 ## Troubleshooting
 
@@ -130,6 +130,7 @@ The dev-login link is for local use only. Postgres uses the password `aiboard` a
 | "Another aiboard stack is running" / container name already in use | Another checkout's stack owns the fixed container names. In that checkout: `docker compose down`. |
 | "Port 5080 is in use" | Something else holds the port. Free it or pass `-Port 5081`. |
 | Port 5432 in use | Another Postgres is running. Stop it, or stop the old stack with `docker compose down`. |
+| "The database password doesn't match ..." | The file `~/.aiboard/db-password` and the database disagree (for example you deleted the file). Run `pwsh scripts/db-password.ps1 ensure -Reset` (stop the board API and the worker first). |
 | Migrations fail | Read the last lines the script prints. `docker compose logs postgres` shows the database side. |
 | "Project '...' is not on the board" | The worker was started for a project that does not exist. Run `start.ps1 -Workspace <repo>`; it creates the project. |
 | "Author identity unknown" / agent commit fails | Set your git identity: `git config --global user.name "Your Name"` and `git config --global user.email you@example.com`. |

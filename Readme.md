@@ -22,7 +22,7 @@ Agents execute work in isolated git worktrees.
 | [docs/reviews/2026-12-07-ux-review.md](docs/reviews/2026-12-07-ux-review.md) | Independent UX review of the web board (ranked problems, step-card and home designs, theme options) and what was adopted |
 | [docs/reviews/2026-12-08-ux-review.md](docs/reviews/2026-12-08-ux-review.md) | Board-native UX re-review after Phase 2B: what our own data makes possible, ranked problems, inbox + Focus layout, delivery order |
 | [docs/reviews/2026-12-08-phone-ux-review.md](docs/reviews/2026-12-08-phone-ux-review.md) | Phone review after UX1 (29-screen phone tour): screen-by-screen findings, phone Focus wireframes, ranked changes for UX2 |
-| [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, Playwright UX tests; run locally and publish |
+| [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, the database password (file, rotate, recover), Playwright UX tests; run locally and publish |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
@@ -363,7 +363,7 @@ No separate image build needed — reuses the Claude sandbox built above.
 
 ```powershell
 $env:DbBoard__Project = "my-project"   # or pass --project my-project
-$env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Password=aiboard"
+$env:Database__ConnectionString = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard"   # no password: it comes from ~/.aiboard/db-password (scripts/db-password.ps1 ensure creates it)
 $env:WorkflowConfigPath = "./workflow.steps.json"
 
 # Single card
