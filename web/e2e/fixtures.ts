@@ -36,7 +36,8 @@ function dbConfig(): pg.ClientConfig {
     throw new Error(`No database password: cannot read ${file}. Run: pwsh scripts/db-password.ps1 ensure`);
   }
   if (!/^[A-Za-z0-9_-]{43}$/.test(text)) throw new Error(`The database password file ${file} is not 43 characters of A-Z a-z 0-9 - _ (no newline).`);
-  return { host: "localhost", port: 5432, database: "aiboard", user: "aiboard", password: text };
+  // TASKBOARD_TEST_PG_DATABASE = a scratch database from scripts/test-db.ps1 (playwright.config.ts points the API at it too).
+  return { host: "localhost", port: 5432, database: process.env.TASKBOARD_TEST_PG_DATABASE?.trim() || "aiboard", user: "aiboard", password: text };
 }
 
 export type StepSeed = {

@@ -54,6 +54,10 @@ export default defineConfig({
       LiveUpdates__ReconnectSeconds: "1",
       LiveUpdates__RetryMs: "500",
       LiveUpdates__ListenerName: LISTENER,
+      // A scratch database (scripts/test-db.ps1): the API follows the same name the seeds use. The password still comes from the owner file.
+      ...(process.env.TASKBOARD_TEST_PG_DATABASE?.trim()
+        ? { Database__ConnectionString: `Host=localhost;Port=5432;Database=${process.env.TASKBOARD_TEST_PG_DATABASE.trim()};Username=aiboard` }
+        : {}),
     },
   },
 });

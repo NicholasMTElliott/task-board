@@ -11,7 +11,11 @@ namespace TaskBoard.Worker.Tests.Helpers;
 /// </summary>
 internal static class TestDatabase
 {
-    private const string Base = "Host=localhost;Port=5432;Database=aiboard;Username=aiboard;Include Error Detail=true";
+    // TASKBOARD_TEST_PG_DATABASE swaps the database name (a scratch database from scripts/test-db.ps1); the password is unchanged.
+    private static string Base { get; } =
+        $"Host=localhost;Port=5432;Database={Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_DATABASE")?.Trim().NullIfEmpty() ?? "aiboard"};Username=aiboard;Include Error Detail=true";
+
+    private static string? NullIfEmpty(this string value) => value.Length == 0 ? null : value;
 
     public static string ConnectionString { get; } = Build();
 
