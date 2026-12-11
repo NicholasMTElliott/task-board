@@ -321,6 +321,8 @@ Direct agent mode (`--mode agent --card-id N`) does not apply filters; use the `
 
 **Card sections.** A step's `section_update` is stored as one row of `card_section`, keyed by the step's `section` (default: its name; optional steps use `optional:{name}`). The card's description (`board_card.body`) holds only what the owner wrote. Rules checked at load: section keys match `^[a-z][a-z0-9_-]{0,62}$` and are unique across the workflow's main steps; `section` can't be combined with `writesDescriptionSection: false`; each `reads` entry names a main step's section or an optional step; a step may not read its own section or a later step's section in the same state. The task file the agent sees shows its visible sections (`reads` plus its own, or everything visible when `reads` is omitted) and is read-only; edits to it are dropped with a warning. See `docs/RerunRedesign.md` for how `reads` drives the re-run cache.
 
+**Untrusted steps (`"untrusted": true`).** A step that reads outside content (the future research step) writes a section that no later agent sees unless its step lists the section in `reads`; then it arrives last in the task file inside a quoted warning fence. Its events and step results are hidden from later agents. The step runs in a fresh throwaway worktree, creates no cards, can't ask questions (NEEDS_INFO becomes ERROR), and is never cached. The validator requires: it writes a section and has no `generationConfig`; it is the only step of an `agent_run` / `discard` state with a unique name, no gate check, optional steps, slots or candidates, and not `producesContract` / `producesFixes`; its role and fallbacks are Claude-family and its tools contain neither `Bash` nor `NotebookEdit`; `COMPLETE` leads to a `manual_gate` column. The flag is also stored on the rows (migration V41), so a rename can't un-taint stored text. See [docs/WebBoard.md](docs/WebBoard.md), "Untrusted sections".
+
 ### 6.3 Gate check (per-state, lightweight pass/fail)
 
 ```json
@@ -407,9 +409,12 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
   "model": "claude-opus-4-6",
   "provider": "claude-cli",                      // optional; defaults to claude-cli (Docker Claude in Docker mode)
   "systemPromptFile": "prompts/senior_engineer.md",
-  "systemPrompt": null                           // alternative: inline string
+  "systemPrompt": null,                          // alternative: inline string
+  "builtInTools": ["Read", "Grep", "Glob"]       // optional; default Bash, Read, Write, Edit, Glob, Grep; [] = no tools
 }
 ```
+
+`builtInTools` (P3-2, D18) is the role's built-in tool list. Claude-family executors send it as `--tools` (and `--allowedTools`), with web tools denied and no MCP servers; they never send `*`. Allowed names: `Bash, Read, Write, Edit, Glob, Grep, NotebookEdit` (case-sensitive). The validator rejects hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, ...), unknown names and duplicates. Codex has no matching list: the field is only validated for it, and the Codex executor always disables web search and MCP servers. Setting the field changes the step's rerun-cache key. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Which tools an agent has".
 
 The `provider` field is what makes per-role executor selection work — you can have an `implementer` role on `docker-claude-qwen` (free local Qwen) and a `senior_engineer` role on `claude-cli` (paid Anthropic) in the same workflow.
 

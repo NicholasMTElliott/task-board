@@ -65,6 +65,8 @@ export type CardRef = { id: string; title: string | null; column?: string | null
 export type Section = {
   key: string; title: string; content: string; contentHash: string;
   updatedBy: string; updatedKind: "agent" | "owner"; updatedAt: string;
+  /** Outside content (a step marked untrusted wrote it). Agents see it only if a later step asks for it. */
+  untrusted?: boolean;
 };
 /** A prerequisite of the card; `satisfied` follows the worker's rule. `type` and `working` say what is available on it. */
 export type Blocker = {

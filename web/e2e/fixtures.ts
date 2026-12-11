@@ -99,11 +99,11 @@ export class Seed {
   }
 
   /** An agent- or owner-written card section (card_section; the trigger sets the hash). Position = next free. */
-  async section(cardId: string, key: string, content: string, o: { kind?: "agent" | "owner"; by?: string } = {}) {
+  async section(cardId: string, key: string, content: string, o: { kind?: "agent" | "owner"; by?: string; untrusted?: boolean } = {}) {
     await this.db.query(
-      `INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind, source_step)
-       SELECT $1, $2, $3, '', COALESCE(MAX(position) + 1, 0), $4, $5, $2 FROM card_section WHERE card_id = $1`,
-      [cardId, key, content, o.by ?? "Cairns on HOST", o.kind ?? "agent"],
+      `INSERT INTO card_section (card_id, section_key, content, content_hash, position, updated_by, updated_kind, source_step, untrusted)
+       SELECT $1, $2, $3, '', COALESCE(MAX(position) + 1, 0), $4, $5, $2, $6 FROM card_section WHERE card_id = $1`,
+      [cardId, key, content, o.by ?? "Cairns on HOST", o.kind ?? "agent", o.untrusted ?? false],
     );
   }
 

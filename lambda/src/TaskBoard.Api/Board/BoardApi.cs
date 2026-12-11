@@ -32,7 +32,8 @@ public sealed record BlockerDto(string Id, string? Title, string? Column, bool S
 /// <summary><c>Enforced</c>: the worker refuses to run a blocked card (policy enabled with enforced states). <c>HoldsAt</c>: those columns.</summary>
 public sealed record DependencyGateDto(bool Enforced, IReadOnlyList<string> HoldsAt);
 /// <summary>One agent-written (or owner-edited) section of a card. <c>ContentHash</c> is what an edit must send back as <c>baseHash</c>.</summary>
-public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt);
+/// <summary><c>Untrusted</c>: outside content (a step marked untrusted wrote it, per the row or the workflow). Agents see it only if a step asks for it.</summary>
+public sealed record SectionDto(string Key, string Title, string Content, string ContentHash, string UpdatedBy, string UpdatedKind, DateTimeOffset UpdatedAt, bool Untrusted = false);
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
     CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<BlockerDto> BlockedBy,
     IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null,
@@ -160,7 +161,7 @@ public static partial class BoardApi
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockerDtos,
-                    sections.Select(ToDto).ToList(), proof, merge,
+                    sections.Select(s => ToDto(s, wf)).ToList(), proof, merge,
                     new DependencyGateDto(wf.DependenciesEnforced, wf.DependencyHoldsAt)));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
@@ -197,7 +198,7 @@ public static partial class BoardApi
         });
 
         cards.MapPut("/{id}/sections/{key}", async (string project, string id, string key, EditSectionBody req,
-            NpgsqlDataSource db, ClaimsPrincipal user, CancellationToken ct) =>
+            NpgsqlDataSource db, WorkflowColumns wf, ClaimsPrincipal user, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             if (string.IsNullOrWhiteSpace(req?.Content)) return Results.BadRequest(new { error = "Section text can't be empty." });
@@ -209,7 +210,7 @@ public static partial class BoardApi
                     user.Identity?.Name ?? "owner", ct);
                 return result.Outcome switch
                 {
-                    OwnerEdit.Saved or OwnerEdit.Unchanged => Results.Ok(ToDto(result.Section!)),
+                    OwnerEdit.Saved or OwnerEdit.Unchanged => Results.Ok(ToDto(result.Section!, wf)),
                     OwnerEdit.Working => Results.Conflict(new { error = WorkingMessage }),
                     OwnerEdit.Stale => Results.Conflict(new { error = StaleSectionMessage }),
                     _ => Results.NotFound(),
@@ -316,8 +317,9 @@ public static partial class BoardApi
     private static PgCardSections Sections(NpgsqlDataSource db, string project) =>
         new(db, Opts(project, null), NullLogger<PgCardSections>.Instance);
 
-    private static SectionDto ToDto(CardSection s) =>
-        new(s.Key, s.Title, s.Content, s.ContentHash, s.UpdatedBy, s.UpdatedKind, s.UpdatedAt);
+    private static SectionDto ToDto(CardSection s, WorkflowColumns workflow) =>
+        new(s.Key, s.Title, s.Content, s.ContentHash, s.UpdatedBy, s.UpdatedKind, s.UpdatedAt,
+            s.Untrusted || workflow.UntrustedSectionKeys.Contains(s.Key));
 
     private static IOptions<DbBoardOptions> Opts(string project, ClaimsPrincipal? user) =>
         Options.Create(new DbBoardOptions

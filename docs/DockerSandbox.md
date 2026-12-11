@@ -157,6 +157,25 @@ docker exec -u proxy aiboard-egress-proxy tail -n 50 /var/log/squid/access.log
 
 `TCP_TUNNEL/200 CONNECT api.anthropic.com:443` = allowed; `TCP_DENIED/403` = refused. The log lives in the volume `aiboard-egress-logs`; the healthcheck is not logged. Squid keeps 5 rotated files; `up` rotates the log when it is over 50 MB, and `pwsh scripts/egress-proxy.ps1 rotate` does it on demand. If an agent fails with a network error, look here first, then add the host as above.
 
+### Which tools an agent has
+
+Network isolation limits where an agent can send data; the tool list limits what it can do in the first place (D18). The Claude-family executors (`docker-claude-cli`, `docker-claude-qwen`) never send `--allowedTools '*'` any more. They send an explicit list:
+
+- `--tools <list>` fixes which built-in tools exist. `--allowedTools <same list>` keeps headless auto-approval. `--disallowedTools WebFetch WebSearch` is a second lock on the two web tools.
+- `--strict-mcp-config` with no `--mcp-config` means no MCP server at all, whether it comes from a copied `~/.claude`, the repo's `.mcp.json` or a connector.
+- The list comes from the role's `builtInTools` in the workflow file. A role without one gets the default: `Bash, Read, Write, Edit, Glob, Grep`. `[]` means no tools. Allowed names: those six and `NotebookEdit`. The validator refuses anything else, and names the hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, `Monitor`, `Workflow`, the cron tools, and so on) explicitly.
+- Gate checks keep the list too (they read files to judge work); they just don't get the permission mode or auto-approval flags.
+
+To narrow a role, name only what it needs:
+
+```json
+"roles": { "code_reviewer": { "model": "claude-sonnet-4-6", "systemPromptFile": "prompts/code_reviewer.md", "builtInTools": ["Read", "Grep", "Glob"] } }
+```
+
+Codex has no built-in tool list like Claude's, so `builtInTools` is only validated for it. The Codex executor always passes `-c web_search="disabled"` (no hosted web search, which the Codex CLI would otherwise offer) and `-c mcp_servers={}` (no MCP servers from the staged `~/.codex/config.toml`). Both are checked against the CLI binary's strings only; the first real Codex card checks the run log for any `web_search_call` event.
+
+Proof: `AgentIsolationTests.ToolsProof_*` runs the real image with the real builder's flags on `--network none` with no credentials and reads the first `init` line the CLI prints: its `tools` list is exactly the allowed set (plus the CLI's own `StructuredOutput`) and `mcp_servers` is empty.
+
 ### Limits and the filesystem
 
 | Setting | Default | Notes |

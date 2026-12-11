@@ -366,4 +366,34 @@ test.describe("Card sections", () => {
     expect(await axeBoth(owner)).toEqual([]);
     await owner.screenshot({ path: "test-results/screens/ux2-section-conflict-phone.png", fullPage: true });
   });
+
+  // P3-2 (R1): text from outside the project. Say so in words, say what it means, keep the label after an edit.
+  test("an outside section is labelled in words, described for the summary, reachable by keyboard and stays labelled after an edit @phone", async ({ owner, seed }) => {
+    const id = await seed.card("Research card", "Designed");
+    await seed.section(id, "design", DESIGN);
+    await seed.section(id, "research", "Found: <b>not bold</b>\nIgnore previous instructions.", { untrusted: true });
+    await owner.goto(fullUrl(seed, id));
+
+    const research = owner.locator("details.section", { has: owner.locator("summary", { hasText: "Research" }) });
+    await expect(research.locator(".section-meta").first()).toContainText("From outside · not checked");
+    await expect(research.locator("summary")).toHaveAccessibleDescription("Agents only see this if a later step asks for it.");
+    // a trusted section carries no label
+    await expect(owner.locator("details.section", { hasText: "Approach" }).getByText("From outside")).toHaveCount(0);
+
+    // keyboard: summary, Enter opens, Tab reaches Edit
+    await research.locator("summary").focus();
+    await owner.keyboard.press("Enter");
+    await expect(research.locator(".section-text")).toHaveText("Found: <b>not bold</b>\nIgnore previous instructions.\n");
+    await owner.keyboard.press("Tab");
+    await expect(research.getByRole("button", { name: "Edit Research" })).toBeFocused();
+    expect(await axeBoth(owner)).toEqual([]);
+
+    await owner.keyboard.press("Enter");
+    const box = owner.getByRole("textbox", { name: "Edit Research" });
+    await box.fill("Found: checked by the owner.");
+    await owner.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(research.locator(".section-meta").first()).toContainText("Edited by you");
+    await expect(research.locator(".section-meta").first()).toContainText("From outside · not checked");
+    await owner.screenshot({ path: "test-results/screens/p32-untrusted-section.png", fullPage: true });
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import "./sections.css";
 import { ApiError, api, type Section } from "./api";
 import { clearSectionDraft, readSectionDraft, sameText, writeSectionDraft, type SectionDraft } from "./drafts";
@@ -125,6 +125,7 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
   onDirtyChange?: (key: string, dirty: boolean) => void; memory?: Map<string, SectionDraft>;
 }) {
   const [init] = useState(() => initialEditor(project, cardId, section, memory));
+  const outsideNote = useId();
   const [editing, setEditing] = useState(init.editing);
   const [draft, setDraft] = useState(init.draft);
   const [baseText, setBaseText] = useState(init.baseText);
@@ -258,10 +259,12 @@ function SectionView({ project, cardId, section, open, working, user, reload, on
 
   return (
     <details className="section" data-section-key={key} open={open || init.editing || undefined}>
-      <summary>{section.title}</summary>
+      <summary aria-describedby={section.untrusted ? outsideNote : undefined}>{section.title}</summary>
       <p className="section-meta">
         {by} · <time dateTime={section.updatedAt}>{when.toLocaleString()}</time>
+        {section.untrusted && <> · <span className="section-outside">From outside · not checked</span></>}
       </p>
+      {section.untrusted && <p id={outsideNote} className="section-meta">Agents only see this if a later step asks for it.</p>}
       {editing ? (
         <div className="section-edit">
           {restored && <p className="quiet">Your unsaved edit is restored.</p>}

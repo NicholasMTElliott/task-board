@@ -5,7 +5,7 @@ namespace TaskBoard.Api.Board;
 public sealed record WorkflowColumn(string Name, string GateType, int PipelineOrder);
 
 /// <summary>A step of a workflow state. <c>Section</c> is the explicit <c>section</c> key, if the file sets one.</summary>
-public sealed record WorkflowStepInfo(string Name, string? Section, bool ProducesContract);
+public sealed record WorkflowStepInfo(string Name, string? Section, bool ProducesContract, bool Untrusted = false);
 
 /// <summary>
 /// One workflow state as the API needs it to explain a decision. <c>Name</c> is the state's <c>name</c> (what the worker writes
@@ -46,6 +46,12 @@ public sealed class WorkflowColumns
     /// <summary>Columns whose state is <c>manual_entry</c> (the backlog).</summary>
     public IReadOnlySet<string> ManualEntryColumns { get; }
 
+    /// <summary>
+    /// Section keys of steps marked <c>untrusted</c> (explicit <c>section</c>, else the step name). The API also reads the
+    /// flag from each section row, so a renamed workflow can't hide stored untrusted text.
+    /// </summary>
+    public IReadOnlySet<string> UntrustedSectionKeys { get; }
+
     /// <summary>The workflow's <c>dependencyPolicy</c>; null when it declares none (nothing is enforced).</summary>
     public DependencyPolicyInfo? DependencyPolicy { get; }
 
@@ -75,6 +81,8 @@ public sealed class WorkflowColumns
         States = states ?? [];
         TerminalColumns = States.Where(s => s.GateType == "terminal").Select(s => s.Column).ToHashSet(StringComparer.OrdinalIgnoreCase);
         ManualEntryColumns = States.Where(s => s.GateType == "manual_entry").Select(s => s.Column).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        UntrustedSectionKeys = States.SelectMany(s => s.Steps).Where(x => x.Untrusted).Select(x => x.Section ?? x.Name)
+            .ToHashSet(StringComparer.Ordinal);
         DependencyPolicy = dependencyPolicy;
         SatisfiedColumns = dependencyPolicy is { SatisfiedColumns.Count: > 0 }
             ? dependencyPolicy.SatisfiedColumns.ToHashSet(StringComparer.OrdinalIgnoreCase)
@@ -127,7 +135,8 @@ public sealed class WorkflowColumns
                         st.TryGetProperty("name", out var sn) && sn.ValueKind == JsonValueKind.String ? sn.GetString()! : "",
                         st.TryGetProperty("section", out var sec) && sec.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(sec.GetString())
                             ? sec.GetString() : null,
-                        produces));
+                        produces,
+                        st.TryGetProperty("untrusted", out var ut) && ut.ValueKind == JsonValueKind.True));
                 }
                 if (stepInfos.Any(x => x.ProducesContract)) contract ??= name;
             }
