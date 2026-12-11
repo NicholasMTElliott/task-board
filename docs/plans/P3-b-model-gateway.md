@@ -22,7 +22,7 @@ Phase 3 core, slice P3-b of [P3-research-and-tool-services.md](P3-research-and-t
 
 ### Run token (`lambda/src/TaskBoard.RunTokens`, new class library)
 
-- Format `aiboard1.{payload}.{mac}`; `payload` = base64url(JSON `{v:1, run, card, project, provider:"claude", exp}`), `mac` = base64url(HMAC-SHA256(key, "aiboard1." + payload)). `exp` = unix seconds = now + `TimeoutSeconds` + 10 min.
+- Format `aiboard1.{payload}.{mac}`; `payload` = base64url(JSON `{v:1, aud:"model", run, card, project, provider:"claude", exp}`; `aud` is checked by each service, so a model token is useless at the tool gateway (P3-3, `aud:"tools"`) and the reverse; `Verify` takes the expected `aud`), `mac` = base64url(HMAC-SHA256(key, "aiboard1." + payload)). `exp` = unix seconds = now + `TimeoutSeconds` + 10 min.
 - Key: 32 random bytes, base64url, in `%USERPROFILE%\.aiboard\model-gw.key` (`AIBOARD_MODEL_GW_KEY_FILE` overrides). Created by `egress-proxy.ps1 up` when missing (folder 0700 when it creates it, file never printed). The worker reads it (`ModelGateway:KeyFile`, default that path); the gateway gets it as a compose secret. Strict format check (43 base64url chars, no BOM/CR/LF), like the DB password.
 - `RunToken.Issue(key, claims)` / `RunToken.Verify(key, token, now) → claims | reason`. Constant-time compare. Referenced by Worker and ModelGateway (R2's tool gateway reuses it).
 
