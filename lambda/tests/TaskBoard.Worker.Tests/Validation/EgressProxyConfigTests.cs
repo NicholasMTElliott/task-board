@@ -26,7 +26,7 @@ public class EgressProxyConfigTests
         {
             "http_access deny manager",
             "http_access allow CONNECT ssl_port allowed",
-            "http_access allow !CONNECT model_port localmodels",
+            "http_access allow !CONNECT model_port localmodels POST messages",
             "http_access deny all",
         }, rules);
     }
@@ -39,8 +39,13 @@ public class EgressProxyConfigTests
         foreach (var acl in acls)
         {
             var type = acl.Split(' ', StringSplitOptions.RemoveEmptyEntries)[2];
-            Assert.Contains(type, new[] { "dstdomain", "port", "method", "src" });
+            Assert.Contains(type, new[] { "dstdomain", "port", "method", "src", "urlpath_regex" });
         }
+        // Local models (the owner's llm-proxy also serves GPU control and logs): only POST /v1/messages, query allowed (A8).
+        var normal = acls.Select(a => Regex.Replace(a, @"\s+", " ")).ToArray();
+        Assert.Contains("acl POST method POST", normal);
+        Assert.Contains(@"acl messages urlpath_regex ^/v1/messages(\?|$)", normal);
+        Assert.Single(acls, a => a.Contains(" urlpath_regex "));
         // The only src ACL is the healthcheck (loopback), used to keep it out of the access log.
         Assert.Single(acls, a => Regex.IsMatch(a, @"^acl \S+\s+src "));
         Assert.Contains(acls, a => Regex.IsMatch(a, @"^acl healthcheck\s+src 127\.0\.0\.1$"));
@@ -75,11 +80,38 @@ public class EgressProxyConfigTests
         var hosts = Entries("docker/egress-proxy/allowlist.txt");
         Assert.All(hosts, h => Assert.Null(HostLineProblem(h)));
         // The exact shipped list: widening it is a decision, so it must be a visible change here.
+        // Anthropic is absent on purpose: Claude goes through the model gateway (P3-b, D24).
         Assert.Equal(new[]
         {
-            ".anthropic.com", ".claude.ai", ".claude.com", ".openai.com", ".chatgpt.com",
+            ".openai.com", ".chatgpt.com",
             "registry.npmjs.org", "api.nuget.org", "globalcdn.nuget.org", "pypi.org", "files.pythonhosted.org",
         }, hosts);
+        Assert.DoesNotContain(hosts, h => h.Contains("anthropic") || h.Contains("claude"));
+    }
+
+    [Fact]
+    public void PolicyVersion_IsOneInteger_AndTheCheckRequiresIt()
+    {
+        var text = Read("docker/egress-proxy/policy-version").Trim();
+        Assert.Matches(@"^\d+$", text);
+        // The worker compares what the running proxy reports with this constant (EgressCheck.RequiredPolicyVersion).
+        Assert.Equal(TaskBoard.Worker.Clients.EgressCheck.RequiredPolicyVersion, int.Parse(text));
+    }
+
+    [Theory]
+    [InlineData("anthropic.com")]
+    [InlineData("api.anthropic.com")]
+    [InlineData(".claude.ai")]
+    [InlineData("claude.com")]
+    [InlineData("statsig.anthropic.com")]
+    public void Script_RefusesAnthropicHostsInTheOwnerFile(string host)
+    {
+        var script = Read("scripts/egress-proxy.ps1");
+        Assert.Contains("'anthropic.com', 'claude.ai', 'claude.com'", script);
+        Assert.Contains("Claude goes through the model gateway (P3-b)", script);
+        // Mirror of the script rule: equal to the domain or a subdomain of it.
+        var bare = host.TrimStart('.').ToLowerInvariant();
+        Assert.Contains(new[] { "anthropic.com", "claude.ai", "claude.com" }, d => bare == d || bare.EndsWith("." + d));
     }
 
     // Mirror of Get-HostLineProblem in scripts/egress-proxy.ps1 (the owner file rule).
@@ -128,6 +160,12 @@ public class EgressProxyConfigTests
         Assert.Contains("'co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go', 'ltd', 'plc', 'sch'", script);
         Assert.Contains("squid -k parse", script);
         Assert.Contains("--profile agents", script);
+        // P3-b: policy version, gateway start only when claude.env exists, key rotation.
+        Assert.Contains("policy-version", script);
+        Assert.Contains("squid -k reconfigure", script);
+        Assert.Contains("rotate-key", script);
+        Assert.Contains("the model gateway is not started", script);
+        Assert.Contains("--force-recreate", script);
     }
 
     [Fact]
@@ -165,9 +203,40 @@ public class EgressProxyConfigTests
         var nets = Regex.Match(compose, @"(?ms)^networks:\n(.*?)(?=^\S)").Groups[1].Value;
         Assert.Matches(@"agents:\n\s+name: aiboard-agents[^\n]*\n\s+internal: true[^\n]*\n\s+enable_ipv6: false", nets);
 
-        // No other service may join the agents network.
+        // No other service may join the agents network: the proxy and the model gateway, nothing else.
         var others = Regex.Matches(compose, @"(?m)^      - agents$").Count;
-        Assert.Equal(1, others);
+        Assert.Equal(2, others);
+    }
+
+    [Fact]
+    public void Compose_ModelGateway_IsHardened_ProductionOnly_AndHoldsTheOnlyClaudeSecret()
+    {
+        var compose = Read("docker-compose.yml").Replace("\r", "");
+        var svc = Regex.Match(compose, @"(?ms)^  model-gw:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
+        Assert.NotEmpty(svc);
+        Assert.Contains("container_name: aiboard-model-gw", svc);
+        Assert.Contains("image: aiboard-model-gw:local", svc);
+        Assert.Matches(@"profiles: \[""agents""\]", svc);
+        Assert.Contains("read_only: true", svc);
+        Assert.Matches(@"cap_drop:\n\s+- ALL", svc);
+        Assert.DoesNotContain("cap_add", svc);
+        Assert.Contains("no-new-privileges", svc);
+        Assert.Contains("pids_limit:", svc);
+        Assert.Contains("mem_limit: 512m", svc);
+        Assert.Contains("ASPNETCORE_ENVIRONMENT: Production", svc);
+        Assert.Matches(@"max-size: ""10m""", svc);
+        Assert.Matches(@"networks:\n\s+- agents\n\s+- egress", svc);
+        Assert.Matches(@"secrets:\n\s+- claude_token\n\s+- model_gw_key", svc);
+        // Nothing but secrets is mounted: no host path, no Docker socket, no published port.
+        Assert.DoesNotContain("volumes:", svc);
+        Assert.DoesNotContain("ports:", svc);
+        Assert.DoesNotContain("docker.sock", svc);
+
+        // The Claude token is a secret of this service only.
+        var users = Regex.Matches(compose, @"(?m)^      - claude_token$").Count;
+        Assert.Equal(1, users);
+        Assert.Contains("AIBOARD_CLAUDE_TOKEN_FILE", compose);
+        Assert.Contains("AIBOARD_MODEL_GW_KEY_FILE", compose);
     }
 
     private static string FindRepoRoot()

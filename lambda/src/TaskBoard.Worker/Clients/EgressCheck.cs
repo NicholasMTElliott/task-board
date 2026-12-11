@@ -22,6 +22,8 @@ public sealed class EgressCheck(
     ILogger<EgressCheck>? logger = null) : IEgressCheck
 {
     private readonly ProcessRunnerDelegate _run = processRunner ?? ProcessRunner.RunProcessAsync;
+    /// <summary>The proxy policy this build expects: docker/egress-proxy/policy-version (a test keeps them equal).</summary>
+    public const int RequiredPolicyVersion = 2;
     internal const string FixUp = "pwsh scripts/egress-proxy.ps1 up";
     internal static readonly string FixLlmNet = $"docker network connect {AgentRunProfile.LlmNetwork} {AgentRunProfile.ProxyContainer}";
 

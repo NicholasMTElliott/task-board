@@ -36,7 +36,16 @@ jobs:
         run: |
           pwsh scripts/db-password.ps1 ensure
           docker compose run --rm migrate
-      - name: Start the egress proxy
+      # The model gateway (P3-b) starts when claude.env exists. A fake token: the isolation tests only send requests the
+      # gateway refuses before any upstream call, or point a test gateway at a fake upstream. 0644: the gateway runs non-root.
+      - name: Claude token file (fake) and model gateway key location
+        run: |
+          mkdir -p "$RUNNER_TEMP/aiboard-claude"
+          printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' 'ci-fake-token-0123456789abcdef0123456789' > "$RUNNER_TEMP/aiboard-claude/claude.env"
+          chmod 644 "$RUNNER_TEMP/aiboard-claude/claude.env"
+          echo "AIBOARD_CLAUDE_TOKEN_FILE=$RUNNER_TEMP/aiboard-claude/claude.env" >> "$GITHUB_ENV"
+          echo "AIBOARD_MODEL_GW_KEY_FILE=$RUNNER_TEMP/aiboard-claude/model-gw.key" >> "$GITHUB_ENV"
+      - name: Start the egress proxy and the model gateway
         shell: pwsh
         run: pwsh scripts/egress-proxy.ps1 up
       - name: Build the sandbox images
