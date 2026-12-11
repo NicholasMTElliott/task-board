@@ -13,6 +13,46 @@ public class StartupConfigValidatorTests
     private static IConfiguration BuildValid(params (string Key, string? Value)[] extra) =>
         Build([("DbBoard:Project", "p"), ("Database:ConnectionString", "Host=x"), .. extra]);
 
+    // ── Harness:Auth (P3-2, D19) ────────────────────────────────────────────
+
+    [Fact]
+    public void HarnessAuth_BadValue_IsAnError_KnownValuesAreNot()
+    {
+        var bad = StartupConfigValidator.Validate(BuildValid(("Harness:Auth", "oauth")));
+        Assert.Single(bad, f => f.Severity == StartupConfigValidator.Severity.Error && f.Key == "Harness:Auth");
+        foreach (var ok in new[] { "subscription", "apiKey", "APIKEY", "" })
+            Assert.DoesNotContain(StartupConfigValidator.Validate(BuildValid(("Harness:Auth", ok))), f => f.Key == "Harness:Auth");
+    }
+
+    [Theory]
+    [InlineData("docker-claude-cli", "claude-cli")]
+    [InlineData("docker-codex", "docker-codex")]
+    [InlineData("docker-claude-qwen", "docker-claude-qwen,docker-codex")]
+    public void ApiKey_InDockerMode_WithASubscriptionProvider_IsRefused_NamingThem(string mode, string providers)
+    {
+        var problem = StartupConfigValidator.HarnessAuthProblem(BuildValid(("Harness:Auth", "apiKey")), mode, providers.Split(','));
+        Assert.NotNull(problem);
+        Assert.Contains("D19", problem);
+        Assert.Contains(providers.Split(',').First(p => p != "docker-claude-qwen"), problem);
+        Assert.DoesNotContain("docker-claude-qwen", problem);
+    }
+
+    [Fact]
+    public void ApiKey_WithOnlyQwenOrStub_Starts_AndStubModeAlwaysStarts()
+    {
+        var apiKey = BuildValid(("Harness:Auth", "apiKey"));
+        Assert.Null(StartupConfigValidator.HarnessAuthProblem(apiKey, "docker-claude-qwen", ["docker-claude-qwen"]));
+        Assert.Null(StartupConfigValidator.HarnessAuthProblem(apiKey, "docker-claude-qwen", ["docker-claude-qwen", "stub"]));
+        Assert.Null(StartupConfigValidator.HarnessAuthProblem(apiKey, "stub", ["claude-cli", "docker-codex"]));
+    }
+
+    [Fact]
+    public void Subscription_IsNeverRefusedHere()
+    {
+        Assert.Null(StartupConfigValidator.HarnessAuthProblem(BuildValid(), "docker-claude-cli", ["claude-cli", "docker-codex"]));
+        Assert.Null(StartupConfigValidator.HarnessAuthProblem(BuildValid(("Harness:Auth", "subscription")), "docker-codex", ["docker-codex"]));
+    }
+
     // ── Error: BoardProvider other than db ──────────────────────────────────
 
     [Theory]

@@ -480,6 +480,14 @@ void LogMissingConfig(string requiredKeys)
         return;
     }
 
+    // D19: API-key auth isn't built for Claude and Codex, so apiKey is only for workflows that run local Qwen.
+    if (StartupConfigValidator.HarnessAuthProblem(builder.Configuration, agentExecutorMode, config.GetAllReferencedProviders()) is { } harnessAuthProblem)
+    {
+        logger.LogError("{Message}", harnessAuthProblem);
+        Environment.ExitCode = 1;
+        return;
+    }
+
     var prereqErrors = await PrerequisiteValidator.ValidateAsync(
         config, new HashSet<string>(executorTypes.Keys, StringComparer.OrdinalIgnoreCase), promptBaseDir);
 
