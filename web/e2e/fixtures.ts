@@ -6,7 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, scratchDatabase } from "../playwright.config";
+import { fileURLToPath } from "node:url";
+import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, fixCommand, testDbTarget, versionProblem } from "../playwright.config";
 
 export const DEV_USER_NAME = DEV_USER;
 
@@ -16,18 +17,11 @@ export const DEV_USER_NAME = DEV_USER;
 // Connection: TASKBOARD_TEST_PG_CONNECTION wins (a postgres:// URL, or the Npgsql form the .NET tests use). Otherwise the
 // password comes from AIBOARD_DB_PASSWORD_FILE, else ~/.aiboard/db-password, the same file the API resolves for itself.
 // Nothing in git holds a password. Errors name the file, never its content.
+// The database is the scratch `aiboard_test` unless told otherwise (testDbTarget in playwright.config.ts); the live one needs
+// TASKBOARD_TEST_ALLOW_LIVE_DB=1. A missing or out-of-date scratch database fails the first seed with the test-db.ps1 command.
 function dbConfig(): pg.ClientConfig {
-  const explicit = process.env.TASKBOARD_TEST_PG_CONNECTION;
-  if (explicit) {
-    if (/^postgres(ql)?:\/\//i.test(explicit)) return { connectionString: explicit };
-    const kv = Object.fromEntries(
-      explicit.split(";").map((p) => p.trim()).filter(Boolean).map((p) => {
-        const i = p.indexOf("=");
-        return [p.slice(0, i).trim().toLowerCase(), p.slice(i + 1).trim()];
-      }),
-    );
-    return { host: kv.host, port: kv.port ? Number(kv.port) : 5432, database: kv.database, user: kv.username ?? kv.user, password: kv.password };
-  }
+  const target = testDbTarget();
+  if (target.password) return { host: target.host, port: target.port, database: target.database, user: target.user, password: target.password };
   const file = process.env.AIBOARD_DB_PASSWORD_FILE?.trim() || path.join(os.homedir(), ".aiboard", "db-password");
   let text: string;
   try {
@@ -36,8 +30,47 @@ function dbConfig(): pg.ClientConfig {
     throw new Error(`No database password: cannot read ${file}. Run: pwsh scripts/db-password.ps1 ensure`);
   }
   if (!/^[A-Za-z0-9_-]{43}$/.test(text)) throw new Error(`The database password file ${file} is not 43 characters of A-Z a-z 0-9 - _ (no newline).`);
-  // TASKBOARD_TEST_PG_DATABASE = a scratch database from scripts/test-db.ps1 (playwright.config.ts points the API at it too).
-  return { host: "localhost", port: 5432, database: scratchDatabase() ?? "aiboard", user: "aiboard", password: text };
+  return { host: target.host, port: target.port, database: target.database, user: target.user, password: text };
+}
+
+let readiness: Promise<void> | undefined;
+
+/** Once per process: the database exists and its schema is at the newest migration, else the test-db.ps1 command. */
+function ensureReady(): Promise<void> {
+  readiness ??= (async () => {
+    const config = dbConfig();
+    const name = config.database ?? "";
+    const fix = fixCommand(name, false);
+    const client = new pg.Client(config);
+    try {
+      await client.connect();
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === "3D000") throw new Error(`Test database '${name}' does not exist. ${fix}`);
+      if (code === "ECONNREFUSED" || code === "ETIMEDOUT")
+        throw new Error(`Postgres is not reachable on ${config.host}:${config.port}. Start it: docker compose up -d --wait postgres`);
+      throw e;
+    }
+    try {
+      let have: number | null;
+      try {
+        const r = await client.query("SELECT max(version::int) AS v FROM flyway_schema_history WHERE success AND version ~ '^[0-9]+$'");
+        have = r.rows[0].v ?? null;
+      } catch (e) {
+        if ((e as { code?: string }).code === "42P01") throw new Error(`Test database '${name}' has no schema. ${fix}`);
+        throw e;
+      }
+      const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "db", "migrations");
+      const want = fs.existsSync(dir)
+        ? Math.max(0, ...fs.readdirSync(dir).map((f) => /^V(\d+)__/.exec(f)?.[1]).filter((v): v is string => !!v).map(Number))
+        : 0;
+      const problem = versionProblem(have, want > 0 ? want : null, name);
+      if (problem) throw new Error(problem);
+    } finally {
+      await client.end();
+    }
+  })();
+  return readiness;
 }
 
 export type StepSeed = {
@@ -77,6 +110,7 @@ export class Seed {
   private constructor(private db: pg.Client) {}
 
   static async open(): Promise<Seed> {
+    await ensureReady();
     const db = new pg.Client(dbConfig());
     await db.connect();
     const s = new Seed(db);

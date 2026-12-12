@@ -17,7 +17,7 @@
   Exit 0 = every case passed.
 
 .PARAMETER Container
-  The Postgres container.
+  The Postgres container. Required outside CI (the default is the owner's live container and is refused unless GITHUB_ACTIONS=true).
 .PARAMETER ComposeProject
   The compose project that owns it.
 .PARAMETER Port
@@ -36,8 +36,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+
+# The default container is the owner's live Postgres: this matrix sets, rotates and resets its role password. Outside CI the
+# container must be named on purpose (a throwaway compose project's), so a bare local run can't change the live password.
+if (-not $PSBoundParameters.ContainsKey('Container') -and $env:GITHUB_ACTIONS -ne 'true') {
+    Write-Host "ERROR: refusing to run against the default container '$Container' (the owner's live Postgres). Pass -Container for a throwaway stack. CI sets GITHUB_ACTIONS and may use the default." -ForegroundColor Red
+    exit 2
+}
 $script = Join-Path $PSScriptRoot 'db-password.ps1'
-$SecretPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SecretPath)
+$SecretPath =$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SecretPath)
 $seed = 'aiboard'
 $results = [System.Collections.Generic.List[object]]::new()
 $allOutput = [System.Text.StringBuilder]::new()

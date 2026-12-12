@@ -225,9 +225,9 @@ The Postgres role `aiboard` has a real password. Before this change every checko
 
 **Recovering a lost file.** The role can always be reset over the socket, so a lost file is never a lockout: `pwsh scripts/db-password.ps1 ensure -Reset` writes a new file and sets the matching password. It has the same refusals as `rotate`.
 
-**Other checkouts.** Every checkout shares one database and one file. A worktree on an older commit still has the old default password in its tests and migrate step and will fail: rebase it, or set `TASKBOARD_TEST_PG_CONNECTION` (the full connection string wins over the file in the tests). A hand-run `docker compose run --rm migrate` reads the owner file (`~/.aiboard/db-password`, or `AIBOARD_DB_PASSWORD_FILE` when set); run `pwsh scripts/db-password.ps1 ensure` before it. If the file is missing, Docker creates a folder in its place; the migrate step then stops with a message naming `/run/secrets/db_password`.
+**Other checkouts.** Every checkout shares one database and one file. A worktree on an older commit still has the old default password in its tests and migrate step and will fail: rebase it, or set `TASKBOARD_TEST_PG_CONNECTION` to a scratch database's connection string (it wins over the file in the tests; one naming the live database is refused). A hand-run `docker compose run --rm migrate` reads the owner file (`~/.aiboard/db-password`, or `AIBOARD_DB_PASSWORD_FILE` when set); run `pwsh scripts/db-password.ps1 ensure` before it. If the file is missing, Docker creates a folder in its place; the migrate step then stops with a message naming `/run/secrets/db_password`.
 
-**Not covered here.** Grafana's `admin`/`admin` login, and the fact that local tests share the live database, are open items in the roadmap. Agents never get the password: see [DockerSandbox.md](DockerSandbox.md), "Network and limits".
+**Not covered here.** Grafana's `admin`/`admin` login is an open item in the roadmap. Agents never get the password: see [DockerSandbox.md](DockerSandbox.md), "Network and limits".
 
 ## Publish it (Cloudflare, board in Docker)
 
@@ -342,7 +342,19 @@ npm run test:e2e              # builds the UI, starts the API on :5099, runs the
 npx playwright show-report    # details and traces for failures
 ```
 
-**A scratch database.** Tests normally use the live `aiboard` database (each test cleans up its own project). When you are adding a migration, do not let it reach the live database before it is merged: `pwsh scripts/test-db.ps1 -Name aiboard_test` creates a second database in the same Postgres and migrates it (it never touches the live one, and refuses names that don't start with `aiboard_`). Set `TASKBOARD_TEST_PG_DATABASE=aiboard_test` before `dotnet test` or `npm run test:e2e`: the .NET test helpers, the Playwright seeds and the API that Playwright starts all switch to it. The password still comes from the owner file. Run the script again after you add a migration. The name may only hold lower-case letters, digits and `_` (never `aiboard` itself); the test helpers and the Playwright config throw on anything else.
+**The scratch database.** Tests never touch your live board by default. They use a second database in the same Postgres called `aiboard_test`, so a test bug, or a migration that isn't merged yet, can't reach live data. Create it once with `pwsh scripts/test-db.ps1` (it creates and migrates `aiboard_test`; run it again after you add a migration, and add `-Reset` to start over). The .NET test helpers, the Playwright seeds and the API that Playwright starts all use it, and the password still comes from the owner file.
+
+If Postgres is running but `aiboard_test` is missing, or its schema is not at the newest migration file, the database tests **fail** with the command to run (they are not skipped, so a green run always means the tests ran). If Postgres isn't running at all, the .NET tests skip quietly, or fail under `AIBOARD_TEST_REQUIRE_DB=1` as in CI. Ways to change the target:
+
+- `TASKBOARD_TEST_PG_DATABASE=aiboard_other` uses another scratch database. The name must be `aiboard_` followed by 1 to 40 lower-case letters, digits or `_`.
+- `TASKBOARD_TEST_ALLOW_LIVE_DB=1` uses the live `aiboard` database on purpose. It can't be combined with `TASKBOARD_TEST_PG_DATABASE`.
+- `TASKBOARD_TEST_PG_CONNECTION` is a whole connection string (Npgsql form, or a `postgres://` URL for Playwright) and wins over the rest, but one that names `aiboard` (or names no database) is refused unless `TASKBOARD_TEST_ALLOW_LIVE_DB=1` is set.
+
+A missing or out-of-date `aiboard_test` fails every test that needs the API, not only the ones that read the database directly, because the API tests build their host on the same connection. The message names the command that fixes it.
+
+**One scratch database per branch.** Every checkout shares the one Postgres, so every checkout shares `aiboard_test`. If you work on two branches whose migrations differ (one has a V43 the other lacks), give each worktree its own name, for example `TASKBOARD_TEST_PG_DATABASE=aiboard_feature_x` and `pwsh scripts/test-db.ps1 -Name aiboard_feature_x`. Otherwise each branch's check sees a schema "ahead of" or "behind" its own newest migration and fails. `-Reset` force-drops the database (it disconnects anyone still using it, including a test run in another worktree), so don't use it while another run is going.
+
+`start.ps1 -Smoke` is the one exception: it is a smoke run, not a test suite, and uses the live database with a throwaway project. CI creates `aiboard_test` after the migrate step in both the .NET and the web jobs.
 
 Each test seeds its own throwaway project straight into the database and deletes it afterwards. Screenshots for a visual check land in `web/test-results/screens/`.
 

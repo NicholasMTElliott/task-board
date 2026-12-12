@@ -36,6 +36,10 @@ jobs:
         run: |
           pwsh scripts/db-password.ps1 ensure
           docker compose run --rm migrate
+      # Tests use the scratch database aiboard_test, never the live name (P3-5).
+      - name: Create the scratch test database
+        shell: pwsh
+        run: pwsh scripts/test-db.ps1 -Name aiboard_test
       # The model gateway (P3-b) starts when claude.env exists. A fake token: the isolation tests only send requests the
       # gateway refuses before any upstream call, or point a test gateway at a fake upstream. 0644: the gateway runs non-root.
       - name: Claude token file (fake) and model gateway key location
@@ -104,6 +108,9 @@ jobs:
           docker compose up -d --wait postgres
           pwsh scripts/db-password.ps1 ensure
           docker compose run --rm migrate
+      - name: Create the scratch test database
+        shell: pwsh
+        run: pwsh scripts/test-db.ps1 -Name aiboard_test
       # Build first so Playwright's webServer start (dotnet run) does not spend its timeout compiling.
       - run: dotnet build lambda/src/TaskBoard.Api --configuration Debug
       - name: Install web dependencies and Chromium

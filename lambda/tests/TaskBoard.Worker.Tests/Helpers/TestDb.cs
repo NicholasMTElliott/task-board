@@ -11,12 +11,7 @@ internal static class TestDb
     public static bool RequireDb => Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1";
 
     /// <summary>Call from the catch of a DB probe: throws when the DB is required, else lets the caller skip.</summary>
-    public static void FailIfRequired(Exception cause)
-    {
-        if (RequireDb)
-            throw new InvalidOperationException(
-                "AIBOARD_TEST_REQUIRE_DB=1 but the test database is not usable: " + cause.Message, cause);
-    }
+    public static void FailIfRequired(Exception cause) => TestDatabase.FailIfRequired(cause);
 
     /// <summary>Opens a data source, or returns null when Postgres is unreachable (tests skip; fail when AIBOARD_TEST_REQUIRE_DB=1).</summary>
     public static async Task<NpgsqlDataSource?> TryOpenAsync()
