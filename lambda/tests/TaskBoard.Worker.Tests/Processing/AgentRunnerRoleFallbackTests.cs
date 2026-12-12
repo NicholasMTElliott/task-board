@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
+using TaskBoard.Board.Events;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 using TaskBoard.Worker.Processing;
@@ -87,7 +88,7 @@ public class AgentRunnerRoleFallbackTests : IDisposable
         new(AgentOutcome.COMPLETE, Detail: detail);
 
     private WorkflowConfig BuildConfig(List<RoleFallback>? fallbacks = null,
-        List<FailureReason>? fallbackOn = null)
+        List<FailureReason>? fallbackOn = null, string? onQuotaOut = null)
     {
         return new WorkflowConfig(
             States: new Dictionary<string, WorkflowState>
@@ -119,15 +120,104 @@ public class AgentRunnerRoleFallbackTests : IDisposable
                     new List<string> { "Technical Design" },
                     Provider: "docker-claude-cli",
                     Fallbacks: fallbacks,
-                    FallbackOn: fallbackOn),
+                    FallbackOn: fallbackOn,
+                    OnQuotaOut: onQuotaOut),
             });
+    }
+
+    private sealed class PlanGate(Func<WorkflowConfig, QuotaRunPlan> plan, WorkflowConfig config) : IQuotaGate
+    {
+        public TaskBoard.Board.Quota.QuotaSnapshot Snapshot => TaskBoard.Board.Quota.QuotaSnapshot.Empty;
+        public TimeSpan? NextWake => null;
+        public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
+        public TaskBoard.Board.Quota.QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => TaskBoard.Board.Quota.QuotaVerdict.Free;
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, TaskBoard.Board.Quota.QuotaVerdict v, CancellationToken ct) => Task.FromResult(QuotaProbes.None);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => Task.CompletedTask;
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) =>
+            Task.FromResult(plan(config));
+    }
+
+    /// <summary>The plan the real gate builds for a blocked claude: the role's first fallback becomes its provider.</summary>
+    private static QuotaRunPlan SwapPlan(WorkflowConfig config, string reason)
+    {
+        var role = config.Roles["senior_engineer"];
+        var fb = role.Fallbacks![0];
+        var effective = role with
+        {
+            Provider = fb.Provider, Model = fb.Model ?? role.Model,
+            Fallbacks = role.Fallbacks.Skip(1).ToList(), SubstitutedParams = fb.ProviderParams,
+        };
+        return new QuotaRunPlan(new Dictionary<string, QuotaSwap>
+        {
+            ["senior_engineer"] = new("senior_engineer", effective, role.Provider, fb.Provider, reason),
+        });
+    }
+
+    [Fact]
+    public async Task OnQuotaOutWait_RateLimitStaysARateLimit_NoFallbackRuns()
+    {
+        var primary = Substitute.For<IAgentExecutor>();
+        primary.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Throws(new RateLimitException("limit", signal: new RateLimitSignal("claude")));
+        var fallback = Substitute.For<IAgentExecutor>();
+        var config = BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5")]); // default policy: wait
+
+        await Assert.ThrowsAsync<RateLimitException>(() =>
+            CreateRunner(primary, fallback, config).ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None));
+        await fallback.DidNotReceive().ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("owner")]
+    [InlineData("policy")]
+    public async Task QuotaPlanSwap_RunsTheFallbackAsThePrimary_AndSaysSoInTheHistory(string reason)
+    {
+        var primary = Substitute.For<IAgentExecutor>();
+        AgentExecutionContext? seen = null;
+        var fallback = Substitute.For<IAgentExecutor>();
+        fallback.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Returns(call => { seen = call.Arg<AgentExecutionContext>(); return CompleteResult(); });
+        var config = BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5", ProviderParams: new() { ["sandbox"] = "read-only" })],
+            onQuotaOut: reason == "policy" ? "substitute" : "ask");
+        var events = new Helpers.FakeCardEvents();
+
+        var runner = CreateRunner(primary, fallback, config, gate: new PlanGate(c => SwapPlan(c, reason), config), events: events);
+        var run = await runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.True(run.Outcome == AgentOutcome.COMPLETE, run.ErrorDetail ?? run.Outcome.ToString());
+        await primary.DidNotReceive().ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>());
+        Assert.Equal("gpt-5.5", seen!.Model);
+        Assert.Equal("read-only", seen.ProviderParams!["sandbox"]);
+        var note = Assert.Single(events.Added, e => e.Outcome == "substituted");
+        Assert.Equal(reason, note.Data!["reason"]);
+        Assert.Equal("docker-codex", note.Data["to"]);
+        Assert.Contains("docker-codex", note.Body);
+    }
+
+    [Fact]
+    public async Task FallbackOnFailure_IsNeverSilent_TheHistoryNamesIt()
+    {
+        var primary = Substitute.For<IAgentExecutor>();
+        primary.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>())
+            .Throws(new CliInfrastructureException("docker daemon not running"));
+        var fallback = Substitute.For<IAgentExecutor>();
+        fallback.ExecuteAsync(Arg.Any<AgentExecutionContext>(), Arg.Any<CancellationToken>()).Returns(CompleteResult());
+        var events = new Helpers.FakeCardEvents();
+
+        await CreateRunner(primary, fallback, BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5")]), events: events)
+            .ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
+
+        var note = Assert.Single(events.Added, e => e.Outcome == "substituted");
+        Assert.Equal("failure", note.Data!["reason"]);
     }
 
     private AgentRunner CreateRunner(
         IAgentExecutor primaryExec,
         IAgentExecutor fallbackExec,
         WorkflowConfig config,
-        IRunStore? runStore = null)
+        IRunStore? runStore = null,
+        IQuotaGate? gate = null,
+        ICardEvents? events = null)
     {
         var resolver = new AgentExecutorResolver(
             new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
@@ -149,7 +239,9 @@ public class AgentRunnerRoleFallbackTests : IDisposable
             runStore ?? NullRunStore.Instance,
             new ImageDownloader(Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestProject.Key,
-            NullLogger<AgentRunner>.Instance);
+            NullLogger<AgentRunner>.Instance,
+            cardEvents: events,
+            quotaGate: gate);
     }
 
     // ── Tests ──────────────────────────────────────────────────────────
@@ -157,7 +249,7 @@ public class AgentRunnerRoleFallbackTests : IDisposable
     [Fact]
     public async Task PrimaryRateLimit_FallbackSucceeds_RunCompletesAndCardMovesToCompletedColumn()
     {
-        // Primary throws RATE_LIMIT (default fallbackOn includes it). Fallback
+        // Primary throws RATE_LIMIT; the role says onQuotaOut substitute (the only automatic path, P4-3). Fallback
         // returns COMPLETE. Run should complete normally — operator never sees
         // a card-back-to-Ready bounce just because the primary's quota was hit.
         var primary = Substitute.For<IAgentExecutor>();
@@ -171,7 +263,7 @@ public class AgentRunnerRoleFallbackTests : IDisposable
         var config = BuildConfig(fallbacks: new List<RoleFallback>
         {
             new("docker-codex", Model: "gpt-5.5"),
-        });
+        }, onQuotaOut: "substitute");
 
         var runner = CreateRunner(primary, fallback, config);
 
@@ -211,7 +303,7 @@ public class AgentRunnerRoleFallbackTests : IDisposable
         var config = BuildConfig(fallbacks: new List<RoleFallback>
         {
             new("docker-codex", Model: "gpt-5.5"),
-        });
+        }, onQuotaOut: "substitute");
 
         var runner = CreateRunner(primary, fallback, config);
         await runner.ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);

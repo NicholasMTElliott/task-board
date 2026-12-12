@@ -41,7 +41,9 @@ public sealed partial class StepLoopRunner(
     ICrossReferenceResolver? crossRefs = null,
     QuestionRecorder? questionRecorder = null,
     ICardEvents? cardEvents = null,
-    TaskBoard.Board.Sections.ICardSections? cardSections = null)
+    TaskBoard.Board.Sections.ICardSections? cardSections = null,
+    // Quota (P4-3): the step loop has no role fallback of its own; this moves the step's role to a fallback for one pickup.
+    IQuotaGate? quotaGate = null)
 {
     private readonly ICardEvents _events = cardEvents ?? NullCardEvents.Instance;
 
@@ -59,6 +61,25 @@ public sealed partial class StepLoopRunner(
         if (!long.TryParse(cardId, out var id))
             return new AgentRunResult(AgentOutcome.ERROR, "Step loops need a numeric card id (DB board).");
         var loopColumn = workflowConfig.GetEffectiveColumn(stateKey!);
+
+        // P4-3: a role whose provider is out runs on its fallback this pickup (policy `substitute`, or the owner's
+        // one-run choice, consumed here under the claim). Said in the history; the attempt records the provider that ran.
+        var roleKey = state.Steps[0].Role;
+        var plan = quotaGate is null
+            ? QuotaRunPlan.None
+            : await quotaGate.PlanRunAsync(card, state, $"steploop-{cardId}-{Guid.NewGuid():N}"[..40], ct);
+        using var quotaScope = QuotaRunPlan.Enter(plan);
+        if (plan.Swaps.TryGetValue(roleKey, out var swap))
+        {
+            role = swap.Role;
+            await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run,
+                AgentRunner.SubstitutionPlanText(roleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
+                State: state.Name, Outcome: "substituted",
+                Data: new Dictionary<string, string>
+                {
+                    ["role"] = roleKey, ["from"] = swap.FromProvider, ["to"] = swap.ToProvider, ["reason"] = swap.Reason,
+                }), ct);
+        }
         return await RunAsync(card, cardId, id, state, role, loopColumn, workspacePath, ct);
     }
 
@@ -345,8 +366,16 @@ public sealed partial class StepLoopRunner(
         // On success or failure, a Claude token the agent left in the worktree stops the attempt
         // (SecretLeakException: the attempt fails, nothing is requeued, committed or stored).
         var executor = executorResolver.Resolve(role.Provider);
+        // A quota substitute (P4-3) brings its own params, which overlay the state's.
+        IReadOnlyDictionary<string, string>? providerParams = state.ProviderParams;
+        if (role.SubstitutedParams is { Count: > 0 } own)
+        {
+            var merged = new Dictionary<string, string>(state.ProviderParams ?? new Dictionary<string, string>(), StringComparer.Ordinal);
+            foreach (var (k, v) in own) merged[k] = v;
+            providerParams = merged;
+        }
         var agentContext = new AgentExecutionContext(
-            cardId, card.Title, worktree, prompt, systemPrompt, role.Model, state.ProviderParams,
+            cardId, card.Title, worktree, prompt, systemPrompt, role.Model, providerParams,
             File.Exists(commentsFile) ? commentsFile : null,
             BuiltInTools: role.EffectiveBuiltInTools);
         var result = await SecretTripwire.GuardAgentCallAsync(

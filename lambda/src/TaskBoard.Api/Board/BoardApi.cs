@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
+using TaskBoard.Board.Quota;
 using TaskBoard.Board.Sections;
 using TaskBoard.Worker.Clients;
 
@@ -16,7 +17,9 @@ public sealed record CardSummaryDto(string Id, string Title, string Column, IRea
     TaskBoard.Board.Questions.OpenQuestionSummary? Question = null,
     WorkingDto? Working = null,
     string? Type = null, string? Priority = null, decimal? Estimate = null,
-    DateTimeOffset? WaitingSince = null, int Unblocks = 0);
+    DateTimeOffset? WaitingSince = null, int Unblocks = 0,
+    // P4-3: set while the card waits for a provider's quota (null otherwise).
+    WaitDto? Wait = null);
 /// <summary>A worker holds a live claim on the card and it is still in the column it claimed it in.</summary>
 public sealed record WorkingDto(string By, DateTimeOffset Since, DateTimeOffset Until);
 /// <summary>One line of a card's history. <c>Kind</c> is "comment" (a person) or a card-event kind (the worker).</summary>
@@ -106,7 +109,8 @@ public static partial class BoardApi
         var cards = api.MapGroup("/projects/{project}/cards");
 
         cards.MapGet("", async (string project, NpgsqlDataSource db, WorkflowColumns wf, TaskBoard.Board.Steps.PgStepStore steps,
-            TaskBoard.Board.Questions.PgQuestionStore questions, CancellationToken ct) =>
+            TaskBoard.Board.Questions.PgQuestionStore questions, PgHarnessQuota quota, PgQuotaDecisions quotaDecisions,
+            QuotaAccounts quotaAccounts, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -116,18 +120,20 @@ public static partial class BoardApi
             // Open dependents of each card: not closed, not done (terminal or satisfied column), not in the backlog.
             var finished = wf.TerminalColumns.Concat(wf.SatisfiedColumns).Concat(wf.ManualEntryColumns).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var unblocks = await new DbCardDependencyClient(db, Opts(project, null)).GetOpenDependentCountsAsync(finished, ct);
+            var waits = await QuotaWaitsAsync(quota, quotaDecisions, quotaAccounts, wf, project, all, ct);
             return Results.Ok(all.Select(c => long.TryParse(c.Id, out var n)
                 ? Summary(c) with
                 {
                     Steps = progress.GetValueOrDefault(n), Question = asked.GetValueOrDefault(n),
-                    Unblocks = unblocks.GetValueOrDefault(n),
+                    Unblocks = unblocks.GetValueOrDefault(n), Wait = waits.GetValueOrDefault(c.Id),
                 }
                 : Summary(c)));
         });
 
         cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
             TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore,
-            TaskBoard.Board.Artifacts.FileArtifactStore artifacts, CancellationToken ct) =>
+            TaskBoard.Board.Artifacts.FileArtifactStore artifacts, PgHarnessQuota quota, PgQuotaDecisions quotaDecisions,
+            QuotaAccounts quotaAccounts, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -157,8 +163,9 @@ public static partial class BoardApi
                     ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct, project))
                     : null;
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
+                var wait = (await QuotaWaitsAsync(quota, quotaDecisions, quotaAccounts, wf, project, [card], ct)).GetValueOrDefault(card.Id);
                 return Results.Ok(new CardDetailDto(
-                    Summary(card), card.Body,
+                    Summary(card) with { Wait = wait }, card.Body,
                     history,
                     parent is null ? null : new CardRefDto(parent.ReferencedCardId, parent.Title),
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
@@ -174,6 +181,7 @@ public static partial class BoardApi
         });
 
         MapWebTools(cards);
+        MapQuota(cards);
 
         cards.MapPost("", async (string project, CreateCardBody req, NpgsqlDataSource db, WorkflowColumns wf,
             ClaimsPrincipal user, CancellationToken ct) =>
@@ -356,7 +364,10 @@ public static partial class BoardApi
         var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
         var records = await events.ListAsync(cardId, ct);
         foreach (var e in records)
-            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome, e.Untrusted)));
+            // An event the API wrote for the signed-in owner (a quota decision) is theirs, not an agent's, but is not a comment:
+            // a comment would change the rerun hash of every cached step (only board_comment feeds it).
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt,
+                e.Data.GetValueOrDefault("by_owner") != "true", e.Id, e.State, e.Outcome, e.Untrusted)));
         return (rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList(), records);
     }
 

@@ -232,7 +232,8 @@ public sealed class DockerClaudeAgentExecutor(
                         context.TargetCardId, exitCode, snippet);
                     throw new RateLimitException(
                         $"Docker/Claude rate limited (exit code {exitCode}). Stderr: {snippet}",
-                        RateLimitSource.AgentCli);
+                        RateLimitSource.AgentCli,
+                        signal: CliRateLimitDetector.TextSignal(TaskBoard.Board.Quota.QuotaFamily.Claude, stderr));
                 }
 
                 // Stream-json mode emits the machine-readable rate-limit signal in stdout
@@ -246,7 +247,8 @@ public sealed class DockerClaudeAgentExecutor(
                         context.TargetCardId, exitCode);
                     throw new RateLimitException(
                         $"Docker/Claude rate limited (exit code {exitCode}, rate_limit_event in stdout).",
-                        RateLimitSource.AgentCli);
+                        RateLimitSource.AgentCli,
+                        signal: CliRateLimitDetector.ClaudeEventSignal(stdout));
                 }
 
                 logger.LogError(
@@ -287,7 +289,8 @@ public sealed class DockerClaudeAgentExecutor(
                         context.TargetCardId, snippet);
                     throw new RateLimitException(
                         $"Docker/Claude rate limited (exit code 0, empty output). Stderr: {snippet}",
-                        RateLimitSource.AgentCli);
+                        RateLimitSource.AgentCli,
+                        signal: CliRateLimitDetector.TextSignal(TaskBoard.Board.Quota.QuotaFamily.Claude, stderr));
                 }
 
                 logger.LogError("Docker agent returned empty output. Stderr: {Stderr}", stderr);

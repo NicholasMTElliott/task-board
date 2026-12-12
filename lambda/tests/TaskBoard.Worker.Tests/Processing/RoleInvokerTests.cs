@@ -23,8 +23,35 @@ public class RoleInvokerTests
         string provider = "docker-claude-cli",
         string model = "claude-opus-4-6",
         List<RoleFallback>? fallbacks = null,
-        List<FailureReason>? fallbackOn = null) =>
-        new(model, "system prompt", new List<string>(), null, provider, fallbacks, fallbackOn);
+        List<FailureReason>? fallbackOn = null,
+        string? onQuotaOut = null) =>
+        new(model, "system prompt", new List<string>(), null, provider, fallbacks, fallbackOn, OnQuotaOut: onQuotaOut);
+
+    [Fact]
+    public void RateLimit_IsNotInTheDefault_ForWaitAndAsk_OnlySubstituteFallsBack()
+    {
+        foreach (var policy in new string?[] { null, "wait", "ask" })
+        {
+            var set = RoleInvoker.EffectiveFallbackOn(MakeRole(onQuotaOut: policy));
+            Assert.DoesNotContain(FailureReason.RATE_LIMIT, set);
+            Assert.False(RoleInvoker.ShouldFallback(new RateLimitException("x"), set));
+            Assert.True(RoleInvoker.ShouldFallback(new CliInfrastructureException("x"), set)); // the rest unchanged
+        }
+        var sub = RoleInvoker.EffectiveFallbackOn(MakeRole(onQuotaOut: "substitute"));
+        Assert.True(RoleInvoker.ShouldFallback(new RateLimitException("x"), sub));
+    }
+
+    [Fact]
+    public void SubstitutedRole_CarriesTheFallbacksOwnParams_AsItsPrimary()
+    {
+        var role = MakeRole(provider: "docker-codex") with
+        {
+            SubstitutedParams = new Dictionary<string, string> { ["sandbox"] = "read-only" },
+        };
+        var attempts = RoleInvoker.BuildAttempts(role, new Dictionary<string, string> { ["effort"] = "max" });
+        Assert.Equal("read-only", attempts[0].ProviderParams!["sandbox"]);
+        Assert.Equal("max", attempts[0].ProviderParams!["effort"]);
+    }
 
     // ── BuildAttempts ─────────────────────────────────────────────────────
 
@@ -129,8 +156,8 @@ public class RoleInvokerTests
 
         var set = RoleInvoker.EffectiveFallbackOn(role);
 
-        Assert.Equal(4, set.Count);
-        Assert.Contains(FailureReason.RATE_LIMIT, set);
+        Assert.Equal(3, set.Count); // RATE_LIMIT belongs to onQuotaOut (P4-3)
+        Assert.DoesNotContain(FailureReason.RATE_LIMIT, set);
         Assert.Contains(FailureReason.AGENT_ERROR, set);
         Assert.Contains(FailureReason.INFRASTRUCTURE, set);
         Assert.Contains(FailureReason.TIMEOUT, set);
@@ -143,7 +170,7 @@ public class RoleInvokerTests
 
         var set = RoleInvoker.EffectiveFallbackOn(role);
 
-        Assert.Equal(4, set.Count);
+        Assert.Equal(3, set.Count);
     }
 
     [Fact]

@@ -357,7 +357,8 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - Leases and heartbeats, capability matching, a second worker (the min-spec laptop).
 - GPU as an exclusive resource.
 - GPU broker capabilities (`godot.capture`, frame-rate run) on the laptop. The laptop holds no logins and runs no coding agents.
-- Tiers, standing rules, substitution policy, notifications, review-queue backpressure.
+- Tiers, standing rules, notifications, review-queue backpressure.
+- **Quota out, the Wait card and the substitution policy: built in P4-3** ([plan](plans/P4-3-quota.md), [WebBoard](WebBoard.md#when-a-providers-quota-runs-out)). Per-role `onQuotaOut` (`wait`/`ask`/`substitute`), quota recorded per account (V44), per-provider selection instead of a whole-worker sleep, probe-based clearing, a one-run owner decision. Open: model-scoped limits hold the whole account, the first real rejected event is captured as a fixture when it happens, a live card on a real limit.
 
 **Exit**:
 - Kill a worker mid-step and the job resumes.

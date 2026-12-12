@@ -140,6 +140,22 @@ URLs and queries are text an agent chose, so they appear as plain text: no link,
 
 Moves: **Start research** (Backlog), **Continue to design** and **Redo research** (Research Review). Playwright: `web/e2e/web-sources.spec.ts`.
 
+## When a provider's quota runs out
+
+Claude and Codex plans have usage windows (five hours, a week). When a run hits one, the CLI says so, and the board no longer guesses: it records which login is out, until when if the CLI said, and holds only the cards that need it. Cards that run on another provider keep going, and the worker no longer sleeps for half an hour.
+
+A held card sits in **Queued for an agent** with its reason: "Waiting for Claude quota · resets 14:00" (a reset on another day reads "resets Mon 14 Dec, 09:00"; an unknown one reads "reset time unknown, trying again at 14:30"). Its page says it again, with **Try now**. The Agents list in the wide-screen inbox says "design waiting for Claude quota". All of it comes from the server (`card.wait`): the same rule the worker uses decides who waits (`QuotaGate`), so the page and the worker cannot disagree.
+
+What happens next is the role's `onQuotaOut` in the workflow file:
+
+- **`wait`** (the default): the card waits. If every role of its stage has an alternative on another provider, the card page also offers **Use Codex for this run**.
+- **`ask`**: the card appears in **Needs you** ("Claude quota is out until 14:00. Wait, or run this step on Codex?"). **Wait** stops the question for this outage; **Use Codex for this run** makes the next pickup run once on the fallback (the history says so, and the card goes back to Claude after). It asks only when the alternative can take every role of the stage; otherwise the card just waits.
+- **`substitute`**: no question; the fallback takes the call at once and the history says so. It is the only setting that falls back on a usage limit by itself.
+
+**Try now** lets one card try the provider again at once (any waiting card of that provider may go first). Without it, the board tries again by itself: at the reset time the CLI gave, or after 30 minutes doubling to 4 hours when it gave none, using one real card as the probe. A successful run clears the quota. A failed probe waits again.
+
+Your choice is for this outage, this stage and this visit to the column only. It is written as a decision row and a history line, never as a comment (a comment would change the cached-step hash), and never touches the card's claim. Accounts are named by `Quota:ClaudeAccount` and `Quota:CodexAccount` (defaults `claude:subscription`, `codex:default`); no credential file is read to find out which login is in use. Plan: [plans/P4-3-quota.md](plans/P4-3-quota.md). Playwright: `web/e2e/quota.spec.ts`.
+
 ## One person per subscription (`Harness:Auth`)
 
 A Claude or ChatGPT subscription belongs to one person. A board that lets several people sign in must not run agents on one person's login (D19). So, with the default `Harness:Auth=subscription`, the **API refuses to start** when `CloudflareAccess:AllowedEmails` names more than one distinct person (service-token names count). The dev user of local development does not count.

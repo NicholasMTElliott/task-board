@@ -33,6 +33,10 @@ builder.Services.Configure<TaskBoard.Api.Live.LiveOptions>(builder.Configuration
 builder.Services.AddSingleton<TaskBoard.Api.Live.LiveHub>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskBoard.Api.Live.LiveHub>());
 builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
+// P4-3 quota: the same account labels and rule as the worker (Quota:ClaudeAccount / Quota:CodexAccount in config).
+builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
 builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(
     TaskBoard.Board.Artifacts.FileArtifactStore.ResolveRoot(builder.Configuration[TaskBoard.Board.Artifacts.FileArtifactStore.SectionKey])));

@@ -112,7 +112,7 @@ export function InboxPane({ project, columns, cards, queue, openId }: InboxPaneP
                 <li key={c.id}>
                   <a className="pane-row" href={href(project, c.id)} aria-current={c.id === openId ? "page" : undefined}>
                     <span className="pane-title"><span className="ref">#{c.id}</span> {c.title}</span>
-                    <span className="pane-meta">{stageName(c.column)} queued</span>
+                    <span className="pane-meta">{stageName(c.column)} {c.wait ? `waiting for ${c.wait.provider} quota` : "queued"}</span>
                   </a>
                 </li>
               ))}

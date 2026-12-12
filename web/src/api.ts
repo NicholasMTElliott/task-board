@@ -9,6 +9,17 @@ export type Column = {
   /** Section keys an untrusted step writes before sending the card here: the owner reads them in this column. */
   reviewSections?: string[] | null;
 };
+/**
+ * Why a card waits for a provider's quota (P4-3), computed by the server. `resetsAt`: from the CLI when it said so;
+ * `nextTryAt`: the reset, else the next probe. `needsOwner`: asked to choose. `decided`: "wait" (stop asking) or "substitute"
+ * (the card runs on the alternative at its next pickup). `episode` goes back with a decision so a stale page is refused.
+ */
+export type Wait = {
+  reason: "quota"; family: string; provider: string; resetsAt: string | null; nextTryAt: string | null; limitType: string | null;
+  policy: "wait" | "ask"; needsOwner: boolean; canSubstitute: boolean; substituteProvider: string | null;
+  decided: "wait" | "substitute" | null; episode: string;
+};
+export type QuotaChoice = "wait" | "substitute" | "try_now";
 export type CardSummary = {
   id: string;
   title: string;
@@ -30,6 +41,8 @@ export type CardSummary = {
   waitingSince?: string | null;
   /** Open cards that depend on this one (counted whether or not the workflow enforces dependencies). */
   unblocks?: number;
+  /** Set while the card waits for a provider's quota. */
+  wait?: Wait | null;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
@@ -213,6 +226,9 @@ export const api = {
   decide: (project: string, id: string, fromColumn: string, to: string, note: string, fromColumnEnteredAt?: string | null) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`,
       { fromColumn, to, note: note || null, fromColumnEnteredAt: fromColumnEnteredAt ?? null }),
+  /** Quota decision for a card waiting on a provider; 409 when the quota state or the card changed since the owner looked. */
+  quotaDecision: (project: string, id: string, choice: QuotaChoice, episode: string) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/quota-decision`, { choice, episode }),
   /** `stepIds` = the plan the owner was shown; the server refuses (409) if the plan was replaced since. */
   approveContract: (project: string, id: string, stepIds: number[]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`, { stepIds }),

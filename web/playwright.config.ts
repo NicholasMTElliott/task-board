@@ -136,6 +136,8 @@ export default defineConfig({
       CloudflareAccess__DevKey: DEV_KEY,
       WorkflowConfigPath: "../../../workflow.steps.json",
       Artifacts__Root: ARTIFACTS,
+      // P4-3: the quota account the specs write (fixtures.ts QUOTA_ACCOUNT); never a real login's label.
+      Quota__ClaudeAccount: "e2e-quota",
       // Live updates (UX3 slice 2): short timers so reconnect and heartbeat paths run in seconds. Ignored until the API reads them.
       LiveUpdates__HeartbeatSeconds: "2",
       LiveUpdates__ReconnectSeconds: "1",
