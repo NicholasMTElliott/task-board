@@ -35,6 +35,7 @@ public sealed class LiveSubscriber(string project)
     private readonly Dictionary<long, bool> _pending = []; // card id -> list changed (false = detail only)
     private bool _reset;
     private bool _down;
+    private bool _workers; // the workers list may have changed (V43 trigger, kind W)
     private TaskCompletionSource _signal = NewSignal();
 
     public string Project { get; } = project;
@@ -46,6 +47,14 @@ public sealed class LiveSubscriber(string project)
 
     /// <summary>True when only change ids are pending (a coalescing delay is worthwhile).</summary>
     public bool OnlyIds { get { lock (_gate) return !_reset && !_down; } }
+
+    private bool _quota;
+
+    /// <summary>The quota state changed (V44, kind <c>Q</c>): cards waiting on a provider may have started or stopped waiting.</summary>
+    public void Quota()
+    {
+        lock (_gate) { _quota = true; _signal.TrySetResult(); }
+    }
 
     public void Add(long card, bool list)
     {
@@ -60,22 +69,29 @@ public sealed class LiveSubscriber(string project)
         }
     }
 
+    /// <summary>The workers list may have changed. A change that carries only this flag is still a frame.</summary>
+    public void AddWorkers() { lock (_gate) { if (!_reset) _workers = true; _signal.TrySetResult(); } }
+
     /// <summary>The listener is (back) up: data may have been missed, so reconcile. Cancels a pending <c>down</c> (health follows the latest transition).</summary>
-    public void Reset() { lock (_gate) { _pending.Clear(); _reset = true; _down = false; _signal.TrySetResult(); } }
+    public void Reset() { lock (_gate) { _pending.Clear(); _workers = false; _reset = true; _down = false; _signal.TrySetResult(); } }
 
     /// <summary>The listener is down. A pending <c>reset</c> stays and is written BEFORE <c>down</c>, so the client ends up down.</summary>
-    public void Down() { lock (_gate) { _pending.Clear(); _down = true; _signal.TrySetResult(); } }
+    public void Down() { lock (_gate) { _pending.Clear(); _workers = false; _down = true; _signal.TrySetResult(); } }
 
-    public (bool Down, bool Reset, long[] List, long[] Detail) Drain()
+    public (bool Down, bool Reset, long[] List, long[] Detail, bool Workers, bool Quota) Drain()
     {
         lock (_gate)
         {
             var r = (_down, _reset,
                 _pending.Where(kv => kv.Value).Select(kv => kv.Key).Order().ToArray(),
-                _pending.Where(kv => !kv.Value).Select(kv => kv.Key).Order().ToArray());
+                _pending.Where(kv => !kv.Value).Select(kv => kv.Key).Order().ToArray(),
+                _workers,
+                _quota);
             _pending.Clear();
             _down = false;
             _reset = false;
+            _workers = false;
+            _quota = false;
             _signal = NewSignal();
             return r;
         }
@@ -147,10 +163,16 @@ public sealed class LiveHub : BackgroundService
 
     private void OnNotification(string payload)
     {
-        // "{project} {card} {L|D}"; anything else is ignored.
+        // "{project} {card} {L|D}" for cards, "{project} 0 W" for the workers list; anything else is ignored.
         var parts = payload.Split(' ');
-        if (parts.Length != 3 || !long.TryParse(parts[1], out var card) || parts[2] is not ("L" or "D")) return;
+        if (parts.Length != 3 || !long.TryParse(parts[1], out var card) || parts[2] is not ("L" or "D" or "W" or "Q")) return;
         if (!_subscribers.TryGetValue(parts[0], out var set)) return;
+        if (parts[2] == "W")
+        {
+            foreach (var sub in set.Keys) sub.AddWorkers();
+            return;
+        }
+        if (parts[2] == "Q") { foreach (var sub in set.Keys) sub.Quota(); return; } // card id is a placeholder (0)
         foreach (var sub in set.Keys) sub.Add(card, parts[2] == "L");
     }
 

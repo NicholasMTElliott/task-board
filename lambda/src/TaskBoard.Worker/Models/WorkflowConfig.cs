@@ -606,10 +606,25 @@ public sealed record WorkflowRole(
     /// MCP tools from the tool gateway (P3-3, JSON <c>tools</c>). Null = none. A role with tools may only be used by
     /// untrusted steps (validator): its agent reads the outside world.
     /// </summary>
-    RoleTools? Tools = null)
+    RoleTools? Tools = null,
+    /// <summary>
+    /// What a card does when the role's provider has used up its quota (P4-3, JSON <c>onQuotaOut</c>):
+    /// <c>wait</c> (default), <c>ask</c> the owner, or <c>substitute</c> the first usable fallback and say so. Only
+    /// <c>substitute</c> falls back on a rate limit automatically.
+    /// </summary>
+    string? OnQuotaOut = null,
+    /// <summary>
+    /// Set only on the effective role of a quota substitution (never read from JSON): the substituted fallback's own
+    /// provider params, which become this role's primary params for the run.
+    /// </summary>
+    [property: System.Text.Json.Serialization.JsonIgnore] Dictionary<string, string>? SubstitutedParams = null)
 {
     /// <summary>The list an agent run gets: the role's own, else the default.</summary>
     public IReadOnlyList<string> EffectiveBuiltInTools => BuiltInTools ?? BuiltInToolPolicy.Default;
+
+    /// <summary><c>wait</c>, <c>ask</c> or <c>substitute</c>; blank means <c>wait</c>.</summary>
+    public string EffectiveOnQuotaOut =>
+        string.IsNullOrWhiteSpace(OnQuotaOut) ? TaskBoard.Board.Quota.QuotaPolicy.Wait : OnQuotaOut.Trim().ToLowerInvariant();
 }
 
 public sealed record PollingConfig(

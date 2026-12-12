@@ -55,7 +55,8 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
     private sealed class CheckHook { public Func<Task>? OnCheck; }
 
-    private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null, bool withSections = false)
+    private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null, bool withSections = false,
+        IQuotaGate? quotaGate = null)
     {
         try
         {
@@ -87,7 +88,12 @@ public class StepLoopRunnerTests : IAsyncLifetime
 
         var config = LoadWorkflow();
         var agent = new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance);
-        var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor> { ["docker-claude-cli"] = wrapAgent?.Invoke(agent) ?? agent });
+        var wrapped = wrapAgent?.Invoke(agent) ?? agent;
+        var resolver = new AgentExecutorResolver(new Dictionary<string, IAgentExecutor>
+        {
+            ["docker-claude-cli"] = wrapped,
+            ["docker-codex"] = wrapped, // a quota substitute (P4-3) runs here
+        });
         var git = new GitWorkspaceManager(NullLogger<GitWorkspaceManager>.Instance, Path.Combine(root, "worktrees"));
 
         var commands = new List<string>();
@@ -116,7 +122,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var sectionStore = withSections ? new TaskBoard.Board.Sections.PgCardSections(_ds, dbOptions, NullLogger<TaskBoard.Board.Sections.PgCardSections>.Instance) : null;
         var runner = new StepLoopRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             steps, artifactStore, checks, NullLogger<StepLoopRunner>.Instance,
-            questionRecorder: recorder, cardEvents: events, cardSections: sectionStore);
+            questionRecorder: recorder, cardEvents: events, cardSections: sectionStore, quotaGate: quotaGate);
         var identity = new AgentIdentity("Agent", "TestMachine");
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
@@ -170,6 +176,48 @@ public class StepLoopRunnerTests : IAsyncLifetime
             seen.Add(context.BuiltInTools);
             return inner.ExecuteAsync(context, cancellationToken);
         }
+    }
+
+    private sealed class SwapGate(string roleKey, WorkflowRole effective) : IQuotaGate
+    {
+        public TaskBoard.Board.Quota.QuotaSnapshot Snapshot => TaskBoard.Board.Quota.QuotaSnapshot.Empty;
+        public TimeSpan? NextWake => null;
+        public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
+        public TaskBoard.Board.Quota.QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => TaskBoard.Board.Quota.QuotaVerdict.Free;
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, TaskBoard.Board.Quota.QuotaVerdict v, CancellationToken ct) => Task.FromResult(QuotaProbes.None);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => Task.CompletedTask;
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) =>
+            Task.FromResult(new QuotaRunPlan(new Dictionary<string, QuotaSwap>
+            {
+                [roleKey] = new(roleKey, effective, "docker-claude-cli", effective.Provider, "owner"),
+            }));
+    }
+
+    private sealed class ModelRecorder(IAgentExecutor inner, List<string?> models) : IAgentExecutor
+    {
+        public Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            models.Add(context.Model);
+            return inner.ExecuteAsync(context, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_RunsTheQuotaSubstitute_AndSaysSoInTheHistory()
+    {
+        // The step loop has no role fallback: the quota plan moves the step's role to its fallback for one pickup (P4-3).
+        var models = new List<string?>();
+        var effective = LoadWorkflow().Roles["implementer"] with { Provider = "docker-codex", Model = "gpt-5.5" };
+        var ctx = await TryCreateAsync(inner => new ModelRecorder(inner, models), quotaGate: new SwapGate("implementer", effective));
+        if (ctx is null) return;
+        var (cardId, _) = await ReadyCardAsync(ctx);
+
+        await GuardedRunAsync(ctx, cardId);
+
+        Assert.Equal(["gpt-5.5"], models);
+        var note = Assert.Single((await ctx.Events.ListAsync(cardId, CancellationToken.None)).Where(e => e.Outcome == "substituted"));
+        Assert.Equal("owner", note.Data["reason"]);
+        Assert.Equal("docker-codex", note.Data["to"]);
     }
 
     [Fact]

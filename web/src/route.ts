@@ -3,7 +3,8 @@
 //                #/p/{project}/c/{id}        → ticket
 //                #/p/{project}/c/{id}/full   → ticket, Full card view (view: "full")
 //                #/p/{project}/new           → New card page (isNew)
-export type Route = { project?: string; card?: string; view?: "full"; isNew?: boolean };
+//                #/p/{project}/workers       → the Workers screen (workers)
+export type Route = { project?: string; card?: string; view?: "full"; isNew?: boolean; workers?: boolean };
 
 export function parseHash(): Route {
   const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
@@ -14,6 +15,7 @@ export function parseHash(): Route {
     card,
     view: card && parts[4] === "full" ? "full" : undefined,
     isNew: project && parts[2] === "new" ? true : undefined,
+    workers: project && parts[2] === "workers" ? true : undefined,
   };
 }
 

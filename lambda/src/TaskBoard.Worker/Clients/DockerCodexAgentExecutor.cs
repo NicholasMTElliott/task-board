@@ -212,7 +212,8 @@ public sealed class DockerCodexAgentExecutor(
                         context.TargetCardId, exitCode, snippet);
                     throw new RateLimitException(
                         $"Docker/Codex rate limited (exit code {exitCode}). Stderr: {snippet}",
-                        RateLimitSource.AgentCli);
+                        RateLimitSource.AgentCli,
+                        signal: CliRateLimitDetector.TextSignal(TaskBoard.Board.Quota.QuotaFamily.Codex, stderr));
                 }
 
                 // Stdout-over-exit recovery. Bypass for Docker daemon and shell-level
@@ -262,7 +263,8 @@ public sealed class DockerCodexAgentExecutor(
                         context.TargetCardId, snippet);
                     throw new RateLimitException(
                         $"Docker/Codex rate limited (exit 0, empty output). Stderr: {snippet}",
-                        RateLimitSource.AgentCli);
+                        RateLimitSource.AgentCli,
+                        signal: CliRateLimitDetector.TextSignal(TaskBoard.Board.Quota.QuotaFamily.Codex, stderr));
                 }
 
                 logger.LogError("Docker/Codex returned empty stdout. Stderr: {Stderr}",
@@ -420,7 +422,8 @@ public sealed class DockerCodexAgentExecutor(
 
     internal bool IsRateLimited(string stderr)
     {
-        if (CliRateLimitDetector.Matches(stderr, CliRateLimitDetector.CodexDefaultPatterns))
+        if (CliRateLimitDetector.Matches(stderr, CliRateLimitDetector.CodexDefaultPatterns)
+            || CliRateLimitDetector.HasUsageLimitText(stderr))
             return true;
         if (_options.RateLimitPatterns.Count > 0
             && CliRateLimitDetector.Matches(stderr, _options.RateLimitPatterns))
