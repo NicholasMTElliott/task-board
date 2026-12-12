@@ -68,6 +68,7 @@ public static partial class BoardApi
     {
         var api = app.MapGroup("/api");
         TaskBoard.Api.Live.LiveApi.Map(api);
+        WorkersApi.Map(api);
         // An owner decision that would move a card a worker is running (CardEffect) is refused, not applied.
         api.AddEndpointFilter(async (ctx, next) =>
         {

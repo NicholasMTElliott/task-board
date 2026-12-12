@@ -297,6 +297,25 @@ public class WorkerRegistryTests : IAsyncLifetime
         Assert.Null(await ClaimedWorker(cardId));
     }
 
+    [Fact]
+    public async Task OnlyTheFirstShutdownRequest_RaisesTheEvent_AndTheSessionShowsStopping()
+    {
+        if (await TryCreateAsync() is not { } board) return;
+        await NewCardAsync(board);
+        var s = NewSession();
+        await s.StartAsync();
+        using var coordinator = new TaskBoard.Worker.Processing.ShutdownCoordinator();
+        var raised = 0;
+        coordinator.ShutdownRequested += () => { Interlocked.Increment(ref raised); _ = s.MarkStoppingAsync(); };
+        Assert.True(coordinator.RequestShutdown());
+        Assert.False(coordinator.RequestShutdown()); // the second Ctrl+C is the hard stop, not another event
+        Assert.Equal(1, raised);
+        await Task.Delay(300);
+        Assert.Equal("stopping", await ScalarAsync("SELECT state FROM worker WHERE worker_id = $1", s.WorkerId));
+        await s.DisposeAsync(); // the exit path of Program.cs
+        Assert.Equal("stopped", await ScalarAsync("SELECT state FROM worker WHERE worker_id = $1", s.WorkerId));
+    }
+
     // ── H3: a machine that slept ─────────────────────────────────────────
 
     private sealed class FakeClockClaims(JumpTimeProvider time, Func<Task<bool>> renew) : PgCardClaims(null!, null, time)
