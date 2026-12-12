@@ -88,7 +88,7 @@ internal static class RunTokenIssuer
         var expires = (clock ?? TimeProvider.System).GetUtcNow() + runLimit + TimeSpan.FromMinutes(10);
         var issued = RunToken.Issue(key, new RunClaims(RunClaims.ModelAudience, run, card, project, "claude", expires));
         // The tripwire and the output redaction then catch it in files, events and commits.
-        SecretRedactor.RegisterRolling(issued);
+        SecretRedactor.RegisterRollingWithSegments(issued);
         return issued;
     }
 }

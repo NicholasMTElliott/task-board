@@ -91,6 +91,12 @@ public sealed class ToolRun(
     public void ClearExports() { lock (_exports) _exports.Clear(); }
 }
 
+/// <summary>Framing of the worker's <c>seed</c> call (stdin): one URL per line, plus an optional line carrying the run's model token.</summary>
+internal static class ToolGatewayWire
+{
+    internal const string ModelTokenPrefix = "MODELTOKEN ";
+}
+
 /// <summary>The tool-token signing key file shared with the tool gateway (<c>~/.aiboard/tools.key</c>).</summary>
 internal static class ToolsKey
 {
@@ -170,7 +176,7 @@ public sealed partial class ToolGatewayClient(
     /// Before the container starts: hands the gateway the run's seed URLs (stdin of <c>docker exec</c>, never an argument or a
     /// file in the workspace), then issues the token that names the container, the tools, the budgets and the seeds' hash.
     /// </summary>
-    public async Task<ToolCredential> PrepareAsync(ToolRun run, string container, TimeSpan runLimit, CancellationToken ct)
+    public async Task<ToolCredential> PrepareAsync(ToolRun run, string container, TimeSpan runLimit, CancellationToken ct, string? modelToken = null)
     {
         if (!ContainerPattern().IsMatch(container) || !RunPattern().IsMatch(run.RunId))
             throw new ToolGatewayUnavailableException("The run or container name cannot be used for the tool gateway.");
@@ -178,7 +184,9 @@ public sealed partial class ToolGatewayClient(
 
         var seeds = ToolToken.CanonicalSeeds(run.Seeds);
         var expected = ToolToken.SeedsHash(seeds);
-        var (exit, stdout, stderr) = await Exec(["seed", container], string.Join('\n', seeds) + "\n", 30, ct);
+        // The run's model token goes the same way (stdin only): the gateway then scans tool arguments for it too (P3-4, row 5b).
+        var stdin = string.Join('\n', seeds) + "\n" + (string.IsNullOrEmpty(modelToken) ? "" : ToolGatewayWire.ModelTokenPrefix + modelToken + "\n");
+        var (exit, stdout, stderr) = await Exec(["seed", container], stdin, 30, ct);
         if (exit != 0 || !string.Equals(stdout.Trim(), expected, StringComparison.Ordinal))
             throw new ToolGatewayUnavailableException(
                 $"The tool gateway did not take the seed list for this run (exit {exit}{(string.IsNullOrWhiteSpace(stderr) ? "" : ": " + First(stderr))}). " +
@@ -188,7 +196,7 @@ public sealed partial class ToolGatewayClient(
         var token = ToolToken.Issue(key, new ToolClaims(
             run.RunId, container, run.Card, run.Project, expires, [.. run.Allow], run.BudgetSearch, run.BudgetFetch, expected));
         // The tripwire and the output redaction then catch it in files, events and commits.
-        SecretRedactor.RegisterRolling(token);
+        SecretRedactor.RegisterRollingWithSegments(token);
         return new ToolCredential(token, BuildMcpConfig());
     }
 

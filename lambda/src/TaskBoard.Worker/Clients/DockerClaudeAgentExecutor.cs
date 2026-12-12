@@ -89,7 +89,7 @@ public sealed class DockerClaudeAgentExecutor(
         if (context.Tools is { } toolRun)
         {
             toolCredential = await toolGateway!.PrepareAsync(
-                toolRun, containerName, TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)), cancellationToken);
+                toolRun, containerName, TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)), cancellationToken, modelToken: run.Value);
             toolRun.Credential = toolCredential;
         }
 

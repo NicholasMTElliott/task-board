@@ -27,8 +27,12 @@ public static class Cli
                 {
                     if (rest.Count != 1 || !ToolStore.ValidContainer(rest[0])) { error.WriteLine("usage: seed <container>"); return 2; }
                     var text = ReadBounded(input, 64 * 1024);
-                    var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                        .Where(l => l.Length <= TaskBoard.RunTokens.UrlCanonical.MaxLength);
+                    var all = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    // An optional "MODELTOKEN <token>" line carries the run's model token (stdin only) so the call scan knows it too.
+                    var modelLine = all.FirstOrDefault(l => l.StartsWith(ToolStore.ModelTokenPrefix, StringComparison.Ordinal));
+                    if (modelLine is not null) store.WriteModelToken(rest[0], modelLine[ToolStore.ModelTokenPrefix.Length..].Trim());
+                    var lines = all.Where(l => !l.StartsWith(ToolStore.ModelTokenPrefix, StringComparison.Ordinal)
+                                               && l.Length <= TaskBoard.RunTokens.UrlCanonical.MaxLength);
                     var sha = store.WriteSeeds(rest[0], lines);
                     output.Write(Encoding.ASCII.GetBytes(sha + "\n"));
                     output.Flush();

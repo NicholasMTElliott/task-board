@@ -51,6 +51,19 @@ internal static class SecretRedactor
         }
     }
 
+    /// <summary>
+    /// Registers a run token AND its payload and MAC segments (P3-4): the whole-string match alone misses a token pasted without
+    /// its <c>aiboard1.</c> prefix.
+    /// </summary>
+    internal static void RegisterRollingWithSegments(string token)
+    {
+        RegisterRolling(token);
+        var parts = token.Split('.');
+        if (parts.Length != 3) return;
+        foreach (var segment in parts.Skip(1))
+            if (segment.Length >= 16) RegisterRolling(segment);
+    }
+
     /// <summary>The last <c>window</c> distinct values; adding one more returns what fell out. Not thread-safe (the caller locks).</summary>
     internal sealed class RollingWindowSet(int window)
     {

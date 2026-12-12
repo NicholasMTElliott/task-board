@@ -190,7 +190,9 @@ public sealed class McpHandler(
 
     private async Task<JsonObject> DispatchAsync(ToolClaims claims, RunState state, string token, string tool, JsonObject args, CancellationToken ct)
     {
-        var scan = new SecretScan([token, credentials.ReaderKey!]);
+        // The run's model token (handed over with the seeds) is scanned for like the presented tool token: whole, by segment, by window.
+        var modelToken = store.ReadModelToken(claims.Container);
+        var scan = new SecretScan(modelToken is null ? new[] { token, credentials.ReaderKey! } : new[] { token, credentials.ReaderKey!, modelToken });
         // The tool name is agent-chosen text that reaches the log: a credential in it is a leak too, and is never logged.
         if (scan.Contains(tool)) return SecretDenied(claims, "(withheld)");
 

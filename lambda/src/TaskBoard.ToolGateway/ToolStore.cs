@@ -79,6 +79,24 @@ public sealed partial class ToolStore
         return ToolToken.CanonicalSeeds(lines);
     }
 
+    // ---- the run's model token (scan only; never logged, never exported) ----
+
+    public const string ModelTokenPrefix = "MODELTOKEN ";
+
+    public void WriteModelToken(string container, string token)
+    {
+        if (token.Length is < 16 or > 4096 || token.Any(c => c <= ' ')) return;
+        WriteAtomic(Container(container, ".model"), token);
+    }
+
+    /// <summary>The model token the worker handed over for this container, or null.</summary>
+    public string? ReadModelToken(string container)
+    {
+        var path = Container(container, ".model");
+        try { return File.Exists(path) ? File.ReadAllText(path).Trim() : null; }
+        catch (IOException) { return null; }
+    }
+
     // ---- run state ----
 
     public RunState Run(string run)
@@ -156,6 +174,7 @@ public sealed partial class ToolStore
         // The tombstone first: from here on the container's token is refused, even if a copy of its seed list is still cached.
         try { File.WriteAllText(Container(container, ".closed"), ""); } catch (IOException) { }
         TryDelete(Container(container, ".seeds"));
+        TryDelete(Container(container, ".model"));
         TryDelete(Container(container, ".jsonl"));
         var dir = Container(container, ".d");
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch (IOException) { }
