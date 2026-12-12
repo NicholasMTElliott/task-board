@@ -410,4 +410,27 @@ test.describe("Card sections", () => {
     await expect(entries.filter({ hasText: "Worker note" }).getByText("From outside")).toHaveCount(0);
     expect(await axeBoth(owner)).toEqual([]);
   });
+
+  test("a run's web tool calls read as one 'Web tools' entry, plain text, tagged as from outside", async ({ owner, seed }) => {
+    const id = await seed.card("Research with tools", "Designed");
+    const body = [
+      "Web tools: 3 call(s), 2 allowed, 1 denied.",
+      "- web_search \"audit log append only\" -> 900 bytes",
+      "- web_fetch https://docs.example.com/audit -> 200, 12,345 chars",
+      "- web_fetch https://invented.example.com/<script>alert(1)</script> denied (no provenance)",
+    ].join("\n");
+    await seed.event(id, "tool", body, { step: "research", state: "Ready for Research", runId: "r1", untrusted: true });
+    await owner.goto(fullUrl(seed, id));
+
+    const entry = owner.locator("ol.history > li").first();
+    await expect(entry.locator(".h-title")).toHaveText("Web tools");
+    await expect(entry.locator(".h-meta")).toContainText("From outside · not checked");
+    // Text only: the markup in a URL is shown, never run or parsed.
+    await expect(entry).toContainText("https://invented.example.com/<script>alert(1)</script> denied (no provenance)");
+    await expect(entry.locator("script")).toHaveCount(0);
+    await expect(entry).toContainText("web_fetch https://docs.example.com/audit -> 200, 12,345 chars");
+    // No accessibility problems in light and dark.
+    await owner.screenshot({ path: "test-results/screens/p33-web-tools-entry.png", fullPage: true });
+    expect(await axeBoth(owner)).toEqual([]);
+  });
 });

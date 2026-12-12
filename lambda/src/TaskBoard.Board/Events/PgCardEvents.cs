@@ -48,7 +48,8 @@ public sealed class PgCardEvents(NpgsqlDataSource dataSource, IOptions<DbBoardOp
         // A run holding a claim on this card writes only while the claim is still its own (same statement).
         var fence = ClaimFence.For(id);
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)fence?.Token ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
-        cmd.Parameters.Add(new NpgsqlParameter { Value = e.Untrusted, NpgsqlDbType = NpgsqlDbType.Boolean });
+        // A tool event lists URLs and queries an agent chose from outside content: always untrusted, whoever writes it.
+        cmd.Parameters.Add(new NpgsqlParameter { Value = e.Untrusted || e.Kind == CardEventKind.Tool, NpgsqlDbType = NpgsqlDbType.Boolean });
         if (await cmd.ExecuteNonQueryAsync(ct) == 0)
         {
             // 0 rows: the card is not in this project, the claim is no longer ours, or a final event kept its slot (not an error).
