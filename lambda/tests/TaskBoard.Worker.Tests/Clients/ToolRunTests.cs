@@ -425,7 +425,8 @@ public class ToolRunTests : IDisposable
 
         Assert.DoesNotContain(context.Mounts, m => m.ContainerPath.Contains(".git") || m.ContainerPath.StartsWith("/repo"));
         Assert.Equal(DockerMountBuilderBase.WorkspaceMountPoint, context.Mounts[0].ContainerPath);
-        Assert.Equal(2, context.Mounts.Count); // the folder and the synthetic Claude home
+        // The folder alone: ~/.claude is an agent-owned tmpfs from the run profile, not a host mount.
+        Assert.Single(context.Mounts);
         Assert.DoesNotContain(context.EnvironmentVariables.Keys, k => k.StartsWith("GIT_", StringComparison.Ordinal));
         Assert.Equal("/home/agent", context.EnvironmentVariables["HOME"]);
 
