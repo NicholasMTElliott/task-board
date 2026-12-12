@@ -114,6 +114,27 @@ public class KillWorkerProofTests(ITestOutputHelper output)
         Assert.NotEqual(CardClaimGuard.ClaimedElsewhere, result.ErrorDetail);
     }
 
+    [Fact]
+    public async Task AgentMode_RegistersAsAgent_RunsTheCard_AndWritesStopped()
+    {
+        if (!Enabled) return;
+        await using var rig = await Rig.CreateAsync();
+        var ct = CancellationToken.None;
+        var cardId = await rig.Board.CreateCardAsync(new CreateCardRequest("Agent mode card", "Design a thing."), ct);
+        await rig.Board.MoveCardToColumnAsync(cardId, "Ready for Design", ct);
+
+        var w = rig.Start("C", "--mode", "agent", "--card-id", cardId, "--workspace", rig.Repo, "--project", rig.Project);
+        await w.WaitForExitAsync(TimeSpan.FromSeconds(90));
+        Assert.True(w.HasExited, "the agent-mode worker did not exit\n" + w.Log);
+
+        Assert.Equal("Designed", (await rig.Board.GetCardAsync(cardId, ct)).ColumnId);
+        var row = (await rig.WorkerRowAsync(Rig.IdentityOf(w)))!;
+        Assert.Equal("agent", row.Mode);
+        Assert.Equal("stopped", row.State); // the exit path (Program.cs disposes the session before the host)
+        Assert.False(row.Lost);             // a stopped worker is never lost
+        output.WriteLine($"agent mode: row '{row.Name}' mode={row.Mode} state={row.State}");
+    }
+
     // ── the scenarios ────────────────────────────────────────────────────
 
     private async Task<string> StepLoopScenarioAsync(bool suspend)
@@ -141,24 +162,58 @@ public class KillWorkerProofTests(ITestOutputHelper output)
         await Until("A's check container", TimeSpan.FromSeconds(90), async () => (await rig.DockerNamesAsync(chk)).Count > 0);
         var attemptsBefore = (await rig.Steps.GetStepsAsync(id, false, ct)).Single().Attempts;
         var aAttempt = Assert.Single(attemptsBefore);
-        Note($"A's attempt {aAttempt.N} is '{aAttempt.Status}', commit {aAttempt.CommitSha?[..8]}, container {string.Join(",", await rig.DockerNamesAsync(chk))}");
+        var aContainer = Assert.Single(await rig.DockerNamesAsync(chk));
+        Note($"A's attempt {aAttempt.N} is '{aAttempt.Status}', commit {aAttempt.CommitSha?[..8]}, container {aContainer}");
+
+        // The registry knows A, shows it running, names it as the card's worker, and labels its container.
+        var rowA = (await rig.WorkerRowAsync(nameA))!;
+        Assert.Equal("running", rowA.State);
+        Assert.Equal("polling", rowA.Mode);
+        Assert.Equal(rowA.Id, await rig.ClaimedWorkerAsync(id));
+        Assert.Equal(rowA.Id.ToString(), await rig.ContainerLabelAsync(aContainer));
+        Note($"registry: A is running, holds card {id}; its container carries the label aiboard.worker={rowA.Id.ToString()[..8]}");
+
         var b = rig.Start("B");
+        await Until("B registers and finishes its startup sweep", TimeSpan.FromSeconds(60), () => Task.FromResult(b.Log.Contains("Polling started")));
+        var nameB = Rig.IdentityOf(b);
+        var rowB = (await rig.WorkerRowAsync(nameB))!;
+        Assert.Equal("running", rowB.State);
+        Assert.NotEqual(rowA.Id, rowB.Id);
+        // B's startup sweep leaves A's container alone: its card has a live claim.
+        Assert.Contains(aContainer, await rig.DockerNamesAsync(chk));
+        Assert.DoesNotContain("Startup sweep: removed", b.Log);
+        Note("B's startup sweep left A's container alone (live claim)");
 
         var tKill = clock.Elapsed;
         if (suspend) a.Suspend(); else a.Kill();
         Note($"{(suspend ? "SUSPENDED" : "KILLED")} A at {tKill:mm\\:ss}");
 
+        // The registry shows A as not responding (45 s of silence) while the card is still A's claim: lost is not taken over.
+        await Until("A reads lost", TimeSpan.FromSeconds(90), async () => (await rig.WorkerRowAsync(nameA))!.Lost);
+        var tLost = clock.Elapsed;
+        Note($"registry: A reads lost {(tLost - tKill).TotalSeconds:F1} s after the {(suspend ? "suspend" : "kill")}");
+        Assert.True(tLost - tKill <= TimeSpan.FromSeconds(60), $"lost took {(tLost - tKill).TotalSeconds:F1} s");
+        Assert.Equal(rowA.Id, await rig.ClaimedWorkerAsync(id));
+        Assert.False((await rig.WorkerRowAsync(nameB))!.Lost);
+
         // B's own log is the signal: a short run can finish and release its claim between two polls of the database.
         await Until("B takes the card over", TakeoverBudget + TimeSpan.FromSeconds(30), () => Task.FromResult(b.Log.Contains("took over from")));
         var tTake = clock.Elapsed;
-        var survivors = await rig.DockerNamesAsync(chk);
         Note($"B took the card over {(tTake - tKill).TotalSeconds:F1} s after the {(suspend ? "suspend" : "kill")} (budget {TakeoverBudget.TotalSeconds:F0} s)");
         Assert.True(tTake - tKill <= TakeoverBudget, $"takeover took {(tTake - tKill).TotalSeconds:F1} s, over the {TakeoverBudget.TotalSeconds:F0} s budget");
+        // B is the card's worker while it runs it; A never is again.
+        await Until("the registry names B as the card's worker", TimeSpan.FromSeconds(30), async () => await rig.ClaimedWorkerAsync(id) == rowB.Id);
+        Assert.NotEqual(rowA.Id, await rig.ClaimedWorkerAsync(id));
 
         await Until("the card reaches Tested", TimeSpan.FromSeconds(240), async () => (await rig.Board.GetCardAsync(cardId, ct)).ColumnId == "Tested");
         var tDone = clock.Elapsed;
         Note($"Card in Tested {(tDone - tKill).TotalSeconds:F1} s after the {(suspend ? "suspend" : "kill")} ({(tDone - tTake).TotalSeconds:F1} s after takeover)");
-        Note($"A's check container still present when B took over and finished: {(survivors.Count > 0 ? "YES (" + string.Join(",", survivors) + ")" : "no")}");
+        // The takeover removed A's check container (the reaper now runs in stub mode too); slice 0 found it still running.
+        Assert.DoesNotContain(aContainer, await rig.DockerNamesAsync(chk));
+        Assert.Contains($"removed container {aContainer} left by a stopped worker", b.Log);
+        Note($"B's reaper removed A's check container {aContainer} at the takeover");
+        await Until("the card's claim is released", TimeSpan.FromSeconds(10), async () => await rig.ClaimedWorkerAsync(id) is null);
+        Assert.Equal("running", (await rig.WorkerRowAsync(nameB))!.State); // B is idle, still running
 
         // The job's result.
         var stepsNow = await rig.Steps.GetStepsAsync(id, false, ct);
@@ -201,8 +256,12 @@ public class KillWorkerProofTests(ITestOutputHelper output)
             Note("A after waking: " + string.Join(" | ", a.Log.Split('\n').Where(l => l.Contains("claim") || l.Contains("took") || l.Contains("stopped")).Select(l => l.Trim()).Take(6)));
             Assert.Equal(before, after);
             Note("A's DB, card and origin state are identical before and after it woke; B's result stands.");
-            var left = await rig.DockerNamesAsync(chk);
-            Note($"check containers left after A woke: {(left.Count == 0 ? "none (A removed its own on cancel)" : string.Join(",", left))}");
+            Assert.Empty(await rig.DockerNamesAsync(chk));
+            // A woke up, lost its claim and beats again: the registry shows it running, with no card.
+            await Until("A reports again", TimeSpan.FromSeconds(30), async () => !(await rig.WorkerRowAsync(nameA))!.Lost);
+            Assert.Equal("running", (await rig.WorkerRowAsync(nameA))!.State);
+            Assert.NotEqual(rowA.Id, await rig.ClaimedWorkerAsync(id));
+            Note("registry: A reports again after waking (running, no card); no check containers are left");
         }
         return rep.ToString();
     }
@@ -231,8 +290,15 @@ public class KillWorkerProofTests(ITestOutputHelper output)
         var b = rig.Start("B");
 
         var tKill = clock.Elapsed;
+        var rowA = (await rig.WorkerRowAsync(nameA))!;
+        Assert.Equal("running", rowA.State);
+        Assert.Equal(rowA.Id, await rig.ClaimedWorkerAsync(id));
         a.Kill();
         Note($"KILLED A at {tKill:mm\\:ss}");
+
+        await Until("A reads lost", TimeSpan.FromSeconds(90), async () => (await rig.WorkerRowAsync(nameA))!.Lost);
+        Note($"registry: A reads lost {(clock.Elapsed - tKill).TotalSeconds:F1} s after the kill, card still its claim");
+        Assert.Equal(rowA.Id, await rig.ClaimedWorkerAsync(id));
 
         await Until("B takes the card over", TakeoverBudget + TimeSpan.FromSeconds(30), () => Task.FromResult(b.Log.Contains("took over from")));
         var tTake = clock.Elapsed;
@@ -403,6 +469,12 @@ public class KillWorkerProofTests(ITestOutputHelper output)
 
         public string Log { get { lock (_log) return _log.ToString(); } }
         public bool HasExited => _p.HasExited;
+
+        public async Task WaitForExitAsync(TimeSpan timeout)
+        {
+            using var cts = new CancellationTokenSource(timeout);
+            try { await _p.WaitForExitAsync(cts.Token); } catch (OperationCanceledException) { }
+        }
         public void Kill() { try { _p.Kill(entireProcessTree: true); } catch { /* gone */ } }
         public void Suspend() => Assert.Equal(0, Native.NtSuspendProcess(_p.Handle));
         public void Resume() { LogLengthAtResume = Log.Length; Assert.Equal(0, Native.NtResumeProcess(_p.Handle)); }
@@ -453,7 +525,8 @@ public class KillWorkerProofTests(ITestOutputHelper output)
             return dir?.FullName ?? throw new InvalidOperationException("workflow.steps.json not found above " + AppContext.BaseDirectory);
         }
 
-        public WorkerProc Start(string name)
+        /// <summary>Starts a worker. Without <paramref name="args"/> it is a polling worker on this rig's repo.</summary>
+        public WorkerProc Start(string name, params string[] args)
         {
             var root = RepoRoot();
             var config = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)).Parent!.Name; // Debug | Release
@@ -468,7 +541,7 @@ public class KillWorkerProofTests(ITestOutputHelper output)
                 ["WorktreeBasePath"] = WorktreeBase,
                 ["Artifacts__Root"] = Path.Combine(Root, "artifacts"),
             };
-            var w = new WorkerProc(name, exe, root, env, ["--mode", "polling", "--workspace", Repo, "--project", Project]);
+            var w = new WorkerProc(name, exe, root, env, args.Length > 0 ? args : ["--mode", "polling", "--workspace", Repo, "--project", Project]);
             _workers.Add(w);
             return w;
         }
@@ -487,6 +560,48 @@ public class KillWorkerProofTests(ITestOutputHelper output)
             }
             var logs = string.Join("\n", _workers.Select(w => $"--- worker {w.Name} ---\n{w.Log}"));
             throw new TimeoutException($"Timed out after {timeout.TotalSeconds:F0} s waiting for a claim on card {id}.\n{logs}");
+        }
+
+        // ── the worker registry (V43), read the way the API reads it ─────────
+
+        public sealed record WorkerRow(Guid Id, string Name, string State, string Mode, double SecondsSinceSeen)
+        {
+            /// <summary>The API's rule: running or stopping and silent for 45 s.</summary>
+            public bool Lost => State != "stopped" && SecondsSinceSeen >= 45;
+        }
+
+        public async Task<WorkerRow?> WorkerRowAsync(string displayName)
+        {
+            await using var cmd = Ds.CreateCommand(
+                "SELECT worker_id, display_name, state, mode, extract(epoch FROM now() - last_seen_utc)::float8 FROM worker WHERE project_id = $1 AND display_name = $2");
+            cmd.Parameters.AddWithValue(Project);
+            cmd.Parameters.AddWithValue(displayName);
+            await using var r = await cmd.ExecuteReaderAsync();
+            return await r.ReadAsync() ? new WorkerRow(r.GetGuid(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetDouble(4)) : null;
+        }
+
+        public async Task<int> WorkerCountAsync()
+        {
+            await using var cmd = Ds.CreateCommand("SELECT count(*) FROM worker WHERE project_id = $1");
+            cmd.Parameters.AddWithValue(Project);
+            return (int)(long)(await cmd.ExecuteScalarAsync())!;
+        }
+
+        public async Task<Guid?> ClaimedWorkerAsync(long cardId)
+        {
+            await using var cmd = Ds.CreateCommand("SELECT claimed_worker_id FROM board_card WHERE card_id = $1");
+            cmd.Parameters.AddWithValue(cardId);
+            return await cmd.ExecuteScalarAsync() is Guid g ? g : null;
+        }
+
+        /// <summary>The display name a worker printed at startup (its AgentIdentity), which is also its registry name.</summary>
+        public static string IdentityOf(WorkerProc w) =>
+            System.Text.RegularExpressions.Regex.Match(w.Log, @"Agent identity: (.+?)\r?\n").Groups[1].Value.Trim();
+
+        public async Task<string> ContainerLabelAsync(string container)
+        {
+            var r = await Exec("docker", "inspect", "--format", "{{index .Config.Labels \"aiboard.worker\"}}", container);
+            return r.Out.Trim();
         }
 
         public async Task<IReadOnlyList<string>> DockerNamesAsync(string prefix)

@@ -201,6 +201,21 @@ Slices 1 to 3 do not change what the owner sees except a log line, so each can s
 - **L5.** Exit-row wording fixed (above).
 - **L6.** Exit rows added: mixed version, row deleted mid-run, W-only frame. The H1 trigger is in slice 1.
 
+## As built (2026-12-12)
+
+All five slices are built (one commit each). Deviations from the plan and the amendments:
+
+- **H3 detector.** Each `ClaimLease` loop ticks every second and checks the wall clock itself, instead of one shared detector signalling every lease. The bound (a renewal attempted within about 2 s of waking) holds; a process holds one or two leases, so a shared timer would add code for nothing.
+- **Migration number.** V43 (S4: renumber at merge if another stage lands first).
+- **`worker_ui_*` triggers and the claim guard trigger** are in the same migration as the table.
+- **Graceful stop.** The unit test covers `ShutdownRequested` raising once and the session writing `stopping` and `stopped`. The process-level test uses `--mode agent` (exit writes `stopped`, mode `agent`). A real Ctrl+C on a child console (`stopping` in a live process) was not automated: `GenerateConsoleCtrlEvent` needs a new process group with `CREATE_NEW_PROCESS_GROUP`, which .NET's `Process` cannot start. It is a manual check.
+- **Heartbeat and DB clock.** The kill proof reads the registry with the API's own rule in SQL (the API host is not started by the worker test project); the API endpoint is tested separately.
+- **Kill proof numbers** (stub workers, one host): A reads "lost" 41 to 45 s after the kill or suspend, 75 s before the card is taken over (about 119 s); B is named as the card's worker while it runs it; A's check container is removed by B's reaper at the takeover (slice 0 found it still running); after waking, a suspended A reports again as running with no card.
+- **Playwright** adds `workers.spec.ts` (10 tests on desktop, 9 on each phone project). The 75 s "turns not responding on the minute without a read" test runs on desktop only.
+- **Reaper in stub mode** is the cheap fix for slice 0's gap 1, done in slice 3: the reaper is registered in every mode.
+
+Proof runs: see the commit messages of the five slices; the full-suite results are in the stage report.
+
 ## Risks
 
 - **Two meanings of "lost".** An owner may read "lost" as "the card is already moving". The page and the API doc say it is a report about the worker, and the card is retried at lease end. If this still confuses, 1b (a shorter lease) narrows the gap; the registry must not paper over it.
