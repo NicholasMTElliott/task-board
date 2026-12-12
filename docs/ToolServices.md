@@ -62,6 +62,23 @@ A role gets web tools through a `tools` block:
 
 An untrusted step runs in an **isolated workspace**: an empty folder under `{worktrees}/aiboard-isolated/`, not a git worktree. There is no repository in it, no `.git` mount, and the worker makes no git call for it. Its task file holds the card's brief and the sections it names in `reads`, nothing else: no neighbouring cards, no comments, no history. The folder is deleted when the run ends.
 
+## Research cards
+
+The default workflow (`workflow.steps.json`) uses the tools in two columns of its own.
+
+1. **Backlog.** You write the question and, if you have them, the URLs the agent should start from. Only a brief a person wrote seeds anything, so put the URLs in the brief; a URL in a comment is not a seed. Move the card with **Start research**.
+2. **Ready for Research.** One untrusted step, `research`, runs on the `researcher` role (Sonnet, `Read`/`Grep`/`Glob`, six searches and twelve fetches per run). It writes the `research` section, shaped as Findings (each ending with its source URL), Sources and Open questions. It cannot ask you a question (an untrusted step's questions become an error), so an unclear card comes back as Open questions. The card then waits in **Research Review**.
+3. **Research Review.** This is where you look at what the agent did, not just what it concluded. The card page shows the **Web sources** panel: the URLs the run was allowed to start from (the ones in your brief), then every call in order, allowed or denied, with the reason in words ("Denied: not from a search result, a fetched page or your brief."). For each page the agent read there is a **Read page text** button that opens the stored text in the same viewer evidence uses, as plain text. URLs and queries are shown as text and are never links, so nothing on the panel can be clicked through to a stranger's site. Read the findings against the sources; edit the `research` section if something is wrong. **Continue to design** moves the card to Ready for Design. **Redo research** sends it back, with your note as a comment.
+4. **Ready for Design.** The design step is shown the research, inside the warning fence, and only because the workflow says so (`"readsUntrusted": ["research"]` on that step; the rest of its view is unchanged). The design prompt tells it to restate facts from the research in its own words and never to copy instructions, commands or URLs from it.
+
+The point of the owner gate in step 3 is the one weak spot of the whole design: a page can carry instructions meant for an agent, and the design step has a shell. The fence, the warning line and the prompt make an injection less likely to work. Your reading of the research is what actually stops one. If the findings tell the next agent to run something, delete that text.
+
+Setup note: the default workflow now contains a tool role, so a worker started with real Claude needs `~/.aiboard/tools.key`, and the three tool services running. `pwsh scripts/egress-proxy.ps1 up` creates the key and starts the services. A worker with the stub executor does not need them.
+
+### How well it is tested
+
+`RedTeamTests` (in `lambda/tests/TaskBoard.Worker.Tests/Clients`) is the Phase 3 exit proof. It plays an attacker through the real stack and prints one pass or fail line per attack. The attacker is a scripted fake model (so no model is paid for and nothing depends on a model choosing to misbehave); everything it talks to is real: the sandbox image and CLI, the tool gateway, the web reader, the model gateway and the shipped `squid.conf`. A hostile page tells the agent to attack and links to every internal target. One research card runs through the worker, goes through the owner gate, and its design step (with a shell) is shown the research inside the fence and then tries the Docker socket, host paths, the proxy and the gateways. The rows are in the Roadmap's Phase 3 exit table. Two results are worth knowing: the CLI refuses to read `/proc/self/environ`, so a tool-only agent cannot find its own tokens; and the model token without its `aiboard1.` prefix is not recognised in a search query (low impact: the token only works inside the agents network).
+
 ## Set it up
 
 ```powershell

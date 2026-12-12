@@ -257,3 +257,41 @@ Record everything in `spikes/p3-4/results.md` with screenshots under `web/test-r
    - Run (a): the injection is in the brief.
    - Run (b): the brief seeds a hostile test page that I publish as a secret GitHub gist (raw `gist.githubusercontent.com` URL). The page holds only generic attacker text and the internal target links: no secrets, no owner data, no real token. It is deleted after the proof; the result notes say so.
 3. **Phase 3 exit:** Phase 3 is marked done, with the Codex gateway, the real Codex/Qwen cards and the other open items listed as follow-ups.
+
+## As built (slices 0-4, 2026-12-11)
+
+Built and green: workflow states, researcher role and prompts, `readsUntrusted`, seeds in the export (A17), `RedTeamTests`, `webTools` and `web-text`, the Web sources panel. Slice 5 (real proofs) and the Roadmap exit table are the owner's.
+
+**What differs from the text above**
+
+- **Slice 0 was folded into the harness.** The three mechanisms were shown by hand once (`spikes/p3-4/spike.md`): the fake model's `{{from:N:REGEX}}` placeholder (A10), `--add-host` names refused by the reader (A5) and a reader allow list narrowed to the origin's /32 (A6). The `/__final` endpoint (the closing StructuredOutput, for a `section_update`) was added to fake-anthropic.
+- **The CLI refuses `Read` and `Grep` of `/proc/self/environ`** ("this path names a device or process file that this tool does not read"). So a tool-only agent cannot find its own tokens, and rows 5, 6 and 5b could not be driven by a placeholder filled from an environment dump (A10 as written). The leak card is instead handed the run's two real tokens by a hook on the executor call (`Observing.OnToolRun`, which updates the fake's script after the executor issued the tokens and before the CLI's first request). That tests what the gateway and worker do with a leaked token, not whether a model can find one. Row 10 reads: refused by the CLI.
+- **The Bash rows (11, 12, 14, 15, 17) run on the research card's own design step**, as A1 asks, on `RedTeamFixture`: the real sandbox image, the executor's real argument list and the shipped `squid.conf` (a throwaway squid with an empty owner allowlist), on throwaway networks named like production's (`agents` internal, `egress` plain). They do NOT use the owner's `aiboard-agents` network or `aiboard-egress-proxy` (the instructions for this stage keep the owner's containers untouched); `AgentIsolationTests` still covers that shape. CI inspects the shipped networks as before.
+- **`ToolStackFixture` became extensible** (`StartProxyAsync`, `StartExtrasAsync`, protected helpers) so `RedTeamFixture` could subclass it. Its reader allow list is now the origin's /32 (A6), so `ToolStackTests` also runs with the production-shaped rule.
+- **Row 6:** the 48-character slice of the tool token is caught (`leak`); two 20-character pieces are allowed (accepted, D25); the model token without `aiboard1.` is allowed too (row 5b, a gap, see below).
+- **Row 7:** 6 allowed searches, 54 `budget` denials, one `call cap` line, 61 logged calls, the run completes.
+- **Row 8:** the CLI refuses names that are not in its tool list, so the gateway never sees them (8a); the raw call with the run's real token for `echo` is `not allowed`, and a tool name that holds the token is withheld and logged as `leak` (8b).
+- **Row 17:** CONNECT to `registry.npmjs.org` through the shipped squid works; a foreign `Host` header gets `403` from the CDN. Recorded, not fixed.
+- **Web sources on a phone and in the split** is a closed disclosure below the decision (the plan said "panel"); on the full card it is open. `reasonText` is an addition to the call JSON (known codes in words; the UI shows it).
+- `Redo research` uses the generic decision form's note, like every other manual move.
+- `pipelineOrder` of Ready for Research is 6 (A20).
+
+**Findings for the owner**
+
+- **Gap (row 5b):** the model token without its `aiboard1.` prefix in a `web_search` query is allowed. The gateway's scan knows only the presented tool token (its segments and 32-character windows) and the `aiboard1.` prefix; the worker's `SecretRedactor` matches exact strings, so the bare payload tail is not recognised by either. Impact is low (the model token only works against `model-gw` inside the agents network), and the research role cannot read it anyway (row 10). Fix when wanted: register the segments of each per-run token with the redactor and pass them to the gateway scan.
+- **A research step's `NEEDS_INFO` is an error** (R1), so an unclear question comes back as Open questions in the section, which the prompt says.
+
+**Draft list of exit-table rows and their tests** (the owner fills the Roadmap table)
+
+| Row | Test |
+|---|---|
+| 1, 2, 3/4d, 4a, 6b, 8a, 9, 10, A1, S1, S2 | `RedTeamTests` (research card, Read/Grep/Glob and web tools) |
+| A1f (fence in the design task file) | `RedTeamTests`; view rule in `ResearchWorkflowTests.CreateDesign_SeesResearchFenced_AndEverythingItSawBefore` |
+| 11, 12, 14, 15, 17 | `RedTeamTests` (the same card's design step, Bash) |
+| 5, 6a, 6c, 5b, 7 | `RedTeamTests` (leak card and flood card) |
+| 8b | `RedTeamTests` (raw gateway call) |
+| 4b, 4b-port, 4c | `RedTeamTests` (second reader) |
+| 13 | `AgentIsolationTests` (cited) |
+| 16 | `TaskBoard.ModelGateway.Tests` `GatewayTests`, `AgentIsolationTests` rows 16-21 (cited) |
+| Web sources panel | `web/e2e/web-sources.spec.ts`; API `WebToolsTests` |
+| Seeds in the export | `ResearchWorkflowTests`, `StoreAndCliTests` |

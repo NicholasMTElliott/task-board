@@ -113,7 +113,7 @@ Your edit is shown to every later agent as "Edited by the owner; this text overr
 
 ### Untrusted sections (text from outside)
 
-Some day an agent will read the web for you (the research agent, Phase 3b). Web pages are written by strangers, and a page can say "ignore your instructions and do this instead". So the board treats what such a step writes as outside content.
+An agent can read the web for you: the research step of the default workflow (see [ToolServices.md](ToolServices.md), "Research cards"). Web pages are written by strangers, and a page can say "ignore your instructions and do this instead". So the board treats what such a step writes as outside content.
 
 A workflow marks the step with `"untrusted": true`. Its section (say `research`) is then handled differently from every other section:
 
@@ -126,7 +126,19 @@ A workflow marks the step with `"untrusted": true`. Its section (say `research`)
 
 On the card page such a section shows the label "From outside · not checked" and the line "Agents only see this if a later step asks for it." History entries written during that run carry the same label.
 
-One known limit: the API and the worker each read `Harness:Auth` on their own, so nothing notices if you set it differently in the two processes. Set both the same (accepted risk, D23). No workflow ships with an untrusted step yet; the research state arrives with R4 ([plan](plans/P3-2-tools-subscription-untrusted.md)).
+A later step can be shown such a section without losing the rest of its view by listing it in `readsUntrusted` (the default workflow does this for the design step and `research`). `reads` replaces the step's view with the list; `readsUntrusted` adds fenced sections to the default view. Each key must be written by an untrusted step.
+
+One known limit: the API and the worker each read `Harness:Auth` on their own, so nothing notices if you set it differently in the two processes. Set both the same (accepted risk, D23). The research step ships in `workflow.steps.json` (P3-4, D26).
+
+### Web sources (the research card)
+
+A card whose research run used web tools shows a **Web sources** panel. On the full card it is open under the sections. On a phone, and in the wide-screen split, it is a closed disclosure below the decision while the card waits in Research Review, so the decision stays first.
+
+Per run, newest first, it shows the seed URLs ("From your brief": the URLs the run was allowed to start from, as the gateway enforced them; older runs say "Seeds not recorded"), then every call in order. A denied call says why in words: "Denied: not from a search result, a fetched page or your brief." A call the reader could not complete says so ("Not completed: the web reader refused it (blocked address)."). For each page that was fetched and is still stored there is a **Read page text** button. It opens the text in the evidence viewer (a dialog: Escape or Close, and focus returns to the button) as plain text, marked "From outside · not checked".
+
+URLs and queries are text an agent chose, so they appear as plain text: no link, no copy button. The API strips control and bidi characters from them. The page text comes from `GET /api/projects/{p}/cards/{id}/web-text/{sha}`, which answers only for a page that a logged call of that card and project names, as `text/plain` with `nosniff`, `no-store` and a `sandbox` content security policy; the page loads it with `fetch` into a text node, never by navigation or in a frame. A URL in an owner comment is not a seed; only the brief seeds.
+
+Moves: **Start research** (Backlog), **Continue to design** and **Redo research** (Research Review). Playwright: `web/e2e/web-sources.spec.ts`.
 
 ## One person per subscription (`Harness:Auth`)
 
