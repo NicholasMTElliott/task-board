@@ -416,8 +416,10 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
         var rig = Build();
         var other = await rig.Board.CreateCardAsync(new CreateCardRequest("Other card TITLE-OTHER", "Unrelated.", TargetColumn: A), ct);
         var target = await rig.Board.CreateCardAsync(new CreateCardRequest("Look things up", "Find out about #" + other + ".", TargetColumn: A), ct);
-        // Comments and run events exist on the card: none of them may reach the isolated workspace.
+        // A person's comment (the owner's change request on a redo) reaches the isolated workspace; run events (card_event, the
+        // worker's and other agents' text) never do.
         await rig.Board.AddCommentAsync(target, "owner comment COMMENT-MARK", ct);
+        await rig.Events.AddAsync(new CardEvent(target, CardEventKind.Step, "EVENT-MARK output of an earlier agent step", State: "Elsewhere", Step: "s0", Outcome: "COMPLETE"), ct);
         var runner = rig.Runner(Config());
 
         // With no git on PATH at all, any git call (status, rev-parse, worktree add, branch lookup) would fail the run.
@@ -440,8 +442,8 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
         // And inside it only the task folder and the role's prompt: no context folder, no history.
         Assert.All(rig.Executor.ResearchAiboardEntries, e => Assert.Contains(e, new[] { "tasks", "system-prompt-researcher.md" }));
         Assert.Contains("tasks", rig.Executor.ResearchAiboardEntries);
-        Assert.DoesNotContain("COMMENT-MARK", rig.Executor.AllAiboardText["research"]);
-        Assert.DoesNotContain("TITLE-OTHER", rig.Executor.AllAiboardText["research"]);
+        Assert.Contains("COMMENT-MARK", rig.Executor.AllAiboardText["research"]); // M5: the owner's words, from board_comment
+        Assert.DoesNotContain("EVENT-MARK", rig.Executor.AllAiboardText["research"]);        Assert.DoesNotContain("TITLE-OTHER", rig.Executor.AllAiboardText["research"]);
         Assert.False(Directory.Exists(Assert.Single(rig.Executor.ResearchWorktrees)));
         // The repository itself was never touched: no worktree, no branch was made for the card.
         var worktrees = rig.Repo + "-worktrees";

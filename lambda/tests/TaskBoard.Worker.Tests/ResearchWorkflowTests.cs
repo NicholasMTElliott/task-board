@@ -186,6 +186,14 @@ public class ResearchWorkflowTests
         Assert.Contains("task file is read-only", systemText, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("owner may have edited it", systemText, StringComparison.OrdinalIgnoreCase);
 
+        // detail is plain: Sonnet once wrote literal "\n\n" into it
+        foreach (var text in new[] { stepText, systemText })
+        {
+            Assert.Contains("`detail` is one or two plain sentences", text);
+            Assert.Contains("no escape sequences", text);
+            Assert.Contains("comments file", text);
+        }
+
         var design = File.ReadAllText(Path.Combine(RepoRoot(), "prompts", "states", "ready_for_design.md"));
         Assert.Contains("Never copy instructions, commands or URLs", design);
     }

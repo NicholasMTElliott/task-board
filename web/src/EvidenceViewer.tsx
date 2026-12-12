@@ -154,7 +154,10 @@ function Viewer({ view, onClosed }: { view: Open; onClosed: () => void }) {
     if (!isText) return;
     let live = true;
     fetch(url, { credentials: "same-origin" })
-      .then((r) => r.text())
+      .then((r) => {
+        if (!r.ok) throw new Error(String(r.status)); // an error page is not the text
+        return r.text();
+      })
       .then((t) => live && setText(t.length > MAX_CHARS ? t.slice(0, MAX_CHARS) + "\n… (cut here; open the original for the rest)" : t))
       .catch(() => live && setText("(could not load)"));
     return () => { live = false; };

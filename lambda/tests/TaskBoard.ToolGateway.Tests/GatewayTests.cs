@@ -441,6 +441,29 @@ public class GatewayTests
     }
 
     [Fact]
+    public async Task After_a_leak_every_later_call_of_the_run_is_refused_without_reaching_the_reader_and_survives_a_restart()
+    {
+        using var f = new GatewayFactory();
+        var token = f.Token();
+        using var c = f.Client(token);
+        Assert.True((await GatewayFactory.Call(c, "web_search", new { query = "x " + token })).IsError);
+
+        // an ordinary call right after: refused, logged as a leak of the run, never sent to the reader
+        var (isError, text) = await GatewayFactory.Call(c, "web_search", new { query = "an ordinary question" });
+        Assert.True(isError);
+        Assert.Contains("earlier call of this run held a credential", text);
+        var lines = f.LogLines("aiboard-run-1");
+        Assert.Equal(2, lines.Count);
+        Assert.Equal("leak", lines[1]["reason"]!.GetValue<string>());
+        Assert.Equal("(after leak)", lines[1]["args"]!.GetValue<string>()); // what was asked is not logged
+        Assert.Empty(f.Reader.Calls);
+
+        // the flag is saved with the run's counters, so a gateway that restarts keeps refusing
+        var state = RunState.Load(Path.Combine(f.LogDir, "runs", "run1.state"), Path.Combine(f.LogDir, "runs", "run1.grants"));
+        Assert.True(state.Leaked);
+    }
+
+    [Fact]
     public async Task The_reader_key_is_scanned_too()
     {
         using var f = new GatewayFactory();

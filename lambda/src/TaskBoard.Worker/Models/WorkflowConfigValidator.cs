@@ -161,12 +161,6 @@ public static class WorkflowConfigValidator
     }
 
     /// <summary>
-    /// Tool-role rules (P3-3). A role with <c>tools.allow</c> hands its agent MCP tools, some of which read the web, so the role
-    /// is pinned: Claude provider with no fallback to anything else, no Bash or NotebookEdit, permission mode that auto-approves
-    /// the MCP tools, and it may be used only as the main step of an untrusted state with gitBehavior discard
-    /// (never a gate, optional step, evaluator, candidate, slot or merge resolver).
-    /// </summary>
-    /// <summary>
     /// <c>readsUntrusted</c> (P3-4, A19): every key is the section of an untrusted step; the reader is not itself untrusted
     /// and uses no slots or candidates (one agent only sees outside text).
     /// </summary>
@@ -187,6 +181,12 @@ public static class WorkflowConfigValidator
         }
     }
 
+    /// <summary>
+    /// Tool-role rules (P3-3). A role with <c>tools.allow</c> hands its agent MCP tools, some of which read the web, so the role
+    /// is pinned: Claude provider with no fallback to anything else, no Bash or NotebookEdit, permission mode that auto-approves
+    /// the MCP tools, and it may be used only as the main step of an untrusted state with gitBehavior discard
+    /// (never a gate, optional step, evaluator, candidate, slot or merge resolver).
+    /// </summary>
     private static void ValidateToolRoles(WorkflowConfig config, List<string> errors)
     {
         var toolRoles = config.Roles.Where(r => r.Value.Tools is not null).Select(r => r.Key).ToHashSet(StringComparer.Ordinal);

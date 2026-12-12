@@ -68,6 +68,7 @@ function Run({ project, cardId, run, index }: { project: string; cardId: string;
           ? <p className="web-none">None.</p>
           : <ul className="web-seeds" aria-labelledby={`${id}-seeds`}>{run.seeds.map((s) => <li key={s}><span className="web-arg">{s}</span></li>)}</ul>}
       <p className="web-sub">Calls</p>
+      {run.calls.length === 0 && <p className="web-none">No calls were made.</p>}
       <ol className="web-calls">
         {run.calls.map((c, i) => <CallRow key={c.callId} project={project} cardId={cardId} call={c} seq={i + 1} />)}
       </ol>

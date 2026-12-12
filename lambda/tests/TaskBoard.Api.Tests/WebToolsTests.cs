@@ -39,6 +39,10 @@ public sealed class WebToolsTests : IDisposable
         catch (Exception e) { ApiFactory.FailIfDbRequired(e); return false; }
     }
 
+    // "audit" + right-to-left override + zero-width space + line separator + a tag character + "logs" + bell + " query": built from code
+    // points so the source holds no invisible character. The API must show it as "auditlogs query".
+    private static readonly string HostileQuery = string.Concat("audit", (char)0x202E, (char)0x200B, (char)0x2028, char.ConvertFromUtf32(0xE0041), "logs", (char)7, " query");
+
     private static string Sha(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     private static async Task InsertCallAsync(NpgsqlDataSource db, string project, long card, string run, string tool, string arg, string verdict,
@@ -96,7 +100,8 @@ public sealed class WebToolsTests : IDisposable
             await InsertCallAsync(db, project, card, "run-old", "web_fetch", "http://seed.example.com/a", "allowed", null, 200, 1200, stored, t0);
             await InsertCallAsync(db, project, card, "run-old", "web_fetch", "https://exfil.example.net/?d=1", "denied", "no provenance", 0, 0, null, t0.AddSeconds(1));
             await InsertCallAsync(db, project, card, "run-new", "web_fetch", "http://seed.example.com/gone", "allowed", null, 200, 50, gone, t0.AddMinutes(5));
-            await InsertCallAsync(db, project, card, "run-new", "web_search", "audit‮logs\u0007 query", "denied", "weird\u0001 reason", 0, 0, null, t0.AddMinutes(5).AddSeconds(1));
+            /* the first draft of the hostile query, kept out of the code:‮​ */
+            await InsertCallAsync(db, project, card, "run-new", "web_search", HostileQuery, "denied", "weird" + (char)1 + " reason", 0, 0, null, t0.AddMinutes(5).AddSeconds(1));
             await InsertCallAsync(db, project, card, "run-new", "web_fetch", "http://192.168.1.1/", "allowed", "reader: blocked address", 0, 0, null, t0.AddMinutes(5).AddSeconds(2));
             await InsertCallAsync(db, project, card, "run-new", "web_fetch", "(withheld)", "denied", "leak", 0, 0, null, t0.AddMinutes(5).AddSeconds(3));
             await InsertToolEventAsync(db, card, "run-old", "[\"http://seed.example.com/a\",\"http://seed.example.com/b\"]");
@@ -125,11 +130,44 @@ public sealed class WebToolsTests : IDisposable
             Assert.Equal("weird reason", calls[1].GetProperty("reasonText").GetString()); // unknown code: shown as text
             Assert.Equal("the web reader refused it (blocked address)", calls[2].GetProperty("reasonText").GetString());
             Assert.Equal("(withheld)", calls[3].GetProperty("arg").GetString());
-            Assert.StartsWith("the call held a credential", calls[3].GetProperty("reasonText").GetString());
+            Assert.StartsWith("a call of this run held one of the run's credentials", calls[3].GetProperty("reasonText").GetString());
 
             // a card with no calls has no webTools
             var none = await http.GetFromJsonAsync<JsonElement>($"/api/projects/{project}/cards/{quiet}");
             Assert.Equal(JsonValueKind.Null, none.GetProperty("webTools").ValueKind);
+        }
+        finally { await DeleteProjectAsync(db, project); }
+    }
+
+    [Fact]
+    public async Task TheWorkflow_SaysWhichSectionsTheOwnerReadsInWhichColumn()
+    {
+        var cols = await _factory.ClientWith(ApiFactory.Token()).GetFromJsonAsync<List<JsonElement>>("/api/workflow");
+        string[] ReviewOf(string name) => cols!.Single(c => c.GetProperty("name").GetString() == name)
+            .GetProperty("reviewSections").EnumerateArray().Select(x => x.GetString()!).ToArray();
+        Assert.Equal(["research"], ReviewOf("Research Review")); // the COMPLETE target of the untrusted research step
+        Assert.Empty(ReviewOf("Designed"));
+        Assert.Empty(ReviewOf("Ready for Research"));
+    }
+
+    [Fact]
+    public async Task ARunWithSeedsAndNoCalls_IsShown_WithNoCalls()
+    {
+        if (!await DbUsableAsync()) return;
+        var http = _factory.ClientWith(ApiFactory.Token());
+        var project = "wt-" + Guid.NewGuid().ToString("N")[..8];
+        await using var db = NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+        try
+        {
+            await http.PostAsJsonAsync("/api/projects", new { id = project });
+            var card = long.Parse((await (await http.PostAsJsonAsync($"/api/projects/{project}/cards", new { title = "idle", column = "Research Review" })).Content.ReadFromJsonAsync<Created>())!.Id);
+            await InsertToolEventAsync(db, card, "run-idle", "[\"http://seed.example.com/a\"]");
+
+            var detail = await http.GetFromJsonAsync<JsonElement>($"/api/projects/{project}/cards/{card}");
+            var run = Assert.Single(detail.GetProperty("webTools").GetProperty("runs").EnumerateArray());
+            Assert.Equal("run-idle", run.GetProperty("runId").GetString());
+            Assert.Equal(["http://seed.example.com/a"], run.GetProperty("seeds").EnumerateArray().Select(x => x.GetString()).ToArray());
+            Assert.Empty(run.GetProperty("calls").EnumerateArray());
         }
         finally { await DeleteProjectAsync(db, project); }
     }

@@ -71,7 +71,9 @@ public static partial class BoardApi
         var order = new List<string>();
         await using (var cmd = db.CreateCommand(
             "SELECT call_id, run_id, tool, args->>'value', verdict, reason, status, bytes, text_sha, created_at_utc FROM tool_call " +
-            "WHERE project_id = $1 AND card_id = $2 ORDER BY created_at_utc, call_id"))
+            "WHERE project_id = $1 AND card_id = $2 AND run_id IN " +
+            "(SELECT run_id FROM tool_call WHERE project_id = $1 AND card_id = $2 GROUP BY run_id ORDER BY max(created_at_utc) DESC LIMIT " + MaxWebRuns + ") " +
+            "ORDER BY created_at_utc, call_id"))
         {
             cmd.Parameters.AddWithValue(project);
             cmd.Parameters.AddWithValue(card);
@@ -89,13 +91,13 @@ public static partial class BoardApi
                     reason, reason is null ? null : ReasonText(reason), r.GetInt32(6), r.GetInt32(7), sha));
             }
         }
-        if (order.Count == 0) return null;
-
-        // The seeds each run was held to, as the worker recorded them in that run's tool event.
+        // The seeds each run was held to, as the worker recorded them in that run's tool event. A run that had seeds and made no call
+        // has no tool_call row, only this event: it is shown too, with no calls (L6).
         var seeds = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var seedOnly = new List<(string Run, DateTimeOffset At)>();
         await using (var cmd = db.CreateCommand(
-            "SELECT e.run_id, e.data->>'seeds' FROM card_event e JOIN board_card c ON c.card_id = e.card_id " +
-            "WHERE e.card_id = $2 AND c.project_id = $1 AND e.kind = 'tool' AND e.run_id IS NOT NULL AND e.data ? 'seeds' ORDER BY e.event_id"))
+            "SELECT e.run_id, e.data->>'seeds', e.created_at_utc FROM card_event e JOIN board_card c ON c.card_id = e.card_id " +
+            "WHERE e.card_id = $2 AND c.project_id = $1 AND e.kind = 'tool' AND e.run_id IS NOT NULL AND e.data ? 'seeds' ORDER BY e.event_id DESC LIMIT 50"))
         {
             cmd.Parameters.AddWithValue(project);
             cmd.Parameters.AddWithValue(card);
@@ -106,15 +108,20 @@ public static partial class BoardApi
                 try
                 {
                     var list = JsonSerializer.Deserialize<List<string>>(r.GetString(1));
-                    if (list is not null) seeds[r.GetString(0)] = list.Take(20).Select(s => Plain(s, false)).ToList();
+                    var run = r.GetString(0);
+                    if (list is null || seeds.ContainsKey(run)) continue; // newest event of a run wins
+                    seeds[run] = list.Take(20).Select(s => Plain(s, false)).ToList();
+                    if (!byRun.ContainsKey(run)) seedOnly.Add((run, new DateTimeOffset(r.GetDateTime(2), TimeSpan.Zero)));
                 }
                 catch (JsonException) { /* an unreadable list counts as not recorded */ }
             }
         }
+        if (order.Count == 0 && seedOnly.Count == 0) return null;
 
-        return new WebToolsDto(order
-            .Select(run => new WebRunDto(run, byRun[run].At, seeds.GetValueOrDefault(run), byRun[run].Calls))
-            .OrderByDescending(r => r.At).Take(MaxWebRuns).ToList());
+        var runs = order.Select(run => new WebRunDto(run, byRun[run].At, seeds.GetValueOrDefault(run), byRun[run].Calls))
+            .Concat(seedOnly.Select(s => new WebRunDto(s.Run, s.At, seeds[s.Run], [])))
+            .OrderByDescending(r => r.At).Take(MaxWebRuns).ToList();
+        return new WebToolsDto(runs);
     }
 
     private static bool ArtifactPresent(FileArtifactStore store, string sha)
@@ -130,24 +137,29 @@ public static partial class BoardApi
         "invalid url" => "not a plain http(s) URL to a public host name",
         "budget" => "the budget for this run was used up",
         "call cap" => "the call cap for this run was reached",
-        "leak" => "the call held a credential and was refused; the run was stopped",
+        "leak" => "a call of this run held one of the run's credentials; this call and every later one were refused and the run failed",
         "not allowed" => "that tool is not allowed in this run",
         "bad arguments" => "the arguments were not usable",
         _ when reason.StartsWith("reader: ", StringComparison.Ordinal) => "the web reader refused it (" + reason["reader: ".Length..] + ")",
         _ => reason,
     };
 
-    /// <summary>Removes C0 and C1 control characters (newline and tab kept when <paramref name="keepLines"/>) and bidirectional controls.</summary>
+    /// <summary>
+    /// Removes C0 and C1 control characters (newline and tab kept when <paramref name="keepLines"/>), every Unicode format character
+    /// (category Cf: bidirectional controls, zero-width characters, the tag characters U+E0000..) and the line and paragraph
+    /// separators U+2028/2029.
+    /// </summary>
     internal static string Plain(string text, bool keepLines)
     {
         var sb = new StringBuilder(text.Length);
-        foreach (var ch in text)
+        foreach (var rune in text.EnumerateRunes())
         {
-            if (ch is '\n' or '\t' && keepLines) { sb.Append(ch); continue; }
-            if (ch == '\r' && keepLines) continue;
-            if (ch < 0x20 || ch is >= (char)0x7F and <= (char)0x9F) continue;
-            if (ch is '؜' or '‎' or '‏' or >= '‪' and <= '‮' or >= '⁦' and <= '⁩') continue;
-            sb.Append(ch);
+            if (rune.Value is '\n' or '\t' && keepLines) { sb.Append((char)rune.Value); continue; }
+            if (rune.Value == '\r' && keepLines) continue;
+            if (rune.Value < 0x20 || rune.Value is >= 0x7F and <= 0x9F) continue;
+            if (rune.Value is 0x2028 or 0x2029) continue;
+            if (Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format) continue;
+            sb.Append(rune.ToString());
         }
         return sb.ToString();
     }

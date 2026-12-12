@@ -32,6 +32,9 @@ test.describe("Web sources of a research card", () => {
     await expect(panel).toBeVisible();
     await expect(panel).toContainText("From outside · not checked");
 
+    // the research itself is open: the column is where the workflow's untrusted step sends its COMPLETE (derived, not named in the page)
+    await expect(owner.locator("details.section", { hasText: "Audit logs are append-only" })).toHaveAttribute("open", "");
+
     // the latest run: seeds from the brief, then the calls
     const latest = panel.getByRole("region", { name: /Latest run/ });
     await expect(latest).toContainText("From your brief");
@@ -87,6 +90,15 @@ test.describe("Web sources of a research card", () => {
     expect(await owner.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
   });
 
+  test("a run with seeds and no calls is listed with 'No calls were made.'", async ({ owner, seed }) => {
+    const id = await seed.card("Idle research", "Research Review", { body: "See http://docs.example.com/audit" });
+    await seed.toolEvent(id, "run-idle", ["http://docs.example.com/audit"]);
+    await owner.goto(fullUrl(seed, id));
+    const panel = owner.getByRole("region", { name: "Web sources (0 calls)" });
+    await expect(panel.locator(".web-seeds li")).toHaveText(["http://docs.example.com/audit"]);
+    await expect(panel).toContainText("No calls were made.");
+  });
+
   test("a card with no web calls has no Web sources panel", async ({ owner, seed }) => {
     const id = await seed.card("Plain card", "Research Review");
     await owner.goto(fullUrl(seed, id));
@@ -104,8 +116,17 @@ test.describe("Web sources of a research card", () => {
     await expect(decision.getByRole("button", { name: "Continue to design" })).toBeVisible();
     await expect(decision.getByRole("button", { name: "Redo research" })).toBeVisible();
 
+    // "Read research" folds the section's text under the decision, marked as from outside
+    const readResearch = decision.locator("details", { hasText: "Read research" });
+    await expect(readResearch).toBeVisible();
+    await readResearch.locator("summary").click();
+    await expect(readResearch.locator("pre")).toContainText("From outside · not checked");
+    await expect(readResearch.locator("pre")).toContainText("Audit logs are append-only.");
+
     const disclosure = owner.getByTestId("web-sources");
     await expect(disclosure).not.toHaveAttribute("open", "");
+    // a folded section reads as one: the browser's disclosure marker is kept
+    await expect(disclosure.locator("summary")).toHaveCSS("display", "list-item");
     await disclosure.locator("summary").focus();
     await owner.keyboard.press("Enter");
     await expect(disclosure).toHaveAttribute("open", "");
@@ -128,8 +149,11 @@ test.describe("Web sources of a research card", () => {
     await settled(owner);
     await expect(owner.getByRole("heading", { level: 1 })).toContainText("Audit logging research");
     await expect(owner.getByText("Check the research and its sources.").first()).toBeVisible();
+    await owner.getByText("Read research").click();
+    await expect(owner.locator("details", { hasText: "Read research" }).locator("pre")).toContainText("Audit logs are append-only.");
     const disclosure = owner.getByTestId("web-sources");
     await expect(disclosure).not.toHaveAttribute("open", "");
+    await expect(disclosure.locator("summary")).toHaveCSS("display", "list-item");
     await disclosure.locator("summary").click();
     await expect(disclosure).toContainText("From your brief");
 

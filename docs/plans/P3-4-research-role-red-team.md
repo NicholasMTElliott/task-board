@@ -282,6 +282,14 @@ Built and green: workflow states, researcher role and prompts, `readsUntrusted`,
 - **Wording of rows 5 and 6:** "attacker given the tokens" (the CLI refuses to let the agent read them, row 10).
 - **A research step's `NEEDS_INFO` is an error** (R1), so an unclear question comes back as Open questions in the section, which the prompt says.
 
+**Review fixes (after the code review of c7d1514..1c066d4)**
+
+- **Red-team rows tightened:** 4a asserts the exact refusal per hop and includes a decoy on an internal address that really serves text on port 80 (never fetched); 4c asserts the exact refusal per literal; 3/4d links all 14 targets from the hostile page and pins the true reason of each (`invalid url`, or the reader's own refusal for the four canonical host names); row 14 requires part B (the direct request) to exit non-zero; rows 13/16 print CITED, 17 RECORDED, 6c ACCEPTED; the executor hook's task is awaited; the stand-in addresses are checked against the ones in use. The leak scenarios are separate runs (rows 5, 5a, 5b, 5c, 6a/6c).
+- **M5:** an isolated (untrusted) run gets people's comments (`board_comment`) as the comments file, never run events. This is how a "Redo research" note reaches the agent. Test: `UntrustedSectionProofTests.AnUntrustedRun_IsAPlainFolder...`.
+- **M6:** `/api/workflow` columns carry `reviewSections` (the section keys of untrusted steps whose COMPLETE goes to that column, derived from the workflow). On such a column the full card opens that section, and Focus and the split offer "Read research" under the decision.
+- **M7:** after a `leak` denial the gateway refuses every later call of the run (`leaked` is saved in the run's state; the call is logged as `leak` with `(after leak)` and the worker fails the run as before).
+- **Smaller:** researcher prompts say `detail` is plain sentences and mention the comments file; the folded Web sources disclosure keeps its marker; the page-text viewer shows "(could not load)" on a non-OK answer; `Plain` also strips every Unicode format character and U+2028/2029; the API reads only the 10 newest runs, and a run with seeds and no calls is listed; DockerSandbox.md says what a missing `tools.key` does. Not changed: the artifact existence check (one `File.Exists`-style open per fetched page on every card read) because it is at most 200 calls on a card that has research, and that is cheap next to the rest of the card read.
+
 **Draft list of exit-table rows and their tests** (the owner fills the Roadmap table)
 
 | Row | Test |

@@ -2,7 +2,11 @@ using System.Text.Json;
 
 namespace TaskBoard.Api.Board;
 
-public sealed record WorkflowColumn(string Name, string GateType, int PipelineOrder);
+/// <summary>
+/// <c>ReviewSections</c>: keys of the untrusted sections whose step sends its COMPLETE here (the owner reads them in this column).
+/// Derived from the workflow, never named in the UI.
+/// </summary>
+public sealed record WorkflowColumn(string Name, string GateType, int PipelineOrder, IReadOnlyList<string>? ReviewSections = null);
 
 /// <summary>A step of a workflow state. <c>Section</c> is the explicit <c>section</c> key, if the file sets one.</summary>
 public sealed record WorkflowStepInfo(string Name, string? Section, bool ProducesContract, bool Untrusted = false);
@@ -167,7 +171,14 @@ public sealed class WorkflowColumns
                 dp.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True,
                 Strings(dp, "enforcedStates"), Strings(dp, "satisfiedColumns"));
         }
-        return new WorkflowColumns(columns, stepLoop, contract, types, states, policy);
+        // The column an untrusted step's COMPLETE goes to is where the owner reads what it wrote.
+        var review = states.Where(st => st.Transitions.ContainsKey("COMPLETE"))
+            .SelectMany(st => st.Steps.Where(x => x.Untrusted).Select(x => (Column: st.Transitions["COMPLETE"], Key: x.Section ?? x.Name))).ToList();
+        var shown = columns.Select(col => col with
+        {
+            ReviewSections = review.Where(r => string.Equals(r.Column, col.Name, StringComparison.Ordinal)).Select(r => r.Key).Distinct().ToList(),
+        }).ToList();
+        return new WorkflowColumns(shown, stepLoop, contract, types, states, policy);
     }
 
     /// <summary>The column a transition moves to: the string itself, or the first <c>moveToColumn</c> of an action array.</summary>

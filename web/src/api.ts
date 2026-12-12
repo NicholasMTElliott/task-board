@@ -4,7 +4,11 @@
 import { noteServerDate } from "./serverTime";
 
 export type Project = { id: string; name: string };
-export type Column = { name: string; gateType: string; pipelineOrder: number };
+export type Column = {
+  name: string; gateType: string; pipelineOrder: number;
+  /** Section keys an untrusted step writes before sending the card here: the owner reads them in this column. */
+  reviewSections?: string[] | null;
+};
 export type CardSummary = {
   id: string;
   title: string;

@@ -420,8 +420,12 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   };
 
   const designText = detail.sections?.find((s) => s.key === "design")?.content;
+  // Sections the workflow says the owner reads in this column (an untrusted step's output waiting for review), e.g. "Read research".
+  const reviewKeys = columns.find((c) => c.name === card.column)?.reviewSections ?? [];
   const readMore = [
     ...(card.column === "Designed" && designText ? [{ label: "Read design", text: designText }] : []),
+    ...(detail.sections ?? []).filter((s) => reviewKeys.includes(s.key))
+      .map((s) => ({ label: `Read ${s.title.toLowerCase()}`, text: `From outside · not checked\n\n${s.content}` })),
   ];
   // An Error card is retried from a stage: the one the failed run was in when it is a real column, else the owner picks.
   const stages = retryStages(columns);
@@ -525,7 +529,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       {/* One note, directly above whichever decision is shown, or under the header when there is none. */}
       {!decision && !showDecide && dependencyNote}
 
-      <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
+      <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column} reviewKeys={reviewKeys}
         working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} memory={dirty.memory} />
 
       {webTools && <WebSources project={project} cardId={cardId} webTools={webTools} />}

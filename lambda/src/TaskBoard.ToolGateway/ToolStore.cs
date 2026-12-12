@@ -259,6 +259,9 @@ public sealed class RunState
     public int Searches { get; set; }
     public int Fetches { get; set; }
     public bool CapLogged { get; set; }
+
+    /// <summary>A call of this run held one of its credentials (P3-4, M7). Every later call of the run is refused. Persisted with the counters.</summary>
+    public bool Leaked { get; set; }
     public HashSet<string> Grants { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Containers whose seed list was checked against their token's seedsSha, with the seeds that passed.</summary>
@@ -279,6 +282,7 @@ public sealed class RunState
                 s.Searches = r.GetProperty("searches").GetInt32();
                 s.Fetches = r.GetProperty("fetches").GetInt32();
                 s.CapLogged = r.GetProperty("capLogged").GetBoolean();
+                s.Leaked = r.TryGetProperty("leaked", out var leaked) && leaked.ValueKind == JsonValueKind.True; // absent in older files
             }
             if (File.Exists(grantsPath))
                 foreach (var line in File.ReadLines(grantsPath))
@@ -293,7 +297,7 @@ public sealed class RunState
     }
 
     public void Save() => ToolStore.WriteAtomic(_statePath,
-        JsonSerializer.Serialize(new { calls = Calls, searches = Searches, fetches = Fetches, capLogged = CapLogged }));
+        JsonSerializer.Serialize(new { calls = Calls, searches = Searches, fetches = Fetches, capLogged = CapLogged, leaked = Leaked }));
 
     /// <summary>Adds the canonical URLs to the run's grants (new ones are appended to the grants file).</summary>
     public void Grant(IEnumerable<string> urls)

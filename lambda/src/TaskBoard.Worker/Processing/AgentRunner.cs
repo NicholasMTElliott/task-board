@@ -413,11 +413,12 @@ public sealed partial class AgentRunner(
 
             // 5.3 Write comments file for the active card
             string? commentsFilePath = null;
-            // An isolated workspace gets no comments and no Agent History: the brief and the sections it reads are all it sees.
-            if (!untrustedRunState && comments.Count + runStartEvents.Count > 0)
+            // An isolated workspace gets people's comments (board_comment: the owner's change request on a redo) and NO Agent History
+            // (card_event): the brief, the sections it reads and what the owner wrote are all it sees.
+            if (comments.Count + (untrustedRunState ? 0 : runStartEvents.Count) > 0)
             {
                 await taskFileManager.WriteCommentsFileAsync(
-                    worktreePath, targetCard.Id, targetCard.Title, comments, runStartEvents, cancellationToken);
+                    worktreePath, targetCard.Id, targetCard.Title, comments, untrustedRunState ? [] : runStartEvents, cancellationToken);
                 commentsFilePath = TaskFileManager.GetCommentsFilePath(
                     worktreePath, targetCard.Id, targetCard.Title);
             }
@@ -1246,10 +1247,10 @@ public sealed partial class AgentRunner(
                 // 6e-ii. Refresh comments file so the next step sees this step's output
                 comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
                 var historyEvents = await _events.ListAsync(cardId, cancellationToken);
-                if (!untrustedRunState && comments.Count + historyEvents.Count > 0)
+                if (comments.Count + (untrustedRunState ? 0 : historyEvents.Count) > 0)
                 {
                     await taskFileManager.WriteCommentsFileAsync(
-                        worktreePath, targetCard.Id, targetCard.Title, comments, historyEvents, cancellationToken);
+                        worktreePath, targetCard.Id, targetCard.Title, comments, untrustedRunState ? [] : historyEvents, cancellationToken);
                     commentsFilePath ??= TaskFileManager.GetCommentsFilePath(
                         worktreePath, targetCard.Id, targetCard.Title);
                 }

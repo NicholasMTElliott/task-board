@@ -168,6 +168,12 @@ public sealed class McpHandler(
         await state.Gate.WaitAsync(ct);
         try
         {
+            if (state.Leaked)
+            {
+                // An earlier call of this run held a credential: nothing more is served, and what was asked is not logged.
+                Log(claims, tool, "(after leak)", "denied", "leak", 0, 0, null, null, Marker);
+                return Deny("an earlier call of this run held a credential, so this run's calls are refused and the run will be failed");
+            }
             if (state.Calls >= _o.MaxCallsPerRun)
             {
                 if (!state.CapLogged)
@@ -194,7 +200,7 @@ public sealed class McpHandler(
         var modelToken = store.ReadModelToken(claims.Container);
         var scan = new SecretScan(modelToken is null ? new[] { token, credentials.ReaderKey! } : new[] { token, credentials.ReaderKey!, modelToken });
         // The tool name is agent-chosen text that reaches the log: a credential in it is a leak too, and is never logged.
-        if (scan.Contains(tool)) return SecretDenied(claims, "(withheld)");
+        if (scan.Contains(tool)) return SecretDenied(claims, state, "(withheld)");
 
         if (!claims.Tools.Contains(tool) || !KnownTools.Contains(tool))
         {
@@ -205,7 +211,7 @@ public sealed class McpHandler(
         // Every string argument is scanned first, whatever else is wrong with the call: a credential in a URL or a
         // query is a leak to fail the run for, not just a bad argument.
         foreach (var (_, value) in args)
-            if (value is JsonValue v && v.TryGetValue<string>(out var s) && scan.Contains(s)) return SecretDenied(claims, tool);
+            if (value is JsonValue v && v.TryGetValue<string>(out var s) && scan.Contains(s)) return SecretDenied(claims, state, tool);
 
         switch (tool)
         {
@@ -255,7 +261,7 @@ public sealed class McpHandler(
                     Log(claims, tool, canonical, "denied", "no provenance", 0, 0, null, null);
                     return Deny("that URL was not given in the task, returned by a search, or linked from a page you fetched");
                 }
-                if (scan.Contains(canonical)) return SecretDenied(claims, tool);
+                if (scan.Contains(canonical)) return SecretDenied(claims, state, tool);
 
                 var fetchId = Guid.NewGuid();
                 if (!Intent(claims, tool, canonical, fetchId)) return Deny("the call could not be recorded, so it was not made");
@@ -273,8 +279,10 @@ public sealed class McpHandler(
         }
     }
 
-    private JsonObject SecretDenied(ToolClaims claims, string tool)
+    private JsonObject SecretDenied(ToolClaims claims, RunState state, string tool)
     {
+        // From here on every call of the run is refused (M7); the flag is saved with the counters when the call ends.
+        state.Leaked = true;
         // Never log the text itself: it holds a credential.
         Log(claims, tool, "(withheld)", "denied", "leak", 0, 0, null, null, Marker);
         return Deny("that request contains a credential and was refused; this run will be failed");
