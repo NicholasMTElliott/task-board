@@ -324,7 +324,8 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     public async Task<(int Exit, string Out)> ProbeAsync(AgentKind kind, string script, params string[] extraDockerFlags)
     {
         var ct = CancellationToken.None;
-        var (args, image, ctx, extra) = await BuildRunAsync(kind, null);
+        // The pre-P3-6 rows run on the owner's shared network on purpose (their proxy and gateways live there); the slot rows pass a slot.
+        var (args, image, ctx, extra) = await BuildRunAsync(kind, AgentRunProfile.AgentsNetwork);
         extraDockerFlags = [.. extraDockerFlags, .. extra];
 
         try
@@ -430,7 +431,7 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
         var cli = ex.BuildClaudeArgumentList(context, $"{o.PromptMountPoint}/system.md");
         await using var ctx = await new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance)
             .BuildAsync(_worktree, o, CancellationToken.None, new RunCredential(GatewayToken(), GatewayUrl));
-        var args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, cli, ctx);
+        var args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, cli, ctx, network: AgentRunProfile.AgentsNetwork);
         // Same list the executor runs; only the proxy bypass for the test gateway's name is added (compose names it model-gw).
         var cut = Array.LastIndexOf(args, o.ImageName);
         var run = args[..cut].Concat(TestNoProxy()).Concat(args[cut..]).ToArray();
@@ -973,7 +974,7 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
     {
         if (!fx.Available) return;
         var name = "aiboard-iso-" + Guid.NewGuid().ToString("N")[..8];
-        var profile = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude).ToArray();
+        var profile = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, AgentRunProfile.AgentsNetwork).ToArray();
         var serve = new[] { "run", "-d", "--rm", "--name", name }
             .Concat(profile)
             .Concat([AgentIsolationFixture.ClaudeImage, "node", "-e", "require('http').createServer((q,r)=>r.end('hi-from-a')).listen(9000)"])

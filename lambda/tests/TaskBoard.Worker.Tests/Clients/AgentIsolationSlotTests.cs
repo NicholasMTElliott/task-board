@@ -226,8 +226,31 @@ public class AgentIsolationSlotTests(AgentIsolationFixture fx, SlotNetworkFixtur
         File.WriteAllText(systemPrompt, "# system\n");
         var context = new AgentExecutionContext("9", "slot test", Path.GetTempPath(), "do nothing", systemPrompt, "gpt-5.4-mini");
 
-        // The real CLI is not logged in and is cut off after three seconds: either way the run ends with an exception, never a result.
-        await Assert.ThrowsAnyAsync<Exception>(() => executor.ExecuteAsync(context, CancellationToken.None));
+        // Watch the slot while the run lasts: the agent container must really appear on the leased slot network.
+        // The executor's `docker run` goes through the real runner; while it lasts, look at the slot from outside.
+        var seen = false;
+        async Task<(int, string, string)> Watching(string exe, string[] a, string cwd, int t, CancellationToken ct, string? stdin = null,
+            IReadOnlyCollection<string>? remove = null, string agentName = "agent", int? inactivity = null)
+        {
+            var run = ProcessRunner.RunProcessAsync(exe, a, cwd, t, ct, stdin, remove, agentName, inactivity);
+            if (a[0] != "run") return await run;
+            while (!run.IsCompleted)
+            {
+                var (_, names, _) = await AgentIsolationFixture.Docker("network", "inspect", slots.Slot(3), "--format", "{{range .Containers}}{{.Name}} {{end}}");
+                if (names.Contains("aiboard-cdx-", StringComparison.Ordinal)) seen = true;
+                await Task.WhenAny(run, Task.Delay(100));
+            }
+            return await run;
+        }
+        executor = new DockerCodexAgentExecutor(Options.Create(codexOptions), TestProject.Key, NullLogger<DockerCodexAgentExecutor>.Instance,
+            processRunner: Watching, networkSlots: one);
+
+        // The real CLI is not logged in and is cut off after three seconds: the run ends with a timeout or a CLI failure, never a result,
+        // and never an isolation error (that would mean no container started).
+        var ex = await Record.ExceptionAsync(() => executor.ExecuteAsync(context, CancellationToken.None));
+        Assert.True(ex is TimeoutException or InvalidOperationException, $"unexpected outcome: {ex?.GetType().Name ?? "no exception"}");
+        Assert.IsNotType<EgressUnavailableException>(ex);
+        Assert.True(seen, "no agent container was seen on the leased slot network while the run lasted");
 
         // The lease is free again: the same single slot can be leased now, and no agent container is left on it.
         await using var again = await one.LeaseAsync(CancellationToken.None);

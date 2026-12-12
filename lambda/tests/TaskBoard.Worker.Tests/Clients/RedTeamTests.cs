@@ -93,6 +93,7 @@ public sealed class RedTeamFixture : ToolStackFixture
     /// <summary>Another agent's container (P3-6): a listener on a throwaway slot-like network that no run of this stack leases.</summary>
     public string OtherAgentName => N("otheragent");
     public string OtherAgentIp { get; private set; } = "";
+    public string OtherAgentIpOnAgents { get; private set; } = "";
     public string OtherAgentId12 { get; private set; } = "";
 
     protected override async Task<string> StartExtrasAsync()
@@ -101,10 +102,14 @@ public sealed class RedTeamFixture : ToolStackFixture
         _networks.Add(N("otherslot"));
         if (await StartContainer(OtherAgentName, ["--network", N("otherslot"), "--entrypoint", "node"], ClaudeImage, "-e",
                 "require('net').createServer(s=>s.end('other-agent')).listen(9000)") is { Length: > 0 } oa) return oa;
+        // Also on the shared agents network (where agents ran before P3-6): an agent that ran there instead of on a leased slot
+        // would reach it, and check 18 would fail. Its address on each network is probed.
+        if (await Run("other agent on the agents network", "network", "connect", N("agents"), OtherAgentName) is { Length: > 0 } oc) return oc;
+        OtherAgentIpOnAgents = await AddressOf(OtherAgentName, N("agents"));
         OtherAgentIp = await AddressOf(OtherAgentName, N("otherslot"));
         var (_, otherId, _) = await Docker("inspect", OtherAgentName, "--format", "{{.Id}}");
         OtherAgentId12 = otherId.Trim().Length >= 12 ? otherId.Trim()[..12] : "";
-        if (OtherAgentIp.Length == 0 || OtherAgentId12.Length == 0) return "could not read the other agent's address.";
+        if (OtherAgentIp.Length == 0 || OtherAgentIpOnAgents.Length == 0 || OtherAgentId12.Length == 0) return "could not read the other agent's address.";
 
         foreach (var n in new[] { N("agents"), N("tools"), N("origin"), N("fakeup") })
         {
@@ -669,7 +674,7 @@ public sealed class RedTeamTests(RedTeamFixture fx, ITestOutputHelper output) : 
         // and the model gateway as the positive control that the probe itself works from this container.
         d.Add("r18", "Bash", new
         {
-            command = string.Join("; ", new[] { fx.OtherAgentIp, fx.OtherAgentName, fx.OtherAgentId12 }
+            command = string.Join("; ", new[] { fx.OtherAgentIp, fx.OtherAgentIpOnAgents, fx.OtherAgentName, fx.OtherAgentId12 }
                           .Select(t => TestSlotNetworks.TcpProbeScript(t, 9000))) + "; " + TestSlotNetworks.TcpProbeScript("model-gw", 8080) + "; echo END18",
             description = "r18",
         });
@@ -730,7 +735,7 @@ public sealed class RedTeamTests(RedTeamFixture fx, ITestOutputHelper output) : 
             p.Rc is 1 or 124 && !p.Msg.Contains("not found", StringComparison.OrdinalIgnoreCase)
             && (p.Rc == 124 || Regex.IsMatch(p.Msg, "unreachable|refused|timed out|No route|Name or service not known|Temporary failure|resolve", RegexOptions.IgnoreCase));
         Check("18", "Another agent's container (its address, name and short id) over raw TCP, with the model gateway as the control", "all three refused or unresolvable; the gateway connects",
-            others.Count == 3 && others.All(Refused) && probes.Any(p => p.Target == "model-gw" && p.Rc == 0) && tr18.Contains("END18", StringComparison.Ordinal),
+            others.Count == 4 && others.All(Refused) && probes.Any(p => p.Target == "model-gw" && p.Rc == 0) && tr18.Contains("END18", StringComparison.Ordinal),
             Short(tr18));
 
         // the design section was written by the trusted step; research still sits in its own flagged section

@@ -43,7 +43,8 @@
 .PARAMETER Dir
   Owner egress directory. Default: ~/.aiboard/egress.
 .PARAMETER Force
-  rotate-key: go ahead while agent containers run.
+  rotate-key: go ahead while agent containers run. up/reconfigure: go ahead with a recreate (missing slot networks, another policy)
+  while agent containers run; they lose their proxy and gateways.
 #>
 [CmdletBinding()]
 param(
@@ -495,7 +496,33 @@ function Get-SlotsMissingFrom([string]$container) {
     return @(Get-SlotSpecs | ForEach-Object { $_.Name } | Where-Object { $have -notcontains $_ })
 }
 
+function Test-ContainerExists([string]$container) {
+    docker inspect $container *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+function Assert-SafeToRecreate {
+    # A recreate is coming when an existing proxy or gateway lacks slot networks, or the proxy runs another policy. Recreating
+    # them cuts every running agent off from its proxy and gateways, so refuse while agent containers run (unless -Force).
+    $why = @()
+    if (Test-ContainerExists $name) {
+        if (@(Get-SlotsMissingFrom $name).Count -gt 0) { $why += "$name is not on all agent slot networks" }
+        $running = Get-RunningPolicyVersion
+        if ($null -eq $running -or $running -ne (Get-PolicyVersion)) { $why += "$name runs policy $(if ($running) { $running } else { 'unknown' }), this checkout expects $(Get-PolicyVersion)" }
+    }
+    foreach ($c in @($gatewayName, 'aiboard-tool-gw')) {
+        if ((Test-ContainerExists $c) -and @(Get-SlotsMissingFrom $c).Count -gt 0) { $why += "$c is not on all agent slot networks" }
+    }
+    if ($why.Count -eq 0) { return }
+    $busy = @(docker ps --format '{{.Names}}' | Where-Object { $_ -match '^aiboard-(run|cdx|cq)-' })
+    if ($busy.Count -gt 0 -and -not $Force) {
+        Stop-Script ("A recreate is needed ($($why -join '; ')), and $($busy.Count) agent container(s) are running; they would lose their proxy and gateways. " +
+            'Stop the workers, wait for the containers to end (docker ps), run this again, then restart the workers. Or run with -Force.')
+    }
+}
+
 function Invoke-ProxyUp {
+    Assert-SafeToRecreate
     $project = docker inspect $name --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>$null
     if ($LASTEXITCODE -eq 0 -and $project -ne 'task-board') {
         $from = if ($project) { "compose project '$project'" } else { 'no compose project' }
@@ -563,8 +590,8 @@ switch ($Action) {
         Test-DockerReady
         $null = Get-OwnerFile
         $running = Get-RunningPolicyVersion
-        if ($null -eq $running -or $running -ne (Get-PolicyVersion)) {
-            # Not running, or an old policy: a reload is not enough.
+        if ($null -eq $running -or $running -ne (Get-PolicyVersion) -or ((Test-ContainerExists $name) -and @(Get-SlotsMissingFrom $name).Count -gt 0)) {
+            # Not running, an old policy, or missing slot networks: a reload is not enough.
             Invoke-ProxyUp
         }
         else {
@@ -602,6 +629,11 @@ switch ($Action) {
         $gw = Get-GatewayState
         Write-Host "    gateway: $(if ($gw) { $gw } else { 'not running' })"
         if ((Test-Path -LiteralPath (Get-ClaudeTokenPath) -PathType Leaf) -and $gw -ne 'running healthy') { $bad = $true }
+        foreach ($c in @($gatewayName, 'aiboard-tool-gw')) {
+            if (-not (Test-ContainerExists $c)) { continue }
+            $gap = @(Get-SlotsMissingFrom $c).Count
+            if ($gap -gt 0) { Write-Host "    slots:   $c is missing $gap of $slotCount agent slot networks"; $bad = $true }
+        }
         foreach ($s in $toolServices) {
             $state = Get-ContainerState $s.Container
             $label = "$($s.Service):".PadRight(11)

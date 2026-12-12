@@ -18,10 +18,10 @@ public class EgressCheckSlotsTests
         (_, args, _, _, _, _, _, _, _) => Task.FromResult(args[0] switch
         {
             "network" => (0, "true false\n", ""),
-            "exec" => (0, "2\n", ""),
+            "exec" => (0, "3\n", ""),
             // The proxy inspect has two parts (running, networks); the gateways have four.
             _ when args[1] == AgentRunProfile.ProxyContainer => (0, $"true|{networks}\n", ""),
-            _ => (0, $"true|healthy|2|{networks}\n", ""),
+            _ => (0, $"true|healthy|3|{networks}\n", ""),
         });
 
     private static EgressCheck Check(string networks, IReadOnlyList<string>? slots = null) =>
@@ -61,10 +61,12 @@ public class EgressCheckSlotsTests
     }
 
     [Fact]
-    public async Task WithoutSlotNames_NoSlotCheckIsMade()
+    public async Task EmptySlotList_ChecksNoSlot_ButOmittingTheListThrows()
     {
-        var check = new EgressCheck(true, Docker(MissingOne), NullLogger<EgressCheck>.Instance);
+        var check = new EgressCheck(true, Docker(MissingOne), NullLogger<EgressCheck>.Instance, []);
         await check.EnsureAsync(false, CancellationToken.None);
+
+        Assert.Throws<ArgumentNullException>(() => new EgressCheck(true, Docker(MissingOne), NullLogger<EgressCheck>.Instance));
     }
 
     [Fact]

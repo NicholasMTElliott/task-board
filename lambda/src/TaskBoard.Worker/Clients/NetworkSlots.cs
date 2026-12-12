@@ -41,6 +41,44 @@ public interface INetworkSlots
     Task<INetworkSlotLease> LeaseAsync(CancellationToken cancellationToken);
 }
 
+/// <summary>DI registration of the slot source (Docker mode). The Docker executors take <see cref="INetworkSlots"/> from the container.</summary>
+public static class NetworkSlotsRegistration
+{
+    public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddNetworkSlots(
+        this Microsoft.Extensions.DependencyInjection.IServiceCollection services, Microsoft.Extensions.Configuration.IConfiguration configuration)
+    {
+        var wait = configuration.GetValue<int?>(NetworkSlotOptions.WaitSecondsKey) ?? new NetworkSlotOptions().WaitSeconds;
+        services.AddSingleton(new NetworkSlotOptions { WaitSeconds = wait });
+        services.AddSingleton<INetworkSlots>(sp => new NetworkSlots(
+            sp.GetRequiredService<ProjectKey>(),
+            [
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
+                sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
+            ],
+            sp.GetRequiredService<NetworkSlotOptions>(),
+            logger: sp.GetRequiredService<ILogger<NetworkSlots>>()));
+        return services;
+    }
+}
+
+/// <summary>What the three Docker executors do before a run: lease a slot, or refuse to run (P3-6, fail closed).</summary>
+public static class NetworkSlotLeasing
+{
+    /// <summary>
+    /// Returns the lease. With no <see cref="INetworkSlots"/> the run is refused, unless the executor was built for a unit test
+    /// (<paramref name="allowUnleased"/> true, or null with <see cref="AgentRunProfile.AllowUnleasedForTests"/> set); then it returns
+    /// null and the caller uses <see cref="AgentRunProfile.UnleasedNetwork"/>, a network that does not exist.
+    /// </summary>
+    public static async Task<INetworkSlotLease?> AcquireAsync(INetworkSlots? slots, bool? allowUnleased, CancellationToken ct)
+    {
+        if (slots is not null) return await slots.LeaseAsync(ct);
+        if (allowUnleased ?? AgentRunProfile.AllowUnleasedForTests) return null;
+        throw new InvalidOperationException(
+            "The Docker executor has no slot network source (INetworkSlots); refusing to start an agent container on a shared network.");
+    }
+}
+
 /// <summary>
 /// A fixed pool of compose-declared networks <c>aiboard-slot-01</c>..<c>16</c> (docker-compose.yml). A slot is leased with a
 /// lock file opened <see cref="FileShare.None"/>: the OS drops the lock if the worker dies, and it works across several
@@ -92,7 +130,7 @@ public sealed class NetworkSlots : INetworkSlots
 
     public async Task<INetworkSlotLease> LeaseAsync(CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(_lockDir);
+        EnsureLockDirectoryWritable();
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Max(0, _options.WaitSeconds));
         var announced = false;
         while (true)
@@ -116,6 +154,30 @@ public sealed class NetworkSlots : INetworkSlots
             }
             await Task.Delay(_options.RetryDelay, cancellationToken);
         }
+    }
+
+    private bool _lockDirChecked;
+
+    /// <summary>
+    /// Once per process: the lock folder exists and can be written. An unwritable folder would make every slot look busy and the run
+    /// wait out <c>SlotWaitSeconds</c>; this says what is wrong, with the path, at once.
+    /// </summary>
+    private void EnsureLockDirectoryWritable()
+    {
+        if (_lockDirChecked) return;
+        try
+        {
+            Directory.CreateDirectory(_lockDir);
+            var probe = Path.Combine(_lockDir, $".write-probe-{Guid.NewGuid():N}");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException)
+        {
+            throw Unavailable($"the slot lock folder {_lockDir} cannot be written ({ex.GetType().Name}: {First(ex.Message)}). " +
+                              "Give the worker's user write access to it (one OS user per Docker daemon: docs/DockerSandbox.md, Network and limits).");
+        }
+        _lockDirChecked = true;
     }
 
     private async Task<INetworkSlotLease?> TryLeaseAsync(int index, CancellationToken ct)

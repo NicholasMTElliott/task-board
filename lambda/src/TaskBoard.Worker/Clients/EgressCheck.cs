@@ -35,14 +35,15 @@ public sealed class EgressCheck(
     IReadOnlyList<string>? slotNames = null) : IEgressCheck
 {
     /// <summary>
-    /// The slot networks (P3-6) the proxy and both gateways must be attached to. Null (tests that script docker) = no slot check;
-    /// the worker and <c>--mode validation</c> pass <see cref="NetworkSlots.DefaultSlotNames"/>.
+    /// The slot networks (P3-6) the proxy and both gateways must be attached to. Required: the worker and
+    /// <c>--mode validation</c> pass <see cref="NetworkSlots.DefaultSlotNames"/>; a test that scripts docker and does not care
+    /// passes <c>[]</c> explicitly. Omitting it throws, so a forgotten argument cannot silently skip the check.
     /// </summary>
-    private readonly IReadOnlyList<string>? _slotNames = slotNames;
+    private readonly IReadOnlyList<string> _slotNames = slotNames
+        ?? throw new ArgumentNullException(nameof(slotNames), "EgressCheck needs the slot network names (NetworkSlots.DefaultSlotNames(), or [] in a test).");
 
     private void RequireSlots(HashSet<string> attached, string what)
     {
-        if (_slotNames is null) return;
         var missing = _slotNames.Where(s => !attached.Contains(s)).ToList();
         if (missing.Count > 0)
             throw Unavailable($"{what} is not attached to {missing.Count} of {_slotNames.Count} agent slot networks ({missing[0]}" +
@@ -51,7 +52,7 @@ public sealed class EgressCheck(
 
     private readonly ProcessRunnerDelegate _run = processRunner ?? ProcessRunner.RunProcessAsync;
     /// <summary>The proxy policy this build expects: docker/egress-proxy/policy-version (a test keeps them equal).</summary>
-    public const int RequiredPolicyVersion = 2;
+    public const int RequiredPolicyVersion = 3; // 3 = P3-6: the proxy and gateways are on the slot networks (an older worker must fail closed against this stack)
     /// <summary>
     /// The version squid applied, written inside the container at start and after each reload by scripts/egress-proxy.ps1.
     /// Not the bind-mounted <c>policy-version</c>, which can change under a running squid.

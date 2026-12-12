@@ -324,7 +324,8 @@ public class DockerCodexAgentExecutorTests
 
         var idx = Array.IndexOf(args, "--network");
         Assert.True(idx >= 0);
-        Assert.Equal("aiboard-agents", args[idx + 1]);
+        Assert.Equal(AgentRunProfile.UnleasedNetwork, args[idx + 1]);
+        Assert.NotEqual(AgentRunProfile.AgentsNetwork, args[idx + 1]);
         Assert.Single(args, "--network");
     }
 
@@ -335,7 +336,7 @@ public class DockerCodexAgentExecutorTests
         var args = executor.BuildDockerArgumentList(
             "n", "/tmp/host-schema.json", "/tmp/codex-schema.json", ["exec"]);
 
-        var profile = AgentRunProfile.Build(new DockerCodexAgentOptions(), AgentKind.Codex);
+        var profile = AgentRunProfile.Build(new DockerCodexAgentOptions(), AgentKind.Codex, AgentRunProfile.UnleasedNetwork);
         var start = Array.IndexOf(args, "--name") + 2;
         Assert.Equal(profile, args.Skip(start).Take(profile.Count));
         Assert.Contains(args, a => a.StartsWith("/home/agent/.codex:rw,nosuid,nodev,size=64m,uid=1000,gid=1000"));

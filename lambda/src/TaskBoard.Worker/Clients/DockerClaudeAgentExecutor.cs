@@ -17,8 +17,12 @@ public sealed class DockerClaudeAgentExecutor(
     IEgressCheck? egressCheck = null,
     IOptions<ModelGatewayOptions>? gatewayOptions = null,
     ToolGatewayClient? toolGateway = null,
-    INetworkSlots? networkSlots = null) : IAgentExecutor
+    INetworkSlots? networkSlots = null,
+    bool? allowUnleased = null) : IAgentExecutor
 {
+    /// <summary>The slot source (a wiring test checks the container injects one).</summary>
+    internal INetworkSlots? Slots => networkSlots;
+
     private readonly DockerClaudeAgentOptions _options = options.Value;
     private readonly ModelGatewayOptions _gateway = gatewayOptions?.Value ?? new ModelGatewayOptions();
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -61,11 +65,11 @@ public sealed class DockerClaudeAgentExecutor(
 
         // One slot network per container (P3-6): leased here, released after the container is gone on every path, because the
         // lease is disposed after RunAsync returns or throws (its timeout and cancel paths remove the container first).
-        await using var slot = networkSlots is null ? null : await networkSlots.LeaseAsync(cancellationToken);
-        return await RunAsync(context, slot?.Network, cancellationToken);
+        await using var slot = await NetworkSlotLeasing.AcquireAsync(networkSlots, allowUnleased, cancellationToken);
+        return await RunAsync(context, slot?.Network ?? AgentRunProfile.UnleasedNetwork, cancellationToken);
     }
 
-    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string? network, CancellationToken cancellationToken)
+    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string network, CancellationToken cancellationToken)
     {
         var containerName = BuildContainerName(context.TargetCardId);
         // An isolated workspace (the folder of an untrusted step, P3-3) has no repository: mounts and environment shrink to match.
@@ -512,7 +516,7 @@ public sealed class DockerClaudeAgentExecutor(
         };
 
         // Hardened profile (internal network + proxy, caps dropped, read-only root, tmpfs, limits): AgentRunProfile.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude, withTools, network));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude, network ?? AgentRunProfile.UnleasedNetwork, withTools));
 
         // Container user (empty = image default)
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))

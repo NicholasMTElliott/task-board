@@ -90,10 +90,10 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
             claudeArgs: ["--print"],
             mountContext: null);
 
-        var profile = AgentRunProfile.Build(new DockerClaudeQwenAgentOptions(), AgentKind.ClaudeQwen);
+        var profile = AgentRunProfile.Build(new DockerClaudeQwenAgentOptions(), AgentKind.ClaudeQwen, AgentRunProfile.UnleasedNetwork);
         var start = Array.IndexOf(args, "--name") + 2;
         Assert.Equal(profile, args.Skip(start).Take(profile.Count));
-        Assert.Equal("aiboard-agents", args[Array.IndexOf(args, "--network") + 1]);
+        Assert.Equal(AgentRunProfile.UnleasedNetwork, args[Array.IndexOf(args, "--network") + 1]);
         Assert.DoesNotContain("llm-net", args);
         Assert.DoesNotContain(args, a => a.Contains("docker.sock"));
         Assert.DoesNotContain("--group-add", args);

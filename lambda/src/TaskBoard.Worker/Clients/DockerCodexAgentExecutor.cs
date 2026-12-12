@@ -34,8 +34,12 @@ public sealed class DockerCodexAgentExecutor(
     DockerCodexMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null,
     IEgressCheck? egressCheck = null,
-    INetworkSlots? networkSlots = null) : IAgentExecutor
+    INetworkSlots? networkSlots = null,
+    bool? allowUnleased = null) : IAgentExecutor
 {
+    /// <summary>The slot source (a wiring test checks the container injects one).</summary>
+    internal INetworkSlots? Slots => networkSlots;
+
     private readonly DockerCodexAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
 
@@ -56,11 +60,11 @@ public sealed class DockerCodexAgentExecutor(
         if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
 
         // One slot network per container (P3-6); released after the container is gone (see DockerClaudeAgentExecutor).
-        await using var slot = networkSlots is null ? null : await networkSlots.LeaseAsync(cancellationToken);
-        return await RunAsync(context, slot?.Network, cancellationToken);
+        await using var slot = await NetworkSlotLeasing.AcquireAsync(networkSlots, allowUnleased, cancellationToken);
+        return await RunAsync(context, slot?.Network ?? AgentRunProfile.UnleasedNetwork, cancellationToken);
     }
 
-    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string? network, CancellationToken cancellationToken)
+    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string network, CancellationToken cancellationToken)
     {
         var containerName = BuildContainerName(context.TargetCardId);
 
@@ -594,7 +598,7 @@ public sealed class DockerCodexAgentExecutor(
         };
 
         // Hardened profile: internal network + proxy, caps dropped, read-only root, tmpfs (incl. ~/.codex), limits.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Codex, network: network));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Codex, network ?? AgentRunProfile.UnleasedNetwork));
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
         {
             args.Add("--user");

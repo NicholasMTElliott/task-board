@@ -272,13 +272,10 @@ public sealed class NetworkSlotsTests : IDisposable
     }
 
     [Fact]
-    public void Profile_UsesTheGivenNetwork_AndFallsBackToAgentsOnlyWithoutOne()
+    public void Profile_UsesTheGivenNetwork()
     {
-        var o = new DockerCodexAgentOptions();
-        var leased = AgentRunProfile.Build(o, AgentKind.Codex, network: "aiboard-slot-05");
-        var plain = AgentRunProfile.Build(o, AgentKind.Codex);
+        var leased = AgentRunProfile.Build(new DockerCodexAgentOptions(), AgentKind.Codex, "aiboard-slot-05");
 
         Assert.Equal("aiboard-slot-05", leased[Array.IndexOf(leased.ToArray(), "--network") + 1]);
-        Assert.Equal(AgentRunProfile.AgentsNetwork, plain[Array.IndexOf(plain.ToArray(), "--network") + 1]);
     }
 }

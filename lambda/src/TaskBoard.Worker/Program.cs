@@ -356,20 +356,7 @@ builder.Services.AddSingleton<IEgressCheck>(sp => new EgressCheck(
     slotNames: NetworkSlots.DefaultSlotNames()));
 
 // One slot network per agent container (P3-6): a file lock per slot, leased around every agent `docker run`.
-if (dockerMode)
-{
-    var slotWait = builder.Configuration.GetValue<int?>(NetworkSlotOptions.WaitSecondsKey) ?? new NetworkSlotOptions().WaitSeconds;
-    builder.Services.AddSingleton(new NetworkSlotOptions { WaitSeconds = slotWait });
-    builder.Services.AddSingleton<INetworkSlots>(sp => new NetworkSlots(
-        sp.GetRequiredService<ProjectKey>(),
-        [
-            sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
-            sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
-            sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
-        ],
-        sp.GetRequiredService<NetworkSlotOptions>(),
-        logger: sp.GetRequiredService<ILogger<NetworkSlots>>()));
-}
+if (dockerMode) builder.Services.AddNetworkSlots(builder.Configuration);
 
 // Docker-Claude agent options (always registered; defaults used when neither section is set).
 // Legacy `Docker` section binds first; new `DockerAgents:Claude` section wins on conflict.
@@ -465,6 +452,8 @@ builder.Services.AddSingleton<StepLoopRunner>();
 
 using var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Program");
+// Docker mode cannot run an agent without a slot source (P3-6): a missing registration stops startup here, not at the first run.
+if (dockerMode) _ = host.Services.GetRequiredService<INetworkSlots>();
 
 {
     var resolvedProject = host.Services.GetRequiredService<ProjectKey>();

@@ -376,7 +376,7 @@ public class DockerClaudeAgentExecutorTests
         var executor = CreateExecutor();
         var dockerArgs = executor.BuildDockerArgumentList("c1", "/host/prompts", ["--print"]);
 
-        var profile = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude);
+        var profile = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, AgentRunProfile.UnleasedNetwork);
         var start = Array.IndexOf(dockerArgs, "--name") + 2;
         Assert.Equal(profile, dockerArgs.Skip(start).Take(profile.Count));
         Assert.DoesNotContain("host", dockerArgs.Skip(Array.IndexOf(dockerArgs, "--network")).Take(2));
@@ -434,7 +434,8 @@ public class DockerClaudeAgentExecutorTests
 
         var idx = Array.IndexOf(dockerArgs, "--network");
         Assert.True(idx >= 0, "Expected --network flag");
-        Assert.Equal("aiboard-agents", dockerArgs[idx + 1]);
+        Assert.Equal(AgentRunProfile.UnleasedNetwork, dockerArgs[idx + 1]); // no lease in this test: a network that does not exist
+        Assert.NotEqual(AgentRunProfile.AgentsNetwork, dockerArgs[idx + 1]);
         Assert.Single(dockerArgs, "--network");
         Assert.DoesNotContain("host", dockerArgs.Where((_, i) => i > 0 && dockerArgs[i - 1] == "--network"));
     }

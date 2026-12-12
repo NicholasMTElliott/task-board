@@ -96,7 +96,10 @@ jobs:
             for c in aiboard-egress-proxy aiboard-model-gw aiboard-tool-gw; do
               docker inspect "$c" --format '{{json .NetworkSettings.Networks}}' | grep -q "\"$s\"" || { echo "$c is not on $s"; exit 1; }
             done
-            docker inspect aiboard-model-gw --format "{{json (index .NetworkSettings.Networks \"$s\").Aliases}}" | grep -q '"model-gw"' || { echo "model-gw has no alias on $s"; exit 1; }
+            for pair in aiboard-egress-proxy:egress-proxy aiboard-model-gw:model-gw aiboard-tool-gw:tool-gw; do
+              c=${pair%%:*}; a=${pair##*:}
+              docker inspect "$c" --format "{{json (index .NetworkSettings.Networks \"$s\").Aliases}}" | grep -q "\"$a\"" || { echo "$c has no alias $a on $s"; exit 1; }
+            done
           done
           docker network ls --filter name=aiboard-slot- --format '{{.Name}}' | wc -l | grep -qx 16 || { echo "expected exactly 16 slot networks"; exit 1; }
       - name: Build the sandbox images

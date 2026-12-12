@@ -348,7 +348,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - Tighten the provider wildcards in `allowlist.txt` to the hosts seen.
 - OpenAI and the registries are reachable from every agent (D24).
 - Domain fronting.
-- ~~Agent-to-agent traffic on `aiboard-agents`~~ **Closed in P3-6** (D21 update): one slot network per agent container ([plan](plans/P3-6-slot-networks.md)).
+- ~~Agent-to-agent traffic on `aiboard-agents`~~ **Closed in P3-6** (D21 update): one slot network per agent container ([plan](plans/P3-6-slot-networks.md)). **Owner step after pulling P3-6:** stop the workers, run `pwsh scripts/egress-proxy.ps1 up` (creates the slots, recreates the proxy and gateways, policy version 3), restart the workers.
 - The host broker.
 - Items in §7: Grafana password, scratch DB as the test default, git in step checks, security keys in tracked repo config (P3-5).
 
