@@ -6,6 +6,7 @@ import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
+import { WebSources } from "./WebSources";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt, focusLostWithTicket } from "./Focus";
 import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
@@ -446,6 +447,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   // Full card at every width, so a live bar never sits under a receipt.
   const again = !!receipt && !settling && againAsk !== "";
   const fullHref = `#/p/${project}/c/${cardId}/full`;
+  // Web sources of a research run: on the full card whenever there are any; in Focus and the split only while the card waits for
+  // the research review (folded, so the decision stays first).
+  const webTools = detail.webTools && detail.webTools.runs.length > 0 ? detail.webTools : null;
 
   if (focus) {
     // The card moved on behind the owner's back (an agent took it, or another tab moved it); never after the owner's own decision.
@@ -473,6 +477,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
             {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} href={fullHref} />}
             {decision}
             {genericNode}
+            {webTools && card.column === "Research Review" && <WebSources project={project} cardId={cardId} webTools={webTools} folded />}
           </>
         )}
       </article>
@@ -522,6 +527,8 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
 
       <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
         working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} memory={dirty.memory} />
+
+      {webTools && <WebSources project={project} cardId={cardId} webTools={webTools} />}
 
       {(decision || showDecide) && dependencyNote}
 

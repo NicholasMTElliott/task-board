@@ -1,0 +1,20 @@
+/* ── web sources of a research card (P3-4) ───────────────── */
+.web-sources { margin-top: 1.5rem; border-top: 1px solid var(--rule); padding-top: 0.6rem; }
+.web-sources > h2, .web-sources > summary { font-size: var(--step-1); font-weight: 700; margin: 0 0 0.4rem; }
+.web-folded > summary { cursor: pointer; padding: 0.5rem 0; min-height: 2.75rem; display: flex; align-items: center; }
+.web-outside { color: var(--muted); font-size: var(--step--1); margin: 0.4rem 0; }
+.web-run { margin: 0.8rem 0; }
+.web-run h3 { font-size: var(--step-0); margin: 0.4rem 0; }
+.web-run-count { font-weight: 400; color: var(--muted); }
+.web-sub { font-weight: 700; font-size: var(--step--1); margin: 0.5rem 0 0.2rem; }
+.web-none { margin: 0.2rem 0; color: var(--muted); }
+.web-seeds, .web-calls { margin: 0.2rem 0; padding-left: 1.4rem; }
+.web-calls > li, .web-seeds > li { margin: 0.35rem 0; overflow-wrap: anywhere; }
+/* The URL or query an agent chose, kept visibly apart from our own words and never a link. */
+.web-arg { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; background: var(--surface); padding: 0 0.25rem; border-radius: 3px; overflow-wrap: anywhere; word-break: break-all; }
+.web-kind { font-weight: 700; }
+.web-outcome { display: block; color: var(--muted); font-size: var(--step--1); }
+/* A denial is said in words ("Denied:"); the border adds a second cue, not the only one. */
+.web-denied { border-left: 3px solid var(--stop); padding-left: 0.5rem; }
+.web-denied .web-outcome { color: var(--ink); }
+.web-read { margin-top: 0.25rem; min-height: 2.75rem; }

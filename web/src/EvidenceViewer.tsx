@@ -138,7 +138,7 @@ function restore(v: Open) {
 function Viewer({ view, onClosed }: { view: Open; onClosed: () => void }) {
   const { item, context, criterion } = view;
   const e = item.evidence;
-  const url = api.artifactUrl(item.project, e.sha256);
+  const url = item.textUrl ?? api.artifactUrl(item.project, e.sha256);
   const dialog = useRef<HTMLDialogElement>(null);
   const [actual, setActual] = useState(false);
   const [wrap, setWrap] = useState(phone);
@@ -168,7 +168,9 @@ function Viewer({ view, onClosed }: { view: Open; onClosed: () => void }) {
         <h2 id="ev-viewer-title"><span className="ev-n">{e.seq}</span> {e.caption}</h2>
       </div>
       <p className="ev-prov">
-        <span className={`src src-${fromServer ? "server" : "agent"}`}>{fromServer ? "From the server" : "Attached by the agent"}</span>
+        {item.outside
+          ? <span className="src src-agent">From outside · not checked</span>
+          : <span className={`src src-${fromServer ? "server" : "agent"}`}>{fromServer ? "From the server" : "Attached by the agent"}</span>}
         {context && <span className="ev-context">{context}</span>}
       </p>
       {criterion && <p className="ev-criterion"><strong>Criterion:</strong> {criterion}</p>}
@@ -186,7 +188,7 @@ function Viewer({ view, onClosed }: { view: Open; onClosed: () => void }) {
             <input type="checkbox" checked={wrap} onChange={(ev) => setWrap(ev.target.checked)} /> Wrap lines
           </label>
         )}
-        <a className="ev-original" href={url} target="_blank" rel="noreferrer">Open original</a>
+        {!item.outside && <a className="ev-original" href={url} target="_blank" rel="noreferrer">Open original</a>}
       </div>
     </dialog>
   );

@@ -77,8 +77,21 @@ export type Blocker = {
 };
 /** `enforced`: the worker refuses to run a blocked card. `holdsAt`: the columns where it does. */
 export type DependencyGate = { enforced: boolean; holdsAt: string[] };
+/** One web tool call of a research run. `arg` (a URL or a query) and `reason` are agent-chosen text: show them as plain text only. */
+export type WebCall = {
+  callId: string; tool: string; arg: string; verdict: "allowed" | "denied"; reason: string | null;
+  /** A known refusal code in words; an unknown one is repeated as text. */
+  reasonText: string | null; status: number; bytes: number;
+  /** Set only while the page text is still stored. */
+  textSha: string | null;
+};
+/** `seeds`: the URLs the run was allowed to start from (the brief's); null = not recorded. */
+export type WebRun = { runId: string; at: string; seeds: string[] | null; calls: WebCall[] };
+export type WebTools = { runs: WebRun[] };
 export type CardDetail = {
   card: CardSummary;
+  /** Web tool calls of the card's research runs, newest run first; null when it has none. */
+  webTools?: WebTools | null;
   /** The brief: only what people wrote. Agent output is in `sections`. */
   body: string;
   sections: Section[];
@@ -208,4 +221,6 @@ export const api = {
   answer: (project: string, id: string, answers: Answer[]) =>
     call<{ movedTo: string | null }>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/questions/answers`, { answers }),
   artifactUrl: (project: string, sha: string) => `${p(project)}/artifacts/${sha}`,
+  /** The text of a page a research run fetched; served as plain text. */
+  webTextUrl: (project: string, id: string, sha: string) => `${p(project)}/cards/${encodeURIComponent(id)}/web-text/${sha}`,
 };
