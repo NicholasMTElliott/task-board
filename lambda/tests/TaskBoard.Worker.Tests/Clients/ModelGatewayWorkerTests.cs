@@ -267,6 +267,18 @@ public class ModelGatewayWorkerTests : IDisposable
     }
 
     [Fact]
+    public void ToolGateway_AddressAndContainerAreFixed_AndTheKeyFileIsNotASetting()
+    {
+        Assert.DoesNotContain(StartupConfigValidator.Validate(Config(("ToolGateway:Url", "http://tool-gw:8080"))), f => f.Key.StartsWith("ToolGateway"));
+        var url = Assert.Single(StartupConfigValidator.Validate(Config(("ToolGateway:Url", "http://evil.example.com"))), f => f.Key == "ToolGateway:Url");
+        Assert.Equal(StartupConfigValidator.Severity.Error, url.Severity);
+        Assert.Contains("http://tool-gw:8080", url.Message);
+        Assert.Single(StartupConfigValidator.Validate(Config(("ToolGateway:Container", "other"))), f => f.Key == "ToolGateway:Container");
+        var key = Assert.Single(StartupConfigValidator.Validate(Config(("ToolGateway:KeyFile", "/tmp/k"))), f => f.Key == "ToolGateway:KeyFile");
+        Assert.Contains("AIBOARD_TOOLS_KEY_FILE", key.Message);
+    }
+
+    [Fact]
     public void ValidConfig_HasNoGatewayFindings()
     {
         Assert.DoesNotContain(StartupConfigValidator.Validate(Config()), f => f.Key.StartsWith("ModelGateway") || f.Key.Contains("TokenFile"));

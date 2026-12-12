@@ -23,6 +23,7 @@ Agents execute work in isolated git worktrees.
 | [docs/reviews/2026-12-08-ux-review.md](docs/reviews/2026-12-08-ux-review.md) | Board-native UX re-review after Phase 2B: what our own data makes possible, ranked problems, inbox + Focus layout, delivery order |
 | [docs/reviews/2026-12-08-phone-ux-review.md](docs/reviews/2026-12-08-phone-ux-review.md) | Phone review after UX1 (29-screen phone tour): screen-by-screen findings, phone Focus wireframes, ranked changes for UX2 |
 | [docs/WebBoard.md](docs/WebBoard.md) | The web board: DB board tables, API with Cloudflare Access checks, React UI, the step plan/check/accept flow, the database password (file, rotate, recover), Playwright UX tests; run locally and publish |
+| [docs/ToolServices.md](docs/ToolServices.md) | Web tools for research agents: the tool gateway, web reader and SearXNG, one call step by step, provenance and budgets, the isolated workspace, setup, what it does not protect against |
 | [docs/CardTypesAndGeneration.md](docs/CardTypesAndGeneration.md) | Card types (labels vs. fields), child generation, dependency front matter |
 | [docs/CandidateEvaluation.md](docs/CandidateEvaluation.md) | Running several agents per step and picking a winner |
 | [docs/RerunRedesign.md](docs/RerunRedesign.md) | Deterministic re-run cache and description-as-state design |
@@ -31,7 +32,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections), and P3-b (the model gateway: Claude's only route to Anthropic) |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections), P3-b (the model gateway: Claude's only route to Anthropic), and P3-3 (the tool gateway, web reader and SearXNG) |
 
 ---
 

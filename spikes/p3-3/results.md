@@ -25,3 +25,18 @@ Image `searxng/searxng@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275
 - The image runs its entrypoint as root and drops privileges itself; the product service needs a writable `/etc/searxng` or a read-only settings mount plus `SEARXNG_SECRET` from a file. Checked in the build stage.
 
 Consequences for the tool gateway: hand-rolled stateless JSON-RPC (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `ping`) is enough; `GET /mcp` → 405; the token travels as a header from an env var, so it never sits in a worktree file.
+
+## Fixture proof (implementer, 2026-12-11)
+
+`ToolStackTests` (real images, real CLI `latest` and `2.1.126`, fake model upstream, fixture origin, recording proxy, throwaway networks): `init.mcp_servers = [aiboard: connected]`, tools = the allowed set plus `StructuredOutput`; seed, search result and page link fetched, an invented URL denied (`no provenance`), a robots-disallowed link refused by the reader, GET-only requests with `aiboard-research/1`, no cookie or authorization, and nothing for `tool-gw`, `model-gw` or the origin through the proxy. SearXNG started under the compose hardening (user 977, read-only root, no capabilities, tmpfs cache) on an internal network and answered `/healthz` and a JSON search (no engine reachable there, so `unresponsive_engines` listed).
+
+## Real proof: pending
+
+Not run by the implementer (it spends Claude usage and reads live web pages). To run it, with owner approval:
+
+1. `pwsh scripts/egress-proxy.ps1 up` from the P3-3 checkout. It starts, besides the proxy and `model-gw`: SearXNG (pinned image, pulled if missing), `web-reader` and `tool-gw` (images built from this checkout), creates `~/.aiboard/tools.key` and `~/.aiboard/web-reader.key`, and creates the network `aiboard-tools`. `pwsh scripts/egress-proxy.ps1 status` must show all of them `running healthy`.
+2. Apply V42 to the live database the usual way (`docker compose run --rm migrate`, no worker or API needs to stop).
+3. A scratch project and a workflow with one untrusted state using a Haiku role that has `"builtInTools": ["Read","Grep","Glob"]` and `"tools": {"allow": ["web_search","web_fetch"], "perRun": {"web_fetch": 3, "web_search": 2}}`, whose COMPLETE goes to a manual gate; the card's brief names one real page URL.
+4. Check: the card shows one "Web tools" history entry (with the search and the fetch), the section is fenced for a reader step, `tool_call` has the rows, the page text is in the artifact store under the sha, the workspace folder under `{worktrees}/aiboard-isolated/` is gone, and the egress proxy's access log shows no request for `tool-gw`.
+
+Result: _pending_.

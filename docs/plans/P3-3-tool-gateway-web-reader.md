@@ -159,6 +159,20 @@ The env file and `--mcp-config` are added in `DockerClaudeAgentExecutor` only.
 
 **R4 (P3-4) must include:** the Research states and `prompts/researcher.md`; UI sources list and seeds at the gate; an injected fixture page; reader-side targets (every sibling service, bridge gateways, `192.168.65.254`, metadata, `host.docker.internal:9333`); a live DNS-rebinding row; a query-exfil row; a call-flood row; the domain-fronting row (P3-b A9); a non-allowed tool name (replaces the Tripo row); "no git, no repo files" (replaces the commit row); the token row stays (`Read /proc/self/environ` sees the run tokens only).
 
+## As built (2026-12-11, slices 1 to 4 and the docs of slice 5; the real proof is pending)
+
+Built as amended by B1 to B12, with these differences from the text above:
+
+- **Scan before provenance (B12 order).** Every string argument is scanned for the run's credentials right after the allowlist, so a URL that carries the token is flagged as a leak instead of being turned away as "no provenance". The call cap comes before the allowlist so denied calls count towards the 60.
+- **Export is base64 lines**, not length-framed bytes (`LOG`, `TEXT <sha>`, `SKIP`, `END`): the worker's process runner reads lines. Same caps.
+- **Startup sweep not built.** A run whose worker died before collecting its log is not ingested later; the gateway deletes the files after 48 hours.
+- **B7's "agent-created card gets no seeds" is not built:** `board_card` has no creator column. Untrusted steps cannot create cards, so a brief's URLs still come from a person or a trusted agent.
+- **No `GIT_CEILING_DIRECTORIES`:** the isolated workspace makes no git call at all (a test runs a whole untrusted run with no `git` on PATH), so there is no call to fence.
+- **The reader key is not registered with the worker's redactor:** the worker never reads it (only the gateway and the reader do); the gateway scans for it in every call.
+- **CodeQL naming:** the leak marker and reason are `tool_leak` and `leak`, not words that name credentials.
+- **Policy version stays 2.** No squid rule changed; the new images carry the label.
+- `RunToken.Verify` now checks `aud` before the other claims, so a tool token at the model gateway reads as `wrong-audience`.
+
 ## Risks
 
 - A GET-only research agent can still leak what it knows through URLs it fetches, through search queries (≤ 200 chars each, ≤ budget) sent to public engines from the owner's IP, and through timing (accepted, D18). What it knows is the card's brief and the sections it reads; its container holds no repo and no real credential; URLs need provenance; tokens are scanned; every query and URL is on the card.

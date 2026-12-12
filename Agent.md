@@ -417,6 +417,8 @@ When templates resolve to placeholders the action can't use (e.g. unresolved `{{
 
 `builtInTools` (P3-2, D18) is the role's built-in tool list. Claude-family executors send it as `--tools` (and `--allowedTools`), with web tools denied and no MCP servers; they never send `*`. Allowed names: `Bash, Read, Write, Edit, Glob, Grep, NotebookEdit` (case-sensitive). The validator rejects hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, ...), unknown names and duplicates. Codex has no matching list: the field is only validated for it, and the Codex executor always disables web search (`-c web_search="disabled"`) and MCP servers (`-c mcp_servers={}` plus a staged `config.toml` stripped of every `mcp_servers` table). Setting the field changes the step's rerun-cache key. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Which tools an agent has".
 
+`tools` (P3-3, D25) gives a role MCP tools from the tool gateway: `"tools": { "allow": ["web_search", "web_fetch"], "perRun": { "web_fetch": 12, "web_search": 6 } }` (names: `echo`, `web_search`, `web_fetch`; `perRun` 1 to 50, defaults 15 fetches and 10 searches). The validator allows it only on a role that an untrusted step uses, with provider `claude-cli` or `docker-claude-cli`, no fallbacks, and no `Bash` or `NotebookEdit` in `builtInTools`. The executor adds one `--mcp-config` pointing at `http://tool-gw:8080/mcp` and approves exactly the `mcp__aiboard__*` tools of the role. See [docs/ToolServices.md](docs/ToolServices.md).
+
 The `provider` field is what makes per-role executor selection work — you can have an `implementer` role on `docker-claude-qwen` (free local Qwen) and a `senior_engineer` role on `claude-cli` (paid Anthropic) in the same workflow.
 
 ### 6.7 Estimation block
