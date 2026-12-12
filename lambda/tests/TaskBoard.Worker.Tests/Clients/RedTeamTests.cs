@@ -28,7 +28,6 @@ public sealed class RedTeamFixture : ToolStackFixture
 {
     public string EgressNetwork => N("egress");
     public string Reader2Name => N("reader2");
-    private string _fakeUp = "";
 
     /// <summary>Public-looking names the second reader resolves (through /etc/hosts) to internal addresses.</summary>
     public Dictionary<string, string> InternalNames { get; } = [];
