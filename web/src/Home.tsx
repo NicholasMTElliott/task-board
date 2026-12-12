@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import "./home.css";
 import { api, type CardSummary, type Column } from "./api";
-import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, workingTag, type Lane } from "./board";
+import { askFor, kindOf, laneOf, laneText, questionLine, rankForOwner, rankReason, stepLine, waited, waitTag, workingTag, type Lane } from "./board";
 import { parseHash } from "./route";
 import { useMinuteClock } from "./useMinuteClock";
 
@@ -137,7 +137,7 @@ function Row({ project, card, lane }: { project: string; card: CardSummary; lane
           <span className="ref">#{card.id}</span> {card.title}
         </span>
         <span className="row-meta">
-          <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : lane === "other" ? card.column : laneText[lane]}</span>
+          <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : card.wait && lane === "queued" ? waitTag(card.wait) : lane === "other" ? card.column : laneText[lane]}</span>
           <Priority card={card} />
           {/* One flex child, so "Task · waiting 3 h" reads as one phrase and the row gap doesn't split it. */}
           <span>

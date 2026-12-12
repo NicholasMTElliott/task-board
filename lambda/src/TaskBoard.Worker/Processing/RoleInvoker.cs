@@ -33,10 +33,10 @@ namespace TaskBoard.Worker.Processing;
 /// </summary>
 internal static class RoleInvoker
 {
+    // RATE_LIMIT is not here (P4-3): a usage limit is `onQuotaOut`'s to decide. Only `substitute` falls back on it.
     private static readonly IReadOnlySet<FailureReason> DefaultFallbackOn =
         new HashSet<FailureReason>
         {
-            FailureReason.RATE_LIMIT,
             FailureReason.AGENT_ERROR,
             FailureReason.INFRASTRUCTURE,
             FailureReason.TIMEOUT,
@@ -64,7 +64,8 @@ internal static class RoleInvoker
     {
         var attempts = new List<Attempt>(1 + (role.Fallbacks?.Count ?? 0))
         {
-            new(0, role.Provider, role.Model, primaryProviderParams),
+            // A quota-substituted role (P4-3) carries its fallback's own params: they overlay the state's params.
+            new(0, role.Provider, role.Model, MergeParams(primaryProviderParams, role.SubstitutedParams)),
         };
 
         if (role.Fallbacks is { Count: > 0 } fallbacks)
@@ -88,9 +89,13 @@ internal static class RoleInvoker
     /// </summary>
     internal static IReadOnlySet<FailureReason> EffectiveFallbackOn(WorkflowRole role)
     {
-        if (role.FallbackOn is null or { Count: 0 })
-            return DefaultFallbackOn;
-        return new HashSet<FailureReason>(role.FallbackOn);
+        var set = role.FallbackOn is null or { Count: 0 }
+            ? new HashSet<FailureReason>(DefaultFallbackOn)
+            : new HashSet<FailureReason>(role.FallbackOn);
+        // `substitute` is the only automatic path on a usage limit: the next provider takes the call, and the history says so.
+        if (role.EffectiveOnQuotaOut == TaskBoard.Board.Quota.QuotaPolicy.Substitute)
+            set.Add(FailureReason.RATE_LIMIT);
+        return set;
     }
 
     /// <summary>
@@ -129,7 +134,10 @@ internal static class RoleInvoker
         Attempt attempt)
     {
         if (attempt.Index == 0)
-            return primaryContext;
+            // A quota-substituted role merges its fallback's own params into attempt 0 (see BuildAttempts).
+            return ReferenceEquals(attempt.ProviderParams, primaryContext.ProviderParams)
+                ? primaryContext
+                : primaryContext with { ProviderParams = attempt.ProviderParams };
 
         return primaryContext with
         {

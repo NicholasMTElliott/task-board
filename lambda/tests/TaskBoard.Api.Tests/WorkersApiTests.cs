@@ -190,7 +190,6 @@ public class WorkersApiTests
         while (DateTime.UtcNow < deadline && await db.ScalarAsync("SELECT lost_at_utc FROM worker WHERE worker_id = $1", silent) is DBNull)
             await Task.Delay(250);
         Assert.NotEqual(DBNull.Value, await db.ScalarAsync("SELECT lost_at_utc FROM worker WHERE worker_id = $1", silent));
-        var ui = await db.UiAsync();
-        Assert.Equal($"{db.Project} 0 W", await ui.NextAsync(TimeSpan.FromSeconds(5))); // the mark itself notified
+        Assert.Equal($"{db.Project} 0 W", await db.NextAsync(TimeSpan.FromSeconds(5))); // the mark itself notified
     });
 }

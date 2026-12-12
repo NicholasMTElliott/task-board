@@ -40,7 +40,9 @@ public sealed partial class AgentRunner(
     // Agent output about the card lives in card sections, not in the description. Null (tests only) = no sections.
     ICardSections? cardSections = null,
     // Web tools (P3-3): copies the tool gateway's call log into the database after a step with tools. Null (tests) = not collected.
-    ToolCallIngest? toolIngest = null)
+    ToolCallIngest? toolIngest = null,
+    // Quota (P4-3): decides at the start of a run which roles go to a fallback. Null (tests) = never.
+    IQuotaGate? quotaGate = null)
 {
     private readonly ICardEvents _eventStore = cardEvents ?? NullCardEvents.Instance;
 
@@ -154,6 +156,23 @@ public sealed partial class AgentRunner(
                     AgentOutcome.NEEDS_INFO,
                     $"Card is blocked by unresolved dependencies: {blockers}");
             }
+        }
+
+        // Quota (P4-3): roles whose provider is out run on their fallback this pickup, by policy or the owner's choice.
+        // The swap is the effective role (one seam), so the rerun hash and step_result.provider follow it.
+        var quotaPlan = quotaGate is null
+            ? QuotaRunPlan.None
+            : await quotaGate.PlanRunAsync(targetCard, state, runId, cancellationToken);
+        using var quotaScope = QuotaRunPlan.Enter(quotaPlan);
+        foreach (var swap in quotaPlan.Swaps.Values)
+        {
+            await PostEventAsync(new CardEvent(cardId, CardEventKind.Run,
+                SubstitutionPlanText(swap.RoleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
+                State: state.Name, RunId: runId, Outcome: "substituted",
+                Data: new Dictionary<string, string>
+                {
+                    ["role"] = swap.RoleKey, ["from"] = swap.FromProvider, ["to"] = swap.ToProvider, ["reason"] = swap.Reason,
+                }), cancellationToken);
         }
 
         // Build template context once per run (resolves {{agent}}, etc.)
@@ -640,7 +659,7 @@ public sealed partial class AgentRunner(
                 }
 
                 var step = state.Steps[stepIndex];
-                var stepRole = workflowConfig.Roles[step.Role];
+                var stepRole = QuotaRunPlan.Current.Effective(step.Role, workflowConfig.Roles[step.Role]);
 
                 logger.LogInformation("Executing step {StepIndex}/{StepCount} '{StepName}' (role={Role}, provider={Provider}) for card {CardId}",
                     stepIndex + 1, state.Steps.Count, step.Name, step.Role, stepRole.Provider, cardId);
@@ -904,7 +923,11 @@ public sealed partial class AgentRunner(
                                 $"All {effectiveSlots.Count} slot(s) for step '{step.Name}' " +
                                 $"on card {cardId} exhausted retries on RATE_LIMIT. " +
                                 $"Last detail: {lastSlotResult.AgentResult.Detail}",
-                                RateLimitSource.AgentCli);
+                                RateLimitSource.AgentCli)
+                            {
+                                // Each slot's own executor call was already recorded by the quota decorator.
+                                AlreadyRecorded = true,
+                            };
                         }
 
                         stepResult = lastSlotResult.AgentResult;
@@ -1425,12 +1448,24 @@ public sealed partial class AgentRunner(
             try
             {
                 var rateLimitPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity);
-                var rateLimitComment = $"{rateLimitPrefix}\n\n" +
-                    $"**Rate limited**: the card stays in **{targetCard.ColumnId}** and runs again when the limit resets, or on another worker.\n\n" +
-                    $"This is not a problem with the ticket — the agent's usage limit was reached.";
-                // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time.
+                var signal = rateLimitEx.Signal;
+                var rateLimitComment = signal is null
+                    ? $"{rateLimitPrefix}\n\n" +
+                      $"**Rate limited**: the card stays in **{targetCard.ColumnId}** and is tried again in a few minutes.\n\n" +
+                      "This is not a problem with the ticket: the provider asked for a pause."
+                    : $"{rateLimitPrefix}\n\n" +
+                      $"**{TaskBoard.Board.Quota.QuotaFamily.Display(signal.Family)} usage limit reached** " +
+                      // No clock time here: the worker's time zone is not the owner's. The card's status line shows it in theirs.
+                      (signal.ResetsAt is not null
+                          ? "(the card's status shows when it resets). "
+                          : "(the reset time is not known; it is tried again later). ") +
+                      $"The card stays in **{targetCard.ColumnId}** and waits. Other cards keep running.\n\n" +
+                      "This is not a problem with the ticket: the agent's usage limit was reached.";
+                // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time. The one event line the
+                // CLI printed is kept (redacted, cut) so the first real occurrence can become a test fixture.
                 await PostEventAsync(new CardEvent(cardId, CardEventKind.RateLimitNotice, rateLimitComment,
-                    ReplaceKey: CardEventKind.RateLimitNotice), cancellationToken);
+                    ReplaceKey: CardEventKind.RateLimitNotice,
+                    Data: RateLimitNoticeData(signal)), cancellationToken);
             }
             catch (Exception restoreEx)
             {
@@ -1894,7 +1929,9 @@ public sealed partial class AgentRunner(
         var gateCheck = state.GateCheck;
 
         // Resolve gate role
-        if (!workflowConfig.Roles.TryGetValue(gateCheck.Role, out var gateRole))
+        var gateRoleFound = workflowConfig.Roles.TryGetValue(gateCheck.Role, out var gateRole);
+        if (gateRoleFound) gateRole = QuotaRunPlan.Current.Effective(gateCheck.Role, gateRole!);
+        if (!gateRoleFound)
         {
             logger.LogError("Gate check role '{Role}' not found in workflow config — skipping gate", gateCheck.Role);
             return new GateCheckResult(null, null);
@@ -2580,6 +2617,7 @@ public sealed partial class AgentRunner(
                     step.Name, step.Role, cardId);
                 continue;
             }
+            stepRole = QuotaRunPlan.Current.Effective(step.Role, stepRole);
 
             logger.LogInformation(
                 "Executing optional step {Index}/{Count} '{StepName}' (role={Role}) for card {CardId}",
@@ -2852,6 +2890,23 @@ public sealed partial class AgentRunner(
                     attempt.Provider, attempt.Model, RoleInvoker.Classify(ex), stepLabel,
                     nextAttempt.Provider, nextAttempt.Model, i + 1, attempts.Count - 1);
                 lastException = ex;
+
+                // M3: a fallback is never silent. The reason is "usage limit" under `substitute`, else a plain failure.
+                try
+                {
+                    var why = ex is RateLimitException ? "policy" : "failure";
+                    await PostEventAsync(new CardEvent(primaryContext.TargetCardId, CardEventKind.Run,
+                        SubstitutionText(stepLabel, attempt.Provider, nextAttempt.Provider, why),
+                        Step: stepLabel, RunId: runId, Outcome: "substituted",
+                        Data: new Dictionary<string, string>
+                        {
+                            ["role"] = stepLabel, ["from"] = attempt.Provider, ["to"] = nextAttempt.Provider, ["reason"] = why,
+                        }), cancellationToken);
+                }
+                catch (Exception postEx) when (postEx is not OperationCanceledException)
+                {
+                    logger.LogWarning(postEx, "Could not record the fallback for '{StepLabel}' in the history", stepLabel);
+                }
             }
         }
 
@@ -3511,6 +3566,32 @@ public sealed partial class AgentRunner(
 
     /// <summary>Writes one run-log entry (card_event). Callers decide whether a failure is fatal.</summary>
     private Task PostEventAsync(CardEvent e, CancellationToken ct) => _events.AddAsync(e, ct);
+
+    /// <summary>The history line for a role that ran on a fallback (P4-3): who, instead of whom, and why.</summary>
+    /// <summary>The notice's data: the reset time as ISO UTC (the UI formats it in the owner's time zone) and the matched event line.</summary>
+    private static Dictionary<string, string>? RateLimitNoticeData(RateLimitSignal? signal)
+    {
+        if (signal is null) return null;
+        var d = new Dictionary<string, string> { ["family"] = signal.Family };
+        if (signal.ResetsAt is { } at) d["resets_at"] = at.UtcDateTime.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        if (signal.Evidence is { Length: > 0 } evidence) d["rate_limit_event"] = evidence;
+        return d;
+    }
+
+    /// <summary>
+    /// The history line written when a run STARTS with a role swapped by the quota plan: it says what the run will do, not what it
+    /// did (an early return or a cache hit may follow before the call is made).
+    /// </summary>
+    internal static string SubstitutionPlanText(string roleKey, string from, string to, string reason) => reason == "owner"
+        ? $"This run will use **{to}** for role **{roleKey}** instead of **{from}**, as you chose: the {from} usage limit was reached."
+        : $"This run will use **{to}** for role **{roleKey}** instead of **{from}**: the {from} usage limit was reached and this role substitutes.";
+
+    internal static string SubstitutionText(string roleKey, string from, string to, string reason) => reason switch
+    {
+        "owner" => $"Ran role **{roleKey}** on **{to}** instead of **{from}**, as you chose: the {from} usage limit was reached.",
+        "policy" => $"Ran role **{roleKey}** on **{to}** instead of **{from}**: the {from} usage limit was reached and this role substitutes.",
+        _ => $"Ran role **{roleKey}** on **{to}** instead of **{from}**: {from} failed on this call and the role's fallback took over.",
+    };
 
     /// <summary>
     /// The web tools of one step (P3-3): null unless the step's role has any. Seeds are the URLs in the card's brief. The

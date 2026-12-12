@@ -494,6 +494,54 @@ public class CandidateExecutorFlowTests : IDisposable
         var evaluatorRow = _runStore.SavedSteps.Single(r => r.StepName.EndsWith(":evaluator"));
         Assert.Equal("docker-codex", evaluatorRow.Provider);
         Assert.Equal("gpt-5.5", evaluatorRow.Model);
+
+        // A fallback is never silent (P4-3): the history says which provider took over and why.
+        var note = Assert.Single(_events.Added, e => e.Outcome == "substituted");
+        Assert.Equal("failure", note.Data!["reason"]);
+        Assert.Equal("docker-codex", note.Data["to"]);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("wait", false)]
+    [InlineData("ask", false)]
+    [InlineData("substitute", true)]
+    public async Task EvaluatorUsageLimit_FallsBackOnlyUnderSubstitute_AndSaysSo(string? policy, bool fallsBack)
+    {
+        var fallbackEvaluator = new TrackingScriptedExecutor(
+            AgentOutcome.COMPLETE,
+            """
+            Candidate 1 wins.
+            ```json
+            {"outcome":"COMPLETE","winner_index":1,"scores":[{"index":0,"score":6,"reasoning":"ok"},{"index":1,"score":8,"reasoning":"better"}]}
+            ```
+            """);
+        var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["docker-claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Claude implementation"),
+            ["docker-claude-qwen"] = new ScriptedExecutor(AgentOutcome.COMPLETE, "Qwen implementation"),
+            ["claude-cli"] = new ThrowingExecutor(new RateLimitException("usage limit", signal: new RateLimitSignal("claude"))),
+            ["docker-codex"] = fallbackEvaluator,
+        };
+        var candidateExecutor = new CandidateExecutor(_git, new MapResolver(byProvider), _runStore, _boardClient,
+            NullLogger<CandidateExecutor>.Instance, cardEvents: _events);
+        var request = NewRequest(stepName: "implement", providers: ["docker-claude-cli", "docker-claude-qwen"],
+            evaluatorRole: EvaluatorRoleWithCodexFallback() with { OnQuotaOut = policy });
+
+        if (fallsBack)
+        {
+            var result = await candidateExecutor.ExecuteCandidateGroupAsync(request, CancellationToken.None);
+            Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+            Assert.Equal(1, fallbackEvaluator.Calls);
+            var note = Assert.Single(_events.Added, e => e.Outcome == "substituted");
+            Assert.Equal("policy", note.Data!["reason"]);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<RateLimitException>(() => candidateExecutor.ExecuteCandidateGroupAsync(request, CancellationToken.None));
+            Assert.Equal(0, fallbackEvaluator.Calls);
+            Assert.DoesNotContain(_events.Added, e => e.Outcome == "substituted");
+        }
     }
 
     [Fact]

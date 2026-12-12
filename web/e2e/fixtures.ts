@@ -11,6 +11,9 @@ import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, fixCommand, testDbTarget, versionPr
 
 export const DEV_USER_NAME = DEV_USER;
 
+/** The Claude account label the e2e API uses for quota (`Quota__ClaudeAccount` in playwright.config.ts). */
+export const QUOTA_ACCOUNT = "e2e-quota";
+
 // Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
 // tests can stage any board state without running agents. Deleted after each test.
 
@@ -119,6 +122,7 @@ export class Seed {
   }
 
   async close() {
+    await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);
     await this.db.query("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1", [this.project]);
     await this.db.end();
   }
@@ -201,6 +205,29 @@ export class Seed {
   /** Removes every card in the project (between scenarios inside one test). */
   async reset() {
     await this.db.query("DELETE FROM board_card WHERE project_id = $1", [this.project]);
+  }
+
+  /**
+   * The Claude quota row (V44, P4-3), as the executor wrapper writes it. The e2e API reads account `e2e-quota`
+   * (`Quota__ClaudeAccount`), so nothing else's quota is touched. `resetsInMinutes` null = the CLI gave no time (next try in 30 min).
+   * `probeOpen` makes the account probe-open (the next run is the probe), `slotTaken` also holds the slot.
+   */
+  async quotaOut(o: { resetsInMinutes?: number | null; limitType?: string; probeOpen?: boolean; slotTaken?: boolean } = {}) {
+    const resets = o.resetsInMinutes === undefined ? 120 : o.resetsInMinutes;
+    await this.db.query(
+      `INSERT INTO harness_quota (provider, account_key, state, out_since_utc, resets_at_utc, limit_type, next_probe_utc, probe_until_utc)
+       VALUES ('claude', $1, 'out', now(), CASE WHEN $2::int IS NULL THEN NULL ELSE now() + make_interval(mins => $2::int) END, $3,
+               CASE WHEN $4 THEN now() - interval '1 second' WHEN $2::int IS NULL THEN now() + interval '30 minutes' ELSE now() + make_interval(mins => $2::int) + interval '60 seconds' END,
+               CASE WHEN $5 THEN now() + interval '10 minutes' ELSE NULL END)
+       ON CONFLICT (provider, account_key) DO UPDATE SET state = 'out', out_since_utc = EXCLUDED.out_since_utc, resets_at_utc = EXCLUDED.resets_at_utc,
+         limit_type = EXCLUDED.limit_type, next_probe_utc = EXCLUDED.next_probe_utc, probe_until_utc = EXCLUDED.probe_until_utc, updated_at_utc = now()`,
+      [QUOTA_ACCOUNT, resets, o.limitType ?? "five_hour", o.probeOpen ?? false, o.slotTaken ?? false],
+    );
+  }
+
+  /** The quota is back: the row goes (the executor wrapper sets state ok, which reads the same). */
+  async quotaBack() {
+    await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);
   }
 
   /** When the card entered its column. The V38 trigger sets it on a move; tests set a time directly (no move). */
