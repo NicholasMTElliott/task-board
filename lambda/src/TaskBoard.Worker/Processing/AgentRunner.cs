@@ -928,7 +928,7 @@ public sealed partial class AgentRunner(
                     // Web tools: whatever the run does (completes, fails, times out, is cancelled), the gateway's call log is copied
                     // into the database afterwards, and a credential in it outranks the run's own outcome.
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
-                    (AgentResult Result, int? SessionExecMs, string ActualProvider, string ActualModel) executed = default;
+                    (AgentResult Result, int? SessionExecMs, string ActualProvider, string ActualModel)? executed = null;
                     try
                     {
                         executed = await ExecuteWithSessionAndRoleFallbackAsync(
@@ -942,12 +942,14 @@ public sealed partial class AgentRunner(
                     {
                         var leaked = await IngestToolCallsAsync(toolRun, targetCard, state, step.Name, runId);
                         if (leaked)
-                            throw new SecretLeakException(
-                                "The agent put one of the run's own credentials into a web tool call. The run was stopped; its tool calls are on the card.",
-                                failure?.SourceException);
+                        {
+                            const string leakMessage =
+                                "The agent put one of the run's own credentials into a web tool call. The run was stopped; its tool calls are on the card.";
+                            throw failure is null ? new SecretLeakException(leakMessage) : new SecretLeakException(leakMessage, failure.SourceException);
+                        }
                         failure?.Throw();
                     }
-                    var (sr, ms, actualProvider, actualModel) = executed;
+                    var (sr, ms, actualProvider, actualModel) = executed!.Value;
                     stepResult = sr;
                     stepSessionExecMs = ms;
                     stepActualProvider = actualProvider;
