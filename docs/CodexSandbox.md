@@ -58,10 +58,10 @@ $env:AgentExecutor = "docker-codex"
 At startup the worker logs:
 
 ```
-docker-codex executor registered (image=aiboard-codex-sandbox:latest, network=aiboard-agents)
+docker-codex executor registered (image=aiboard-codex-sandbox:latest)
 ```
 
-Codex runs on the internal `aiboard-agents` network and reaches `chatgpt.com` and `*.openai.com` only through the egress proxy (`pwsh scripts/egress-proxy.ps1 up`; `scripts/start.ps1 -Workspace` does it for you). Add hosts and read the proxy log: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits). The root filesystem is read-only; `~/.codex` is a tmpfs inside the container with the credential files bound read-only into it, and the entrypoint writes `installation_id` there.
+Codex runs alone on an internal `aiboard-slot-NN` network and reaches `chatgpt.com` and `*.openai.com` only through the egress proxy (`pwsh scripts/egress-proxy.ps1 up`; `scripts/start.ps1 -Workspace` does it for you). Add hosts and read the proxy log: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits). The root filesystem is read-only; `~/.codex` is a tmpfs inside the container with the credential files bound read-only into it, and the entrypoint writes `installation_id` there.
 
 Having the executor registered is not the same as using it — nothing routes to `docker-codex` until you point a role at it in your workflow config.
 
@@ -193,7 +193,7 @@ The host `codex` executor ran the Codex CLI on your machine with your files and 
 | Filesystem isolation | Codex CLI's `--sandbox` only | Container |
 | Default `Yolo` | `false` | `true` (safe, the container is the sandbox) |
 | Credentials | Direct host process | Per-run staged copy of `~/.codex` |
-| Network | host | internal `aiboard-agents`, allowlist proxy only |
+| Network | host | own internal `aiboard-slot-NN`, allowlist proxy only |
 | Image build needed | no | yes (one-time) |
 
 Change every role, candidate and fallback that says `codex` to `docker-codex`. Also delete any `CodexCli` config section (use `DockerAgents:Codex`) and any `Unsafe` key. Startup refuses all three and names the replacement.

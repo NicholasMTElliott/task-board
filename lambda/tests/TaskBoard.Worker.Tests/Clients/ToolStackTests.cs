@@ -41,6 +41,12 @@ public class ToolStackFixture : IAsyncLifetime
     public string ToolsKeyFile { get; private set; } = "";
     public string AgentsNetwork => N("agents");
 
+    /// <summary>
+    /// Two throwaway slot networks (P3-6). The executor leases one per run, as in production; the proxy and both gateways are on
+    /// both under their service names. Test-only names and 10.214.x.x subnets: never the owner's slots.
+    /// </summary>
+    public IReadOnlyList<string> SlotNames => [N("slot1"), N("slot2")];
+
     public static async Task<(int Exit, string Out, string Err)> Docker(params string[] args) =>
         await ProcessRunner.RunProcessAsync("docker", args, Directory.GetCurrentDirectory(), 120, CancellationToken.None, agentName: "tool stack test");
 
@@ -110,6 +116,11 @@ public class ToolStackFixture : IAsyncLifetime
             if (await Run("network create", "network", "create", "--internal", n) is { Length: > 0 } e) return e;
             _networks.Add(n);
         }
+        foreach (var n in SlotNames)
+        {
+            if (await TestSlotNetworks.CreateAsync(n) is { Length: > 0 } slotFailure) return slotFailure;
+            _networks.Add(n);
+        }
 
         var fixtures = Path.Combine(RepoRoot(), "lambda", "tests", "fixtures");
         string Fx(string dir) => Host(Path.Combine(fixtures, dir));
@@ -137,6 +148,13 @@ public class ToolStackFixture : IAsyncLifetime
                 "-e", $"ToolGateway__ReaderUrl=http://{ReaderName}:8080", "-v", "/var/log/aiboard-tools",
                 "-v", $"{Host(ToolsKeyFile)}:/run/secrets/tools_key:ro", "-v", $"{Host(readerKey)}:/run/secrets/web_reader_key:ro"], ToolGwImage) is { Length: > 0 } t) return t;
         if (await Run("tool gateway network", "network", "connect", "--alias", AgentRunProfile.ToolGatewayHost, N("agents"), ToolGatewayName) is { Length: > 0 } tc) return tc;
+        // As compose attaches the three services to every slot, under their service names.
+        foreach (var slot in SlotNames)
+        {
+            if (await Run("proxy slot", "network", "connect", "--alias", "egress-proxy", slot, ProxyName) is { Length: > 0 } a) return a;
+            if (await Run("model gateway slot", "network", "connect", "--alias", AgentRunProfile.ModelGatewayHost, slot, ModelGwName) is { Length: > 0 } b) return b;
+            if (await Run("tool gateway slot", "network", "connect", "--alias", AgentRunProfile.ToolGatewayHost, slot, ToolGatewayName) is { Length: > 0 } c) return c;
+        }
 
         foreach (var name in new[] { ModelGwName, ReaderName, ToolGatewayName })
         {
@@ -201,9 +219,9 @@ public class ToolStackFixture : IAsyncLifetime
             var run = args.ToArray();
             if (run.Length > 0 && run[0] == "run")
             {
+                // The executor leased a slot (P3-6): the run is on one of this fixture's slot networks, never the shared one.
                 var net = Array.IndexOf(run, "--network");
-                Assert.Equal(AgentRunProfile.AgentsNetwork, run[net + 1]);
-                run[net + 1] = AgentsNetwork;
+                Assert.Contains(run[net + 1], SlotNames);
             }
             var result = await ProcessRunner.RunProcessAsync(exe, run, wd, timeout, ct, stdin, remove, name, inactivity);
             if (run.Length > 0 && run[0] == "run") lock (capturedStdout) capturedStdout.Add(result.Stdout);
@@ -211,11 +229,18 @@ public class ToolStackFixture : IAsyncLifetime
         };
         var client = new ToolGatewayClient(
             Options.Create(new ToolGatewayOptions { Container = ToolGatewayName, KeyFile = ToolsKeyFile }), NullLogger<ToolGatewayClient>.Instance);
+        var slots = new NetworkSlots(TestProject.Key, ["aiboard-run"],
+            new NetworkSlotOptions
+            {
+                SlotNames = SlotNames, LockDirectory = Path.Combine(Root, "slot-locks"), WaitSeconds = 60,
+                ServiceContainers = [ProxyName, ModelGwName, ToolGatewayName],
+            },
+            logger: NullLogger<NetworkSlots>.Instance);
         return new DockerClaudeAgentExecutor(
             Options.Create(new DockerClaudeAgentOptions { ImageName = ClaudeImage, TimeoutSeconds = 150, RunSecretsRoot = secretsRoot }),
             TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance,
             new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner, egressCheck: null,
-            Options.Create(new ModelGatewayOptions { KeyFile = ModelKeyFile }), client);
+            Options.Create(new ModelGatewayOptions { KeyFile = ModelKeyFile }), client, networkSlots: slots);
     }
 
     public ToolGatewayClient Client() => new(

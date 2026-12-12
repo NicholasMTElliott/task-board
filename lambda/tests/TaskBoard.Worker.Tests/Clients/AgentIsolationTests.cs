@@ -48,6 +48,36 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
 
     public string GatewayUrl => $"http://{_gwName}:8080";
 
+    /// <summary>The test gateway's container name (never the owner's).</summary>
+    public string GatewayName => _gwName;
+
+    /// <summary>Attaches the TEST gateway to another throwaway network under the service name <c>model-gw</c>, as compose does for a slot.</summary>
+    public async Task<string> ConnectGatewayAsync(string network)
+    {
+        var (code, _, err) = await Docker("network", "connect", "--alias", AgentRunProfile.ModelGatewayHost, network, _gwName);
+        return code == 0 ? "" : $"gateway could not join {network}: {err.Trim()}";
+    }
+
+    public async Task DisconnectGatewayAsync(string network) => await Docker("network", "disconnect", "-f", network, _gwName);
+
+    /// <summary>The squid image the compose file pins.</summary>
+    public string SquidImage()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepoRoot(), "docker-compose.yml"));
+        return System.Text.RegularExpressions.Regex.Match(compose, "ubuntu/squid@sha256:[0-9a-f]{64}").Value;
+    }
+
+    /// <summary>The shipped proxy configuration directory (docker/egress-proxy), host path.</summary>
+    public string ProxyConfigDir() => DockerMountBuilderBase.NormalizeHostPath(Path.Combine(RepoRoot(), "docker", "egress-proxy"));
+
+    /// <summary>A scratch folder under the fixture's temp root.</summary>
+    public string ScratchDir(string name)
+    {
+        var dir = Path.Combine(_root, name);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
     // ── a throwaway squid with the shipped squid.conf and a fake local-model host (row 13) ──
 
     public bool RuleProxyAvailable { get; private set; }
@@ -294,48 +324,8 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     public async Task<(int Exit, string Out)> ProbeAsync(AgentKind kind, string script, params string[] extraDockerFlags)
     {
         var ct = CancellationToken.None;
-        string[] args;
-        string image;
-        DockerMountContext ctx;
-        switch (kind)
-        {
-            case AgentKind.Claude:
-            {
-                // Token mode is the only mode (P3-b): a run token for the TEST gateway when there is one, else a dummy value.
-                var o = new DockerClaudeAgentOptions { RunSecretsRoot = Path.Combine(_root, "secrets") };
-                image = o.ImageName;
-                var run = new RunCredential(GatewayAvailable ? GatewayToken() : "aiboard1.dummy.dummy", GatewayAvailable ? GatewayUrl : ModelGatewayOptions.DefaultUrl);
-                ctx = await new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance)
-                    .BuildAsync(_worktree, o, ct, run);
-                var ex = new DockerClaudeAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
-                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, ["--print"], ctx);
-                if (GatewayAvailable) extraDockerFlags = [.. extraDockerFlags, .. TestNoProxy()];
-                break;
-            }
-            case AgentKind.ClaudeQwen:
-            {
-                var o = new DockerClaudeQwenAgentOptions();
-                image = o.ImageName;
-                ctx = await new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance)
-                    .BuildAsync(_worktree, o, null, ct);
-                var ex = new DockerClaudeQwenAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerClaudeQwenAgentExecutor>.Instance);
-                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, ["--print"], ctx);
-                break;
-            }
-            default:
-            {
-                var o = new DockerCodexAgentOptions
-                {
-                    CredentialPath = Path.Combine(_fakeHome, ".codex"),
-                    InstallationId = CodexInstallationId,
-                };
-                image = o.ImageName;
-                ctx = await new DockerCodexMountBuilder(NullLogger<DockerCodexMountBuilder>.Instance).BuildAsync(_worktree, o, ct);
-                var ex = new DockerCodexAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerCodexAgentExecutor>.Instance);
-                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _schema, "/tmp/codex-schema.json", ["exec"], ctx);
-                break;
-            }
-        }
+        var (args, image, ctx, extra) = await BuildRunAsync(kind, null);
+        extraDockerFlags = [.. extraDockerFlags, .. extra];
 
         try
         {
@@ -351,6 +341,78 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
         {
             await ctx.DisposeAsync();
         }
+    }
+
+    /// <summary>
+    /// P3-6: starts a detached container from the executor's real argument list for <paramref name="kind"/> on
+    /// <paramref name="network"/> (a test slot), its command swapped for <c>sleep</c>. Returns its name; the caller removes it.
+    /// </summary>
+    public async Task<(string Name, DockerMountContext Context)> StartAgentAsync(AgentKind kind, string network, int seconds = 180)
+    {
+        var (args, image, ctx, extra) = await BuildRunAsync(kind, network);
+        var cut = Array.LastIndexOf(args, image);
+        Assert.True(cut > 0, "image not found in the argument list");
+        var name = args[Array.IndexOf(args, "--name") + 1];
+        // "run" first, then -d; the executor's own flags (including --rm and -i) stay.
+        var run = new[] { args[0], "-d" }.Concat(args[1..cut]).Concat(extra).Append(image).Concat(["sleep", seconds.ToString()]).ToArray();
+        var (exit, _, err) = await ProcessRunner.RunProcessAsync("docker", run, _worktree, 120, CancellationToken.None, agentName: "isolation slot agent");
+        if (exit != 0)
+        {
+            await ctx.DisposeAsync();
+            throw new InvalidOperationException("could not start the agent container: " + err);
+        }
+        return (name, ctx);
+    }
+
+    /// <summary>The executor's real argument list for <paramref name="kind"/> (on <paramref name="network"/> when given), its mounts, and any extra flags the kind needs.</summary>
+    private async Task<(string[] Args, string Image, DockerMountContext Context, string[] ExtraFlags)> BuildRunAsync(AgentKind kind, string? network)
+    {
+        var ct = CancellationToken.None;
+        string[] args;
+        string image;
+        DockerMountContext ctx;
+        string[] extraDockerFlags = [];
+        switch (kind)
+        {
+            case AgentKind.Claude:
+            {
+                // Token mode is the only mode (P3-b): a run token for the TEST gateway when there is one, else a dummy value.
+                var o = new DockerClaudeAgentOptions { RunSecretsRoot = Path.Combine(_root, "secrets") };
+                image = o.ImageName;
+                var run = new RunCredential(GatewayAvailable ? GatewayToken() : "aiboard1.dummy.dummy", GatewayAvailable ? GatewayUrl : ModelGatewayOptions.DefaultUrl);
+                ctx = await new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance)
+                    .BuildAsync(_worktree, o, ct, run);
+                var ex = new DockerClaudeAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerClaudeAgentExecutor>.Instance);
+                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, ["--print"], ctx, network: network);
+                if (GatewayAvailable) extraDockerFlags = [.. extraDockerFlags, .. TestNoProxy()];
+                break;
+            }
+            case AgentKind.ClaudeQwen:
+            {
+                var o = new DockerClaudeQwenAgentOptions();
+                image = o.ImageName;
+                ctx = await new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance)
+                    .BuildAsync(_worktree, o, null, ct);
+                var ex = new DockerClaudeQwenAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerClaudeQwenAgentExecutor>.Instance);
+                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _prompts, ["--print"], ctx, network: network);
+                break;
+            }
+            default:
+            {
+                var o = new DockerCodexAgentOptions
+                {
+                    CredentialPath = Path.Combine(_fakeHome, ".codex"),
+                    InstallationId = CodexInstallationId,
+                };
+                image = o.ImageName;
+                ctx = await new DockerCodexMountBuilder(NullLogger<DockerCodexMountBuilder>.Instance).BuildAsync(_worktree, o, ct);
+                var ex = new DockerCodexAgentExecutor(Options.Create(o), TestProject.Key, NullLogger<DockerCodexAgentExecutor>.Instance);
+                args = ex.BuildDockerArgumentList(ex.BuildContainerName("1"), _schema, "/tmp/codex-schema.json", ["exec"], ctx, network);
+                break;
+            }
+        }
+
+        return (args, image, ctx, extraDockerFlags);
     }
 
     public Task<(int Exit, string Out)> ProbeAsync(AgentKind kind, string script) => ProbeAsync(kind, script, []);
