@@ -43,7 +43,8 @@
 .PARAMETER Dir
   Owner egress directory. Default: ~/.aiboard/egress.
 .PARAMETER Force
-  rotate-key: go ahead while agent containers run.
+  rotate-key: go ahead while agent containers run. up/reconfigure: go ahead with a recreate (missing slot networks, another policy)
+  while agent containers run; they lose their proxy and gateways.
 #>
 [CmdletBinding()]
 param(
@@ -309,6 +310,8 @@ function Start-Gateway([switch]$Recreate) {
         }
     }
     finally { Pop-Location }
+    $missing = @(Get-SlotsMissingFrom $gatewayName)
+    if ($missing.Count -gt 0) { Stop-Script "The model gateway is not attached to $($missing.Count) slot network(s) ($($missing[0]) ...). Recreate it: pwsh scripts/egress-proxy.ps1 reconfigure" }
     Write-Host "    Model gateway running ($gatewayName)."
 }
 
@@ -450,6 +453,8 @@ function Start-ToolServices([switch]$Recreate) {
                 return
             }
         }
+        $missing = @(Get-SlotsMissingFrom 'aiboard-tool-gw')
+        if ($missing.Count -gt 0) { Write-Warning "The tool gateway is not attached to $($missing.Count) slot network(s) ($($missing[0]) ...); runs with web tools wait. Recreate it: pwsh scripts/egress-proxy.ps1 reconfigure"; return }
         Write-Host '    Web tools running (aiboard-tool-gw, aiboard-web-reader, aiboard-searxng).'
     }
     finally {
@@ -458,13 +463,73 @@ function Start-ToolServices([switch]$Recreate) {
     }
 }
 
+# --- slot networks (P3-6): 16 internal networks, one agent container each ---
+
+$slotCount = 16
+$slotBase = '10.213.0'   # slot NN (1-based) is 10.213.0.((NN-1)*16)/28; keep in step with docker-compose.yml and NetworkSlots.cs
+
+function Get-SlotSpecs {
+    1..$slotCount | ForEach-Object { @{ Name = ('aiboard-slot-{0:00}' -f $_); Subnet = ('{0}.{1}/28' -f $slotBase, (($_ - 1) * 16)) } }
+}
+
+function Test-SlotNetworks([switch]$Require) {
+    # A slot that exists must be internal, without IPv6, on its own subnet: a slot a foreign tool created differently would give
+    # agents a route out, or overlap another one. Missing slots are fine before compose creates them; -Require demands all 16.
+    foreach ($s in Get-SlotSpecs) {
+        $out = docker network inspect $s.Name --format '{{.Internal}} {{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            if ($Require) { Stop-Script "The slot network $($s.Name) does not exist after compose up. Is $($s.Subnet) already used on this machine (docker network ls; docker network inspect)?" }
+            continue
+        }
+        $parts = @("$out".Trim() -split '\s+')
+        if ($parts.Count -lt 3 -or $parts[0] -ne 'true' -or $parts[1] -ne 'false' -or $parts[2] -ne $s.Subnet -or $parts.Count -ne 3) {
+            Stop-Script "The network $($s.Name) is not what the agent slots need (internal, no IPv6, only $($s.Subnet)); it reports: $("$out".Trim()). Remove it (docker network rm $($s.Name), after stopping what uses it) and run this script again."
+        }
+    }
+}
+
+function Get-SlotsMissingFrom([string]$container) {
+    # Slot networks the container is not attached to (all 16 when it does not exist).
+    $json = docker inspect $container --format '{{json .NetworkSettings.Networks}}' 2>$null
+    if ($LASTEXITCODE -ne 0) { return @(Get-SlotSpecs | ForEach-Object { $_.Name }) }
+    $have = @(($json | ConvertFrom-Json).PSObject.Properties.Name)
+    return @(Get-SlotSpecs | ForEach-Object { $_.Name } | Where-Object { $have -notcontains $_ })
+}
+
+function Test-ContainerExists([string]$container) {
+    docker inspect $container *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+function Assert-SafeToRecreate {
+    # A recreate is coming when an existing proxy or gateway lacks slot networks, or the proxy runs another policy. Recreating
+    # them cuts every running agent off from its proxy and gateways, so refuse while agent containers run (unless -Force).
+    $why = @()
+    if (Test-ContainerExists $name) {
+        if (@(Get-SlotsMissingFrom $name).Count -gt 0) { $why += "$name is not on all agent slot networks" }
+        $running = Get-RunningPolicyVersion
+        if ($null -eq $running -or $running -ne (Get-PolicyVersion)) { $why += "$name runs policy $(if ($running) { $running } else { 'unknown' }), this checkout expects $(Get-PolicyVersion)" }
+    }
+    foreach ($c in @($gatewayName, 'aiboard-tool-gw')) {
+        if ((Test-ContainerExists $c) -and @(Get-SlotsMissingFrom $c).Count -gt 0) { $why += "$c is not on all agent slot networks" }
+    }
+    if ($why.Count -eq 0) { return }
+    $busy = @(docker ps --format '{{.Names}}' | Where-Object { $_ -match '^aiboard-(run|cdx|cq)-' })
+    if ($busy.Count -gt 0 -and -not $Force) {
+        Stop-Script ("A recreate is needed ($($why -join '; ')), and $($busy.Count) agent container(s) are running; they would lose their proxy and gateways. " +
+            'Stop the workers, wait for the containers to end (docker ps), run this again, then restart the workers. Or run with -Force.')
+    }
+}
+
 function Invoke-ProxyUp {
+    Assert-SafeToRecreate
     $project = docker inspect $name --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>$null
     if ($LASTEXITCODE -eq 0 -and $project -ne 'task-board') {
         $from = if ($project) { "compose project '$project'" } else { 'no compose project' }
         Stop-Script "A container named $name already exists ($from). Remove it first: docker rm -f $name (an old spike stack: docker compose -p aiboard-egress-spike down)."
     }
     $env:AIBOARD_EGRESS_DIR = $Dir
+    Test-SlotNetworks
     Push-Location $root
     try {
         $flags = @('--profile', 'agents', 'up', '-d', '--wait', '--wait-timeout', '60')
@@ -483,6 +548,9 @@ function Invoke-ProxyUp {
         }
     }
     finally { Pop-Location }
+    Test-SlotNetworks -Require
+    $missing = @(Get-SlotsMissingFrom $name)
+    if ($missing.Count -gt 0) { Stop-Script "The egress proxy is not attached to $($missing.Count) slot network(s) ($($missing[0]) ...). Recreate it: docker compose --profile agents up -d --force-recreate egress-proxy" }
     # The final gate: the running proxy must accept its own configuration (owner file included), and run it.
     Invoke-SquidParse
     Invoke-SquidReload
@@ -522,8 +590,8 @@ switch ($Action) {
         Test-DockerReady
         $null = Get-OwnerFile
         $running = Get-RunningPolicyVersion
-        if ($null -eq $running -or $running -ne (Get-PolicyVersion)) {
-            # Not running, or an old policy: a reload is not enough.
+        if ($null -eq $running -or $running -ne (Get-PolicyVersion) -or ((Test-ContainerExists $name) -and @(Get-SlotsMissingFrom $name).Count -gt 0)) {
+            # Not running, an old policy, or missing slot networks: a reload is not enough.
             Invoke-ProxyUp
         }
         else {
@@ -555,9 +623,17 @@ switch ($Action) {
         $running = docker inspect $name --format '{{.State.Running}}'
         Write-Host "    proxy:   running: $running; networks: $($nets -join ', '); policy: $(Get-RunningPolicyVersion) (checkout: $(Get-PolicyVersion))"
         $bad = $running -ne 'true' -or $nets -notcontains 'aiboard-agents'
+        $missingSlots = @(Get-SlotsMissingFrom $name)
+        Write-Host "    slots:   proxy on $($slotCount - $missingSlots.Count) of $slotCount agent slot networks"
+        if ($missingSlots.Count -gt 0) { $bad = $true }
         $gw = Get-GatewayState
         Write-Host "    gateway: $(if ($gw) { $gw } else { 'not running' })"
         if ((Test-Path -LiteralPath (Get-ClaudeTokenPath) -PathType Leaf) -and $gw -ne 'running healthy') { $bad = $true }
+        foreach ($c in @($gatewayName, 'aiboard-tool-gw')) {
+            if (-not (Test-ContainerExists $c)) { continue }
+            $gap = @(Get-SlotsMissingFrom $c).Count
+            if ($gap -gt 0) { Write-Host "    slots:   $c is missing $gap of $slotCount agent slot networks"; $bad = $true }
+        }
         foreach ($s in $toolServices) {
             $state = Get-ContainerState $s.Container
             $label = "$($s.Service):".PadRight(11)

@@ -348,7 +348,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - Tighten the provider wildcards in `allowlist.txt` to the hosts seen.
 - OpenAI and the registries are reachable from every agent (D24).
 - Domain fronting.
-- Agent-to-agent traffic on `aiboard-agents` (per-run networks).
+- ~~Agent-to-agent traffic on `aiboard-agents`~~ **Closed in P3-6** (D21 update): one slot network per agent container ([plan](plans/P3-6-slot-networks.md)). **Owner step after pulling P3-6:** stop the workers, run `pwsh scripts/egress-proxy.ps1 up` (creates the slots, recreates the proxy and gateways, policy version 3), restart the workers.
 - The host broker.
 - Items in §7: Grafana password, scratch DB as the test default, git in step checks, security keys in tracked repo config (P3-5).
 
@@ -405,7 +405,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - **Closed in P3-5:** tests use the scratch database `aiboard_test` by default; the live one needs `TASKBOARD_TEST_ALLOW_LIVE_DB=1`. A missing or out-of-date scratch database fails the tests with the `scripts/test-db.ps1` command. `start.ps1 -Smoke` still uses the live database.
 - **Closed in P3-1a:** a Qwen agent container reached the internet and the services on `llm-net`. Now only the egress proxy is attached to `llm-net`, and it allows `llama-server`/`llm-proxy` on port 8080 only. The proxy must be detached before the local-LLM stack is taken down (docs/DockerSandbox.md).
 - **Closed in P3-5:** a target repo's tracked `.aiboard/appsettings.json` may set only `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds` and `GitTimeoutSeconds`; any other key stops startup, before `--mode init`. The untracked `.aiboard/appsettings.user.json` gets the same allowlist when git tracks it or does not ignore it. The working directory's own `appsettings*.json` is no longer loaded, and the worker never stages anything under `.aiboard/` in a commit (it restores a tracked file an agent changed). Still open: a tracked `.aiboard/workflow.json` chooses roles, tools, prompts and check commands (an owner-merged change still takes effect, but a worker commit can no longer carry one).
-- Agents on `aiboard-agents` can reach each other (concurrent cards, candidates). Accepted in D21; per-run networks later.
+- Agents on `aiboard-agents` could reach each other (concurrent cards, candidates). **Closed in P3-6**: each agent container runs alone on a leased slot network (`aiboard-slot-01` to `-16`); the file lock that hands out slots works for workers on one host only, so a worker in a container (Phase 4) needs a Postgres advisory lock instead.
 - Until the model gateway (P3-b) and a read-only registry path exist, an agent can send data out through an allowed provider (calls under a foreign API key) or an allowed registry (`npm publish`). Accepted in D21.
 - Overlay images must not bake anything under `/home/agent` (tmpfs covers it) or install into `/usr` at run time (read-only root). Documented in docs/ProjectOverlays.md.
 - **Closed in P3-5:** step checks run read-only git (same `.git` mounts and git env as agent containers; LF checkout). Accepted: the check can read the repository's remotes, branches and `refs/aiboard/*`.

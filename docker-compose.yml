@@ -1,5 +1,27 @@
 name: task-board  # one project (and one pgdata volume) for every checkout and worktree
 
+# Slot networks (P3-6): every agent container runs alone on one of these 16 internal networks, so agents cannot reach each other.
+# The three agent-facing services (egress-proxy, model-gw, tool-gw) are attached to all of them under their service names.
+# The worker leases a free slot per `docker run` (lambda/src/TaskBoard.Worker/Clients/NetworkSlots.cs); nothing creates, connects
+# or removes a network at run time. Subnets 10.213.0.0/24 as 16 x /28 (below). Changing the count needs scripts/egress-proxy.ps1 up.
+x-slots: &slots
+  slot01: {}
+  slot02: {}
+  slot03: {}
+  slot04: {}
+  slot05: {}
+  slot06: {}
+  slot07: {}
+  slot08: {}
+  slot09: {}
+  slot10: {}
+  slot11: {}
+  slot12: {}
+  slot13: {}
+  slot14: {}
+  slot15: {}
+  slot16: {}
+
 services:
   postgres:
     image: postgres:17
@@ -128,8 +150,9 @@ services:
       timeout: 3s
       retries: 6
     networks:
-      - agents
-      - egress
+      <<: *slots
+      agents: {}
+      egress: {}
 
   # Model gateway (P3-b, D24): the only route from an agent container to Anthropic. Agents get a signed per-run token and
   # ANTHROPIC_BASE_URL=http://model-gw:8080; this service checks the token, forwards only POST /v1/messages with custom tools,
@@ -173,8 +196,9 @@ services:
       retries: 12
       start_period: 10s
     networks:
-      - agents
-      - egress
+      <<: *slots
+      agents: {}
+      egress: {}
 
   # Tool gateway (P3-3): MCP tools (web_search, web_fetch) for agent containers. Agents get a signed per-run token and an
   # MCP config pointing at http://tool-gw:8080/mcp. No internet: it joins `agents` (where agents reach it) and `tools`
@@ -219,8 +243,9 @@ services:
       retries: 12
       start_period: 10s
     networks:
-      - agents
-      - tools
+      <<: *slots
+      agents: {}
+      tools: {}
 
   # Web reader (P3-3): the only code that fetches web pages. Listens on the `tools` network only (WebReader__ListenSubnet is the
   # subnet of aiboard-tools, set by scripts/egress-proxy.ps1) and reaches the internet through `reader-egress`, which no
@@ -305,8 +330,8 @@ services:
 
 networks:
   agents:
-    name: aiboard-agents  # fixed: the worker passes it to docker run --network
-    internal: true  # no route out; the proxy is the only exit
+    name: aiboard-agents  # the services' home network and the checks' anchor; since P3-6 no agent container joins it
+    internal: true  # no route out
     enable_ipv6: false
   egress:
     name: aiboard-egress
@@ -316,6 +341,23 @@ networks:
   reader-egress:
     name: aiboard-reader-egress  # the web reader's and SearXNG's way to the internet; no other service joins it
     enable_ipv6: false
+  # Slot networks (P3-6). Fixed names: the worker passes one to docker run --network. Internal: no route out and none to another slot.
+  slot01: {name: aiboard-slot-01, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.0/28}]}}
+  slot02: {name: aiboard-slot-02, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.16/28}]}}
+  slot03: {name: aiboard-slot-03, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.32/28}]}}
+  slot04: {name: aiboard-slot-04, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.48/28}]}}
+  slot05: {name: aiboard-slot-05, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.64/28}]}}
+  slot06: {name: aiboard-slot-06, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.80/28}]}}
+  slot07: {name: aiboard-slot-07, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.96/28}]}}
+  slot08: {name: aiboard-slot-08, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.112/28}]}}
+  slot09: {name: aiboard-slot-09, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.128/28}]}}
+  slot10: {name: aiboard-slot-10, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.144/28}]}}
+  slot11: {name: aiboard-slot-11, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.160/28}]}}
+  slot12: {name: aiboard-slot-12, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.176/28}]}}
+  slot13: {name: aiboard-slot-13, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.192/28}]}}
+  slot14: {name: aiboard-slot-14, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.208/28}]}}
+  slot15: {name: aiboard-slot-15, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.224/28}]}}
+  slot16: {name: aiboard-slot-16, internal: true, enable_ipv6: false, ipam: {config: [{subnet: 10.213.0.240/28}]}}
 
 secrets:
   db_password:  # the owner's database password; see scripts/db-password.ps1

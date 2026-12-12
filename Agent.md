@@ -166,7 +166,7 @@ Most operators will only edit a small subset of keys. A complete annotated examp
       "ContainerUser": "",                       // empty = image default (never root)
       // Removed (P3-1, startup error if present): NetworkMode, MountHostDockerSocket,
       // HostDockerSocketPath, ContainerDockerSocketPath, GroupAdd. Agents always run on the internal
-      // `aiboard-agents` network behind the egress proxy: docs/DockerSandbox.md -> Network and limits.
+      // slot network (aiboard-slot-NN, one agent each) behind the egress proxy: docs/DockerSandbox.md -> Network and limits.
       "PromptMountPoint": "/mnt/aiboard/prompts",
       // Removed (P3-b, D24, startup error if present): TokenFile, CredentialPath, CredentialMountPoint. The container holds
       // no Claude login or token: it gets a signed run token for the model gateway (docs/DockerSandbox.md -> Model gateway).

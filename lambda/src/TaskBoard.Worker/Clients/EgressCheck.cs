@@ -31,11 +31,28 @@ public interface IEgressCheck
 public sealed class EgressCheck(
     bool enabled = true,
     ProcessRunnerDelegate? processRunner = null,
-    ILogger<EgressCheck>? logger = null) : IEgressCheck
+    ILogger<EgressCheck>? logger = null,
+    IReadOnlyList<string>? slotNames = null) : IEgressCheck
 {
+    /// <summary>
+    /// The slot networks (P3-6) the proxy and both gateways must be attached to. Required: the worker and
+    /// <c>--mode validation</c> pass <see cref="NetworkSlots.DefaultSlotNames"/>; a test that scripts docker and does not care
+    /// passes <c>[]</c> explicitly. Omitting it throws, so a forgotten argument cannot silently skip the check.
+    /// </summary>
+    private readonly IReadOnlyList<string> _slotNames = slotNames
+        ?? throw new ArgumentNullException(nameof(slotNames), "EgressCheck needs the slot network names (NetworkSlots.DefaultSlotNames(), or [] in a test).");
+
+    private void RequireSlots(HashSet<string> attached, string what)
+    {
+        var missing = _slotNames.Where(s => !attached.Contains(s)).ToList();
+        if (missing.Count > 0)
+            throw Unavailable($"{what} is not attached to {missing.Count} of {_slotNames.Count} agent slot networks ({missing[0]}" +
+                              $"{(missing.Count > 1 ? ", ..." : "")}), so an agent on those could not reach it. Fix: {FixUp}");
+    }
+
     private readonly ProcessRunnerDelegate _run = processRunner ?? ProcessRunner.RunProcessAsync;
     /// <summary>The proxy policy this build expects: docker/egress-proxy/policy-version (a test keeps them equal).</summary>
-    public const int RequiredPolicyVersion = 2;
+    public const int RequiredPolicyVersion = 3; // 3 = P3-6: the proxy and gateways are on the slot networks (an older worker must fail closed against this stack)
     /// <summary>
     /// The version squid applied, written inside the container at start and after each reload by scripts/egress-proxy.ps1.
     /// Not the bind-mounted <c>policy-version</c>, which can change under a running squid.
@@ -82,6 +99,7 @@ public sealed class EgressCheck(
 
         if (!attached.Contains(AgentRunProfile.AgentsNetwork))
             throw Unavailable($"the egress proxy is not on {AgentRunProfile.AgentsNetwork}. Fix: {FixUp}");
+        RequireSlots(attached, "the egress proxy");
         if (needsLlmNet && !attached.Contains(AgentRunProfile.LlmNetwork))
             throw Unavailable($"the egress proxy is not attached to {AgentRunProfile.LlmNetwork}, so the local model is unreachable. Fix: {FixLlmNet}");
 
@@ -120,8 +138,10 @@ public sealed class EgressCheck(
         try
         {
             using var doc = JsonDocument.Parse(parts[3]);
-            if (!doc.RootElement.EnumerateObject().Any(p => p.Name == AgentRunProfile.AgentsNetwork))
+            var names = doc.RootElement.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+            if (!names.Contains(AgentRunProfile.AgentsNetwork))
                 throw Unavailable($"the model gateway is not on {AgentRunProfile.AgentsNetwork}. Fix: {FixUp}");
+            RequireSlots(names, "the model gateway");
         }
         catch (JsonException)
         {
@@ -168,8 +188,10 @@ public sealed class EgressCheck(
                 try
                 {
                     using var doc = JsonDocument.Parse(parts[3]);
-                    if (!doc.RootElement.EnumerateObject().Any(p => p.Name == AgentRunProfile.AgentsNetwork))
+                    var names = doc.RootElement.EnumerateObject().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+                    if (!names.Contains(AgentRunProfile.AgentsNetwork))
                         throw Unavailable($"the tool gateway is not on {AgentRunProfile.AgentsNetwork}. Fix: {FixUp}");
+                    RequireSlots(names, "the tool gateway");
                 }
                 catch (JsonException)
                 {

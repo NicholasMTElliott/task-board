@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
 
 namespace TaskBoard.Worker.Tests.Configuration;
@@ -446,8 +447,24 @@ public class StartupConfigValidatorTests
         var error = Assert.Single(findings, f =>
             f.Severity == StartupConfigValidator.Severity.Error && f.Key == option);
         Assert.Contains("removed in P3-1", error.Message);
-        Assert.Contains("aiboard-agents", error.Message);
+        Assert.Contains("aiboard-slot-NN", error.Message);
     }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-5")]
+    [InlineData("soon")]
+    public void SlotWaitSeconds_MustBeAPositiveWholeNumber(string value)
+    {
+        var findings = StartupConfigValidator.Validate(BuildValid((NetworkSlotOptions.WaitSecondsKey, value)));
+
+        Assert.Single(findings, f => f.Severity == StartupConfigValidator.Severity.Error && f.Key == NetworkSlotOptions.WaitSecondsKey);
+    }
+
+    [Fact]
+    public void SlotWaitSeconds_AcceptsAPositiveNumber() =>
+        Assert.DoesNotContain(StartupConfigValidator.Validate(BuildValid((NetworkSlotOptions.WaitSecondsKey, "30"))),
+            f => f.Key == NetworkSlotOptions.WaitSecondsKey);
 
     [Theory]
     [InlineData("MemoryLimit", "")]

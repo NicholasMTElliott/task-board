@@ -571,6 +571,87 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
             .Select(d => { try { return Path.Combine(d, exe); } catch { return ""; } })
             .FirstOrDefault(File.Exists);
 
+    // ── P3-6: every executor runs on the slot it leased, and refuses to run without a slot source ──
+
+    private sealed class FakeSlots(string network) : INetworkSlots
+    {
+        public int Leased, Released;
+        private readonly string _network = network;
+        public Task<INetworkSlotLease> LeaseAsync(CancellationToken ct)
+        {
+            Leased++;
+            return Task.FromResult<INetworkSlotLease>(new Lease(this));
+        }
+
+        private sealed class Lease(FakeSlots owner) : INetworkSlotLease
+        {
+            public string Network => owner._network;
+            public ValueTask DisposeAsync() { owner.Released++; return ValueTask.CompletedTask; }
+        }
+    }
+
+    public enum Kind { Claude, Qwen, Codex }
+
+    /// <summary>One executor of the kind, a recording runner, and the slot source / refusal setting under test.</summary>
+    private Task<(string[]? Run, int Calls)> RunAsync(Kind kind, INetworkSlots? slots, bool? allowUnleased)
+    {
+        string[]? run = null;
+        var calls = 0;
+        var runner = Fixed(0, kind == Kind.Codex ? "{\"type\":\"turn.completed\",\"structured_output\":{\"outcome\":\"COMPLETE\",\"detail\":\"ok\"}}" : CompleteStdout("ok"), "",
+            a => { calls++; if (a.Length > 0 && a[0] == "run") run = a; });
+        IAgentExecutor executor = kind switch
+        {
+            Kind.Claude => new DockerClaudeAgentExecutor(
+                Options.Create(new DockerClaudeAgentOptions { ImageName = "aiboard-test:latest", TimeoutSeconds = 30, RunSecretsRoot = SecretsRoot }),
+                Helpers.TestProject.Key, _log, new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance), runner, null,
+                Options.Create(new ModelGatewayOptions()), null, slots, allowUnleased),
+            Kind.Qwen => new DockerClaudeQwenAgentExecutor(
+                Options.Create(new DockerClaudeQwenAgentOptions { ImageName = "aiboard-cq-test:latest", TimeoutSeconds = 30 }),
+                Helpers.TestProject.Key, NullLogger<DockerClaudeQwenAgentExecutor>.Instance,
+                new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance), runner, null, slots, allowUnleased),
+            _ => new DockerCodexAgentExecutor(
+                Options.Create(new DockerCodexAgentOptions { TimeoutSeconds = 30 }),
+                Helpers.TestProject.Key, NullLogger<DockerCodexAgentExecutor>.Instance, null, runner, null, slots, allowUnleased),
+        };
+        return Task.Run(async () =>
+        {
+            try { await executor.ExecuteAsync(Context(), CancellationToken.None); }
+            catch (InvalidOperationException) when (slots is null && allowUnleased == false) { /* the refusal under test */ }
+            return (run, calls);
+        });
+    }
+
+    [Theory]
+    [InlineData(Kind.Claude)]
+    [InlineData(Kind.Qwen)]
+    [InlineData(Kind.Codex)]
+    public async Task EveryExecutor_RunsOnTheLeasedSlot_NeverTheSharedNetwork_AndReleasesAfterwards(Kind kind)
+    {
+        var slots = new FakeSlots("aiboard-slot-09");
+
+        var (run, _) = await RunAsync(kind, slots, allowUnleased: false);
+
+        Assert.NotNull(run);
+        var network = run![Array.IndexOf(run, "--network") + 1];
+        Assert.Equal("aiboard-slot-09", network);
+        Assert.NotEqual(AgentRunProfile.AgentsNetwork, network);
+        Assert.Single(run, "--network");
+        Assert.Equal(1, slots.Leased);
+        Assert.Equal(1, slots.Released);
+    }
+
+    [Theory]
+    [InlineData(Kind.Claude)]
+    [InlineData(Kind.Qwen)]
+    [InlineData(Kind.Codex)]
+    public async Task EveryExecutor_WithoutASlotSource_RefusesToRun_AndStartsNothing(Kind kind)
+    {
+        var (run, calls) = await RunAsync(kind, null, allowUnleased: false);
+
+        Assert.Null(run);
+        Assert.Equal(0, calls);
+    }
+
     // ── the other Claude-family executor is untouched ──
 
     [Fact]

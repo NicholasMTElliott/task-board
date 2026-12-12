@@ -6,7 +6,14 @@ public class AgentRunProfileTests
 {
     private sealed class Opts : DockerAgentOptionsBase;
 
-    private static string[] Flags(AgentKind kind, Opts? o = null) => AgentRunProfile.Build(o ?? new Opts(), kind).ToArray();
+    private static string[] Flags(AgentKind kind, Opts? o = null) => AgentRunProfile.Build(o ?? new Opts(), kind, "aiboard-slot-07").ToArray();
+
+    [Fact]
+    public void Build_RequiresANetwork_ThereIsNoDefault()
+    {
+        Assert.Throws<ArgumentException>(() => AgentRunProfile.Build(new Opts(), AgentKind.Claude, ""));
+        Assert.Throws<ArgumentException>(() => AgentRunProfile.Build(new Opts(), AgentKind.Claude, "  "));
+    }
 
     [Theory]
     [InlineData(AgentKind.Claude)]
@@ -16,7 +23,7 @@ public class AgentRunProfileTests
     {
         var f = Flags(kind);
 
-        Assert.Equal("aiboard-agents", f[Array.IndexOf(f, "--network") + 1]);
+        Assert.Equal("aiboard-slot-07", f[Array.IndexOf(f, "--network") + 1]);
         Assert.Equal("192.0.2.1", f[Array.IndexOf(f, "--dns") + 1]);
         Assert.Equal("ALL", f[Array.IndexOf(f, "--cap-drop") + 1]);
         Assert.Equal("no-new-privileges", f[Array.IndexOf(f, "--security-opt") + 1]);
@@ -128,7 +135,7 @@ public class AgentRunProfileTests
     {
         var o = new Opts();
         if (name == "MemoryLimit") o.MemoryLimit = value; else o.CpuLimit = value;
-        Assert.Throws<InvalidOperationException>(() => AgentRunProfile.Build(o, AgentKind.Claude));
+        Assert.Throws<InvalidOperationException>(() => AgentRunProfile.Build(o, AgentKind.Claude, "aiboard-slot-07"));
     }
 
     [Fact]

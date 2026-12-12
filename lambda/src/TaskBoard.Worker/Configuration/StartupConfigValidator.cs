@@ -241,6 +241,12 @@ public static class StartupConfigValidator
             AddAdditionalMountFindings(findings, config, section);
         }
 
+        // P3-6: how long a run waits for a free agent slot network.
+        var slotWait = config[NetworkSlotOptions.WaitSecondsKey];
+        if (slotWait is not null && (!int.TryParse(slotWait, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var waitSeconds) || waitSeconds < 1))
+            findings.Add(new Finding(Severity.Error, NetworkSlotOptions.WaitSecondsKey,
+                $"{NetworkSlotOptions.WaitSecondsKey} '{slotWait}' must be a whole number of seconds, 1 or more (default 600)."));
+
         AddModelGatewayFindings(findings, config);
 
         return findings;
@@ -297,7 +303,7 @@ public static class StartupConfigValidator
             if (!section.GetChildren().Any(c => string.Equals(c.Key, name, StringComparison.OrdinalIgnoreCase)))
                 continue;
             findings.Add(new Finding(Severity.Error, $"{sectionName}:{name}",
-                $"{sectionName}:{name} was removed in P3-1: agents always run on the internal `aiboard-agents` network " +
+                $"{sectionName}:{name} was removed in P3-1: agents always run alone on an internal slot network (aiboard-slot-NN) " +
                 "behind the egress proxy, with no host network and no Docker socket (docs/DockerSandbox.md → Network and limits). " +
                 "Remove the setting."));
         }

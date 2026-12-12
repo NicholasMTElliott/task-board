@@ -205,7 +205,7 @@ public class AgentRunnerIntegrationTests : IDisposable
         return new DockerClaudeAgentExecutor(
             options, TestProject.Key, new XUnitLogger<DockerClaudeAgentExecutor>(_output),
             new DockerClaudeMountBuilder(NullLogger<DockerClaudeMountBuilder>.Instance),
-            egressCheck: new EgressCheck(enabled: true));
+            egressCheck: new EgressCheck(enabled: true, slotNames: []));
     }
 
     private AgentRunner CreateRunner(IAgentExecutor executor)

@@ -60,11 +60,11 @@ $env:AgentExecutor = "docker-claude-qwen"
 At startup the worker logs:
 
 ```
-DockerClaudeQwenAgentOptions: ImageName=aiboard-agent-sandbox:latest, Network=aiboard-agents, ProviderBaseUrl=http://llama-server:8080, ModelName=qwen3.6-35b-a3b, AttributionHeader=off, NonessentialTraffic=off
+DockerClaudeQwenAgentOptions: ImageName=aiboard-agent-sandbox:latest, Network=aiboard-slot-01..16 (one per container), ProviderBaseUrl=http://llama-server:8080, ModelName=qwen3.6-35b-a3b, AttributionHeader=off, NonessentialTraffic=off
 Claude→Qwen executor registered. The agent reaches the local model through the egress proxy, which must be attached to 'llm-net' (start the local-llm compose project, then `pwsh scripts/egress-proxy.ps1 up`).
 ```
 
-**How the container reaches the model.** The agent container is on the internal `aiboard-agents` network, never on `llm-net`. The egress proxy is attached to `llm-net` and forwards plain HTTP for `llama-server` and `llm-proxy` on port 8080 only (the ComfyUI port 8188 is denied). The Claude CLI sends an ordinary `POST http://llama-server:8080/v1/messages` through the proxy. `start.ps1` and `egress-proxy.ps1 up` attach the proxy when `llm-net` exists, and the worker checks it before every Qwen run (the card stays in its column with the fix command in the log if not). Before you `docker compose down` the local-LLM stack run `docker network disconnect llm-net aiboard-egress-proxy`. Details: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits).
+**How the container reaches the model.** The agent container is alone on an internal `aiboard-slot-NN` network, never on `llm-net`. The egress proxy is attached to `llm-net` and forwards plain HTTP for `llama-server` and `llm-proxy` on port 8080 only (the ComfyUI port 8188 is denied). The Claude CLI sends an ordinary `POST http://llama-server:8080/v1/messages` through the proxy. `start.ps1` and `egress-proxy.ps1 up` attach the proxy when `llm-net` exists, and the worker checks it before every Qwen run (the card stays in its column with the fix command in the log if not). Before you `docker compose down` the local-LLM stack run `docker network disconnect llm-net aiboard-egress-proxy`. Details: [DockerSandbox.md → Network and limits](DockerSandbox.md#network-and-limits).
 
 The `AttributionHeader=off` and `NonessentialTraffic=off` lines confirm the cache-friendliness toggles are active — both prevent Claude CLI from busting llama.cpp's prefix cache or hitting `api.anthropic.com` for telemetry.
 

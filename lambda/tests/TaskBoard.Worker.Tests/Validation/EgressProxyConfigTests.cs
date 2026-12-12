@@ -202,7 +202,7 @@ public class EgressProxyConfigTests
         Assert.Contains("cp /etc/aiboard/proxy/policy-version /run/aiboard-policy-applied && exec /usr/sbin/squid", svc);
         Assert.Contains("pids_limit:", svc);
         Assert.Contains("mem_limit:", svc);
-        Assert.Matches(@"networks:\n\s+- agents\n\s+- egress", svc);
+        Assert.Matches(@"networks:\n\s+<<: \*slots\n\s+agents: \{\}\n\s+egress: \{\}", svc);
         // The owner dir is mounted as a directory, read-only.
         Assert.Contains(":/etc/aiboard/egress:ro", svc);
 
@@ -210,15 +210,46 @@ public class EgressProxyConfigTests
         Assert.Matches(@"agents:\n\s+name: aiboard-agents[^\n]*\n\s+internal: true[^\n]*\n\s+enable_ipv6: false", nets);
 
         // No other service may join the agents network: the proxy, the model gateway and the tool gateway (P3-3), nothing else.
-        var others = Regex.Matches(compose, @"(?m)^      - agents$").Count;
+        var others = Regex.Matches(compose, @"(?m)^      agents: \{\}$").Count;
         Assert.Equal(3, others);
         var toolGw = Regex.Match(compose, @"(?ms)^  tool-gw:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
-        Assert.Matches(@"networks:\n\s+- agents\n\s+- tools", toolGw);
-        // The reader and SearXNG are never on the agents network.
+        Assert.Matches(@"networks:\n\s+<<: \*slots\n\s+agents: \{\}\n\s+tools: \{\}", toolGw);
+        // The reader and SearXNG are never on the agents network or a slot.
         foreach (var name in new[] { "web-reader", "searxng" })
         {
             var s = Regex.Match(compose, $@"(?ms)^  {name}:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
-            Assert.DoesNotMatch(@"(?m)^      - agents$", s);
+            Assert.DoesNotMatch(@"(?m)^      agents: \{\}$", s);
+            Assert.DoesNotContain("*slots", s);
+        }
+    }
+
+    [Fact]
+    public void Compose_SlotNetworks_AreSixteenInternalNetworksOnTheirOwnSubnet_OnlyTheThreeServicesJoinThem()
+    {
+        var compose = Read("docker-compose.yml").Replace("\r", "");
+        var nets = Regex.Match(compose, @"(?ms)^networks:\n(.*?)(?=^\S)").Groups[1].Value;
+
+        var expected = TaskBoard.Worker.Clients.NetworkSlots.DefaultSlotNames();
+        Assert.Equal(16, expected.Count);
+        for (var i = 0; i < expected.Count; i++)
+        {
+            var key = $"slot{i + 1:00}";
+            var line = Regex.Match(nets, $@"(?m)^  {key}: (\{{.*\}})$").Groups[1].Value;
+            Assert.NotEmpty(line);
+            Assert.Contains($"name: {expected[i]},", line);                  // the names the worker leases
+            Assert.Contains("internal: true", line);
+            Assert.Contains("enable_ipv6: false", line);
+            Assert.Contains($"subnet: 10.213.0.{i * 16}/28", line);          // 16 x /28 of 10.213.0.0/24, none from Docker's pool
+        }
+
+        // The anchor lists the same sixteen, and only egress-proxy, model-gw and tool-gw use it.
+        var anchor = Regex.Match(compose, @"(?ms)^x-slots: &slots\n(.*?)(?=^\S)").Groups[1].Value;
+        Assert.Equal(16, Regex.Matches(anchor, @"(?m)^  slot\d\d: \{\}$").Count);
+        Assert.Equal(3, Regex.Matches(compose, @"<<: \*slots").Count);
+        foreach (var name in new[] { "egress-proxy", "model-gw", "tool-gw" })
+        {
+            var s = Regex.Match(compose, $@"(?ms)^  {name}:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
+            Assert.Contains("<<: *slots", s);
         }
     }
 
@@ -239,7 +270,7 @@ public class EgressProxyConfigTests
         Assert.Contains("mem_limit: 768m", svc);
         Assert.Contains("ASPNETCORE_ENVIRONMENT: Production", svc);
         Assert.Matches(@"max-size: ""10m""", svc);
-        Assert.Matches(@"networks:\n\s+- agents\n\s+- egress", svc);
+        Assert.Matches(@"networks:\n\s+<<: \*slots\n\s+agents: \{\}\n\s+egress: \{\}", svc);
         Assert.Matches(@"secrets:\n\s+- claude_token\n\s+- model_gw_key", svc);
         // Nothing but secrets is mounted: no host path, no Docker socket, no published port.
         Assert.DoesNotContain("volumes:", svc);

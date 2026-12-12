@@ -79,10 +79,29 @@ jobs:
             docker inspect $c --format '{{range .Mounts}}{{.Source}} {{end}}' | grep -q docker.sock && { echo "$c mounts the Docker socket"; exit 1; } || true
           done
           nets() { docker inspect "$1" --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' | tr ' ' '\n' | sort | grep . | tr '\n' ' '; }
-          [ "$(nets aiboard-tool-gw)" = "aiboard-agents aiboard-tools " ] || { echo "tool-gw networks: $(nets aiboard-tool-gw)"; exit 1; }
+          nonslot() { nets "$1" | tr ' ' '\n' | grep -v '^aiboard-slot-' | grep . | tr '\n' ' '; }
+          [ "$(nonslot aiboard-tool-gw)" = "aiboard-agents aiboard-tools " ] || { echo "tool-gw networks: $(nets aiboard-tool-gw)"; exit 1; }
           [ "$(nets aiboard-web-reader)" = "aiboard-reader-egress aiboard-tools " ] || { echo "web-reader networks: $(nets aiboard-web-reader)"; exit 1; }
           [ "$(nets aiboard-searxng)" = "aiboard-reader-egress aiboard-tools " ] || { echo "searxng networks: $(nets aiboard-searxng)"; exit 1; }
           [ "$(docker network inspect aiboard-tools --format '{{.Internal}}')" = "true" ] || { echo "aiboard-tools is not internal"; exit 1; }
+      # P3-6: agents run one per slot network, so the 16 slots must exist (this is also where an overlapping runner subnet shows up),
+      # be internal without IPv6, sit on their own /28 of 10.213.0.0/24, and carry the proxy and both gateways under their service names.
+      - name: Slot networks exist, are internal and carry the services
+        run: |
+          for n in $(seq 1 16); do
+            s=$(printf 'aiboard-slot-%02d' "$n")
+            want="true false 10.213.0.$(( (n - 1) * 16 ))/28"
+            got=$(docker network inspect "$s" --format '{{.Internal}} {{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}}{{end}}') || { echo "$s is missing"; exit 1; }
+            [ "$got" = "$want" ] || { echo "$s: expected '$want', got '$got'"; exit 1; }
+            for c in aiboard-egress-proxy aiboard-model-gw aiboard-tool-gw; do
+              docker inspect "$c" --format '{{json .NetworkSettings.Networks}}' | grep -q "\"$s\"" || { echo "$c is not on $s"; exit 1; }
+            done
+            for pair in aiboard-egress-proxy:egress-proxy aiboard-model-gw:model-gw aiboard-tool-gw:tool-gw; do
+              c=${pair%%:*}; a=${pair##*:}
+              docker inspect "$c" --format "{{json (index .NetworkSettings.Networks \"$s\").Aliases}}" | grep -q "\"$a\"" || { echo "$c has no alias $a on $s"; exit 1; }
+            done
+          done
+          docker network ls --filter name=aiboard-slot- --format '{{.Name}}' | wc -l | grep -qx 16 || { echo "expected exactly 16 slot networks"; exit 1; }
       - name: Build the sandbox images
         shell: pwsh
         run: |

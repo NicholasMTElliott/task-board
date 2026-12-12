@@ -10,7 +10,7 @@ public class EgressCheckTests
 {
     private const string Networks = "{\"aiboard-agents\":{},\"aiboard-egress\":{}}";
 
-    private static readonly (int, string, string) PolicyOk = (0, "2\n", "");
+    private static readonly (int, string, string) PolicyOk = (0, "3\n", "");
 
     /// <summary>Fake docker: network inspect answer + proxy inspect answer + the proxy's policy version (docker exec cat).</summary>
     private static ProcessRunnerDelegate Docker(
@@ -25,7 +25,7 @@ public class EgressCheckTests
     private static readonly (int, string, string) InternalNet = (0, "true false\n", "");
 
     private static EgressCheck Check(ProcessRunnerDelegate run, bool enabled = true) =>
-        new(enabled, run, NullLogger<EgressCheck>.Instance);
+        new(enabled, run, NullLogger<EgressCheck>.Instance, []);
 
     [Fact]
     public async Task Healthy_Passes()
@@ -102,12 +102,13 @@ public class EgressCheckTests
     // ── the proxy must run the policy this build expects (P3-b A1) ──
 
     [Fact]
-    public void RequiredPolicyVersion_IsTwo_TheVersionThatDropsAnthropicFromTheProxyList() =>
-        Assert.Equal(2, EgressCheck.RequiredPolicyVersion);
+    public void RequiredPolicyVersion_IsThree_TheVersionOfTheSlotNetworkStack() =>
+        Assert.Equal(3, EgressCheck.RequiredPolicyVersion);
 
     [Theory]
     [InlineData("1\n")]
-    [InlineData("3\n")]
+    [InlineData("2\n")] // the P3-5 stack: an old proxy must be refused by this build
+    [InlineData("4\n")]
     [InlineData("two")]
     [InlineData("")]
     public async Task ProxyWithAnotherPolicyVersion_Throws_WithTheFix(string answer)
@@ -150,7 +151,7 @@ public class EgressCheckTests
     [Fact]
     public async Task Gateway_RunningHealthyOnAgentsWithThePolicy_Passes()
     {
-        await Check(Gateway((0, $"true|healthy|2|{GwNets}\n", ""))).EnsureModelGatewayAsync(CancellationToken.None);
+        await Check(Gateway((0, $"true|healthy|3|{GwNets}\n", ""))).EnsureModelGatewayAsync(CancellationToken.None);
     }
 
     [Fact]
@@ -191,7 +192,7 @@ public class EgressCheckTests
     public async Task Gateway_NotOnTheAgentsNetwork_Throws()
     {
         var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
-            Check(Gateway((0, "true|healthy|2|{\"aiboard-egress\":{}}", ""))).EnsureModelGatewayAsync(CancellationToken.None));
+            Check(Gateway((0, "true|healthy|3|{\"aiboard-egress\":{}}", ""))).EnsureModelGatewayAsync(CancellationToken.None));
 
         Assert.Contains("aiboard-agents", ex.Message);
     }

@@ -24,12 +24,12 @@ public class EgressCheckToolsTests
 
     private static Dictionary<string, (int, string, string)> Healthy() => new()
     {
-        ["aiboard-tool-gw"] = (0, $"true|healthy|2|{AgentsAndTools}\n", ""),
-        ["aiboard-web-reader"] = (0, $"true|healthy|2|{ToolsOnly}\n", ""),
+        ["aiboard-tool-gw"] = (0, $"true|healthy|3|{AgentsAndTools}\n", ""),
+        ["aiboard-web-reader"] = (0, $"true|healthy|3|{ToolsOnly}\n", ""),
         ["aiboard-searxng"] = (0, $"true|healthy||{ToolsOnly}\n", ""), // third-party image: no policy label
     };
 
-    private static EgressCheck Check(ProcessRunnerDelegate run, bool enabled = true) => new(enabled, run, NullLogger<EgressCheck>.Instance);
+    private static EgressCheck Check(ProcessRunnerDelegate run, bool enabled = true) => new(enabled, run, NullLogger<EgressCheck>.Instance, []);
 
     [Fact]
     public async Task Healthy_Passes() =>
@@ -107,7 +107,7 @@ public class EgressCheckToolsTests
     public async Task TheToolGatewayNotOnTheAgentsNetwork_Throws()
     {
         var containers = Healthy();
-        containers["aiboard-tool-gw"] = (0, "true|healthy|2|{\"aiboard-tools\":{}}", "");
+        containers["aiboard-tool-gw"] = (0, "true|healthy|3|{\"aiboard-tools\":{}}", "");
         var ex = await Assert.ThrowsAsync<EgressUnavailableException>(() =>
             Check(Docker(InternalNet, containers)).EnsureToolGatewayAsync(CancellationToken.None));
         Assert.Contains("aiboard-agents", ex.Message);
@@ -125,8 +125,8 @@ public class EgressCheckToolsTests
     public void TheToolServicesAreOnTheAgentsNetworkOnlyThroughTheGateway()
     {
         // The agents network is the one agents run on; the tools network never appears in their docker run flags.
-        var flags = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, withTools: true);
-        Assert.Equal(AgentRunProfile.AgentsNetwork, flags[Array.IndexOf(flags.ToArray(), "--network") + 1]);
+        var flags = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, "aiboard-slot-07", withTools: true);
+        Assert.Equal("aiboard-slot-07", flags[Array.IndexOf(flags.ToArray(), "--network") + 1]);
         Assert.DoesNotContain(flags, f => f.Contains(AgentRunProfile.ToolsNetwork));
     }
 }

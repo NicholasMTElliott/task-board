@@ -67,8 +67,8 @@ public static class CliFailureHintDetector
     public static readonly IReadOnlyList<(string Pattern, string Category, string Hint)>
         ClaudeQwenSignatures = new (string, string, string)[]
     {
-        ("network aiboard-agents not found", "Network",
-            "Docker network 'aiboard-agents' does not exist. Start the egress proxy, which creates it: `pwsh scripts/egress-proxy.ps1 up`."),
+        ("network aiboard-slot-", "Network",
+            "A Docker slot network 'aiboard-slot-NN' does not exist. Start the egress proxy, which creates the slot networks: `pwsh scripts/egress-proxy.ps1 up`."),
         ("could not resolve host", "Network",
             "Sandbox could not resolve the llama-server hostname. The egress proxy resolves it on llm-net: check `pwsh scripts/egress-proxy.ps1 status` (the proxy must be attached to llm-net: `docker network connect llm-net aiboard-egress-proxy`) and that the local-llm stack is up."),
         ("403 forbidden", "Network",

@@ -19,7 +19,10 @@ public enum AgentKind
 /// </summary>
 public static class AgentRunProfile
 {
-    /// <summary>Internal Docker network (no route out). Created by docker-compose.yml.</summary>
+    /// <summary>
+    /// Internal Docker network (no route out), created by docker-compose.yml. Since P3-6 it is the services' home network and the
+    /// anchor of the checks; an agent container runs on a leased <see cref="NetworkSlots"/> slot instead, alone.
+    /// </summary>
     public const string AgentsNetwork = "aiboard-agents";
 
     /// <summary>Container name of the egress proxy (docker-compose.yml, scripts/egress-proxy.ps1).</summary>
@@ -58,12 +61,30 @@ public static class AgentRunProfile
     /// <summary>Size of the Codex <c>~/.codex</c> tmpfs (credential files are bound inside it).</summary>
     public const string CodexHomeSize = "64m";
 
+    /// <summary>
+    /// The network name used in an argument list that was built without a lease (tests of the argument builders only). It does not
+    /// exist, so a container started with it would fail to start: a missed lease fails closed instead of landing on a shared network.
+    /// </summary>
+    public const string UnleasedNetwork = "aiboard-unleased";
+
+    /// <summary>
+    /// Test seam: lets the Docker executors run without a <see cref="INetworkSlots"/> (a unit test with a fake process runner).
+    /// Set once by the test assembly; production never sets it. An executor constructed with <c>allowUnleased: false</c> ignores it.
+    /// </summary>
+    internal static bool AllowUnleasedForTests { get; set; }
+
     /// <summary>Size of the Claude <c>~/.claude</c> tmpfs (session-env and CLI state).</summary>
     public const string ClaudeConfigSize = "64m";
 
-    /// <summary>The <c>docker run</c> flags of the profile, in the order they must appear.</summary>
-    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, bool withTools = false)
+    /// <summary>
+    /// The <c>docker run</c> flags of the profile, in the order they must appear. <paramref name="network"/> is the slot network
+    /// the run leased (<see cref="NetworkSlots"/>, P3-6) and is required: there is no default, so no code path can fall back to a
+    /// shared network.
+    /// </summary>
+    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, string network, bool withTools = false)
     {
+        if (string.IsNullOrWhiteSpace(network))
+            throw new ArgumentException("An agent container needs the slot network it leased.", nameof(network));
         var problems = LimitProblems(o);
         if (problems.Count > 0)
             throw new InvalidOperationException(string.Join(" ", problems));
@@ -72,7 +93,7 @@ public static class AgentRunProfile
         var owner = $"uid={uid.ToString(CultureInfo.InvariantCulture)},gid={gid.ToString(CultureInfo.InvariantCulture)}";
         var args = new List<string>
         {
-            "--network", AgentsNetwork,
+            "--network", network,
             "--dns", DeadDns,
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",

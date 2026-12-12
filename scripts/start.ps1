@@ -296,7 +296,7 @@ try {
     }
     finally { Pop-Location }
 
-    # Agents run on the internal network aiboard-agents; the allowlist proxy is their only way out (docs/DockerSandbox.md).
+    # Each agent runs alone on one of the internal slot networks aiboard-slot-NN; the allowlist proxy is their only way out (docs/DockerSandbox.md).
     if ($Workspace) {
         Write-Step 'Starting the egress proxy'
         & (Join-Path $PSScriptRoot 'egress-proxy.ps1') up

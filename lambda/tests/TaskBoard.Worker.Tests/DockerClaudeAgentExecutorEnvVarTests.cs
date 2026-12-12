@@ -34,10 +34,10 @@ public class DockerClaudeAgentExecutorEnvVarTests
     /// <summary>The <c>-e</c> values that do not come from the run profile.</summary>
     private static List<string> MountEnv(string[] args)
     {
-        var profileEnv = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude)
+        var profileEnv = AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, AgentRunProfile.UnleasedNetwork)
             .Select((a, i) => (a, i))
             .Where(x => x.a == "-e")
-            .Select(x => AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude)[x.i + 1])
+            .Select(x => AgentRunProfile.Build(new DockerClaudeAgentOptions(), AgentKind.Claude, AgentRunProfile.UnleasedNetwork)[x.i + 1])
             .ToHashSet();
         return args
             .Select((a, i) => (arg: a, idx: i))
