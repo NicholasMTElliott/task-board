@@ -702,7 +702,9 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
         var names = p.RootElement.EnumerateObject().Select(x => x.Name).ToHashSet();
         Assert.Contains("aiboard-agents", names);
         Assert.Contains("aiboard-egress", names);
-        Assert.Subset(new HashSet<string> { "aiboard-agents", "aiboard-egress", "llm-net" }, names);
+        // The proxy also joins every slot network (P3-6); before the owner reruns `up` it has none of them.
+        var allowed = new HashSet<string>(NetworkSlots.DefaultSlotNames()) { "aiboard-agents", "aiboard-egress", "llm-net" };
+        Assert.Subset(allowed, names);
     }
 
     // ── row 11 ──────────────────────────────────────────────────────────────
