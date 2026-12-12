@@ -209,9 +209,17 @@ public class EgressProxyConfigTests
         var nets = Regex.Match(compose, @"(?ms)^networks:\n(.*?)(?=^\S)").Groups[1].Value;
         Assert.Matches(@"agents:\n\s+name: aiboard-agents[^\n]*\n\s+internal: true[^\n]*\n\s+enable_ipv6: false", nets);
 
-        // No other service may join the agents network: the proxy and the model gateway, nothing else.
+        // No other service may join the agents network: the proxy, the model gateway and the tool gateway (P3-3), nothing else.
         var others = Regex.Matches(compose, @"(?m)^      - agents$").Count;
-        Assert.Equal(2, others);
+        Assert.Equal(3, others);
+        var toolGw = Regex.Match(compose, @"(?ms)^  tool-gw:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
+        Assert.Matches(@"networks:\n\s+- agents\n\s+- tools", toolGw);
+        // The reader and SearXNG are never on the agents network.
+        foreach (var name in new[] { "web-reader", "searxng" })
+        {
+            var s = Regex.Match(compose, $@"(?ms)^  {name}:\n(.*?)(?=^\S|^  [a-z_-]+:\n)").Groups[1].Value;
+            Assert.DoesNotMatch(@"(?m)^      - agents$", s);
+        }
     }
 
     [Fact]
