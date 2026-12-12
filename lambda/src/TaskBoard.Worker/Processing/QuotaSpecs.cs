@@ -1,0 +1,52 @@
+using TaskBoard.Board.Quota;
+using TaskBoard.Worker.Models;
+
+namespace TaskBoard.Worker.Processing;
+
+/// <summary>
+/// Builds the <see cref="QuotaStateSpec"/> of a workflow state (P4-3): every role the state can run, with the family it draws
+/// on and its fallbacks. Primary providers only decide the hold; a fallback never does.
+/// </summary>
+public static class QuotaSpecs
+{
+    public static QuotaStateSpec For(WorkflowConfig config, WorkflowState state)
+    {
+        var roles = new List<QuotaRoleSpec>();
+
+        void AddRole(string roleKey)
+        {
+            if (!config.Roles.TryGetValue(roleKey, out var role)) return;
+            var family = QuotaFamily.Of(role.Provider);
+            roles.Add(new QuotaRoleSpec(roleKey, family is null ? [] : [family], role.EffectiveOnQuotaOut,
+                (role.Fallbacks ?? []).Select(f => QuotaFamily.Of(f.Provider)).ToList()));
+        }
+
+        foreach (var step in state.Steps ?? [])
+        {
+            var slots = step.GetEffectiveSlots();
+            if (slots.Count > 0)
+            {
+                // Slots and candidates are their own fallback: held only when every family in the chain is out.
+                var families = slots.SelectMany(s => s.Candidates).Select(c => QuotaFamily.Of(c.Provider))
+                    .Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
+                roles.Add(new QuotaRoleSpec(step.Role, families, QuotaPolicy.Wait, [], Chain: true));
+                foreach (var ev in slots.Select(s => s.Evaluator).Where(e => e is not null))
+                    AddRole(ev!.Role);
+            }
+            else AddRole(step.Role);
+        }
+
+        if (state.GateCheck is not null) AddRole(state.GateCheck.Role);
+        foreach (var opt in state.OptionalSteps ?? []) AddRole(opt.Role);
+        if (string.Equals(state.GateType, GateTypes.SystemMerge, StringComparison.OrdinalIgnoreCase)
+            && config.MergeResolution is { } merge)
+            AddRole(merge.Role);
+
+        return new QuotaStateSpec(state.Name, roles);
+    }
+
+    /// <summary>The families a state's primary roles draw on, for deciding which quota rows to load.</summary>
+    public static IReadOnlyList<string> Families(WorkflowConfig config) =>
+        config.States.Values.SelectMany(s => For(config, s).Roles).SelectMany(r => r.Families)
+            .Distinct(StringComparer.Ordinal).ToList();
+}

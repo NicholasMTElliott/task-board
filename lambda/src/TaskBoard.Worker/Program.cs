@@ -303,8 +303,17 @@ if (dockerMode)
 builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
 {
     var executors = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase);
+    var quotaStore = sp.GetRequiredService<TaskBoard.Board.Quota.PgHarnessQuota>();
+    var quotaAccounts = sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>();
+    var quotaLog = sp.GetRequiredService<ILoggerFactory>().CreateLogger<QuotaTrackingExecutor>();
     foreach (var (provider, type) in executorTypes)
-        executors[provider] = (IAgentExecutor)sp.GetRequiredService(type);
+    {
+        var executor = (IAgentExecutor)sp.GetRequiredService(type);
+        // P4-3: every Claude and Codex executor (the stub standing in for them too) records usage-window limits.
+        executors[provider] = TaskBoard.Board.Quota.QuotaFamily.Of(provider) is { } family
+            ? new QuotaTrackingExecutor(executor, family, quotaStore, quotaAccounts, quotaLog)
+            : executor;
+    }
     return new AgentExecutorResolver(executors);
 });
 
@@ -422,6 +431,11 @@ builder.Services.AddSingleton<MetricsRunner>();
 // Steps/attempts/evidence live next to the DB board.
 builder.Services.AddSingleton<PgStepStore>();
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+// P4-3 quota: account labels from config, the quota rows, the owner's decisions, and the hold rule the poller asks.
+builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
+builder.Services.AddSingleton<IQuotaGate, QuotaGateService>();
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
 // After a takeover, stop the dead worker's containers. Only when Docker is there.

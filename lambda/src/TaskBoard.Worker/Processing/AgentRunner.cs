@@ -1429,12 +1429,25 @@ public sealed partial class AgentRunner(
             try
             {
                 var rateLimitPrefix = BuildCommentPrefix(state, workflowConfig, agentIdentity);
-                var rateLimitComment = $"{rateLimitPrefix}\n\n" +
-                    $"**Rate limited**: the card stays in **{targetCard.ColumnId}** and runs again when the limit resets, or on another worker.\n\n" +
-                    $"This is not a problem with the ticket — the agent's usage limit was reached.";
-                // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time.
+                var signal = rateLimitEx.Signal;
+                var rateLimitComment = signal is null
+                    ? $"{rateLimitPrefix}\n\n" +
+                      $"**Rate limited**: the card stays in **{targetCard.ColumnId}** and is tried again in a few minutes.\n\n" +
+                      "This is not a problem with the ticket: the provider asked for a pause."
+                    : $"{rateLimitPrefix}\n\n" +
+                      $"**{TaskBoard.Board.Quota.QuotaFamily.Display(signal.Family)} usage limit reached** " +
+                      (signal.ResetsAt is { } resets
+                          ? $"(resets {resets.ToLocalTime():ddd d MMM, HH:mm}). "
+                          : "(the reset time is not known; it is tried again later). ") +
+                      $"The card stays in **{targetCard.ColumnId}** and waits. Other cards keep running.\n\n" +
+                      "This is not a problem with the ticket: the agent's usage limit was reached.";
+                // kind:rate_limit_notice: status notice; one per card, moved to the bottom each time. The one event line the
+                // CLI printed is kept (redacted, cut) so the first real occurrence can become a test fixture.
                 await PostEventAsync(new CardEvent(cardId, CardEventKind.RateLimitNotice, rateLimitComment,
-                    ReplaceKey: CardEventKind.RateLimitNotice), cancellationToken);
+                    ReplaceKey: CardEventKind.RateLimitNotice,
+                    Data: signal?.Evidence is { Length: > 0 } evidence
+                        ? new Dictionary<string, string> { ["rate_limit_event"] = evidence }
+                        : null), cancellationToken);
             }
             catch (Exception restoreEx)
             {
