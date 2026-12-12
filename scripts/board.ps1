@@ -211,12 +211,16 @@ switch ($Action) {
         Invoke-ComposeChecked 'Starting Postgres' @('up', '-d', '--wait', 'postgres')
         # First slot after the API stops: the API never runs against a changed password.
         Write-Step 'Checking the database password'
-        # Grafana is tolerated: it keeps running, and needs `docker compose -p task-board up -d grafana` afterwards
-        # to pick up the secret (see the hint below).
+        # Grafana is tolerated: it keeps running, and needs `pwsh scripts/grafana-password.ps1 up` afterwards
+        # to pick up the secret (see the hint below). This script never starts Grafana.
         & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'db-password.ps1') ensure -Tolerate aiboard-grafana
         if ($LASTEXITCODE -ne 0) { Stop-Script 'The database password is not in place. Fix the message above and run again.' }
         if ((& docker inspect aiboard-grafana --format '{{.State.Running}}' 2>$null) -eq 'true') {
-            Write-Host '    Grafana is running. If its dashboards show a database error, recreate it: docker compose -p task-board up -d grafana' -ForegroundColor Yellow
+            Write-Host '    Grafana is running. If its dashboards show a database error, recreate it: pwsh scripts/grafana-password.ps1 up' -ForegroundColor Yellow
+        }
+        $grafanaAdminFile = if ([string]::IsNullOrWhiteSpace($env:AIBOARD_GRAFANA_ADMIN_FILE)) { Join-Path $HOME '.aiboard/grafana-admin' } else { $env:AIBOARD_GRAFANA_ADMIN_FILE }
+        if (-not (Test-Path -LiteralPath $grafanaAdminFile -PathType Leaf)) {
+            Write-Host '    Grafana has no admin password file yet. Give it one (it signs in as admin/admin until then): pwsh scripts/grafana-password.ps1 ensure, then up' -ForegroundColor Yellow
         }
         Invoke-ComposeChecked 'Migrations' @('run', '--rm', 'migrate')
         Invoke-ComposeChecked 'Starting the API' @('up', '-d', '--wait', '--wait-timeout', '120', 'api')

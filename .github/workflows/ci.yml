@@ -32,6 +32,10 @@ jobs:
       - name: Prove db-password.ps1 (fresh volume, lost file, rotate, no leaks)
         shell: pwsh
         run: pwsh scripts/test-db-password.ps1 -SecretPath "$env:AIBOARD_DB_PASSWORD_FILE"
+      # Throwaway Grafana containers with their own names, ports and secret file; the compose Grafana is never started.
+      - name: Prove grafana-password.ps1 (fresh volume, admin/admin start, rotate, refusals, no leaks)
+        shell: pwsh
+        run: pwsh scripts/test-grafana-password.ps1
       - name: Set the password and migrate
         run: |
           pwsh scripts/db-password.ps1 ensure
