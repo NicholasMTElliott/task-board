@@ -39,7 +39,14 @@ var promptRootArg = PreParseArg(normalisedArgs, "--prompt-root");
 //   3. --config <path>      (explicit operator override)
 //   4. environment variables
 //   5. CLI args             (highest)
-var builder = Host.CreateApplicationBuilder(args);
+// The content root is the exe dir, so the host's own defaults never read the cwd's appsettings*.json
+// (a target repo's file would otherwise be parsed, even though its sources are cleared below).
+var exeDir = AppContext.BaseDirectory;
+var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+{
+    Args = args,
+    ContentRootPath = exeDir,
+});
 
 // Discard the default sources added by CreateApplicationBuilder so we can
 // re-add JSON files in the precise order documented above. Env vars and CLI
@@ -61,7 +68,6 @@ builder.Logging.AddSimpleConsole(options =>
 });
 
 var envName = builder.Environment.EnvironmentName;
-var exeDir = AppContext.BaseDirectory;
 var cwd = Directory.GetCurrentDirectory();
 
 // Layer 1 — EXE-dir defaults (lowest precedence)
@@ -71,6 +77,23 @@ AddJsonLayer(Path.Combine(exeDir, "appsettings.user.json"));
 
 // Layer 2 — project-tracked config under cwd/.aiboard/
 var cwdAiboardDir = Path.Combine(cwd, ".aiboard");
+
+// Repo-tracked config guard (P3-5): runs before the files are loaded, so an invalid or refused file gives
+// a clean message and nothing connects with repo-supplied settings. The user file is guarded only when git
+// tracks it or does not ignore it.
+{
+    var trackedProblems = ConfigLayerGuard.Check(Path.Combine(cwdAiboardDir, "appsettings.json"))
+        .Concat(ConfigLayerGuard.CheckUserFile(Path.Combine(cwdAiboardDir, "appsettings.user.json"), cwd))
+        .ToList();
+    if (trackedProblems.Count > 0)
+    {
+        foreach (var problem in trackedProblems)
+            Console.Error.WriteLine(problem);
+        Environment.ExitCode = 1;
+        return;
+    }
+}
+
 AddJsonLayer(Path.Combine(cwdAiboardDir, "appsettings.json"));
 AddJsonLayer(Path.Combine(cwdAiboardDir, "appsettings.user.json"));
 
@@ -109,18 +132,6 @@ configSources.Add($"  cli    command-line arguments  [{(args.Length == 0 ? "none
         foreach (var message in report.RemovedFlags.Values)
             Console.Error.WriteLine($"  {message}");
         Console.Error.WriteLine("Run 'aiboard --help' for the full list of recognised flags.");
-        Environment.ExitCode = 1;
-        return;
-    }
-}
-
-// ── Repo-tracked config guard (P3-5): before init, so nothing connects with repo-supplied settings. ──
-{
-    var trackedProblems = ConfigLayerGuard.Check(Path.Combine(cwdAiboardDir, "appsettings.json"));
-    if (trackedProblems.Count > 0)
-    {
-        foreach (var problem in trackedProblems)
-            Console.Error.WriteLine(problem);
         Environment.ExitCode = 1;
         return;
     }

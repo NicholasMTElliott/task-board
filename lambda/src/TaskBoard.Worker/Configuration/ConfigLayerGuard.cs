@@ -53,6 +53,84 @@ public static class ConfigLayerGuard
         return problems;
     }
 
+    /// <summary>
+    /// Applies the same allowlist to <c>.aiboard/appsettings.user.json</c> when git tracks it or does not
+    /// ignore it (an agent's commit or a clone could then carry it). Ignored and untracked = the owner's
+    /// private file, unguarded. Not a git repository = unguarded. A git repository whose state git cannot
+    /// report fails closed.
+    /// </summary>
+    /// <param name="gitExecutable">Test seam: the git program to run.</param>
+    public static IReadOnlyList<string> CheckUserFile(string userFilePath, string cwd, string gitExecutable = "git")
+    {
+        if (!File.Exists(userFilePath))
+            return Array.Empty<string>();
+        if (!IsInsideGitRepo(cwd))
+            return Array.Empty<string>();
+
+        var tracked = RunGit(gitExecutable, cwd, "ls-files", "--error-unmatch", "--", userFilePath);
+        if (tracked is null)
+            return new[] { FailClosed(userFilePath) };
+        if (tracked == 0)
+            return Check(userFilePath);
+        if (tracked != 1)
+            return new[] { FailClosed(userFilePath) };
+
+        var ignored = RunGit(gitExecutable, cwd, "check-ignore", "-q", "--", userFilePath);
+        return ignored switch
+        {
+            0 => Array.Empty<string>(),
+            1 => Check(userFilePath),
+            _ => new[] { FailClosed(userFilePath) },
+        };
+    }
+
+    private static string FailClosed(string path) =>
+        $"{path} exists in a git repository and git could not say whether it is tracked or ignored, " +
+        "so its settings were not loaded. Fix git (or add the file to .gitignore) and run again.";
+
+    private static bool IsInsideGitRepo(string dir)
+    {
+        for (var d = new DirectoryInfo(dir); d is not null; d = d.Parent)
+        {
+            var dotGit = Path.Combine(d.FullName, ".git");
+            if (Directory.Exists(dotGit) || File.Exists(dotGit))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Exit code of a git command, or null when it could not run or did not finish.</summary>
+    private static int? RunGit(string gitExecutable, string cwd, params string[] args)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(gitExecutable)
+            {
+                WorkingDirectory = cwd,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p is null) return null;
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(30_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                return null;
+            }
+            Task.WaitAll(outTask, errTask);
+            return p.ExitCode;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            return null;
+        }
+    }
+
     private static IEnumerable<string> LeafKeys(IConfiguration section)
     {
         foreach (var child in section.GetChildren())

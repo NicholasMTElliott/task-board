@@ -96,6 +96,22 @@ public class GitWorkspaceManagerWorktreeRaceTests : IDisposable
         Assert.Equal(["-c", "core.eol=lf", "worktree", "add", path, "left-behind-3"], args);
     }
 
+    /// <summary>L1: <c>--detach</c> comes right after <c>add</c> in the check's checkout; it is not the path.</summary>
+    [Fact]
+    public async Task PrepareRetry_DetachedAdd_TakesThePathNotTheOption()
+    {
+        var path = Path.Combine(_repoRoot + "-worktrees", "retry-4");
+        Directory.CreateDirectory(path);
+
+        string[] original = ["-c", "core.eol=lf", "worktree", "add", "--detach", path, "HEAD"];
+        var args = await GitWorkspaceManager.PrepareRetryAsync(_repoRoot, original, CancellationToken.None);
+
+        Assert.Equal(original, args); // no -b: nothing to rewrite
+        Assert.False(Directory.Exists(path)); // the half-made directory was cleared, not "--detach"
+        Assert.Equal(path, GitWorkspaceManager.WorktreeAddPath(["worktree", "add", "--detach", path, "HEAD"]));
+        Assert.Equal(path, GitWorkspaceManager.WorktreeAddPath(["worktree", "add", "-b", "x", path, "HEAD"]));
+    }
+
     /// <summary>The step-check checkout (config-prefixed) shares the per-repository worktree gate with candidate setup.</summary>
     [Fact]
     public async Task ConfigPrefixedAdds_RunningWithCandidateSetup_NeverFail()

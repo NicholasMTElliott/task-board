@@ -107,29 +107,12 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(checkout)!);
-            // LF checkout regardless of the host's autocrlf, so `git status` inside the container is clean.
-            await GitWorkspaceManager.RunWorktreeGitAsync(
-                repoPath, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "worktree", "add", "--detach", checkout, commitSha], ct);
+            await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, WorktreeAddArgs(checkout, commitSha), ct);
 
             try { mountSet = await DockerCheckMounts.BuildAsync(checkout, logger, ct); }
             catch (InvalidOperationException ex) { return new CheckResult("error", null, "The check could not run: " + ex.Message); }
 
-            string[] args =
-            [
-                "run", "--rm", "--name", container,
-                "--network", "none",
-                "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges",
-                "--pids-limit", "512",
-                .. (string.IsNullOrWhiteSpace(options.CheckMemory) ? Array.Empty<string>() : ["--memory", options.CheckMemory]),
-                .. (string.IsNullOrWhiteSpace(options.CheckCpus) ? Array.Empty<string>() : ["--cpus", options.CheckCpus]),
-                .. mountSet!.Mounts.SelectMany(m => new[] { "-v", $"{m.HostPath}:{m.ContainerPath}{(m.ReadOnly ? ":ro" : "")}" }),
-                .. mountSet.Environment.SelectMany(kv => new[] { "-e", $"{kv.Key}={kv.Value}" }),
-                "-w", "/workspace",
-                "--entrypoint", "sh",
-                options.CheckImage,
-                "-lc", checkCommand,
-            ];
+            var args = BuildArgs(options, container, mountSet!, checkCommand);
 
             logger.LogInformation("Running step check in {Container} at {Sha}: {Command}", container, commitSha, checkCommand);
             var (exit, stdout, stderr) = await Run("docker", args, checkout, options.CheckTimeoutSeconds, ct);
@@ -167,6 +150,35 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
             catch { /* best effort */ }
         }
     }
+
+    /// <summary>
+    /// The check's detached worktree. LF checkout regardless of the host's autocrlf, so <c>git status</c> inside
+    /// the container is clean; absolute gitdir paths, so the container's <c>.git</c> override (and the gitfile
+    /// parser) never meet a relative path from a host with <c>worktree.useRelativePaths</c>.
+    /// </summary>
+    internal static string[] WorktreeAddArgs(string checkout, string commitSha) =>
+    [
+        "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "worktree.useRelativePaths=false",
+        "worktree", "add", "--detach", checkout, commitSha,
+    ];
+
+    /// <summary>The <c>docker run</c> arguments of a check: no network, no capabilities, limits, git mounts and env.</summary>
+    internal static string[] BuildArgs(StepLoopOptions options, string container, CheckMountSet mountSet, string checkCommand) =>
+    [
+        "run", "--rm", "--name", container,
+        "--network", "none",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", "512",
+        .. (string.IsNullOrWhiteSpace(options.CheckMemory) ? Array.Empty<string>() : ["--memory", options.CheckMemory]),
+        .. (string.IsNullOrWhiteSpace(options.CheckCpus) ? Array.Empty<string>() : ["--cpus", options.CheckCpus]),
+        .. mountSet.Mounts.SelectMany(m => new[] { "-v", $"{m.HostPath}:{m.ContainerPath}{(m.ReadOnly ? ":ro" : "")}" }),
+        .. mountSet.Environment.SelectMany(kv => new[] { "-e", $"{kv.Key}={kv.Value}" }),
+        "-w", "/workspace",
+        "--entrypoint", "sh",
+        options.CheckImage,
+        "-lc", checkCommand,
+    ];
 
     private static bool LooksLikeDockerError(string stderr) =>
         stderr.Contains("docker", StringComparison.OrdinalIgnoreCase)

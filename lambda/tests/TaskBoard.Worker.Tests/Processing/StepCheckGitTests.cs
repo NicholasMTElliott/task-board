@@ -67,7 +67,9 @@ public class StepCheckGitTests : IDisposable
         var sha = TestGitHelper.RunGitSyncWithOutput(_repo, "rev-parse", "HEAD");
 
         var result = await Runner().RunAsync(_repo, sha,
-            "git rev-parse HEAD && git status --porcelain && git log -1 --format=%s", "t1", CancellationToken.None);
+            "git rev-parse HEAD && git status --porcelain && git log -1 --format=%s" +
+            // The repo has core.autocrlf=true: without the LF override the checkout would hold CRs.
+            " && ! grep -q \"$(printf '\\r')\" a.txt", "t1", CancellationToken.None);
 
         Assert.True(result.Status == "pass", $"{result.Status}: {result.Output}");
         // sha, then (empty porcelain), then the subject: exactly two lines.
@@ -85,13 +87,14 @@ public class StepCheckGitTests : IDisposable
             "git -c user.name=x -c user.email=x@x commit --allow-empty -m nope", "t2", CancellationToken.None);
 
         Assert.Equal("fail", result.Status);
+        Assert.Contains("read-only file system", result.Output, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(sha, TestGitHelper.RunGitSyncWithOutput(_repo, "rev-parse", "HEAD"));
     }
 
     [Fact]
-    public async Task UnreadableGitfile_IsAnError_NotAVerdict()
+    public async Task BuildAsync_RefusesAWorktreeWhoseGitfileIsUnreadable()
     {
-        // BuildAsync refuses a worktree whose .git file isn't a gitfile.
+        // BuildAsync refuses a worktree whose .git file isn't a gitfile; RunAsync turns that into a "error" result.
         var dir = Path.Combine(Path.GetTempPath(), "aiboard-nogit-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
         try

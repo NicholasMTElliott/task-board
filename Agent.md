@@ -97,7 +97,7 @@ Local setup: `pwsh scripts/start.ps1 -Workspace <repo>` (see [QUICKSTART.md](QUI
 Sources merge to produce the runtime configuration. **Later overrides earlier on key collision.**
 
 1. **Worker binary directory**: `appsettings.json`, `appsettings.{Environment}.json`, `appsettings.user.json` (committed defaults, then machine-local).
-2. **`./.aiboard/`** under the process working directory (not the `--workspace` repo): `appsettings.json`, then `appsettings.user.json`. Per-project config; wins over the binary directory. The tracked `.aiboard/appsettings.json` is guarded: it may set only `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds` and `GitTimeoutSeconds`. Any other key stops startup with a message naming the file and key (a repository's agents can edit that file). Put other settings in `.aiboard/appsettings.user.json` (untracked) or the worker's own `appsettings.json`.
+2. **`./.aiboard/`** under the process working directory (not the `--workspace` repo): `appsettings.json`, then `appsettings.user.json`. Per-project config; wins over the binary directory. The tracked `.aiboard/appsettings.json` is guarded: it may set only `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds` and `GitTimeoutSeconds`. Any other key stops startup with a message naming the file and key (a repository's agents can edit that file). Put other settings in `.aiboard/appsettings.user.json` (untracked) or the worker's own `appsettings.json`. The user file is held to the same allowlist whenever git tracks it or does not ignore it (and startup stops if the working directory is a git repository and git cannot say which); keep it in `.gitignore`. The worker itself never stages anything under `.aiboard/` in its commits, and restores a tracked `.aiboard/` file that an agent changed.
 3. **`--config <path>`**: explicit override file (must exist).
 4. **Environment variables**: standard .NET provider (e.g. `DbBoard__Project=my-project`).
 5. **CLI flags**: highest precedence (`--card-id`, `--board-id`, `--mode`, `--workspace`, `--state`, `--since`).
@@ -110,6 +110,7 @@ Edit the project's `.aiboard/` files, not the binary directory's `appsettings.js
 |---|---|
 | Project key, workflow shape (states, roles, transitions) | `./.aiboard/` (project-local) |
 | Personal LLM API keys / tokens | `appsettings.user.json` (machine-local, gitignored) |
+| Security-relevant keys (`DockerAgents:*`, `Database:*`, `AgentExecutor`, gateways) | `./.aiboard/appsettings.user.json` (untracked and ignored) or the worker's own `appsettings.json`; never the tracked `.aiboard/appsettings.json` |
 
 If the worker can't find a required value (e.g. `DbBoard:Project`), the failure message names the key to set. There are no silent defaults.
 
@@ -863,7 +864,7 @@ Facts that hold regardless:
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `No agent executor registered for provider 'X'` | The provider key in `workflow.json` doesn't match a registered executor, or its prerequisite (Docker / CLI / image) is missing. | `--mode validation` lists what's available. Build the sandbox image; check `AgentExecutor`. |
-| `DbBoard:Project` or `Database:ConnectionString` missing | Required config not in any source. | Set in `.aiboard/appsettings.json` or via env (`DbBoard__Project`). |
+| `DbBoard:Project` or `Database:ConnectionString` missing | Required config not in any source. | Set `DbBoard:Project` in `.aiboard/appsettings.json`; set `Database:ConnectionString` in `.aiboard/appsettings.user.json` or via env (`Database__ConnectionString`). |
 | Flyway migration aborts with "cannot change name of view column" | A `CREATE OR REPLACE VIEW` is reordering columns. | Add `DROP VIEW IF EXISTS <name>;` immediately before it. |
 | Card shows "Agent working" but nothing runs | The worker died while holding the card. | Nothing to do: the lease ends within 2 minutes and the card runs again from the same column. The board refuses manual moves of a working card until then. |
 | `ApplicationException: rate limited` then retry | Rate limit detected from CLI stderr or stdout (`AgentCli`). | Wait — `PollingRunner` backs off 30 min. |

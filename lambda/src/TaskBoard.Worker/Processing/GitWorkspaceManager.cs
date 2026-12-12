@@ -187,9 +187,10 @@ public sealed class GitWorkspaceManager(
     internal static async Task<string[]> PrepareRetryAsync(string repoPath, string[] fullArgs, CancellationToken ct)
     {
         var (prefix, args) = SplitConfigPrefix(fullArgs);
-        if (args[1] != "add" || args.Length < 3) return fullArgs;
+        if (args.Length < 3 || args[1] != "add") return fullArgs;
 
-        var path = args[2];
+        var path = WorktreeAddPath(args);
+        if (path is null) return fullArgs;
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch (IOException) { }
         try { await RunGitAsync(repoPath, ["worktree", "prune"], ct); }
         catch (GitOperationException) { /* best effort; the retry reports a persistent failure */ }
@@ -199,6 +200,18 @@ public sealed class GitWorkspaceManager(
         var branch = args[b + 1];
         if (!await RefExistsAsync(repoPath, "refs/heads/" + branch, ct)) return fullArgs;
         return [.. prefix, "worktree", "add", path, branch];
+    }
+
+    /// <summary>The path of <c>worktree add</c>: the first argument after <c>add</c> that is not an option or an option's value.</summary>
+    internal static string? WorktreeAddPath(string[] args)
+    {
+        for (var i = 2; i < args.Length; i++)
+        {
+            if (args[i] is "-b" or "-B") { i++; continue; }
+            if (args[i].StartsWith('-')) continue;
+            return args[i];
+        }
+        return null;
     }
 
     /// <summary>Ref-only existence check (<c>git show-ref --verify</c>): reads one ref, takes no worktree state.</summary>
@@ -697,7 +710,7 @@ public sealed class GitWorkspaceManager(
     public async Task CommitMergeAsync(
         string repoPath, string defaultBranch, string branchName, CancellationToken cancellationToken)
     {
-        await RunGitAsync(repoPath, ["add", "."], cancellationToken);
+        await StageWorkAsync(repoPath, logger, cancellationToken);
         var message = $"Merge origin/{defaultBranch} into {branchName}";
         await SecretTripwire.GuardCommitAsync(repoPath, message, cancellationToken);
         await RunGitAsync(repoPath, ["commit", "-m", message], cancellationToken);
@@ -1333,11 +1346,64 @@ public sealed class GitWorkspaceManager(
 
     // ── Common git operations ────────────────────────────────────────
 
+    /// <summary>
+    /// Stages the agent's work for a worker commit. Nothing new under <c>.aiboard/</c> is ever staged: it holds the
+    /// worker's own per-run files and repo-tracked config, and an agent must not be able to commit a file there
+    /// (e.g. <c>.aiboard/appsettings.user.json</c>). A tracked file under <c>.aiboard/</c> that the agent
+    /// modified or deleted is restored from the index first (the index equals HEAD outside a merge, and holds
+    /// the merged text during one), and a warning names the paths. Paths with unmerged entries are staged
+    /// explicitly so a conflict resolution can still complete.
+    /// </summary>
+    /// <returns>The tracked <c>.aiboard/</c> paths that were restored.</returns>
+    internal static async Task<IReadOnlyList<string>> StageWorkAsync(
+        string repoPath, ILogger logger, CancellationToken cancellationToken)
+    {
+        var unmerged = (await ListNulPathsAsync(repoPath, ["ls-files", "-u", "-z", "--", ".aiboard"], cancellationToken))
+            .Select(entry => entry[(entry.IndexOf('\t') + 1)..])
+            .ToHashSet(StringComparer.Ordinal);
+        var changed = (await ListNulPathsAsync(repoPath, ["ls-files", "-m", "-d", "-z", "--", ".aiboard"], cancellationToken))
+            .Where(p => !unmerged.Contains(p))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (changed.Count > 0)
+        {
+            await RunGitAsync(repoPath, ["checkout", "--", .. changed.Select(p => ":(literal)" + p)], cancellationToken);
+            logger.LogWarning(
+                "Restored tracked file(s) under .aiboard/ that the agent changed in {Repo}: {Paths}",
+                repoPath, string.Join(", ", changed));
+        }
+
+        // An exclude pathspec makes `git add` exit 1 when .aiboard/ is ignored, so stage everything and take
+        // back whatever new .aiboard/ entry the add put in the index.
+        var before = (await ListNulPathsAsync(repoPath, ["ls-files", "-z", "--", ".aiboard"], cancellationToken))
+            .ToHashSet(StringComparer.Ordinal);
+        await RunGitAsync(repoPath, ["add", "-A"], cancellationToken);
+        var added = (await ListNulPathsAsync(repoPath, ["ls-files", "-z", "--", ".aiboard"], cancellationToken))
+            .Where(p => !before.Contains(p))
+            .ToList();
+        if (added.Count > 0)
+            await RunGitAsync(repoPath, ["rm", "--cached", "-q", "-f", "--", .. added.Select(p => ":(literal)" + p)], cancellationToken);
+        if (unmerged.Count > 0)
+            await RunGitAsync(repoPath, ["add", "--", .. unmerged.Select(p => ":(literal)" + p)], cancellationToken);
+        return changed;
+    }
+
+    private static async Task<List<string>> ListNulPathsAsync(
+        string repoPath, string[] args, CancellationToken cancellationToken)
+    {
+        var (_, stdout, _) = await RunGitAsync(repoPath, args, cancellationToken);
+        return stdout.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(p => p.Trim('\r', '\n'))
+            .Where(p => p.Length > 0)
+            .ToList();
+    }
+
     public async Task CommitAsync(
         string repoPath, string message, CancellationToken cancellationToken)
     {
         logger.LogInformation("Committing changes in {Repo}", repoPath);
-        await RunGitAsync(repoPath, ["add", "."], cancellationToken);
+        await StageWorkAsync(repoPath, logger, cancellationToken);
 
         // Apply mode-bit manifest after staging so paths exist in the index,
         // before commit so the index entries we just touched land in the commit.
