@@ -40,8 +40,21 @@ services:
     restart: "no"
 
   grafana:
-    image: grafana/grafana:latest
+    # Pinned by digest (Grafana 13.4.0, the image the owner's board runs; recorded 2026-12-11). To move to a newer image, pull it,
+    # read its digest (`docker image inspect grafana/grafana:<tag> --format '{{index .RepoDigests 0}}'`) and change it here.
+    image: grafana/grafana@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     container_name: aiboard-grafana
+    # Not started by a bare `docker compose up`: scripts/grafana-password.ps1 up starts it (naming it also enables the profile).
+    profiles: ["metrics"]
+    # The image's run.sh turns GF_..__FILE into a variable with `export VAR="$(cat FILE)"`, which does not stop when the file is
+    # missing (Docker then makes a folder at the mount): Grafana would start with an empty password and fall back to admin/admin.
+    # This guard stops the container first. The entrypoint of the pinned image is /run.sh; check it when the digest changes.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        [ -f /run/secrets/grafana_admin ] && [ -s /run/secrets/grafana_admin ] || { echo "grafana_admin is missing, empty or a folder: run pwsh scripts/grafana-password.ps1 up" >&2; exit 1; }
+        exec /run.sh
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,14 +63,19 @@ services:
       - "[::1]:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      # The admin password is a file (scripts/grafana-password.ps1). Grafana only reads it when it creates its database on a
+      # new volume; scripts/grafana-password.ps1 applies it to a volume that already exists. A missing file stops Grafana
+      # from starting; it never falls back to admin/admin.
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin
       GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     secrets:
       - db_password
+      - grafana_admin
 
   # Build-only service for the agent sandbox image.
   # Run: docker compose --profile build build agent-sandbox
@@ -302,6 +320,8 @@ networks:
 secrets:
   db_password:  # the owner's database password; see scripts/db-password.ps1
     file: ${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}  # default = the owner file, so a bare compose command reads the same file the scripts create
+  grafana_admin:  # Grafana's admin password; created and applied by scripts/grafana-password.ps1
+    file: ${AIBOARD_GRAFANA_ADMIN_FILE:-${USERPROFILE:-${HOME}}/.aiboard/grafana-admin}
   claude_token:  # the owner's Claude setup token (claude.env format); read only by model-gw
     file: ${AIBOARD_CLAUDE_TOKEN_FILE:-${USERPROFILE:-${HOME}}/.aiboard/claude.env}
   model_gw_key:  # signs the per-run tokens the worker issues and model-gw checks; created by scripts/egress-proxy.ps1
