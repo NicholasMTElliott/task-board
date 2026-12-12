@@ -15,7 +15,7 @@ namespace TaskBoard.Worker.Tests.Clients;
 /// internet, nothing of the owner's stack: every container and network here is named aiboard-test-tool-*. Without Docker or the
 /// images the tests return early; AIBOARD_TEST_REQUIRE_DOCKER=1 (CI) makes that a failure instead.
 /// </summary>
-public sealed class ToolStackFixture : IAsyncLifetime
+public class ToolStackFixture : IAsyncLifetime
 {
     public static bool Required => Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DOCKER") == "1";
 
@@ -28,14 +28,15 @@ public sealed class ToolStackFixture : IAsyncLifetime
     public string Why { get; private set; } = "";
 
     private readonly string _id = Guid.NewGuid().ToString("N")[..8];
-    private string N(string what) => $"aiboard-test-tool-{what}-{_id}";
+    protected string N(string what) => $"aiboard-test-tool-{what}-{_id}";
     public string Root { get; private set; } = "";
     public string ToolGatewayName => N("gw");
     public string OriginName => N("origin");
     public string ProxyName => N("proxy");
     public string FakeName => N("fake");
-    private readonly List<string> _containers = [];
-    private readonly List<string> _networks = [];
+    protected readonly List<string> _containers = [];
+    protected readonly List<string> _networks = [];
+    public string ReaderKeyFile { get; private set; } = "";
     public string ModelKeyFile { get; private set; } = "";
     public string ToolsKeyFile { get; private set; } = "";
     public string AgentsNetwork => N("agents");
@@ -59,16 +60,23 @@ public sealed class ToolStackFixture : IAsyncLifetime
             throw new InvalidOperationException("AIBOARD_TEST_REQUIRE_DOCKER=1 but the tool stack test setup is not usable: " + Why);
     }
 
-    public async Task DisposeAsync()
+    public virtual async Task DisposeAsync()
     {
         foreach (var c in _containers) await Docker("rm", "-f", "-v", c);
         foreach (var n in _networks) await Docker("network", "rm", n);
         try { if (Root.Length > 0 && Directory.Exists(Root)) Directory.Delete(Root, recursive: true); } catch { }
     }
 
-    private static string Host(string path) => DockerMountBuilderBase.NormalizeHostPath(path);
+    protected static string Host(string path) => DockerMountBuilderBase.NormalizeHostPath(path);
 
-    private async Task<string> Run(string what, params string[] args)
+    /// <summary>The egress proxy of this stack. The default only records and refuses (P3-3); the red-team stack runs the shipped squid.</summary>
+    protected virtual async Task<string> StartProxyAsync(string fixtures) =>
+        await StartContainer(ProxyName, ["--network", N("agents"), "--network-alias", "egress-proxy", "-v", $"{Host(Path.Combine(fixtures, "recording-proxy"))}:/f:ro", "--entrypoint", "node"], ClaudeImage, "/f/server.js");
+
+    /// <summary>Called once the stack is healthy; a non-empty result is a setup failure.</summary>
+    protected virtual Task<string> StartExtrasAsync() => Task.FromResult("");
+
+    protected async Task<string> Run(string what, params string[] args)
     {
         var (code, _, err) = await Docker(args);
         return code == 0 ? "" : $"{what} failed: {err.Trim()}";
@@ -90,7 +98,7 @@ public sealed class ToolStackFixture : IAsyncLifetime
         Directory.CreateDirectory(keys);
         ModelKeyFile = WriteFile(keys, "model-gw.key", RunTokenKeyFile.Generate());
         ToolsKeyFile = WriteFile(keys, "tools.key", RunTokenKeyFile.Generate());
-        var readerKey = WriteFile(keys, "web-reader.key", RunTokenKeyFile.Generate());
+        var readerKey = ReaderKeyFile = WriteFile(keys, "web-reader.key", RunTokenKeyFile.Generate());
         var claudeEnv = WriteFile(keys, "claude.env", "CLAUDE_CODE_OAUTH_TOKEN=tool-stack-dummy-real-token-0123456789\n");
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(keys, (UnixFileMode)0b111_101_101);
@@ -112,12 +120,13 @@ public sealed class ToolStackFixture : IAsyncLifetime
                 "-v", $"{Host(claudeEnv)}:/run/secrets/claude_token:ro", "-v", $"{Host(ModelKeyFile)}:/run/secrets/model_gw_key:ro"], ModelGwImage) is { Length: > 0 } m) return m;
         if (await Run("model gateway network", "network", "connect", "--alias", AgentRunProfile.ModelGatewayHost, N("agents"), ModelGwName) is { Length: > 0 } mc) return mc;
 
-        if (await StartContainer(ProxyName, ["--network", N("agents"), "--network-alias", "egress-proxy", "-v", $"{Fx("recording-proxy")}:/f:ro", "--entrypoint", "node"], ClaudeImage, "/f/server.js") is { Length: > 0 } p) return p;
+        if (await StartProxyAsync(fixtures) is { Length: > 0 } p) return p;
 
         if (await StartContainer(OriginName, ["--user", "0", "--network", N("origin"), "--network-alias", "origin.example.test", "-v", $"{Fx("fake-origin")}:/f:ro", "--entrypoint", "node"], ClaudeImage, "/f/server.js") is { Length: > 0 } o) return o;
-        var (sc, subnet, se) = await Docker("network", "inspect", N("origin"), "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}");
-        var originCidr = subnet.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(s => !s.Contains(':'));
-        if (sc != 0 || originCidr is null) return "could not read the origin network subnet: " + se;
+        // P3-4 (A6): only the fixture origin's own address is allowed, not its network: the network's gateway stays blocked, as in production.
+        var (sc, ip, se) = await Docker("inspect", OriginName, "--format", "{{(index .NetworkSettings.Networks \"" + N("origin") + "\").IPAddress}}");
+        var originCidr = ip.Trim().Length > 0 && !ip.Contains(':') ? ip.Trim() + "/32" : null;
+        if (sc != 0 || originCidr is null) return "could not read the origin address: " + se;
 
         if (await StartContainer(ReaderName, ["--network", N("origin"), "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "-e", "ASPNETCORE_ENVIRONMENT=Development", "-e", $"WebReader__TestAllowCidrs__0={originCidr}", "-e", $"WebReader__SearxngUrl=http://{OriginName}:8080",
@@ -140,13 +149,13 @@ public sealed class ToolStackFixture : IAsyncLifetime
             }
             if (!healthy) return $"{name} did not become healthy.";
         }
-        return "";
+        return await StartExtrasAsync();
     }
 
-    private string ModelGwName => N("modelgw");
+    protected string ModelGwName => N("modelgw");
     public string ReaderName => N("reader");
 
-    private async Task<string> StartContainer(string name, string[] flags, string image, params string[] command)
+    protected async Task<string> StartContainer(string name, string[] flags, string image, params string[] command)
     {
         _containers.Add(name);
         var args = new List<string> { "run", "-d", "--name", name };
@@ -156,7 +165,7 @@ public sealed class ToolStackFixture : IAsyncLifetime
         return await Run($"container {name}", [.. args]);
     }
 
-    private static string WriteFile(string dir, string name, string content)
+    protected static string WriteFile(string dir, string name, string content)
     {
         var path = Path.Combine(dir, name);
         File.WriteAllText(path, content);

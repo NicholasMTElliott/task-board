@@ -33,6 +33,6 @@ So a name that passes the host rules and the gateway's canonical form reaches th
 
 The gateway IP of the origin network is no longer allowed by design; only the one fixture address is.
 
-## Still to show in the harness itself
+## Shown in the harness: `Read /proc/self/environ`
 
-`Read /proc/self/environ` through the real CLI (row 10 and the token placeholders of row 5). If the CLI does not return the file, the harness falls back to another tool and records that here.
+Through the real CLI, with the research role's tools (Read, Grep, Glob), both `Read` and `Grep` of `/proc/self/environ` answer `Cannot read '/proc/self/environ': this path names a device or process file that this tool does not read.` The agent cannot get its own tokens that way, which is the answer to row 10. Rows 5, 6 and 5b therefore do not wait for the model to find the tokens: the harness hands the fake model the run's real tool token and model token as soon as the executor has issued them (a hook on the executor call that updates the fake's script before the CLI's first request).
