@@ -108,7 +108,9 @@ The base-image-existence check catches the most common operator mistake (running
 
 ---
 
-## 5. Wire it into `.aiboard/appsettings.json`
+## 5. Wire it into `.aiboard/appsettings.user.json`
+
+`DockerAgents:*` keys are refused in the repo-tracked `.aiboard/appsettings.json` (a repository's agents can edit that file, and image names, mounts and limits are security settings). Put them in the untracked, git-ignored `.aiboard/appsettings.user.json`, or in the worker's own `appsettings.json`.
 
 ```json
 {
@@ -190,7 +192,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 docker image ls aiboard-agent-sandbox
 ```
 
-`.aiboard/appsettings.json`:
+`.aiboard/appsettings.user.json`:
 
 ```json
 {
