@@ -123,7 +123,7 @@ export function App() {
   }, [refreshSoon]);
   const { subscribe } = live;
   useEffect(
-    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0) refreshSoon(); }),
+    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0 || e.quota) refreshSoon(); }),
     [subscribe, refreshSoon],
   );
 
@@ -154,6 +154,22 @@ export function App() {
     const t = setTimeout(refreshVisible, Math.max(LEASE_FLOOR_MS, Date.parse(earliestLease) + LEASE_GRACE_MS - serverNow()));
     return () => clearTimeout(t);
   }, [earliestLease, refreshVisible]);
+
+  // A quota that comes back (or a probe that becomes due) changes nothing in the database until a worker acts, so nothing
+  // notifies: look again just after the earliest "next try" of a waiting card (never sooner than 5 s; once per distinct time).
+  const earliestTry = useMemo(() => {
+    let min: string | null = null;
+    for (const c of cardsFor === project ? cards : []) {
+      const at = c.wait?.nextTryAt;
+      if (at && (min === null || Date.parse(at) < Date.parse(min))) min = at;
+    }
+    return min;
+  }, [cards, cardsFor, project]);
+  useEffect(() => {
+    if (!earliestTry) return;
+    const t = setTimeout(refreshVisible, Math.max(LEASE_FLOOR_MS, Date.parse(earliestTry) + LEASE_GRACE_MS - serverNow()));
+    return () => clearTimeout(t);
+  }, [earliestTry, refreshVisible]);
 
   // Cards that newly need the owner are announced (politely, together). Silent on the first read of a project, on reorders,
   // removals and lease renewals (the ids in the "you" lane didn't change), and for a card the owner just decided on this tab.

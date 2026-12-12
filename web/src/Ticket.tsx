@@ -4,6 +4,7 @@ import { api, type Blocker, type CardSummary, type Column, type DependencyGate }
 import { earlierNote, useNoteDraft, useQuestionDrafts } from "./drafts";
 import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
+import { QuotaDecision } from "./Quota";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { WebSources } from "./WebSources";
@@ -13,7 +14,7 @@ import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
 import { pollMs, useLive } from "./live";
 import { useMinuteClock } from "./useMinuteClock";
 import { serverNow } from "./serverTime";
-import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, whereLine, workingTag, type Chunk } from "./board";
+import { actionsFor, askFor, clock, failedStage, kindOf, laneOf, laneText, outcomeLine, receiptFor, retryStages, splitVerdict, toChunk, waitTag, whereLine, workingTag, type Chunk } from "./board";
 
 type Props = {
   project: string; cardId: string; columns: Column[]; user: string;
@@ -201,12 +202,23 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   }, [loadSoon]);
   const detailRef = useRef(detail);
   detailRef.current = detail;
+  const columnsRef = useRef(columns);
+  columnsRef.current = columns;
+  // The next time a waiting card's quota may be tried: read again just after (never sooner than 5 s from now).
+  const nextTry = detail?.card.wait?.nextTryAt;
+  useEffect(() => {
+    if (!nextTry) return;
+    const t = setTimeout(backgroundVisible, Math.max(5_000, Date.parse(nextTry) + 2_000 - serverNow()));
+    return () => clearTimeout(t);
+  }, [nextTry, backgroundVisible]);
   useEffect(() => {
     const off = subscribe((e) => {
       if (e.type === "reset") return loadSoon();
       if (e.list.includes(cardId) || e.detail.includes(cardId)) return loadSoon();
       const d = detailRef.current;
       if (!d) return;
+      // A quota change (P4-3) matters to a card that waits for one, or sits in a column where an agent picks cards up.
+      if (e.quota && (d.card.wait || columnsRef.current.some((c) => c.name === d.card.column && (c.gateType === "agent_run" || c.gateType === "step_loop")))) return loadSoon();
       const shown = new Set<string>([...d.blockedBy.map((b) => b.id), ...d.children.map((c) => c.id), ...(d.parent ? [d.parent.id] : [])]);
       if (e.list.some((id) => shown.has(id))) loadSoon();
     });
@@ -368,11 +380,28 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
           );
         }
       }
+    } else if (card.wait && lane === "you") {
+      // A quota question (P4-3): wait, or run once on the alternative. Replaces the generic note-and-move form.
+      againAsk = ask;
+      decision = (
+        <>
+          {unconfirmed && <UnconfirmedBanner onRetry={retry} />}
+          <QuotaDecision project={project} cardId={cardId} wait={card.wait} ask={ask} compact={focus} locked={locked}
+            blockReason={blockReason} onSubmit={submitted} onDone={decided} onFailed={refused} />
+        </>
+      );
     } else if (ask) {
       generic = true;
       againAsk = ask;
       // The note stays on screen; only sending waits for a confirmed read.
       if (unconfirmed) decision = <UnconfirmedBanner onRetry={retry} />;
+    }
+    // A card that waits for quota without being asked (policy wait, or no alternative): the status, and what can be done.
+    if (!decision && card.wait && lane === "queued") {
+      decision = (
+        <QuotaDecision project={project} cardId={cardId} wait={card.wait} ask="" compact={focus} locked={locked}
+          onSubmit={submitted} onDone={decided} onFailed={refused} />
+      );
     }
   }
   const showDecide = generic;
@@ -499,7 +528,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       </nav>
 
       <header className="ticket-head">
-        <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : laneText[lane]}</span>
+        <span className={`tag tag-${lane}`}>{lane === "agents" ? workingTag(card, now) : card.wait && lane === "queued" ? waitTag(card.wait) : laneText[lane]}</span>
         <h1 ref={headingRef} tabIndex={-1}>
           <span className="ref">#{card.id}</span> {card.title}
         </h1>
@@ -558,7 +587,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
                     <span className="row-title"><span className="ref">#{c.id}</span> {c.title}</span>
                     {known && childLane && (
                       <span className="row-meta">
-                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known, now) : laneText[childLane]}</span>
+                        <span className={`tag tag-${childLane}`}>{childLane === "agents" ? workingTag(known, now) : known.wait && childLane === "queued" ? waitTag(known.wait) : laneText[childLane]}</span>
                         <span className="row-kind">in {known.column}</span>
                       </span>
                     )}

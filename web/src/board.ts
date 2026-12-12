@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, HistoryEntry, MergeReceipt } from "./api";
+import type { CardSummary, Column, HistoryEntry, MergeReceipt, Wait } from "./api";
 import { serverNow } from "./serverTime";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
@@ -13,6 +13,8 @@ export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
  */
 export function laneOf(card: CardSummary, columns: Column[]): Lane {
   if (card.working) return "agents";
+  // A card waiting for a provider's quota (P4-3): it needs the owner only while they are asked; otherwise it is queued.
+  if (card.wait) return card.wait.needsOwner ? "you" : "queued";
   const column = card.column;
   const c = columns.find((x) => x.name === column);
   if (!c) return "other";
@@ -77,6 +79,10 @@ export function workingTag(card: CardSummary, nowMs: number = serverNow()): stri
 /** Plain-language question the owner answers for a card in their lane. */
 export function askFor(card: CardSummary, columns: Column[] = []): string {
   const c = card.column;
+  if (card.wait?.needsOwner) {
+    const alt = card.wait.substituteProvider ?? "the alternative";
+    return `${card.wait.provider} quota is out${resetPhrase(card.wait)}. Wait, or run this step on ${alt}?`;
+  }
   const canSplit = columns.length === 0 || columns.some((col) => col.name === "Ready for Tasking");
   if (c === "Designed") return isStory(card) && canSplit ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
@@ -330,8 +336,9 @@ export function questionLine(q: NonNullable<CardSummary["question"]>): string {
 }
 
 // Step reviews block an agent mid-task, so they come before end-of-task approvals.
+// A quota question (P4-3) ranks with step reviews: it holds an agent's work, and the answer is quick.
 const urgency = (c: CardSummary) =>
-  c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" ? 2 : 3;
+  c.column === "Error" ? 0 : c.column.endsWith("Questions") ? 1 : c.column === "Step Review" || c.wait?.needsOwner ? 2 : 3;
 const prio = (c: CardSummary) => {
   const m = /^P(\d)$/i.exec(c.priority ?? "");
   return m ? Number(m[1]) : 9;
@@ -348,6 +355,35 @@ export function rankForOwner(cards: CardSummary[]): CardSummary[] {
   return [...cards].sort((a, b) =>
     urgency(a) - urgency(b) || prio(a) - prio(b) || dependents(b) - dependents(a)
     || enteredAt(a) - enteredAt(b) || Number(a.id) - Number(b.id));
+}
+
+/**
+ * When a quota comes back, in the owner's local time: "14:00" today, "Mon 14 Dec, 09:00" on another day. Never a guess: an unknown
+ * reset has its own wording (`resetPhrase`).
+ */
+export function resetStamp(iso: string, now: Date = new Date(serverNow())): string {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (d.toDateString() === now.toDateString()) return time;
+  // Fixed order, whatever the locale: "Mon 14 Dec, 09:00".
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" }).formatToParts(d).find((p) => p.type === type)?.value ?? "";
+  return `${part("weekday")} ${part("day")} ${part("month")}, ${time}`;
+}
+
+/** " until 14:00", or ", reset time unknown (trying again at 14:30)". Follows "quota is out". */
+export function resetPhrase(w: Wait): string {
+  if (w.resetsAt) return ` until ${resetStamp(w.resetsAt)}`;
+  if (w.nextTryAt) return `, reset time unknown (trying again at ${resetStamp(w.nextTryAt)})`;
+  return "";
+}
+
+/** Tag text for a card waiting for quota: "Waiting for Claude quota · resets 14:00". */
+export function waitTag(w: Wait): string {
+  if (w.decided === "substitute") return `Will run on ${w.substituteProvider ?? "the alternative"}`;
+  if (w.resetsAt) return `Waiting for ${w.provider} quota · resets ${resetStamp(w.resetsAt)}`;
+  if (w.nextTryAt) return `Waiting for ${w.provider} quota · reset time unknown, trying again at ${resetStamp(w.nextTryAt)}`;
+  return `Waiting for ${w.provider} quota`;
 }
 
 /** "09:14" for today, "Tue 09:14" for another day. */

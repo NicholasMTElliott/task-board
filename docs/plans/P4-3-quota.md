@@ -1,6 +1,6 @@
 # P4-3: quota out, the Wait card and the substitution policy
 
-Status: plan, 2026-12-12. Stage 3 of [P4-worker-pool.md](P4-worker-pool.md), written to its Review amendments Q1 to Q4 and L2 (binding) and to the owner's Phase 4 exit row "a quota out → Wait card". Style follows [P4-1a-worker-registry.md](P4-1a-worker-registry.md). Lease length (1b), capabilities (P4-2), exclusive resources and the Claude concurrency cap (P4-4, S1) and the laptop are not in this stage.
+Status: built (slices 1 to 5), 2026-12-12; see "Built: deviations" at the end. Stage 3 of [P4-worker-pool.md](P4-worker-pool.md), written to its Review amendments Q1 to Q4 and L2 (binding) and to the owner's Phase 4 exit row "a quota out → Wait card". Style follows [P4-1a-worker-registry.md](P4-1a-worker-registry.md). Lease length (1b), capabilities (P4-2), exclusive resources and the Claude concurrency cap (P4-4, S1) and the laptop are not in this stage.
 
 ## Decisions assumed (owner: flip any of these)
 
@@ -245,3 +245,17 @@ Slices 1 and 2 change what the owner sees only in the notice text and in other p
 - No apiKey Claude support (refused at startup today); only the decided seam.
 - No cross-host behaviour beyond what the database already gives: workers on another machine need the worker-to-API plan (S3).
 - No substitution on slot or candidate steps, and none for the evaluator or the merge resolver. Policy `substitute` and the owner's one-run decision cover the main steps, gate and optional steps of the pickup whose primary family is the one that is out.
+
+## Built: deviations from the plan above
+
+- **Account key is stored as the config label**, not hashed: with H6 it is a label such as `claude:subscription`, never a credential.
+- **Live:** the `Q` notification becomes `change.quota: true` (a card list refetch), as planned; there is no per-card `L` fan-out (the database cannot map a card to a provider). A decision insert does notify `L` for its card.
+- **The chosen alternative stays on screen.** After "Use Codex for this run" the card still shows `card.wait` with `decided: "substitute"` ("Will run on Codex") until a worker picks it up, so the owner can change their mind (**Wait instead**). Not in the plan; without it a wrong click could not be undone.
+- **The owner's decision is a `run` history event, not a comment**: a comment would change the rerun hash of every cached step of the card.
+- **Triggers:** `harness_quota` also notifies on DELETE.
+- **Clear without an episode** (a run that was not the probe) only works while the account is probe-open; with the probe's episode it is exact.
+- **Opportunistic capture:** the matched `rate_limit_event` line is stored (redacted, 2 KB) in the `rate_limit_notice` event's `data.rate_limit_event`. The existing unit fixtures already carry a shape that looks observed (a comment cites production cards from 2026-05-10), but nothing in the repo proves what `resetsAt` means for a weekly window; the first captured line settles it.
+- **Chains** (slots, candidates) take no probe slot: their candidates call the wrapped executors, which record and clear on their own.
+- **Not done:** model-scoped limits (H5): a model-scoped limit holds the account, and `probe_count` is kept for 10 minutes after a clear; the evaluator and merge-resolver roles are in the hold set but the owner's decision does not swap them (the evaluator's own `RoleInvoker` loop does fall back under `substitute`); the step loop records the substitute in its history event only (attempts have no provider column).
+- **Step-loop plan id:** the step loop has no run id, so its plan uses a generated one for the consume statement.
+- **Parity:** the worker and the API each build the quota spec; `lambda/tests/fixtures/quota-parity.workflow.json` with one expected line per state is asserted in both test projects.

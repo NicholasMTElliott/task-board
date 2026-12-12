@@ -7,6 +7,36 @@ public class QuotaRuleTests
 {
     private static readonly DateTime Now = new(2026, 12, 12, 10, 0, 0, DateTimeKind.Utc);
 
+    // ── Parity with the API (P4-3): both build the same spec from the same workflow file ──
+
+    /// <summary>One line per state: name, then each role as name|families|policy|fallback families|chain. Same text as in the API test.</summary>
+    internal static readonly string[] ParityExpected =
+    [
+        "Backlog:",
+        "Ready for Design:se|claude|ask|codex|S;gate|claude|wait|codex|S;sec_role|claude|substitute|-|S",
+        "Ready for Build:se2|claude,codex|wait||C;judge|codex|wait||S",
+        "Ready for Local:local||wait||S",
+        "Approved:merger|claude|wait||S",
+        "Designed:",
+        "Done:",
+    ];
+
+    internal static string Describe(QuotaStateSpec spec) => spec.StateName + ":" + string.Join(";", spec.Roles.Select(r =>
+        $"{r.Name}|{string.Join(",", r.Families)}|{r.Policy}|{string.Join(",", r.FallbackFamilies.Select(f => f ?? "-"))}|{(r.Chain ? "C" : "S")}"));
+
+    [Fact]
+    public void WorkerSpec_ForTheParityWorkflow_IsTheExpectedOne()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "fixtures", "quota-parity.workflow.json"))) dir = dir.Parent;
+        Assert.NotNull(dir);
+        var json = File.ReadAllText(Path.Combine(dir!.FullName, "fixtures", "quota-parity.workflow.json"));
+        var config = System.Text.Json.JsonSerializer.Deserialize<TaskBoard.Worker.Models.WorkflowConfig>(json,
+            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase })!;
+        var lines = config.States.Values.Select(s => Describe(TaskBoard.Worker.Processing.QuotaSpecs.For(config, s))).ToArray();
+        Assert.Equal(ParityExpected, lines);
+    }
+
     // ── QuotaMarkRule ────────────────────────────────────────────────────────
 
     [Fact]

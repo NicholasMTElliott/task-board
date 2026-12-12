@@ -1,0 +1,52 @@
+{
+  "states": {
+    "Backlog": { "name": "Backlog", "gateType": "manual_entry", "transitions": {} },
+    "Ready for Design": {
+      "name": "Ready for Design",
+      "gateType": "agent_run",
+      "steps": [ { "name": "design", "role": "se", "taskPrompt": "x" } ],
+      "gateCheck": { "role": "gate", "taskPrompt": "x" },
+      "optionalSteps": [ { "name": "sec", "role": "sec_role", "description": "d", "triggerCriteria": "t", "taskPrompt": "x" } ],
+      "transitions": { "COMPLETE": "Designed" }
+    },
+    "Ready for Build": {
+      "name": "Ready for Build",
+      "gateType": "agent_run",
+      "steps": [
+        {
+          "name": "build", "role": "se2", "taskPrompt": "x",
+          "slots": [
+            { "candidates": [ { "provider": "docker-claude-cli" }, { "provider": "docker-codex" } ],
+              "evaluator": { "role": "judge", "taskPrompt": "x" } }
+          ]
+        }
+      ],
+      "transitions": { "COMPLETE": "Designed" }
+    },
+    "Ready for Local": {
+      "name": "Ready for Local",
+      "gateType": "agent_run",
+      "steps": [ { "name": "l", "role": "local", "taskPrompt": "x" } ],
+      "transitions": { "COMPLETE": "Designed" }
+    },
+    "Approved": { "name": "Approved", "gateType": "system_merge", "transitions": { "COMPLETE": "Done" } },
+    "Designed": { "name": "Designed", "gateType": "manual_gate", "transitions": {} },
+    "Done": { "name": "Done", "gateType": "terminal", "transitions": {} }
+  },
+  "roles": {
+    "se": {
+      "model": "claude-opus-4-6", "systemPrompt": "x", "provider": "docker-claude-cli", "onQuotaOut": "ask",
+      "fallbacks": [ { "provider": "docker-codex", "model": "gpt-5.5" } ]
+    },
+    "gate": { "model": "claude-haiku-4-5-20251001", "systemPrompt": "x", "fallbacks": [ { "provider": "docker-codex", "model": "gpt-5.5-mini" } ] },
+    "sec_role": {
+      "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli", "onQuotaOut": "substitute",
+      "fallbacks": [ { "provider": "docker-claude-qwen", "model": "qwen" } ]
+    },
+    "se2": { "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli" },
+    "judge": { "model": "gpt-5.5", "systemPrompt": "x", "provider": "docker-codex" },
+    "local": { "model": "qwen", "systemPrompt": "x", "provider": "docker-claude-qwen" },
+    "merger": { "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli" }
+  },
+  "mergeResolution": { "role": "merger" }
+}

@@ -6,6 +6,9 @@ namespace TaskBoard.Api.Tests;
 /// UX3 slice 1 (V39): every change the board shows notifies <c>aiboard_ui</c> with "{project} {card} {L|D}", never
 /// content; lease renewals and no-op updates stay silent; V32's worker channel is untouched.
 /// </summary>
+// One collection with the quota tests: a quota change notifies every project ("{project} 0 Q"), which would show up in a
+// test that counts the notifications of its own project.
+[Collection("UiNotify")]
 public class BoardUiNotifyTests
 {
     private static async Task WithDbAsync(Func<LiveDb, Task> body)

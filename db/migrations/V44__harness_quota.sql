@@ -64,6 +64,11 @@ CREATE TRIGGER harness_quota_insert
     AFTER INSERT ON harness_quota
     FOR EACH ROW EXECUTE FUNCTION harness_quota_notify();
 
+-- A row removed by hand (the account is simply back) notifies too.
+CREATE TRIGGER harness_quota_delete
+    AFTER DELETE ON harness_quota
+    FOR EACH ROW EXECUTE FUNCTION harness_quota_notify();
+
 CREATE TRIGGER harness_quota_update
     AFTER UPDATE ON harness_quota
     FOR EACH ROW
