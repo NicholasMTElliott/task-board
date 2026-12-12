@@ -35,11 +35,10 @@ var promptRootArg = PreParseArg(normalisedArgs, "--prompt-root");
 // ── 2. Build host with layered configuration ─────────────────────────────────
 // Precedence (lowest → highest, later wins):
 //   1. EXE-dir defaults     (shipped with the binary)
-//   2. cwd/.aiboard/        (project-tracked config)
-//   3. cwd/                 (local overrides — closest to invocation wins)
-//   4. --config <path>      (explicit operator override)
-//   5. environment variables
-//   6. CLI args             (highest)
+//   2. cwd/.aiboard/        (appsettings.json: tracked, allowlist only; appsettings.user.json: untracked)
+//   3. --config <path>      (explicit operator override)
+//   4. environment variables
+//   5. CLI args             (highest)
 var builder = Host.CreateApplicationBuilder(args);
 
 // Discard the default sources added by CreateApplicationBuilder so we can
@@ -64,8 +63,6 @@ builder.Logging.AddSimpleConsole(options =>
 var envName = builder.Environment.EnvironmentName;
 var exeDir = AppContext.BaseDirectory;
 var cwd = Directory.GetCurrentDirectory();
-var cwdIsExeDir = string.Equals(
-    Path.GetFullPath(cwd), Path.GetFullPath(exeDir), StringComparison.OrdinalIgnoreCase);
 
 // Layer 1 — EXE-dir defaults (lowest precedence)
 AddJsonLayer(Path.Combine(exeDir, "appsettings.json"));
@@ -77,14 +74,8 @@ var cwdAiboardDir = Path.Combine(cwd, ".aiboard");
 AddJsonLayer(Path.Combine(cwdAiboardDir, "appsettings.json"));
 AddJsonLayer(Path.Combine(cwdAiboardDir, "appsettings.user.json"));
 
-// Layer 3 — local cwd overrides (skip when cwd == exeDir to avoid loading the
-// same file twice and confusing the diagnostic output).
-if (!cwdIsExeDir)
-{
-    AddJsonLayer(Path.Combine(cwd, "appsettings.json"));
-    AddJsonLayer(Path.Combine(cwd, $"appsettings.{envName}.json"));
-    AddJsonLayer(Path.Combine(cwd, "appsettings.user.json"));
-}
+// The cwd's own appsettings*.json is NOT loaded: when cwd is a target repo it belongs to
+// that repo's app, and it is repo-controlled. (When cwd == exeDir, layer 1 already loaded it.)
 
 // Layer 4 — explicit operator override via --config (required if specified)
 if (configFilePath is not null)
@@ -118,6 +109,18 @@ configSources.Add($"  cli    command-line arguments  [{(args.Length == 0 ? "none
         foreach (var message in report.RemovedFlags.Values)
             Console.Error.WriteLine($"  {message}");
         Console.Error.WriteLine("Run 'aiboard --help' for the full list of recognised flags.");
+        Environment.ExitCode = 1;
+        return;
+    }
+}
+
+// ── Repo-tracked config guard (P3-5): before init, so nothing connects with repo-supplied settings. ──
+{
+    var trackedProblems = ConfigLayerGuard.Check(Path.Combine(cwdAiboardDir, "appsettings.json"));
+    if (trackedProblems.Count > 0)
+    {
+        foreach (var problem in trackedProblems)
+            Console.Error.WriteLine(problem);
         Environment.ExitCode = 1;
         return;
     }

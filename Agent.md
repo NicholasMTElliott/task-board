@@ -97,11 +97,12 @@ Local setup: `pwsh scripts/start.ps1 -Workspace <repo>` (see [QUICKSTART.md](QUI
 Sources merge to produce the runtime configuration. **Later overrides earlier on key collision.**
 
 1. **Worker binary directory**: `appsettings.json`, `appsettings.{Environment}.json`, `appsettings.user.json` (committed defaults, then machine-local).
-2. **`./.aiboard/`** under the process working directory (not the `--workspace` repo): `appsettings.json`, then `appsettings.user.json`. Per-project config; wins over the binary directory.
-3. **Working directory** (skipped when it is the binary directory): `appsettings.json`, `appsettings.{Environment}.json`, `appsettings.user.json`.
-4. **`--config <path>`**: explicit override file (must exist).
-5. **Environment variables**: standard .NET provider (e.g. `DbBoard__Project=my-project`).
-6. **CLI flags**: highest precedence (`--card-id`, `--board-id`, `--mode`, `--workspace`, `--state`, `--since`).
+2. **`./.aiboard/`** under the process working directory (not the `--workspace` repo): `appsettings.json`, then `appsettings.user.json`. Per-project config; wins over the binary directory. The tracked `.aiboard/appsettings.json` is guarded: it may set only `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds` and `GitTimeoutSeconds`. Any other key stops startup with a message naming the file and key (a repository's agents can edit that file). Put other settings in `.aiboard/appsettings.user.json` (untracked) or the worker's own `appsettings.json`.
+3. **`--config <path>`**: explicit override file (must exist).
+4. **Environment variables**: standard .NET provider (e.g. `DbBoard__Project=my-project`).
+5. **CLI flags**: highest precedence (`--card-id`, `--board-id`, `--mode`, `--workspace`, `--state`, `--since`).
+
+The working directory's own `appsettings*.json` is not loaded (it belongs to whatever app lives there). Still open: a tracked `.aiboard/workflow.json` chooses roles, tools, prompts and check commands.
 
 Edit the project's `.aiboard/` files, not the binary directory's `appsettings.json`: the project copy silently wins. Note that `.aiboard/` is found from where you launch the worker, so run it from the project root.
 

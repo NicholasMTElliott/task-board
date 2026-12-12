@@ -196,7 +196,7 @@ internal static class CliDefinitions
         Console.WriteLine("All options can also be set via appsettings.json, appsettings.user.json,");
         Console.WriteLine("a --config file, or environment variables (e.g. DbBoard__Project).");
         Console.WriteLine("Precedence (lowest -> highest):");
-        Console.WriteLine("  exe-dir < cwd/.aiboard < cwd < --config < env vars < CLI args");
+        Console.WriteLine("  exe-dir < cwd/.aiboard < --config < env vars < CLI args");
         Console.WriteLine();
         Console.WriteLine("Path resolution for --config, --prompt-root, --workflow-config,");
         Console.WriteLine("--workspace, --worktree-base:");
