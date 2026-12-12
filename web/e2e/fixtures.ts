@@ -249,6 +249,36 @@ export class Seed {
     return { payloads, stop: () => client.end() };
   }
 
+  /**
+   * A worker process row (V43), as the worker registers and beats it. `seenSecondsAgo` is on the database clock; the API derives the
+   * status from it (running or stopping and silent for 45 s = lost). Deleted with the project.
+   */
+  async worker(name: string, o: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; host?: string; os?: string; version?: string; startedMinutesAgo?: number } = {}): Promise<string> {
+    const r = await this.db.query(
+      `INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, started_at_utc, last_seen_utc)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'polling', $5, $6, NOW() - make_interval(mins => $7), NOW() - make_interval(secs => $8)) RETURNING worker_id`,
+      [this.project, name, o.host ?? "BUILD-PC", o.os ?? "Windows 11", o.version ?? "1.0.0+abc1234", o.state ?? "running", o.startedMinutesAgo ?? 30, o.seenSecondsAgo ?? 2],
+    );
+    return r.rows[0].worker_id as string;
+  }
+
+  /** Changes a worker row behind the page's back (a heartbeat, a state change, the sweeper's lost mark). */
+  async updateWorker(workerId: string, set: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; lost?: boolean }) {
+    if (set.state !== undefined) await this.db.query("UPDATE worker SET state = $2 WHERE worker_id = $1", [workerId, set.state]);
+    if (set.seenSecondsAgo !== undefined) await this.db.query("UPDATE worker SET last_seen_utc = NOW() - make_interval(secs => $2) WHERE worker_id = $1", [workerId, set.seenSecondsAgo]);
+    if (set.lost !== undefined) await this.db.query("UPDATE worker SET lost_at_utc = CASE WHEN $2 THEN NOW() ELSE NULL END WHERE worker_id = $1", [workerId, set.lost]);
+  }
+
+  async removeWorker(workerId: string) {
+    await this.db.query("DELETE FROM worker WHERE worker_id = $1", [workerId]);
+  }
+
+  /** The worker holds the card: a claim like `claim`, plus claimed_worker_id. */
+  async claimBy(cardId: string, workerId: string, o: { secondsLeft?: number; minutesAgo?: number } = {}) {
+    await this.claim(cardId, { by: "e2e worker", ...o });
+    await this.db.query("UPDATE board_card SET claimed_worker_id = $2 WHERE card_id = $1", [cardId, workerId]);
+  }
+
   async column(cardId: string): Promise<string> {
     return (await this.db.query("SELECT column_name FROM board_card WHERE card_id = $1", [cardId])).rows[0].column_name;
   }

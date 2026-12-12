@@ -21,8 +21,13 @@ function usePhone() {
  * On a phone it is one row: the picker (shortened to fit), the count, "+ Card" (the New card page) and an Account
  * disclosure that holds the email; the wordmark is left out (the count links to the inbox).
  */
-export function TopBar({ projects, project, needYou, user, live, liveOffNote }: {
+export function TopBar({ projects, project, needYou, user, live, liveOffNote, workers }: {
   projects: Project[] | null; project: string | undefined; needYou: number | null; user: string;
+  /**
+   * Running workers (null until the first read). `warn`: none is running while cards wait for an agent and no card is being worked
+   * on. On a phone the link and the warning are in the Account panel.
+   */
+  workers?: { running: number; warn: boolean } | null;
   /** Live-update status, exposed as `data-live` for tests; nothing is shown. */
   live: LiveStatus;
   /** Not live for a while: say so quietly (on a phone inside the Account panel, where there is room). Plain text, never a live region. */
@@ -30,6 +35,13 @@ export function TopBar({ projects, project, needYou, user, live, liveOffNote }: 
 }) {
   const phone = usePhone();
   const offNote = liveOffNote ? <span className="live-offline" data-testid="live-offline">Live updates off · checking every 10 s</span> : null;
+  const workersLink = project && workers
+    ? (
+      <a className={workers.warn ? "workers-link warn" : "workers-link"} href={`#/p/${encodeURIComponent(project)}/workers`} data-testid="workers-link">
+        {workers.running === 0 ? "No worker running" : workers.running === 1 ? "1 worker" : `${workers.running} workers`}
+      </a>
+    )
+    : null;
   return (
     <header className="topbar" data-live={live}>
       {!phone && <a className="wordmark" href="#/">aiboard</a>}
@@ -48,12 +60,13 @@ export function TopBar({ projects, project, needYou, user, live, liveOffNote }: 
           {needYou === 0 ? "Nothing needs you" : needYou === 1 ? "1 needs you" : `${needYou} need you`}
         </a>
       )}
+      {!phone && workersLink}
       {phone && project && <a className="add-card" href={`#/p/${encodeURIComponent(project)}/new`}>+ Card</a>}
       {phone
         ? (
           <details className="account">
             <summary>Account</summary>
-            <p className="account-panel">{user}{offNote && <><br />{offNote}</>}</p>
+            <p className="account-panel">{user}{workersLink && <><br />{workersLink}</>}{offNote && <><br />{offNote}</>}</p>
           </details>
         )
         : <>{offNote}<span className="user">{user}</span></>}

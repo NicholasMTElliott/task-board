@@ -9,6 +9,9 @@ import { useInboxScroll } from "./useInboxScroll";
 import { InboxPane } from "./InboxPane";
 import { LiveScope, pollMs, useLiveStream } from "./live";
 import { serverNow } from "./serverTime";
+import { Workers } from "./Workers";
+import { statusNow, useWorkersResource } from "./workersResource";
+import { useMinuteClock } from "./useMinuteClock";
 import type { TicketLayout } from "./viewport";
 
 /** How long a lease must be gone before the page looks again (the DB doesn't change when a lease runs out, so nothing notifies). */
@@ -209,6 +212,19 @@ export function App() {
     refresh();
   }, [refresh]);
 
+  // The worker registry (display only): one read loop for the top bar and the Workers screen.
+  const workersRes = useWorkersResource(project, live, setError);
+  const minuteNow = useMinuteClock();
+  const workersSummary = useMemo(() => {
+    if (!project || !workersRes.loaded || !workersRes.info) return null;
+    const sinceFetch = (minuteNow - workersRes.fetchedAt) / 1000;
+    const running = workersRes.info.workers.filter((w) => statusNow(w, workersRes.info!.lostAfterSeconds, sinceFetch) === "running").length;
+    const list = cardsFor === project ? cards : [];
+    // Cards wait for an agent and nobody is working on one: the warning. Any card being worked on means a worker is alive.
+    const waiting = list.some((c) => laneOf(c, columns) === "queued") && !list.some((c) => c.working);
+    return { running, warn: running === 0 && waiting };
+  }, [project, workersRes.loaded, workersRes.info, workersRes.fetchedAt, minuteNow, cards, cardsFor, columns]);
+
   // Not live for a while: say so quietly, in the top bar.
   const [offline, setOffline] = useState(false);
   useEffect(() => {
@@ -220,7 +236,7 @@ export function App() {
   return (
     <LiveScope value={live}>
     <div className="shell">
-      <TopBar live={liveStatus} liveOffNote={offline} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
+      <TopBar live={liveStatus} liveOffNote={offline} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} workers={workersSummary} />
 
       {/* Polite, merged, never a status role: existing status locators can't match it. */}
       <div className="visually-hidden" aria-live="polite" aria-atomic="true" data-testid="live-announcer">{announcement}</div>
@@ -235,11 +251,12 @@ export function App() {
       <main>
         {projects === null && !error && <p className="quiet">Loading…</p>}
         {projects?.length === 0 && <FirstProject onCreated={(p) => { setProjects([p]); go(p.id); }} />}
-        {project && !route.card && cardsFor !== project && !error && <p className="quiet">Loading…</p>}
-        {project && !route.card && cardsFor === project && (
+        {project && route.workers && <Workers project={project} res={workersRes} focusHeading={navigated.current} />}
+        {project && !route.workers && !route.card && cardsFor !== project && !error && <p className="quiet">Loading…</p>}
+        {project && !route.workers && !route.card && cardsFor === project && (
           <Home project={project} columns={columns} cards={cards} onChanged={refresh} />
         )}
-        {project && route.card && (
+        {project && !route.workers && route.card && (
           // The wrapper is always there, so the ticket's place in the tree is the same with or without the pane and it
           // never remounts when the pane appears.
           <div className={layout === "split" ? "split" : undefined}>

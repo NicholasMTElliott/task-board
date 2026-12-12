@@ -1,0 +1,45 @@
+/* ── Workers screen ────────────────────────────────────── */
+.workers-page { max-width: 46rem; }
+.workers-page h1 { margin: 0 0 0.5rem; }
+.workers-page h1:focus { outline: none; }
+.workers-page h1:focus-visible { outline: 3px solid var(--you); outline-offset: 3px; }
+.workers-note { margin: 0 0 1.25rem; }
+.workers-page .crumbs a { display: inline-flex; align-items: center; min-height: var(--tap-min); }
+.workers-page code { overflow-wrap: anywhere; }
+
+.worker-list { list-style: none; margin: 0 0 1.5rem; padding: 0; display: grid; gap: 0.75rem; }
+.worker {
+  background: var(--surface); border: 1px solid var(--rule); border-left-width: 6px; border-radius: 8px;
+  padding: 0.85rem 1rem; min-width: 0; overflow-wrap: anywhere;
+}
+.worker.running { border-left-color: var(--agent); }
+.worker.stopping { border-left-color: var(--control); }
+.worker.lost { border-left-color: var(--stop); background: var(--stop-wash); }
+.worker.stopped { border-left-color: var(--rule); color: var(--muted); }
+.worker-name { font-size: var(--step-1); margin: 0 0 0.25rem; }
+.worker-status { margin: 0 0 0.35rem; font-weight: 700; }
+.worker.lost .worker-status { color: var(--stop); }
+.worker.running .worker-status { color: var(--agent); }
+.worker-status .quiet { font-weight: 400; }
+.worker-card { margin: 0 0 0.5rem; }
+.worker-card a { display: inline-flex; align-items: center; min-height: var(--tap-min); overflow-wrap: anywhere; }
+.worker-retry { display: block; font-weight: 700; }
+
+.worker-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 0.25rem 1rem; margin: 0; font-size: var(--step--1); }
+.worker-facts div { min-width: 0; }
+.worker-facts dt { color: var(--muted); }
+.worker.lost .worker-facts dt { color: var(--ink); }
+.worker-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.stopped-workers { margin: 0 0 1.5rem; }
+.stopped-workers > summary { cursor: pointer; font-weight: 700; color: var(--muted); display: flex; align-items: center; min-height: var(--tap-min); }
+.stopped-workers[open] > summary { margin-bottom: 0.5rem; }
+
+/* The top bar's Workers link. */
+.workers-link { text-decoration: none; color: var(--muted); }
+.workers-link.warn { color: var(--stop); font-weight: 700; }
+.workers-link.warn::before { content: "▲ "; }
+@media (max-width: 40rem) {
+  .workers-page .worker-facts { grid-template-columns: 1fr 1fr; }
+  .account-panel .workers-link { display: inline-flex; align-items: center; min-height: var(--tap-min); }
+}
