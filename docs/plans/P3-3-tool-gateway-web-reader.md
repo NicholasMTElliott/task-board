@@ -165,8 +165,14 @@ Built as amended by B1 to B12, with these differences from the text above:
 
 - **Scan before provenance (B12 order).** Every string argument is scanned for the run's credentials right after the allowlist, so a URL that carries the token is flagged as a leak instead of being turned away as "no provenance". The call cap comes before the allowlist so denied calls count towards the 60.
 - **Export is base64 lines**, not length-framed bytes (`LOG`, `TEXT <sha>`, `SKIP`, `END`): the worker's process runner reads lines. Same caps.
-- **Startup sweep not built.** A run whose worker died before collecting its log is not ingested later; the gateway deletes the files after 48 hours.
-- **B7's "agent-created card gets no seeds" is not built:** `board_card` has no creator column. Untrusted steps cannot create cards, so a brief's URLs still come from a person or a trusted agent.
+- **Startup sweep built (review fix M1).** At agent/polling startup the worker lists the gateway's unacknowledged logs (`list`, not written for 10 minutes), ingests each by the run, card and project in its lines, writes one `tool` event and acknowledges it.
+- **B7 built (review fix M4):** V42 adds `board_card.created_kind` (`owner` | `agent`); the worker's client creates `agent` cards, the API `owner` cards; only an owner card's brief seeds.
+- **Fail closed (M1):** a container's call log that cannot be read, or stored, fails the run (card to Error, no section, a `tool` event). Truncation and skipped lines are a warning event.
+- **Intent lines (M2):** the gateway writes an intent line before each reader call and the outcome after; a failed intent write denies the call; the worker merges by call id and keeps an intent with no outcome as "no result".
+- **Qwen (M3):** the isolated-workspace mounts (folder only, no git environment, no operator mounts, the role's prompt file alone) are applied by the Qwen executor and mount builder too.
+- **Tombstone (L3):** an acknowledged container's token is refused (`{container}.closed`, pruned after 6 hours).
+- **Scheme and port (reader review):** `UrlCanonical` accepts http only on 80 and https only on 443, so `https` to `http://host:443` and the other mixed forms are refused.
+- **SearXNG bind (L5), not done:** SearXNG still listens on every address of its container, so it is reachable from `aiboard-reader-egress` as well as `aiboard-tools`. Binding it to the tools address needs a static address (the script owns the network, so its subnet is unknown to compose) or an entrypoint wrapper around the image's own entrypoint; both are fragile. Its only peers on that network are the reader and no one else, and it holds no credential.
 - **No `GIT_CEILING_DIRECTORIES`:** the isolated workspace makes no git call at all (a test runs a whole untrusted run with no `git` on PATH), so there is no call to fence.
 - **The reader key is not registered with the worker's redactor:** the worker never reads it (only the gateway and the reader do); the gateway scans for it in every call.
 - **CodeQL naming:** the leak marker and reason are `tool_leak` and `leak`, not words that name credentials.

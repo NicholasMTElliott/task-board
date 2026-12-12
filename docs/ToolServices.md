@@ -41,7 +41,9 @@ When the container is gone the worker copies the log from the gateway:
 - Every page the agent read is stored in the artifact store under its SHA-256, for you to open. It is never handed to a later agent.
 - The gateway deletes its own copy once the rows are in.
 
-This also happens when the run fails, times out or is cancelled. If the worker itself dies before it can copy the log, the gateway's copy is not collected later; it is deleted after two days.
+This also happens when the run fails, times out or is cancelled.
+
+The call log is the run's audit trail and its credential check, so the worker does not run without it. Before the gateway makes a call it writes an intent line (call id, tool, URL or query); it writes the outcome line after. A call that was aborted, or that the gateway never finished, therefore still shows on the card, as "no result". If the gateway cannot write the intent line, it refuses the call. If the worker cannot read the log after the container ends, or cannot store it, the run fails: the card goes to Error, no section is written, and a Web tools entry says the call log could not be collected. A log that was cut at the 1 MB cap, or that had unreadable lines, adds a warning entry instead. When the worker starts it also collects any log the gateway still holds for a run whose worker died (logs not written to for 10 minutes), puts one entry on that card and acknowledges the log. After a log is acknowledged its container's token is refused. The gateway deletes anything uncollected after two days.
 
 ## Where a tool role may be used
 
@@ -81,7 +83,7 @@ To replace a key, delete the file and run `reconfigure`; runs in flight lose the
 - **A search engine's view of your queries.** SearXNG sends them to public engines from your IP address. Engines may rate-limit or block it, so search results are best effort.
 - **Text quality.** HTML to text is basic, enough for research notes and not a browser.
 - **A credential in a call.** If the arguments of a call hold the run's own token (or any registered secret, in any common encoding) the gateway refuses it, flags the call, and the worker fails the run (the card goes to Error, nothing else is kept from that run).
-- **Seeds from any brief.** The seed list is every URL in the card's brief. A card created by an agent has no separate marker yet, so its brief seeds like any other; untrusted steps cannot create cards, so the text still comes from you or from a trusted agent.
+- **Seeds from a brief a person wrote.** The seed list is every URL in the brief of a card you created. A card the worker created (a generated child task) is marked `created_kind = 'agent'` (V42) and seeds nothing, because its brief is text an agent produced.
 
 ## How it is tested
 
