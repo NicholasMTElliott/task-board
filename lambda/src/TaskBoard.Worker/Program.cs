@@ -421,6 +421,19 @@ builder.Services.AddSingleton<MetricsRunner>();
 
 // Steps/attempts/evidence live next to the DB board.
 builder.Services.AddSingleton<PgStepStore>();
+// The worker registry (V43, display only): one row per agent or polling process.
+if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
+{
+    builder.Services.AddSingleton<TaskBoard.Board.Claims.PgWorkers>();
+    builder.Services.AddSingleton(sp => new TaskBoard.Board.Claims.WorkerSession(
+        new TaskBoard.Board.Claims.WorkerInfo(Guid.NewGuid(), sp.GetRequiredService<ProjectKey>().Id, agentIdentity.DisplayName,
+            Environment.MachineName, System.Runtime.InteropServices.RuntimeInformation.OSDescription,
+            builder.Configuration["Mode"]!.ToLowerInvariant(),
+            (System.Reflection.Assembly.GetEntryAssembly()?.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "unknown")),
+        sp.GetRequiredService<TaskBoard.Board.Claims.PgWorkers>(),
+        sp.GetRequiredService<ILogger<TaskBoard.Board.Claims.WorkerSession>>()));
+}
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
@@ -632,6 +645,15 @@ var workspacePath = workspacePathRaw is not null ? CliDefinitions.ResolvePath(wo
 
 // ── 9. Mode dispatch ─────────────────────────────────────────────────────────
 var mode = builder.Configuration["Mode"]?.ToLowerInvariant();
+
+// The worker registry (V43): this process shows up on the Workers screen. Display only. Disposed (state "stopped") before
+// the host, on every way out of this method. A failed write never stops the worker.
+await using var workerRegistration = mode is "agent" or "polling" ? host.Services.GetRequiredService<TaskBoard.Board.Claims.WorkerSession>() : null;
+if (workerRegistration is not null)
+{
+    await workerRegistration.StartAsync();
+    shutdownCoordinator.ShutdownRequested += () => _ = workerRegistration.MarkStoppingAsync();
+}
 
 // P3-2: untrusted runs use a fresh worktree each; delete leftovers (a crash, a failed removal, a kept secret-leak worktree) after 24 h.
 if (mode is "agent" or "polling" && !string.IsNullOrWhiteSpace(workspacePath))

@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace TaskBoard.Board.Claims;
 
@@ -14,8 +14,11 @@ public sealed record ClaimResult(bool Won, string? TookOverFrom, DateTime? Claim
 /// its stage column and the live claim (token + lease + <c>claimed_column</c>) is the "working" flag, see
 /// <see cref="CardWorkingRule"/>. The holder renews the lease while working (<see cref="Hold"/>). A dead
 /// worker's lease simply runs out and the next pickup claims the card again; nothing is moved.
+///
+/// The worker registry (V43) is display only: <c>claimed_worker_id</c> and the heartbeat ride along, but the claim and
+/// renewal conditions never look at the <c>worker</c> table, so no registry state can make either fail.
 /// </summary>
-public class PgCardClaims(NpgsqlDataSource db)
+public class PgCardClaims(NpgsqlDataSource db, WorkerSession? worker = null, TimeProvider? time = null)
 {
     public static readonly TimeSpan DefaultLease = TimeSpan.FromMinutes(2);
 
@@ -23,15 +26,31 @@ public class PgCardClaims(NpgsqlDataSource db)
     public static readonly TimeSpan SafetyMargin = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// A wall clock that runs ahead of the monotonic clock by more than this means the machine was suspended (a Linux
+    /// monotonic clock does not count suspended time): the lease clock is charged for the gap and renewed at once.
+    /// </summary>
+    public static readonly TimeSpan JumpThreshold = TimeSpan.FromSeconds(5);
+
+    /// <summary>The in-process check for that gap runs this often, so a renewal is attempted within about 2 s of waking.</summary>
+    public static readonly TimeSpan JumpTick = TimeSpan.FromSeconds(1);
+
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+
+    /// <summary>The registry's session for this process (null in tests and tools that do not register).</summary>
+    public WorkerSession? Worker => worker;
+
+    /// <summary>
     /// Claims the card where it is (it must still be in <paramref name="column"/>). Won is false if it moved or
     /// someone holds a live claim. <see cref="ClaimResult.TookOverFrom"/> is set when an expired claim was replaced.
+    /// <c>claimed_worker_id</c> is this process's worker id when its registry row exists, else NULL (B1).
     /// </summary>
     public async Task<ClaimResult> TryClaimAsync(long cardId, string column, string token, string claimedBy, TimeSpan lease, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
             """
             UPDATE board_card c SET claim_token = $3, claim_expires_utc = now() + $4, claimed_by = $5,
-                   claimed_at_utc = now(), claimed_column = $2
+                   claimed_at_utc = now(), claimed_column = $2,
+                   claimed_worker_id = (SELECT worker_id FROM worker WHERE worker_id = $6)
             FROM (SELECT card_id, claim_token AS old_token, claimed_by AS old_by FROM board_card WHERE card_id = $1 FOR UPDATE) o
             WHERE c.card_id = o.card_id AND c.column_name = $2
               AND (c.claim_token IS NULL OR c.claim_expires_utc IS NULL OR c.claim_expires_utc < now())
@@ -42,6 +61,7 @@ public class PgCardClaims(NpgsqlDataSource db)
         cmd.Parameters.AddWithValue(token);
         cmd.Parameters.AddWithValue(lease);
         cmd.Parameters.AddWithValue(claimedBy);
+        cmd.Parameters.Add(WorkerParam(worker?.WorkerId));
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return new ClaimResult(false, null);
         var at = DateTime.SpecifyKind(r.GetDateTime(2), DateTimeKind.Utc);
@@ -49,15 +69,32 @@ public class PgCardClaims(NpgsqlDataSource db)
         return new ClaimResult(true, r.IsDBNull(1) ? "unknown" : r.GetString(1), at);
     }
 
-    /// <summary>Extends the lease. False if the claim is no longer ours, or its lease already ran out (an expired lease is never revived).</summary>
+    private static NpgsqlParameter WorkerParam(Guid? id) =>
+        new() { NpgsqlDbType = NpgsqlDbType.Uuid, Value = id is { } g ? g : DBNull.Value };
+
+    /// <summary>
+    /// Extends the lease. False if the claim is no longer ours, or its lease already ran out (an expired lease is never revived).
+    /// The same statement bumps this worker's registry heartbeat (W2) when its row exists and is not locked
+    /// (<c>FOR NO KEY UPDATE SKIP LOCKED</c>); the result is the card update's alone (B1).
+    /// </summary>
     public virtual async Task<bool> RenewAsync(long cardId, string token, TimeSpan lease, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "UPDATE board_card SET claim_expires_utc = NOW() + $3 WHERE card_id = $1 AND claim_token = $2 AND claim_expires_utc > NOW()");
+            """
+            WITH r AS (
+                UPDATE board_card SET claim_expires_utc = NOW() + $3
+                WHERE card_id = $1 AND claim_token = $2 AND claim_expires_utc > NOW() RETURNING 1),
+            w AS (
+                UPDATE worker SET last_seen_utc = now(), lost_at_utc = NULL
+                WHERE worker_id IN (SELECT worker_id FROM worker WHERE worker_id = $4 AND state <> 'stopped' FOR NO KEY UPDATE SKIP LOCKED)
+                  AND EXISTS (SELECT 1 FROM r))
+            SELECT count(*) FROM r
+            """);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(token);
         cmd.Parameters.AddWithValue(lease);
-        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+        cmd.Parameters.Add(WorkerParam(worker?.WorkerId));
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct)) == 1;
     }
 
     public async Task ReleaseAsync(long cardId, string token, CancellationToken ct)
@@ -65,7 +102,7 @@ public class PgCardClaims(NpgsqlDataSource db)
         await using var cmd = db.CreateCommand(
             """
             UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL,
-                   claimed_by = NULL, claimed_at_utc = NULL, claimed_column = NULL
+                   claimed_by = NULL, claimed_at_utc = NULL, claimed_column = NULL, claimed_worker_id = NULL
             WHERE card_id = $1 AND claim_token = $2
             """);
         cmd.Parameters.AddWithValue(cardId);
@@ -80,38 +117,74 @@ public class PgCardClaims(NpgsqlDataSource db)
     /// It gets an exception for a transient renewal failure while the lease is still trusted.
     /// </summary>
     public ClaimLease Hold(long cardId, string token, TimeSpan lease, Action<Exception?>? onLost = null) =>
-        new(this, cardId, token, lease, onLost);
+        new(this, cardId, token, lease, onLost, _time);
 
-    public sealed class ClaimLease : IAsyncDisposable
+    public sealed class ClaimLease : IAsyncDisposable, IClaimHold
     {
         private readonly PgCardClaims _claims;
         private readonly long _cardId;
         private readonly string _token;
+        private readonly TimeProvider _time;
+        private readonly long _startStamp;
+        private readonly TimeSpan _margin;
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
+        private long _confirmedUntilTicks; // since _startStamp; written by the loop only
 
-        internal ClaimLease(PgCardClaims claims, long cardId, string token, TimeSpan lease, Action<Exception?>? onLost)
+        private TimeSpan Elapsed => _time.GetElapsedTime(_startStamp);
+        private TimeSpan ConfirmedUntil
         {
-            (_claims, _cardId, _token) = (claims, cardId, token);
+            get => TimeSpan.FromTicks(Volatile.Read(ref _confirmedUntilTicks));
+            set => Volatile.Write(ref _confirmedUntilTicks, value.Ticks);
+        }
+
+        /// <summary>True while the last confirmed lease end, minus the margin, is still ahead (the self-fence clock).</summary>
+        public bool Healthy => Elapsed < ConfirmedUntil - _margin;
+
+        internal ClaimLease(PgCardClaims claims, long cardId, string token, TimeSpan lease, Action<Exception?>? onLost, TimeProvider time)
+        {
+            (_claims, _cardId, _token, _time) = (claims, cardId, token, time);
+            _startStamp = time.GetTimestamp();
+            _margin = TimeSpan.FromTicks(Math.Min(SafetyMargin.Ticks, lease.Ticks / 4));
+            ConfirmedUntil = lease; // the DB confirmed the lease at (about) time 0
+            claims.Worker?.Add(this);
             _loop = Task.Run(async () =>
             {
-                var margin = TimeSpan.FromTicks(Math.Min(SafetyMargin.Ticks, lease.Ticks / 4));
                 var every = lease / 3;
-                var clock = Stopwatch.StartNew();   // monotonic; the DB confirmed the lease at (about) time 0
-                var confirmedUntil = lease;         // clock reading at which the last confirmed lease ends
+                var nextRenew = every;                       // elapsed time at which the next renewal is due
+                var wallBase = time.GetUtcNow();             // wall and monotonic readings at the last confirmed renewal (H3)
+                var monoBase = Elapsed;
+                var charged = TimeSpan.Zero;                 // gap already taken off the lease clock since that renewal
+                var force = false;
                 while (!_stop.IsCancellationRequested)
                 {
-                    var cutoff = confirmedUntil - margin;
-                    var wait = TimeSpan.FromTicks(Math.Min(every.Ticks, Math.Max(0, (cutoff - clock.Elapsed).Ticks)));
-                    try { await Task.Delay(wait, _stop.Token); }
+                    var el = Elapsed;
+                    var cutoff = ConfirmedUntil - _margin;
+                    var wait = TimeSpan.FromTicks(Math.Min(JumpTick.Ticks, Math.Max(0, Math.Min((nextRenew - el).Ticks, (cutoff - el).Ticks))));
+                    try { await Task.Delay(wait, _time, _stop.Token); }
                     catch (OperationCanceledException) { return; }
-                    var left = cutoff - clock.Elapsed;
-                    if (left <= TimeSpan.Zero) { onLost?.Invoke(null); return; }
 
-                    var started = clock.Elapsed;
+                    el = Elapsed;
+                    var jump = (time.GetUtcNow() - wallBase) - (el - monoBase);
+                    if (jump > JumpThreshold && jump > charged)
+                    {
+                        ConfirmedUntil -= jump - charged; // the machine slept: the DB lease kept running while the monotonic clock did not
+                        charged = jump;
+                        force = true;
+                    }
+                    cutoff = ConfirmedUntil - _margin;
+                    var left = cutoff - el;
+                    if (!force && left <= TimeSpan.Zero) { onLost?.Invoke(null); return; }
+                    if (!force && el < nextRenew) continue;
+
+                    // After a jump the renewal itself decides: the DB lease may well be alive. Give it a few seconds even if the charged cutoff passed.
+                    if (force && left < JumpThreshold) left = JumpThreshold;
+                    force = false;
+                    var started = el;
+                    nextRenew = el + every;
                     var renew = Task.Run(() => claims.RenewAsync(cardId, token, lease, _stop.Token)); // a synchronous throw becomes a faulted task
                     Task first;
-                    try { first = await Task.WhenAny(renew, Task.Delay(left, _stop.Token)); }
+                    try { first = await Task.WhenAny(renew, Task.Delay(left, _time, _stop.Token)); }
                     catch (OperationCanceledException) { Observe(renew); return; }
                     if (first != renew)
                     {
@@ -122,7 +195,11 @@ public class PgCardClaims(NpgsqlDataSource db)
                     try
                     {
                         if (!await renew) { onLost?.Invoke(null); return; }
-                        confirmedUntil = started + lease;
+                        ConfirmedUntil = started + lease;
+                        nextRenew = started + every;
+                        wallBase = time.GetUtcNow();
+                        monoBase = Elapsed;
+                        charged = TimeSpan.Zero;
                     }
                     catch (OperationCanceledException) { return; }
                     catch (Exception e) { onLost?.Invoke(e); } // transient DB error: keep trying until the cutoff
@@ -137,6 +214,7 @@ public class PgCardClaims(NpgsqlDataSource db)
         {
             await _stop.CancelAsync();
             await _loop;
+            _claims.Worker?.Remove(this);
             _stop.Dispose();
             try { await _claims.ReleaseAsync(_cardId, _token, CancellationToken.None); }
             catch (Exception) { /* the lease expires on its own */ }
