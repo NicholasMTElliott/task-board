@@ -172,3 +172,10 @@ Change:
 - Slice 1 changes every developer's default. Someone with no `aiboard_test` gets skips. The skip message names the fix, and `start.ps1` could create it. Not in scope; noted in QUICKSTART.
 - Slice 2 does not touch the owner's running Grafana until the owner runs `ensure`. Until then the Roadmap item says "built; apply with `grafana-password.ps1 ensure`".
 - Slice 4 could break a repo that relies on tracked security keys today. None of the owner's repos do; check `C:\Users\Nicho\Documents\*\.aiboard\appsettings.json` (read-only, key names only) before merging and list any hits in the PR.
+
+## As built, PR A (slices 4 and 3)
+
+- **Slice 4.** `ConfigLayerGuard` (`Configuration/ConfigLayerGuard.cs`) runs in `Program.cs` right after the configuration is built and before `Mode=init`. Layer 3 (cwd `appsettings*.json`) is no longer loaded. Tests: `ConfigLayerGuardTests` (unit rows plus a real process run of `--mode init` with a tracked `Database` key: exit 1, file and key named, no connection attempt).
+- **Slice 3.** `DockerCheckMounts.BuildAsync` (`Clients/DockerCheckMounts.cs`) reuses `DockerMountBuilderBase`'s workspace and git helpers and git env. The worktree is added with `-c core.autocrlf=false -c core.eol=lf` (so `RunWorktreeGitAsync`'s race retry, which only matches `worktree …` as args[0], does not apply to the check worktree add). Tests: `StepCheckGitTests` (real Docker, real sandbox image, repo with `core.autocrlf=true`).
+- **C14 finding.** Nothing in code, tests or docs relied on layer 3 except `Agent.md`, `CliDefinitions` help text, the Program.cs comment and `techContext.md` (all updated). Older plan docs mention it historically.
+- **C15 finding.** Key names in the owner's repos' `.aiboard/appsettings.json`: KvA, moo, moo-night, eve, frontier and weatherdelta still hold old `BoardProvider`/`GitHubProjects`/`AgentExecutor`/`DockerAgents` keys (several already removed and startup errors today); eve, frontier, moo and moo-night also set `WorkflowConfigPath`, which the allowlist now refuses.

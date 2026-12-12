@@ -103,10 +103,16 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
         var suffix = Guid.NewGuid().ToString("N")[..8];
         var checkout = Path.Combine(Path.GetTempPath(), "aiboard-check", $"{containerTag}-{suffix}");
         var container = $"aiboard-chk-{project.ShortHash}-{containerTag}-{suffix}";
+        CheckMountSet? mountSet = null;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(checkout)!);
-            await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "add", "--detach", checkout, commitSha], ct);
+            // LF checkout regardless of the host's autocrlf, so `git status` inside the container is clean.
+            await GitWorkspaceManager.RunWorktreeGitAsync(
+                repoPath, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "worktree", "add", "--detach", checkout, commitSha], ct);
+
+            try { mountSet = await DockerCheckMounts.BuildAsync(checkout, logger, ct); }
+            catch (InvalidOperationException ex) { return new CheckResult("error", null, "The check could not run: " + ex.Message); }
 
             string[] args =
             [
@@ -117,7 +123,8 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
                 "--pids-limit", "512",
                 .. (string.IsNullOrWhiteSpace(options.CheckMemory) ? Array.Empty<string>() : ["--memory", options.CheckMemory]),
                 .. (string.IsNullOrWhiteSpace(options.CheckCpus) ? Array.Empty<string>() : ["--cpus", options.CheckCpus]),
-                "-v", $"{DockerMountBuilderBase.NormalizeHostPath(checkout)}:/workspace",
+                .. mountSet!.Mounts.SelectMany(m => new[] { "-v", $"{m.HostPath}:{m.ContainerPath}{(m.ReadOnly ? ":ro" : "")}" }),
+                .. mountSet.Environment.SelectMany(kv => new[] { "-e", $"{kv.Key}={kv.Value}" }),
                 "-w", "/workspace",
                 "--entrypoint", "sh",
                 options.CheckImage,
@@ -150,6 +157,8 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
         }
         finally
         {
+            foreach (var f in mountSet?.TempFiles ?? [])
+                try { File.Delete(f); } catch { /* best effort */ }
             try { await GitWorkspaceManager.RunWorktreeGitAsync(repoPath, ["worktree", "remove", "--force", checkout], CancellationToken.None); }
             catch (Exception ex) { logger.LogDebug(ex, "Check worktree removal failed"); }
             try { if (Directory.Exists(checkout)) Directory.Delete(checkout, recursive: true); }
