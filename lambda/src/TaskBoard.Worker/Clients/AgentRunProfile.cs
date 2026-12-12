@@ -19,7 +19,10 @@ public enum AgentKind
 /// </summary>
 public static class AgentRunProfile
 {
-    /// <summary>Internal Docker network (no route out). Created by docker-compose.yml.</summary>
+    /// <summary>
+    /// Internal Docker network (no route out), created by docker-compose.yml. Since P3-6 it is the services' home network and the
+    /// anchor of the checks; an agent container runs on a leased <see cref="NetworkSlots"/> slot instead, alone.
+    /// </summary>
     public const string AgentsNetwork = "aiboard-agents";
 
     /// <summary>Container name of the egress proxy (docker-compose.yml, scripts/egress-proxy.ps1).</summary>
@@ -61,8 +64,12 @@ public static class AgentRunProfile
     /// <summary>Size of the Claude <c>~/.claude</c> tmpfs (session-env and CLI state).</summary>
     public const string ClaudeConfigSize = "64m";
 
-    /// <summary>The <c>docker run</c> flags of the profile, in the order they must appear.</summary>
-    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, bool withTools = false)
+    /// <summary>
+    /// The <c>docker run</c> flags of the profile, in the order they must appear. <paramref name="network"/> is the slot network
+    /// the run leased (<see cref="NetworkSlots"/>, P3-6); null = <see cref="AgentsNetwork"/>, which only tests that build an
+    /// argument list without leasing rely on (the Docker executors always lease in production).
+    /// </summary>
+    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, bool withTools = false, string? network = null)
     {
         var problems = LimitProblems(o);
         if (problems.Count > 0)
@@ -72,7 +79,7 @@ public static class AgentRunProfile
         var owner = $"uid={uid.ToString(CultureInfo.InvariantCulture)},gid={gid.ToString(CultureInfo.InvariantCulture)}";
         var args = new List<string>
         {
-            "--network", AgentsNetwork,
+            "--network", network ?? AgentsNetwork,
             "--dns", DeadDns,
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",

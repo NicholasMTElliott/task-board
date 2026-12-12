@@ -16,7 +16,8 @@ public sealed class DockerClaudeAgentExecutor(
     ProcessRunnerDelegate? processRunner = null,
     IEgressCheck? egressCheck = null,
     IOptions<ModelGatewayOptions>? gatewayOptions = null,
-    ToolGatewayClient? toolGateway = null) : IAgentExecutor
+    ToolGatewayClient? toolGateway = null,
+    INetworkSlots? networkSlots = null) : IAgentExecutor
 {
     private readonly DockerClaudeAgentOptions _options = options.Value;
     private readonly ModelGatewayOptions _gateway = gatewayOptions?.Value ?? new ModelGatewayOptions();
@@ -58,6 +59,14 @@ public sealed class DockerClaudeAgentExecutor(
         if (context.Tools is not null && toolGateway is null)
             throw new InvalidOperationException("A step with web tools needs the tool gateway client; refusing to start the agent without one.");
 
+        // One slot network per container (P3-6): leased here, released after the container is gone on every path, because the
+        // lease is disposed after RunAsync returns or throws (its timeout and cancel paths remove the container first).
+        await using var slot = networkSlots is null ? null : await networkSlots.LeaseAsync(cancellationToken);
+        return await RunAsync(context, slot?.Network, cancellationToken);
+    }
+
+    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string? network, CancellationToken cancellationToken)
+    {
         var containerName = BuildContainerName(context.TargetCardId);
         // An isolated workspace (the folder of an untrusted step, P3-3) has no repository: mounts and environment shrink to match.
         var noRepo = Processing.GitWorkspaceManager.IsUntrustedWorktree(context.WorkspacePath);
@@ -127,7 +136,7 @@ public sealed class DockerClaudeAgentExecutor(
             var claudeArgs = BuildClaudeArgumentList(context, containerPromptPath);
             var dockerArgs = BuildDockerArgumentList(
                 containerName, hostPromptDir, claudeArgs, mountContext,
-                noRepo, noRepo ? context.SystemPromptFilePath : null, withTools: context.Tools is not null);
+                noRepo, noRepo ? context.SystemPromptFilePath : null, withTools: context.Tools is not null, network: network);
 
             if (mountContext is not null && !noRepo)
             {
@@ -485,7 +494,8 @@ public sealed class DockerClaudeAgentExecutor(
         DockerMountContext? mountContext = null,
         bool noRepo = false,
         string? hostPromptFile = null,
-        bool withTools = false)
+        bool withTools = false,
+        string? network = null)
     {
         var args = new List<string>
         {
@@ -502,7 +512,7 @@ public sealed class DockerClaudeAgentExecutor(
         };
 
         // Hardened profile (internal network + proxy, caps dropped, read-only root, tmpfs, limits): AgentRunProfile.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude, withTools));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude, withTools, network));
 
         // Container user (empty = image default)
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
@@ -603,13 +613,13 @@ public sealed class DockerClaudeAgentExecutor(
         args.Add(spec);
     }
 
+    /// <summary>The settings every Claude run gets, as the CLI's inline <c>--settings</c> JSON.</summary>
+    internal const string ClaudeSettingsJson = "{\"hasCompletedOnboarding\":true}";
+
     /// <summary>
     /// Builds the Claude CLI argument list using the container-side system prompt path.
     /// Budget comes from <see cref="DockerClaudeAgentOptions"/>.
     /// </summary>
-    /// <summary>The settings every Claude run gets, as the CLI's inline <c>--settings</c> JSON.</summary>
-    internal const string ClaudeSettingsJson = "{\"hasCompletedOnboarding\":true}";
-
     internal string[] BuildClaudeArgumentList(
         AgentExecutionContext context,
         string containerSystemPromptPath)

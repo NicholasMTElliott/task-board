@@ -27,7 +27,8 @@ public sealed class DockerClaudeQwenAgentExecutor(
     ILogger<DockerClaudeQwenAgentExecutor> logger,
     DockerClaudeQwenMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null,
-    IEgressCheck? egressCheck = null) : IAgentExecutor
+    IEgressCheck? egressCheck = null,
+    INetworkSlots? networkSlots = null) : IAgentExecutor
 {
     private readonly DockerClaudeQwenAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -45,6 +46,13 @@ public sealed class DockerClaudeQwenAgentExecutor(
         // Internal network + egress proxy (attached to llm-net for the local model) must be in place.
         if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: true, cancellationToken);
 
+        // One slot network per container (P3-6); released after the container is gone (see DockerClaudeAgentExecutor).
+        await using var slot = networkSlots is null ? null : await networkSlots.LeaseAsync(cancellationToken);
+        return await RunAsync(context, slot?.Network, cancellationToken);
+    }
+
+    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string? network, CancellationToken cancellationToken)
+    {
         var containerName = BuildContainerName(context.TargetCardId);
 
         // Per-call model selection: workflow role's Model wins over the
@@ -96,7 +104,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
             var claudeArgs = BuildClaudeArgumentList(context, effectiveModel, containerPromptPath);
             var noRepo = Processing.GitWorkspaceManager.IsUntrustedWorktree(context.WorkspacePath);
             var dockerArgs = BuildDockerArgumentList(
-                containerName, hostPromptDir, claudeArgs, mountContext, noRepo, noRepo ? context.SystemPromptFilePath : null);
+                containerName, hostPromptDir, claudeArgs, mountContext, noRepo, noRepo ? context.SystemPromptFilePath : null, network);
 
             if (mountContext is not null && !noRepo)
             {
@@ -369,7 +377,8 @@ public sealed class DockerClaudeQwenAgentExecutor(
         string[] claudeArgs,
         DockerMountContext? mountContext = null,
         bool noRepo = false,
-        string? hostPromptFile = null)
+        string? hostPromptFile = null,
+        string? network = null)
     {
         var args = new List<string>
         {
@@ -383,7 +392,7 @@ public sealed class DockerClaudeQwenAgentExecutor(
         };
 
         // Hardened profile: internal network + proxy, caps dropped, read-only root, tmpfs, limits.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.ClaudeQwen));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.ClaudeQwen, network: network));
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
         {
             args.Add("--user");

@@ -316,7 +316,7 @@ public class DockerClaudeQwenAgentExecutorDiagnosticsTests
 public class ClaudeQwenSignatureTests
 {
     [Theory]
-    [InlineData("Error: network aiboard-agents not found", "Network")]
+    [InlineData("Error: network aiboard-slot-03 not found", "Network")]
     [InlineData("curl: (56) Received HTTP code 403 Forbidden from proxy", "Network")]
     [InlineData("could not resolve host llama-server", "Network")]
     [InlineData("connection refused on port 8080", "Network")]

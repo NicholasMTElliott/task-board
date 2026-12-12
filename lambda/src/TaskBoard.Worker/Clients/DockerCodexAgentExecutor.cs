@@ -33,7 +33,8 @@ public sealed class DockerCodexAgentExecutor(
     ILogger<DockerCodexAgentExecutor> logger,
     DockerCodexMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null,
-    IEgressCheck? egressCheck = null) : IAgentExecutor
+    IEgressCheck? egressCheck = null,
+    INetworkSlots? networkSlots = null) : IAgentExecutor
 {
     private readonly DockerCodexAgentOptions _options = options.Value;
     private readonly ProcessRunnerDelegate _runProcess = processRunner ?? ProcessRunner.RunProcessAsync;
@@ -54,6 +55,13 @@ public sealed class DockerCodexAgentExecutor(
         // The internal network and the egress proxy must be in place before any container starts.
         if (egressCheck is not null) await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
 
+        // One slot network per container (P3-6); released after the container is gone (see DockerClaudeAgentExecutor).
+        await using var slot = networkSlots is null ? null : await networkSlots.LeaseAsync(cancellationToken);
+        return await RunAsync(context, slot?.Network, cancellationToken);
+    }
+
+    private async Task<AgentResult> RunAsync(AgentExecutionContext context, string? network, CancellationToken cancellationToken)
+    {
         var containerName = BuildContainerName(context.TargetCardId);
 
         logger.LogInformation(
@@ -130,7 +138,7 @@ public sealed class DockerCodexAgentExecutor(
 
             var codexArgs = BuildCodexArgumentList(context, ContainerSchemaPath);
             var dockerArgs = BuildDockerArgumentList(
-                containerName, hostSchemaFile, ContainerSchemaPath, codexArgs, mountContext);
+                containerName, hostSchemaFile, ContainerSchemaPath, codexArgs, mountContext, network);
 
             if (mountContext is not null)
             {
@@ -573,7 +581,8 @@ public sealed class DockerCodexAgentExecutor(
         string hostSchemaFile,
         string containerSchemaPath,
         string[] codexArgs,
-        DockerMountContext? mountContext = null)
+        DockerMountContext? mountContext = null,
+        string? network = null)
     {
         var args = new List<string>
         {
@@ -585,7 +594,7 @@ public sealed class DockerCodexAgentExecutor(
         };
 
         // Hardened profile: internal network + proxy, caps dropped, read-only root, tmpfs (incl. ~/.codex), limits.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Codex));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Codex, network: network));
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
         {
             args.Add("--user");

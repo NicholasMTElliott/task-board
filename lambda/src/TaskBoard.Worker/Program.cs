@@ -347,11 +347,29 @@ builder.Services.AddSingleton(agentIdentity);
 var shutdownCoordinator = new ShutdownCoordinator();
 builder.Services.AddSingleton(shutdownCoordinator);
 
-// Per-run check that the internal agent network and the egress proxy are in place (P3-1). Real only when agents
-// can run: agent and polling modes, not the stub executor. The Docker executors call it before every container.
+// Per-run check that the internal agent network and the egress proxy are in place (P3-1) and that the proxy and the gateways
+// are attached to every agent slot network (P3-6). Real only when agents can run: agent and polling modes, not the stub
+// executor. The Docker executors call it before every container.
 builder.Services.AddSingleton<IEgressCheck>(sp => new EgressCheck(
     enabled: builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling" && dockerMode,
-    logger: sp.GetRequiredService<ILogger<EgressCheck>>()));
+    logger: sp.GetRequiredService<ILogger<EgressCheck>>(),
+    slotNames: NetworkSlots.DefaultSlotNames()));
+
+// One slot network per agent container (P3-6): a file lock per slot, leased around every agent `docker run`.
+if (dockerMode)
+{
+    var slotWait = builder.Configuration.GetValue<int?>(NetworkSlotOptions.WaitSecondsKey) ?? new NetworkSlotOptions().WaitSeconds;
+    builder.Services.AddSingleton(new NetworkSlotOptions { WaitSeconds = slotWait });
+    builder.Services.AddSingleton<INetworkSlots>(sp => new NetworkSlots(
+        sp.GetRequiredService<ProjectKey>(),
+        [
+            sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
+            sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
+            sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
+        ],
+        sp.GetRequiredService<NetworkSlotOptions>(),
+        logger: sp.GetRequiredService<ILogger<NetworkSlots>>()));
+}
 
 // Docker-Claude agent options (always registered; defaults used when neither section is set).
 // Legacy `Docker` section binds first; new `DockerAgents:Claude` section wins on conflict.
@@ -591,14 +609,14 @@ if (dockerMode)
     var dockerOpts = host.Services.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value;
     logger.LogInformation(
         "DockerClaudeAgentOptions: ImageName={Image}, Network={Network}, MemoryLimit={Memory}",
-        dockerOpts.ImageName, AgentRunProfile.AgentsNetwork, dockerOpts.MemoryLimit);
+        dockerOpts.ImageName, $"{NetworkSlots.SlotPrefix}01..{NetworkSlots.SlotCount} (one per container)", dockerOpts.MemoryLimit);
 }
 if (agentExecutorMode == "docker-claude-qwen")
 {
     var cqOpts = host.Services.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value;
     logger.LogInformation(
         "DockerClaudeQwenAgentOptions: ImageName={Image}, Network={Network}, ProviderBaseUrl={Url}, ModelName={Model}, AttributionHeader={Attr}, NonessentialTraffic={Ness}",
-        cqOpts.ImageName, AgentRunProfile.AgentsNetwork,
+        cqOpts.ImageName, $"{NetworkSlots.SlotPrefix}01..{NetworkSlots.SlotCount} (one per container)",
         cqOpts.ProviderBaseUrl, cqOpts.ModelName,
         cqOpts.DisableAttributionHeader ? "off" : "on",
         cqOpts.DisableNonessentialTraffic ? "off" : "on");
@@ -815,7 +833,7 @@ if (mode == "validation")
     var runnerLogger = scope.ServiceProvider.GetRequiredService<ILogger<ValidationRunner>>();
     // A real check here (the registered one is a no-op outside agent and polling modes).
     var validationRunner = new ValidationRunner(workflowCfg, dockerImageProbe, runnerLogger,
-        new EgressCheck(enabled: true), builder.Configuration["AgentExecutor"]);
+        new EgressCheck(enabled: true, slotNames: NetworkSlots.DefaultSlotNames()), builder.Configuration["AgentExecutor"]);
 
     var exitCode = await validationRunner.RunAsync(CancellationToken.None);
     Environment.ExitCode = exitCode;
