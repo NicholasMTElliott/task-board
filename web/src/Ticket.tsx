@@ -6,6 +6,7 @@ import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
+import { WebSources } from "./WebSources";
 import { ContractDecision, StepDecision, StepTimeline, currentStep, lastAttempt, stepHeading } from "./Steps";
 import { FocusHeader, NeedsAgain, NoLongerNeeds, Receipt, focusLostWithTicket } from "./Focus";
 import { useFocusLayout, useSplitLayout, type TicketLayout } from "./viewport";
@@ -419,8 +420,12 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   };
 
   const designText = detail.sections?.find((s) => s.key === "design")?.content;
+  // Sections the workflow says the owner reads in this column (an untrusted step's output waiting for review), e.g. "Read research".
+  const reviewKeys = columns.find((c) => c.name === card.column)?.reviewSections ?? [];
   const readMore = [
     ...(card.column === "Designed" && designText ? [{ label: "Read design", text: designText }] : []),
+    ...(detail.sections ?? []).filter((s) => reviewKeys.includes(s.key))
+      .map((s) => ({ label: `Read ${s.title.toLowerCase()}`, text: `From outside · not checked\n\n${s.content}` })),
   ];
   // An Error card is retried from a stage: the one the failed run was in when it is a real column, else the owner picks.
   const stages = retryStages(columns);
@@ -446,6 +451,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   // Full card at every width, so a live bar never sits under a receipt.
   const again = !!receipt && !settling && againAsk !== "";
   const fullHref = `#/p/${project}/c/${cardId}/full`;
+  // Web sources of a research run: on the full card whenever there are any; in Focus and the split only while the card waits for
+  // the research review (folded, so the decision stays first).
+  const webTools = detail.webTools && detail.webTools.runs.length > 0 ? detail.webTools : null;
 
   if (focus) {
     // The card moved on behind the owner's back (an agent took it, or another tab moved it); never after the owner's own decision.
@@ -473,6 +481,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
             {(stepShown || planDecision || showDecide) && !settling && <DirtyEditNotice reason={dirty.reason} onGo={dirty.goToEdit} href={fullHref} />}
             {decision}
             {genericNode}
+            {webTools && card.column === "Research Review" && <WebSources project={project} cardId={cardId} webTools={webTools} folded />}
           </>
         )}
       </article>
@@ -520,8 +529,10 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       {/* One note, directly above whichever decision is shown, or under the header when there is none. */}
       {!decision && !showDecide && dependencyNote}
 
-      <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column}
+      <Sections project={project} cardId={cardId} sections={detail.sections ?? []} column={card.column} reviewKeys={reviewKeys}
         working={!!card.working} user={user} reload={reloadCard} onDirtyChange={dirty.onDirtyChange} memory={dirty.memory} />
+
+      {webTools && <WebSources project={project} cardId={cardId} webTools={webTools} />}
 
       {(decision || showDecide) && dependencyNote}
 

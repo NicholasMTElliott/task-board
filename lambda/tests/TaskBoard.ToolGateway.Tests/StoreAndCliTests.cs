@@ -41,6 +41,31 @@ public class StoreAndCliTests
     }
 
     [Fact]
+    public void Seed_takes_the_model_token_line_apart_from_the_seeds_keeps_it_for_the_scan_and_ack_deletes_it()
+    {
+        using var d = new TempDir();
+        var model = "aiboard1." + new string('p', 80) + "." + new string('m', 43);
+        var (code, stdout, _) = Run(d.Path, "http://seed.example.com/a\nMODELTOKEN " + model + "\n", "seed", "c1");
+        Assert.Equal(0, code);
+        var store = new ToolStore(d.Path);
+        Assert.Equal(["http://seed.example.com/a"], store.ReadSeeds("c1"));
+        Assert.Equal(ToolToken.SeedsHash(["http://seed.example.com/a"]), stdout.Trim()); // the sha covers the seeds only
+        Assert.Equal(model, store.ReadModelToken("c1"));
+
+        // a scan built with it finds the token whole, by segment, and by a 48-character piece without the prefix
+        var scan = new SecretScan(["aiboard1.tool", model]);
+        Assert.True(scan.Contains("q " + new string('p', 48)));
+        Assert.True(scan.Contains(new string('m', 43)));
+        Assert.False(scan.Contains("pppppppppppppppppppp")); // 20 characters: accepted (D25)
+
+        // it is never exported
+        var (_, exported, _) = Run(d.Path, "", "export", "c1");
+        Assert.DoesNotContain(new string('p', 20), exported);
+        Assert.Equal(0, Run(d.Path, "", "export", "--ack", "c1").Code);
+        Assert.Null(store.ReadModelToken("c1"));
+    }
+
+    [Fact]
     public void Empty_seed_input_gives_the_hash_of_nothing()
     {
         using var d = new TempDir();
@@ -74,7 +99,8 @@ public class StoreAndCliTests
         var log = "{\"a\":1}\n{\"a\":2}\n";
         var text = "page text ä";
         string B64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
-        Assert.Equal($"LOG {B64(log)}\nTEXT {sha} {B64(text)}\nEND\n", stdout);
+        // P3-4 (A17): the seed list the run was held to travels with the export, before END.
+        Assert.Equal($"LOG {B64(log)}\nTEXT {sha} {B64(text)}\nSEEDS {B64("http://seed.example.com/")}\nEND\n", stdout);
 
         Assert.Equal(0, Run(d.Path, "", "export", "--ack", "c1").Code);
         var (_, after, _) = Run(d.Path, "", "export", "c1");

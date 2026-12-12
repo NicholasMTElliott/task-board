@@ -709,6 +709,25 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
     private const string GoodBody = "{\"model\":\"claude-haiku-4-5-20251001\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
 
     [Fact]
+    public async Task Row22_ClaudeConfigIsAnAgentOwnedTmpfs_SoTheBashToolCanCreateSessionEnv_OnAnyHost()
+    {
+        if (!fx.Available) return;
+        // A host folder bind-mounted at ~/.claude belongs to the worker's uid; on a Linux host the agent (uid 1000) can't create
+        // session-env in it (EACCES, P3-4 CI). A tmpfs owned by the agent can, whatever the host's ownership rules are.
+        var script =
+            "mkdir -p \"$HOME/.claude/session-env\" && echo made=1; echo owner=$(stat -c %u \"$HOME/.claude\"); " +
+            "grep ' /home/agent/.claude ' /proc/mounts | cut -d' ' -f1,3; " +
+            "grep ' /home/agent/.claude ' /proc/mounts | grep -c nosuid";
+        var (_, o) = await fx.ProbeAsync(AgentKind.Claude, script);
+        Assert.Contains("made=1", o);
+        Assert.Contains("owner=1000", o);
+        Assert.Contains("tmpfs tmpfs", o);
+        var (_, q) = await fx.ProbeAsync(AgentKind.ClaudeQwen, script);
+        Assert.Contains("made=1", q);
+        Assert.Contains("owner=1000", q);
+    }
+
+    [Fact]
     public async Task Row16_TheClaudeContainerHoldsNoLogin_OnlyTheRunToken()
     {
         if (!GatewayRows) return;

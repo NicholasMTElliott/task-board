@@ -73,6 +73,25 @@ public class ToolRunTests : IDisposable
     // ── token and seeds ──
 
     [Fact]
+    public async Task Prepare_SendsTheModelTokenOnStdinOnly_AndRegistersBothTokensSegments()
+    {
+        var docker = new FakeDocker();
+        var model = "aiboard1." + new string('q', 70) + "." + new string('r', 43);
+
+        var credential = await Client(docker).PrepareAsync(Run(null, "http://seed.example.com/a"), "c-model", TimeSpan.FromMinutes(5), CancellationToken.None, modelToken: model);
+
+        var seed = Assert.Single(docker.Calls);
+        Assert.Equal("http://seed.example.com/a\nMODELTOKEN " + model + "\n", seed.Stdin);
+        Assert.DoesNotContain(seed.Args, a => a.Contains(model));
+        var parts = credential.Token.Split('.');
+        Assert.Contains(parts[1], SecretRedactor.Secrets); // payload and MAC of the tool token
+        Assert.Contains(parts[2], SecretRedactor.Secrets);
+        SecretRedactor.RegisterRollingWithSegments(model);
+        Assert.Contains(new string('q', 70), SecretRedactor.Secrets);
+        Assert.Contains(new string('r', 43), SecretRedactor.Secrets);
+    }
+
+    [Fact]
     public async Task Prepare_HandsTheSeedsOverStdin_AndIssuesAToken_ThatNamesTheContainerAndTheSeedHash()
     {
         var docker = new FakeDocker();
@@ -406,7 +425,8 @@ public class ToolRunTests : IDisposable
 
         Assert.DoesNotContain(context.Mounts, m => m.ContainerPath.Contains(".git") || m.ContainerPath.StartsWith("/repo"));
         Assert.Equal(DockerMountBuilderBase.WorkspaceMountPoint, context.Mounts[0].ContainerPath);
-        Assert.Equal(2, context.Mounts.Count); // the folder and the synthetic Claude home
+        // The folder alone: ~/.claude is an agent-owned tmpfs from the run profile, not a host mount.
+        Assert.Single(context.Mounts);
         Assert.DoesNotContain(context.EnvironmentVariables.Keys, k => k.StartsWith("GIT_", StringComparison.Ordinal));
         Assert.Equal("/home/agent", context.EnvironmentVariables["HOME"]);
 

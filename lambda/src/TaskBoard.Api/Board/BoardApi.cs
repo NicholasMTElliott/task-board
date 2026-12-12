@@ -37,7 +37,8 @@ public sealed record SectionDto(string Key, string Title, string Content, string
 public sealed record CardDetailDto(CardSummaryDto Card, string Body, IReadOnlyList<HistoryEntryDto> History,
     CardRefDto? Parent, IReadOnlyList<CardRefDto> Children, IReadOnlyList<BlockerDto> BlockedBy,
     IReadOnlyList<SectionDto> Sections, DecisionProofDto DecisionProof, MergeReceiptDto? Merge = null,
-    DependencyGateDto? DependencyGate = null);
+    DependencyGateDto? DependencyGate = null,
+    WebToolsDto? WebTools = null);
 /// <summary><c>Type</c> is a card type key. <c>Fields</c> holds free-form fields; <c>priority</c> may be set there, <c>type</c> and <c>estimate</c> may not.</summary>
 public sealed record CreateCardBody(string Title, string? Body, string? Column, string? ParentId,
     IReadOnlyList<string>? Labels, IReadOnlyDictionary<string, string>? Fields, string? Type = null);
@@ -125,7 +126,8 @@ public static partial class BoardApi
         });
 
         cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
-            TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore, CancellationToken ct) =>
+            TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore,
+            TaskBoard.Board.Artifacts.FileArtifactStore artifacts, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             var board = Client(db, project, null);
@@ -162,13 +164,16 @@ public static partial class BoardApi
                     structured.Where(r => r.ReferenceType == "sub_item").Select(r => new CardRefDto(r.ReferencedCardId, r.Title)).ToList(),
                     blockerDtos,
                     sections.Select(s => ToDto(s, wf)).ToList(), proof, merge,
-                    new DependencyGateDto(wf.DependenciesEnforced, wf.DependencyHoldsAt)));
+                    new DependencyGateDto(wf.DependenciesEnforced, wf.DependencyHoldsAt),
+                    await WebToolsAsync(db, artifacts, project, long.Parse(card.Id), ct)));
             }
             catch (Exception e) when (e is KeyNotFoundException or ArgumentException)
             {
                 return Results.NotFound();
             }
         });
+
+        MapWebTools(cards);
 
         cards.MapPost("", async (string project, CreateCardBody req, NpgsqlDataSource db, WorkflowColumns wf,
             ClaimsPrincipal user, CancellationToken ct) =>

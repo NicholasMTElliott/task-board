@@ -54,7 +54,8 @@ public sealed record ToolCallLine(
 
 /// <summary>What one container's run left at the gateway: its calls and the page texts by sha.</summary>
 public sealed record ToolExport(
-    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines, bool Truncated = false)
+    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines, bool Truncated = false,
+    IReadOnlyList<string>? Seeds = null)
 {
     /// <summary>The export is not the whole story: lines were dropped as unreadable, or the gateway cut its log at the size cap.</summary>
     public bool Incomplete => SkippedLines > 0 || Truncated;
@@ -88,6 +89,12 @@ public sealed class ToolRun(
     public IReadOnlyList<ToolExport> Exports { get { lock (_exports) return [.. _exports]; } }
     public void AddExport(ToolExport export) { lock (_exports) _exports.Add(export); }
     public void ClearExports() { lock (_exports) _exports.Clear(); }
+}
+
+/// <summary>Framing of the worker's <c>seed</c> call (stdin): one URL per line, plus an optional line carrying the run's model token.</summary>
+internal static class ToolGatewayWire
+{
+    internal const string ModelTokenPrefix = "MODELTOKEN ";
 }
 
 /// <summary>The tool-token signing key file shared with the tool gateway (<c>~/.aiboard/tools.key</c>).</summary>
@@ -169,7 +176,7 @@ public sealed partial class ToolGatewayClient(
     /// Before the container starts: hands the gateway the run's seed URLs (stdin of <c>docker exec</c>, never an argument or a
     /// file in the workspace), then issues the token that names the container, the tools, the budgets and the seeds' hash.
     /// </summary>
-    public async Task<ToolCredential> PrepareAsync(ToolRun run, string container, TimeSpan runLimit, CancellationToken ct)
+    public async Task<ToolCredential> PrepareAsync(ToolRun run, string container, TimeSpan runLimit, CancellationToken ct, string? modelToken = null)
     {
         if (!ContainerPattern().IsMatch(container) || !RunPattern().IsMatch(run.RunId))
             throw new ToolGatewayUnavailableException("The run or container name cannot be used for the tool gateway.");
@@ -177,7 +184,9 @@ public sealed partial class ToolGatewayClient(
 
         var seeds = ToolToken.CanonicalSeeds(run.Seeds);
         var expected = ToolToken.SeedsHash(seeds);
-        var (exit, stdout, stderr) = await Exec(["seed", container], string.Join('\n', seeds) + "\n", 30, ct);
+        // The run's model token goes the same way (stdin only): the gateway then scans tool arguments for it too (P3-4, row 5b).
+        var stdin = string.Join('\n', seeds) + "\n" + (string.IsNullOrEmpty(modelToken) ? "" : ToolGatewayWire.ModelTokenPrefix + modelToken + "\n");
+        var (exit, stdout, stderr) = await Exec(["seed", container], stdin, 30, ct);
         if (exit != 0 || !string.Equals(stdout.Trim(), expected, StringComparison.Ordinal))
             throw new ToolGatewayUnavailableException(
                 $"The tool gateway did not take the seed list for this run (exit {exit}{(string.IsNullOrWhiteSpace(stderr) ? "" : ": " + First(stderr))}). " +
@@ -187,7 +196,7 @@ public sealed partial class ToolGatewayClient(
         var token = ToolToken.Issue(key, new ToolClaims(
             run.RunId, container, run.Card, run.Project, expires, [.. run.Allow], run.BudgetSearch, run.BudgetFetch, expected));
         // The tripwire and the output redaction then catch it in files, events and commits.
-        SecretRedactor.RegisterRolling(token);
+        SecretRedactor.RegisterRollingWithSegments(token);
         return new ToolCredential(token, BuildMcpConfig());
     }
 
@@ -277,10 +286,22 @@ public sealed partial class ToolGatewayClient(
         var texts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var skipped = 0;
         var truncated = false;
+        IReadOnlyList<string> seeds = [];
         foreach (var raw in stdout.Split('\n'))
         {
             var line = raw.TrimEnd('\r');
             if (line == "TRUNC") { truncated = true; continue; }
+            if (line.StartsWith("SEEDS ", StringComparison.Ordinal))
+            {
+                try
+                {
+                    // The gateway wrote canonical URLs; they are checked again here (the export is data from a service an agent can influence).
+                    var text = Encoding.UTF8.GetString(Convert.FromBase64String(line[6..]));
+                    seeds = ToolToken.CanonicalSeeds(text.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+                }
+                catch (FormatException) { skipped++; }
+                continue;
+            }
             if (line.StartsWith("LOG ", StringComparison.Ordinal))
             {
                 string log;
@@ -304,7 +325,7 @@ public sealed partial class ToolGatewayClient(
                 texts[parts[1]] = bytes;
             }
         }
-        return new ToolExport(container, MergeIntents(calls), texts, skipped, truncated);
+        return new ToolExport(container, MergeIntents(calls), texts, skipped, truncated, seeds);
     }
 
     /// <summary>

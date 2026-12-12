@@ -70,6 +70,8 @@ pwsh scripts/start.ps1 -Workspace C:\code\practice -Executor docker-claude-cli
 
 The first time, the script builds the sandbox image `aiboard-agent-sandbox:latest` and the model gateway image `aiboard-model-gw:local` (a few minutes). Claude runs inside the sandbox container and can only change files in the worktree. The container has no route to your PC or the internet except through the gateway (Anthropic only) and an allowlist proxy that `start.ps1` starts for you (OpenAI and the npm, NuGet and PyPI registries; add more hosts in `%USERPROFILE%\.aiboard\egress\allowlist.txt`, then `pwsh scripts/egress-proxy.ps1 reconfigure`). After you replace `claude.env`, run `pwsh scripts/egress-proxy.ps1 reconfigure` too: the gateway reads it only when it starts. See [docs/DockerSandbox.md](docs/DockerSandbox.md), "Network and limits" and "Model gateway".
 
+The board's workflow now has a research step with web tools, so a real-Claude worker also needs the tool services and their key (`%USERPROFILE%\.aiboard\tools.key`; without it the worker exits at startup). `pwsh scripts/egress-proxy.ps1 up` creates the key and starts them; `start.ps1` runs it for you. The stub executor needs none of this. See [docs/ToolServices.md](docs/ToolServices.md), "Research cards".
+
 The launcher offers only `stub` and `docker-claude-cli`: the board's workflow (`workflow.steps.json`) routes every role to Claude. Other executors need a workflow that routes to them; see [docs/DockerSandbox.md](docs/DockerSandbox.md) and the sibling docs.
 
 ## Your own project

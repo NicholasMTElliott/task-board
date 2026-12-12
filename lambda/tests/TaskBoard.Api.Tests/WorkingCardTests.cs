@@ -267,7 +267,7 @@ public class WorkingCardTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var cols = await factory.ClientWith(ApiFactory.Token()).GetFromJsonAsync<List<JsonElement>>("/api/workflow");
         Assert.DoesNotContain(cols!, c => c.GetProperty("gateType").GetString() == "in_progress");
         Assert.Equal(
-            ["Backlog", "Ready for Design", "Design Questions", "Designed", "Ready for Contract", "Contract Review",
+            ["Backlog", "Ready for Research", "Research Review", "Ready for Design", "Design Questions", "Designed", "Ready for Contract", "Contract Review",
              "Steps", "Step Review", "Ready for Code Review", "Review Questions", "Tested", "Approved", "Done", "Error"],
             cols!.Select(c => c.GetProperty("name").GetString()!).ToArray());
     }

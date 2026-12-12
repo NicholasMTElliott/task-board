@@ -32,7 +32,7 @@ Agents execute work in isolated git worktrees.
 | [docs/ClaudeQwenSandbox.md](docs/ClaudeQwenSandbox.md) | Claude CLI pointed at local Qwen |
 | [docs/ProjectOverlays.md](docs/ProjectOverlays.md) | Adding project tooling to sandbox images |
 | [docs/CliVersionTesting.md](docs/CliVersionTesting.md) | CLI version pinning and parser corpus tests |
-| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections), P3-b (the model gateway: Claude's only route to Anthropic), and P3-3 (the tool gateway, web reader and SearXNG) |
+| [docs/plans/](docs/plans/) | Stage plans for Phase 2B, the web UX stages (UX1 decision trust, UX2 phone Focus, UX3 live updates and the desktop split inbox), BD1 (the board server in Docker, published through a Cloudflare Tunnel), the Phase 3 research agent and tool services plan, P3-1 (agent isolation: internal network, egress proxy, hardened containers), P3-1b (removing the host executors), P3-2 (built-in tool allowlist per role, one person per subscription, untrusted sections), P3-b (the model gateway: Claude's only route to Anthropic), P3-3 (the tool gateway, web reader and SearXNG), and P3-4 (the research role, the red-team exit harness and the Phase 3 close-out) |
 
 ---
 
@@ -111,19 +111,23 @@ The web board's columns come from the workflow file. `workflow.steps.json` is th
 | # | Column | Role(s) | Gate Type |
 |---|--------|---------|-----------|
 | 1 | Backlog | -- | Manual entry |
-| 2 | Ready for Design | Senior Engineer | agent_run |
-| 3 | Design Questions | -- | Holding (NEEDS_INFO) |
-| 4 | Designed | -- | Manual gate |
-| 5 | Ready for Contract | Senior Engineer (writes the step contract) | agent_run |
-| 6 | Contract Review | -- | Manual gate |
-| 7 | Steps | Implementer (one step per pickup) | step_loop |
-| 8 | Step Review | -- | Manual gate |
-| 9 | Ready for Code Review | Code Reviewer | agent_run |
-| 10 | Review Questions | -- | Holding (NEEDS_INFO) |
-| 11 | Tested | -- | Manual gate |
-| 12 | Approved | -- | system_merge |
-| 13 | Done | -- | Terminal |
-| 14 | Error | -- | Holding |
+| 2 | Ready for Research | Researcher (untrusted step, web tools) | agent_run |
+| 3 | Research Review | -- | Manual gate |
+| 4 | Ready for Design | Senior Engineer | agent_run |
+| 5 | Design Questions | -- | Holding (NEEDS_INFO) |
+| 6 | Designed | -- | Manual gate |
+| 7 | Ready for Contract | Senior Engineer (writes the step contract) | agent_run |
+| 8 | Contract Review | -- | Manual gate |
+| 9 | Steps | Implementer (one step per pickup) | step_loop |
+| 10 | Step Review | -- | Manual gate |
+| 11 | Ready for Code Review | Code Reviewer | agent_run |
+| 12 | Review Questions | -- | Holding (NEEDS_INFO) |
+| 13 | Tested | -- | Manual gate |
+| 14 | Approved | -- | system_merge |
+| 15 | Done | -- | Terminal |
+| 16 | Error | -- | Holding |
+
+Research is optional: from Backlog the owner chooses **Start research** or goes straight to **Send to design**. See [docs/ToolServices.md](docs/ToolServices.md), "Research cards".
 
 ---
 
@@ -131,6 +135,7 @@ The web board's columns come from the workflow file. `workflow.steps.json` is th
 
 | Role | Model | Purpose |
 |------|-------|---------|
+| `researcher` | claude-sonnet-4-6 | Research from the web (`workflow.steps.json`): `web_search` and `web_fetch` only, `Read`/`Grep`/`Glob`, untrusted step |
 | `senior_engineer` | claude-opus-4-6 | Design pipeline (3 steps: review related tickets, create design, review conflicts) |
 | `implementer` | claude-sonnet-4-6 | Code implementation (uses senior_engineer system prompt) |
 | `code_reviewer` | claude-sonnet-4-6 | Post-implementation code review |

@@ -31,7 +31,13 @@ function backToCriterion(evidenceId: number) {
 export const EvidenceOpener = createContext<(elementId: string) => void>(showEvidence);
 
 /** One evidence item as the viewer needs it. `provenance` is optional text such as "Step 2 of 3 · Attempt 2"; without it the viewer reads the page. */
-export type ViewItem = { elementId: string; project: string; evidence: Evidence; provenance?: string; criterion?: string | null };
+export type ViewItem = {
+  elementId: string; project: string; evidence: Evidence; provenance?: string; criterion?: string | null;
+  /** Where the text is fetched from instead of the artifact endpoint (a fetched web page). */
+  textUrl?: string;
+  /** Text from outside (a web page): the viewer says so instead of "From the server" / "Attached by the agent". */
+  outside?: boolean;
+};
 
 /** Opens the full-screen viewer. null (no provider) = images open in a new tab as before. `trigger` gets focus back on close. */
 export const EvidenceViewerContext = createContext<((item: ViewItem, trigger: HTMLElement | null) => void) | null>(null);

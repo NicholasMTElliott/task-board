@@ -73,15 +73,18 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
         var configDir = await StageClaudeConfigDirAsync(
             options, effectiveModel, tempDirs, cancellationToken);
 
-        mounts.Add(new DockerMount
+        // Only the two files are bound, read-only, into ~/.claude. The folder itself is a tmpfs of the agent profile (owned by the
+        // agent), so the CLI can write session-env and its cache there on a Linux host too; a bind-mounted host folder would belong
+        // to the worker's uid and fail with EACCES.
+        foreach (var file in new[] { "settings.json", "credentials.json" })
         {
-            HostPath = NormalizeHostPath(configDir),
-            ContainerPath = ClaudeConfigMountPoint,
-            // RW so the CLI can write its session-env / cache state without
-            // failing — the host directory is throwaway and disposed with the
-            // mount context.
-            ReadOnly = false,
-        });
+            mounts.Add(new DockerMount
+            {
+                HostPath = NormalizeHostPath(Path.Combine(configDir, file)),
+                ContainerPath = $"{ClaudeConfigMountPoint}/{file}",
+                ReadOnly = true,
+            });
+        }
 
         var envVars = new Dictionary<string, string>
         {

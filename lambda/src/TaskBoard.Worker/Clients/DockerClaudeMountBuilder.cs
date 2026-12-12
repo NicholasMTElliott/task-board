@@ -15,22 +15,22 @@ public sealed record RunCredential(string Value, string GatewayUrl)
 /// <see cref="DockerMountBuilderBase"/> with the Claude config directory.
 /// </summary>
 /// <remarks>
-/// Produces up to four bind mounts per run (the first three come from the base class):
+/// Produces up to three bind mounts per run, all from the base class:
 /// <list type="number">
 ///   <item>Worktree (RW).</item>
 ///   <item>Base <c>.git</c> directory (RO).</item>
 ///   <item><c>.git</c> file override (RO).</item>
-///   <item>A throwaway synthetic <c>~/.claude</c> (<c>settings.json</c> with onboarding done, no credentials file). The
-///         CLI writes <c>session-env/</c> there at runtime, so it is RW. No content of the host's <c>~/.claude</c> or
-///         <c>~/.claude.json</c> is ever copied or mounted (P3-b, D24).</item>
 /// </list>
+/// There is no <c>~/.claude</c> mount: the agent profile (<see cref="AgentRunProfile"/>) gives it a tmpfs owned by the agent, and
+/// the settings are passed as <c>--settings</c>. No content of the host's <c>~/.claude</c> or <c>~/.claude.json</c> is ever
+/// copied or mounted (P3-b, D24).
 /// When a <see cref="RunCredential"/> is given, a per-run env file holds <c>CLAUDE_CODE_OAUTH_TOKEN=&lt;run token&gt;</c> and
 /// <c>ANTHROPIC_BASE_URL=&lt;gateway&gt;</c>; docker reads it with <c>--env-file</c>.
 /// </remarks>
 public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> logger)
     : DockerMountBuilderBase
 {
-    /// <summary>Container path of the synthetic Claude config directory (the <c>agent</c> user's home in the sandbox image).</summary>
+    /// <summary>Container path of the Claude config directory (a tmpfs of the agent profile; HOME is its parent).</summary>
     public const string ClaudeConfigMountPoint = "/home/agent/.claude";
 
     /// <summary>Builds the mounts and environment variables for one Claude run.</summary>
@@ -61,15 +61,9 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
                     worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
             }
 
-            var configDir = await SyntheticClaudeConfig.StageAsync(
-                "aiboard-claude-config", new { hasCompletedOnboarding = true }, credentialsJson: null, tempDirs, cancellationToken);
-            mounts.Add(new DockerMount
-            {
-                HostPath = NormalizeHostPath(configDir),
-                ContainerPath = ClaudeConfigMountPoint,
-                // RW: the CLI writes session-env/ at runtime. The directory is throwaway.
-                ReadOnly = false,
-            });
+            // No ~/.claude mount: a host folder there is owned by the worker's uid, so the agent (another uid on a Linux host) can't
+            // create session-env in it. The agent profile gives ~/.claude its own tmpfs, and the settings travel as --settings on the
+            // command line (DockerClaudeAgentExecutor.ClaudeSettingsJson).
 
             if (run is not null)
                 await AddRunEnvFileAsync(options, run, tools, tempDirs, envFiles, cancellationToken);

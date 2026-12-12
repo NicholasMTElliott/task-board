@@ -111,7 +111,7 @@ Performance volumes are opt-in and deterministic per worktree/path. They help wh
 
 ### How the credential staging works
 
-Unlike `docker-claude-cli` (real Anthropic), this executor does **not** mount the operator's `~/.claude` from the host — that would risk leaking real Anthropic credentials into a Qwen-target run. Instead the mount builder writes a synthetic `~/.claude` directory to a temp dir on each call:
+Unlike `docker-claude-cli` (real Anthropic), this executor does **not** mount the operator's `~/.claude` from the host — that would risk leaking real Anthropic credentials into a Qwen-target run. Instead the mount builder writes a synthetic config to a temp dir on each call and binds only its two files, read-only, into `~/.claude` (which is an agent-owned in-memory folder, so the CLI can write its session state there on any host):
 
 - `settings.json` — `hasCompletedOnboarding: true` (bypasses CLI onboarding) plus the env-var overrides as a backup signalling layer.
 - `credentials.json` — dummy `{ "anthropicApiKey": "local" }` so the CLI's startup credential probe finds a file.

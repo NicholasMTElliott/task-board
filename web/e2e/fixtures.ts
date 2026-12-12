@@ -130,6 +130,33 @@ export class Seed {
     );
   }
 
+  /**
+   * One web tool call of a research run (tool_call, V42). `text` is a fetched page: it goes into the artifact store under its
+   * sha, as the worker's ingest does. Returns the sha (or null). `ago` = minutes ago, to order runs.
+   */
+  async toolCall(cardId: string, run: string, c: { tool: "web_fetch" | "web_search"; arg: string; verdict?: "allowed" | "denied"; reason?: string; status?: number; text?: string; ago?: number; seq?: number }): Promise<string | null> {
+    let sha: string | null = null;
+    if (c.text !== undefined) {
+      const bytes = Buffer.from(c.text, "utf8");
+      sha = crypto.createHash("sha256").update(bytes).digest("hex");
+      const file = path.join(ARTIFACTS, sha.slice(0, 2), sha);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bytes);
+    }
+    await this.db.query(
+      `INSERT INTO tool_call (call_id, project_id, card_id, run_id, container, tool, args, verdict, reason, status, bytes, text_sha, created_at_utc)
+       VALUES ($1, $2, $3, $4, 'aiboard-e2e', $5, $6::jsonb, $7, $8, $9, $10, $11, NOW() - make_interval(mins => $12) + make_interval(secs => $13))`,
+      [crypto.randomUUID(), this.project, cardId, run, c.tool, JSON.stringify({ value: c.arg }), c.verdict ?? "allowed", c.reason ?? null,
+        c.status ?? (c.verdict === "denied" ? 0 : 200), c.text?.length ?? 0, sha, c.ago ?? 0, c.seq ?? 0],
+    );
+    return sha;
+  }
+
+  /** The run's summary `tool` event the worker posts (always untrusted); `seeds` = what the gateway enforced, null = not recorded. */
+  async toolEvent(cardId: string, run: string, seeds: string[] | null, body = "Web tools: calls of the research run.") {
+    await this.event(cardId, "tool", body, { step: "research", state: "Ready for Research", runId: run, untrusted: true, data: seeds ? { seeds: JSON.stringify(seeds) } : {} });
+  }
+
   /** The merge receipt MergeRunner writes after the push (a run event); `expected` is the accepted step tip it covers. */
   async receipt(cardId: string, o: { sha: string; expected?: string; branch?: string }) {
     const data: Record<string, string> = { merged_sha: o.sha, merge_receipt: "true", branch: o.branch ?? "mainline" };

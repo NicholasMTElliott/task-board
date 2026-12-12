@@ -598,8 +598,8 @@ public class DockerClaudeAgentExecutorTokenTests : IDisposable
         var builder = new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance);
         await using var ctx = await builder.BuildAsync(_workspace, new DockerClaudeQwenAgentOptions());
 
-        var config = ctx.Mounts.Single(m => m.ContainerPath == DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint);
-        var hostDir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
+        var config = ctx.Mounts.Single(m => m.ContainerPath == DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint + "/settings.json");
+        var hostDir = Path.GetDirectoryName(config.HostPath.Replace('/', Path.DirectorySeparatorChar))!;
         Assert.True(File.Exists(Path.Combine(hostDir, "settings.json")));
         Assert.True(File.Exists(Path.Combine(hostDir, "credentials.json")));
         Assert.Contains("hasCompletedOnboarding", File.ReadAllText(Path.Combine(hostDir, "settings.json")));

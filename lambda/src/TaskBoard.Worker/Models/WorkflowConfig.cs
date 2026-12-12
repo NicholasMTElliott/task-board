@@ -446,7 +446,12 @@ public sealed record WorkflowStep(
     /// unless a step names it in <c>reads</c>, and then only inside a warning fence. Its events and step results stay out of
     /// every later agent's history. The validator limits where such a step may sit.
     /// </summary>
-    bool Untrusted = false)
+    bool Untrusted = false,
+    /// <summary>
+    /// P3-4 (A19): untrusted section keys this step sees IN ADDITION to its default view, fenced. Unlike naming one in
+    /// <c>reads</c> it leaves the rest of the view alone. Each key must be written by an untrusted step.
+    /// </summary>
+    List<string>? ReadsUntrusted = null)
 {
     /// <summary>Key of the section this step writes, or null when it writes none.</summary>
     [JsonIgnore]

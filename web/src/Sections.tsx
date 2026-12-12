@@ -17,6 +17,8 @@ type Props = {
   cardId: string;
   sections: Section[];
   column: string;
+  /** Sections the owner reads in this column (from the workflow: an untrusted step's output waiting for review): opened by default. */
+  reviewKeys?: string[];
   working: boolean;
   user: string;
   /** Reload the card; resolves when the new text is on screen. Resolve `false` when the re-read failed. */
@@ -84,7 +86,7 @@ export function DirtyEditNotice({ reason, onGo, href }: { reason: string | undef
 
 // ── the panel ───────────────────────────────────────────────────────────
 
-export function Sections({ project, cardId, sections, column, working, user, reload, onDirtyChange, memory }: Props) {
+export function Sections({ project, cardId, sections, column, reviewKeys = [], working, user, reload, onDirtyChange, memory }: Props) {
   // No sections, no panel: an empty heading would promise content that isn't there.
   if (sections.length === 0) return null;
   return (
@@ -92,7 +94,7 @@ export function Sections({ project, cardId, sections, column, working, user, rel
       <h2 id="sections-h">Card sections</h2>
       {working && <p className="quiet">Editing is off while an agent is working on this card.</p>}
       {sections.map((s) => (
-        <SectionView key={s.key} project={project} cardId={cardId} section={s} open={s.key === "design" && column === "Designed"}
+        <SectionView key={s.key} project={project} cardId={cardId} section={s} open={(s.key === "design" && column === "Designed") || reviewKeys.includes(s.key)}
           working={working} user={user} reload={reload} onDirtyChange={onDirtyChange} memory={memory} />
       ))}
     </section>

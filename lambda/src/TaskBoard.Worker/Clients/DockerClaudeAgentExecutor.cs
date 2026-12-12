@@ -89,7 +89,7 @@ public sealed class DockerClaudeAgentExecutor(
         if (context.Tools is { } toolRun)
         {
             toolCredential = await toolGateway!.PrepareAsync(
-                toolRun, containerName, TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)), cancellationToken);
+                toolRun, containerName, TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)), cancellationToken, modelToken: run.Value);
             toolRun.Credential = toolCredential;
         }
 
@@ -607,6 +607,9 @@ public sealed class DockerClaudeAgentExecutor(
     /// Builds the Claude CLI argument list using the container-side system prompt path.
     /// Budget comes from <see cref="DockerClaudeAgentOptions"/>.
     /// </summary>
+    /// <summary>The settings every Claude run gets, as the CLI's inline <c>--settings</c> JSON.</summary>
+    internal const string ClaudeSettingsJson = "{\"hasCompletedOnboarding\":true}";
+
     internal string[] BuildClaudeArgumentList(
         AgentExecutionContext context,
         string containerSystemPromptPath)
@@ -621,6 +624,8 @@ public sealed class DockerClaudeAgentExecutor(
             "--verbose",
             "--output-format", "stream-json",
             "--max-budget-usd", budget.ToString("F2"),
+            // Onboarding is done (no prompt); inline JSON, so no settings file is mounted into ~/.claude (that is a tmpfs).
+            "--settings", ClaudeSettingsJson,
         };
 
         // Pass --model only when set. Cross-provider candidates may leave Model

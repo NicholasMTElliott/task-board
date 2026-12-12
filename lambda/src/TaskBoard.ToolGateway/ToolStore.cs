@@ -79,6 +79,24 @@ public sealed partial class ToolStore
         return ToolToken.CanonicalSeeds(lines);
     }
 
+    // ---- the run's model token (scan only; never logged, never exported) ----
+
+    public const string ModelTokenPrefix = "MODELTOKEN ";
+
+    public void WriteModelToken(string container, string token)
+    {
+        if (token.Length is < 16 or > 4096 || token.Any(c => c <= ' ')) return;
+        WriteAtomic(Container(container, ".model"), token);
+    }
+
+    /// <summary>The model token the worker handed over for this container, or null.</summary>
+    public string? ReadModelToken(string container)
+    {
+        var path = Container(container, ".model");
+        try { return File.Exists(path) ? File.ReadAllText(path).Trim() : null; }
+        catch (IOException) { return null; }
+    }
+
     // ---- run state ----
 
     public RunState Run(string run)
@@ -112,7 +130,7 @@ public sealed partial class ToolStore
     /// <summary>
     /// Framed export for one container, one line per frame so a line-reading process runner cannot change the bytes:
     /// <c>LOG &lt;base64&gt;</c>, then per text <c>TEXT &lt;sha&gt; &lt;base64&gt;</c> (or <c>SKIP &lt;sha&gt;</c> when over the cap), then
-    /// <c>END</c>. The log is cut to whole lines within the cap.
+    /// <c>SEEDS &lt;base64&gt;</c> when the run had seed URLs, then <c>END</c>. The log is cut to whole lines within the cap.
     /// </summary>
     public void Export(string container, Stream output)
     {
@@ -141,6 +159,9 @@ public sealed partial class ToolStore
                 WriteLine(output, $"TEXT {sha} {Convert.ToBase64String(File.ReadAllBytes(file))}");
             }
         }
+        // P3-4 (A17): the seed list the gateway enforced for this container, so the card can show what the run was allowed to start from.
+        var seeds = ReadSeeds(container);
+        if (seeds.Count > 0) WriteLine(output, "SEEDS " + Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', seeds))));
         WriteLine(output, "END");
         output.Flush();
     }
@@ -153,6 +174,7 @@ public sealed partial class ToolStore
         // The tombstone first: from here on the container's token is refused, even if a copy of its seed list is still cached.
         try { File.WriteAllText(Container(container, ".closed"), ""); } catch (IOException) { }
         TryDelete(Container(container, ".seeds"));
+        TryDelete(Container(container, ".model"));
         TryDelete(Container(container, ".jsonl"));
         var dir = Container(container, ".d");
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch (IOException) { }
@@ -237,6 +259,9 @@ public sealed class RunState
     public int Searches { get; set; }
     public int Fetches { get; set; }
     public bool CapLogged { get; set; }
+
+    /// <summary>A call of this run held one of its credentials (P3-4, M7). Every later call of the run is refused. Persisted with the counters.</summary>
+    public bool Leaked { get; set; }
     public HashSet<string> Grants { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Containers whose seed list was checked against their token's seedsSha, with the seeds that passed.</summary>
@@ -257,6 +282,7 @@ public sealed class RunState
                 s.Searches = r.GetProperty("searches").GetInt32();
                 s.Fetches = r.GetProperty("fetches").GetInt32();
                 s.CapLogged = r.GetProperty("capLogged").GetBoolean();
+                s.Leaked = r.TryGetProperty("leaked", out var leaked) && leaked.ValueKind == JsonValueKind.True; // absent in older files
             }
             if (File.Exists(grantsPath))
                 foreach (var line in File.ReadLines(grantsPath))
@@ -271,7 +297,7 @@ public sealed class RunState
     }
 
     public void Save() => ToolStore.WriteAtomic(_statePath,
-        JsonSerializer.Serialize(new { calls = Calls, searches = Searches, fetches = Fetches, capLogged = CapLogged }));
+        JsonSerializer.Serialize(new { calls = Calls, searches = Searches, fetches = Fetches, capLogged = CapLogged, leaked = Leaked }));
 
     /// <summary>Adds the canonical URLs to the run's grants (new ones are appended to the grants file).</summary>
     public void Grant(IEnumerable<string> urls)
