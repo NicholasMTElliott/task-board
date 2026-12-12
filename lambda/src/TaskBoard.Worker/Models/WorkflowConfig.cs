@@ -612,7 +612,12 @@ public sealed record WorkflowRole(
     /// <c>wait</c> (default), <c>ask</c> the owner, or <c>substitute</c> the first usable fallback and say so. Only
     /// <c>substitute</c> falls back on a rate limit automatically.
     /// </summary>
-    string? OnQuotaOut = null)
+    string? OnQuotaOut = null,
+    /// <summary>
+    /// Set only on the effective role of a quota substitution (never read from JSON): the substituted fallback's own
+    /// provider params, which become this role's primary params for the run.
+    /// </summary>
+    [property: System.Text.Json.Serialization.JsonIgnore] Dictionary<string, string>? SubstitutedParams = null)
 {
     /// <summary>The list an agent run gets: the role's own, else the default.</summary>
     public IReadOnlyList<string> EffectiveBuiltInTools => BuiltInTools ?? BuiltInToolPolicy.Default;

@@ -28,11 +28,54 @@ public interface IQuotaGate
     /// <summary>Gives the slots back (idempotent).</summary>
     Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct);
 
+    /// <summary>
+    /// Decides, at the start of a run and under its claim, which roles run on a fallback this pickup: roles with policy
+    /// <c>substitute</c> whose provider is blocked, and every role of a family the owner chose to substitute (that decision is
+    /// consumed here, fenced by the claim). Reads fresh quota state.
+    /// </summary>
+    Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct);
+
     /// <summary>The soonest an out account becomes probe-open, or null.</summary>
     TimeSpan? NextWake { get; }
 
     /// <summary>The snapshot of the last refresh.</summary>
     QuotaSnapshot Snapshot { get; }
+}
+
+/// <summary>One role that runs on its fallback this pickup. <see cref="Role"/> is the effective role (provider, model, later fallbacks).</summary>
+public sealed record QuotaSwap(string RoleKey, WorkflowRole Role, string FromProvider, string ToProvider, string Reason);
+
+/// <summary>
+/// The roles of one run that quota moved to a fallback (P4-3). Nothing else about the run changes: the effective role is a
+/// plain <see cref="WorkflowRole"/>, so the rerun hash, the executor choice and <c>step_result.provider</c> all follow it.
+/// </summary>
+public sealed class QuotaRunPlan(IReadOnlyDictionary<string, QuotaSwap> swaps)
+{
+    public static readonly QuotaRunPlan None = new(new Dictionary<string, QuotaSwap>());
+
+    private static readonly AsyncLocal<QuotaRunPlan?> Slot = new();
+
+    public IReadOnlyDictionary<string, QuotaSwap> Swaps { get; } = swaps;
+
+    public bool IsEmpty => Swaps.Count == 0;
+
+    /// <summary>The plan of the run this flow belongs to; <see cref="None"/> outside a run.</summary>
+    public static QuotaRunPlan Current => Slot.Value ?? None;
+
+    public static IDisposable Enter(QuotaRunPlan plan)
+    {
+        var previous = Slot.Value;
+        Slot.Value = plan;
+        return new Restore(previous);
+    }
+
+    public WorkflowRole Effective(string roleKey, WorkflowRole role) =>
+        Swaps.TryGetValue(roleKey, out var s) ? s.Role : role;
+
+    private sealed class Restore(QuotaRunPlan? previous) : IDisposable
+    {
+        public void Dispose() => Slot.Value = previous;
+    }
 }
 
 public sealed class QuotaGateService(
@@ -117,6 +160,59 @@ public sealed class QuotaGateService(
             taken[family] = episode.Value;
         }
         return new QuotaProbes(true, taken);
+    }
+
+    public async Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct)
+    {
+        if (_families.Count == 0) return QuotaRunPlan.None;
+        await RefreshAsync(ct);
+        if (Snapshot.IsEmpty) return QuotaRunPlan.None;
+
+        if (!_specs.TryGetValue(state.Name, out var spec))
+            _specs[state.Name] = spec = QuotaSpecs.For(config, state);
+        var verdict = Evaluate(card, state);
+
+        // The owner's "use the alternative" is consumed here, under the claim: a worker that lost the card consumes nothing.
+        var owner = verdict.OwnerSubstitute;
+        if (owner.Count > 0)
+        {
+            var consumed = false;
+            if (_decisions.TryGetValue(card.Id, out var d) && long.TryParse(card.Id, out var cardId)
+                && TaskBoard.Board.Claims.ClaimFence.For(cardId) is { } fence)
+            {
+                try { consumed = await decisions.ConsumeAsync(d.DecisionId, cardId, fence.Token, runId, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "Quota: could not consume the owner's decision for card {CardId}", card.Id);
+                }
+            }
+            if (!consumed) owner = new HashSet<string>();
+        }
+
+        var swaps = new Dictionary<string, QuotaSwap>(StringComparer.Ordinal);
+        foreach (var role in spec.Roles.Where(r => !r.Chain && r.Families.Count == 1))
+        {
+            if (swaps.ContainsKey(role.Name) || !config.Roles.TryGetValue(role.Name, out var wf)) continue;
+            var family = role.Families[0];
+            var reason = owner.Contains(family) ? "owner"
+                : QuotaGate.SubstitutesByPolicy(role, Snapshot) ? "policy" : null;
+            if (reason is null) continue;
+
+            var fallbacks = wf.Fallbacks ?? [];
+            var index = fallbacks.FindIndex(f =>
+                QuotaFamily.Of(f.Provider) is var ff && ff != family && (ff is null || !Snapshot.Blocked(ff)));
+            if (index < 0) continue;
+            var fb = fallbacks[index];
+            var effective = wf with
+            {
+                Provider = fb.Provider,
+                Model = string.IsNullOrWhiteSpace(fb.Model) ? wf.Model : fb.Model,
+                Fallbacks = fallbacks.Skip(index + 1).ToList(),
+                SubstitutedParams = fb.ProviderParams,
+            };
+            swaps[role.Name] = new QuotaSwap(role.Name, effective, wf.Provider, fb.Provider, reason);
+        }
+        return swaps.Count == 0 ? QuotaRunPlan.None : new QuotaRunPlan(swaps);
     }
 
     public async Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct)

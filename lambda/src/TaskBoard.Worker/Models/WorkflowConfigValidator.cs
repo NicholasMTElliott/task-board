@@ -55,6 +55,81 @@ public static class WorkflowConfigValidator
                     $"Role '{roleId}' has fallbackOn set but no fallbacks declared. The set would " +
                     "never apply — either add fallbacks or remove fallbackOn.");
             }
+
+            if (role.FallbackOn.Contains(FailureReason.RATE_LIMIT))
+            {
+                errors.Add(
+                    $"Role '{roleId}' lists RATE_LIMIT in fallbackOn. A usage limit is now decided by onQuotaOut: remove RATE_LIMIT " +
+                    "from fallbackOn and set \"onQuotaOut\": \"substitute\" for the old behaviour (fall back at once and say so), " +
+                    "\"ask\" to let the owner choose, or leave the default \"wait\".");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(role.OnQuotaOut))
+        {
+            var policy = role.OnQuotaOut.Trim().ToLowerInvariant();
+            if (!TaskBoard.Board.Quota.QuotaPolicy.IsValid(policy))
+            {
+                errors.Add($"Role '{roleId}' has onQuotaOut '{role.OnQuotaOut}'. Accepted values: wait, ask, substitute.");
+            }
+            else if (policy != TaskBoard.Board.Quota.QuotaPolicy.Wait)
+            {
+                var family = TaskBoard.Board.Quota.QuotaFamily.Of(role.Provider);
+                var hasOther = (role.Fallbacks ?? []).Any(f => TaskBoard.Board.Quota.QuotaFamily.Of(f.Provider) != family);
+                if (!hasOther)
+                {
+                    errors.Add(
+                        $"Role '{roleId}' sets onQuotaOut '{policy}' but has no fallback on another provider, so there is nothing to " +
+                        "substitute. Add a fallback on another provider, or use onQuotaOut \"wait\".");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Quota rules that need the whole config (P4-3): <c>substitute</c> is refused on roles that steps with slots or
+    /// candidates use (the slot chain is its own substitution); a state that mixes <c>ask</c>/<c>substitute</c> roles with
+    /// same-family roles that cannot substitute never asks, which is easy to miss.
+    /// </summary>
+    private static void ValidateQuotaUse(WorkflowConfig config, List<string> errors)
+    {
+        foreach (var (stateId, state) in config.States)
+        {
+            foreach (var step in state.Steps ?? [])
+            {
+                if (step.GetEffectiveSlots().Count == 0) continue;
+                if (config.Roles.TryGetValue(step.Role, out var r)
+                    && r.EffectiveOnQuotaOut == TaskBoard.Board.Quota.QuotaPolicy.Substitute)
+                {
+                    errors.Add(
+                        $"State '{stateId}' step '{step.Name}' uses slots or candidates, so its role '{step.Role}' cannot set " +
+                        "onQuotaOut \"substitute\": the slots are the fallback chain. Use \"wait\" for the role.");
+                }
+            }
+        }
+    }
+
+    private static void AuditQuota(WorkflowConfig config, List<string> warnings)
+    {
+        foreach (var (roleId, role) in config.Roles)
+        {
+            if (role.Fallbacks is { Count: > 0 } && string.IsNullOrWhiteSpace(role.OnQuotaOut))
+                warnings.Add($"Role '{roleId}' has fallbacks and no onQuotaOut: a usage limit now waits instead of falling back. Set \"onQuotaOut\": \"substitute\" or \"ask\" to use the fallbacks on a limit.");
+            if (!string.IsNullOrWhiteSpace(role.OnQuotaOut) && TaskBoard.Board.Quota.QuotaFamily.Of(role.Provider) is null)
+                warnings.Add($"Role '{roleId}' sets onQuotaOut but its provider '{role.Provider}' has no usage limit to wait for. It is ignored.");
+        }
+
+        foreach (var (stateId, state) in config.States)
+        {
+            var spec = TaskBoard.Worker.Processing.QuotaSpecs.For(config, state);
+            foreach (var group in spec.Roles.Where(r => !r.Chain && r.Families.Count == 1).GroupBy(r => r.Families[0]))
+            {
+                var roles = group.ToList();
+                var wants = roles.Any(r => r.Policy != TaskBoard.Board.Quota.QuotaPolicy.Wait);
+                var cannot = roles.Any(r => !r.FallbackFamilies.Any(f => f is null || f != group.Key));
+                if (wants && cannot)
+                    warnings.Add($"State '{stateId}' mixes roles that ask or substitute with {group.Key} roles that have no fallback on another provider. The state can never substitute, so it only waits.");
+            }
         }
     }
     private static readonly System.Text.RegularExpressions.Regex SectionKeyPattern =
@@ -394,6 +469,7 @@ public static class WorkflowConfigValidator
 
             ValidateRoleFallback(roleId, role, errors);
         }
+        ValidateQuotaUse(config, errors);
 
         // Removed providers (docker-opencode, codex) fail with a migration message: roles,
         // candidates, slots, fallbacks and evaluators all come through here. One error per removed provider.
@@ -917,6 +993,7 @@ public static class WorkflowConfigValidator
         AuditCrossProviderCandidateModels(config, warnings);
         AuditFinalSlotRetries(config, warnings);
         AuditExplicitReads(config, warnings);
+        AuditQuota(config, warnings);
         return warnings;
     }
 

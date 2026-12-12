@@ -40,7 +40,9 @@ public sealed partial class AgentRunner(
     // Agent output about the card lives in card sections, not in the description. Null (tests only) = no sections.
     ICardSections? cardSections = null,
     // Web tools (P3-3): copies the tool gateway's call log into the database after a step with tools. Null (tests) = not collected.
-    ToolCallIngest? toolIngest = null)
+    ToolCallIngest? toolIngest = null,
+    // Quota (P4-3): decides at the start of a run which roles go to a fallback. Null (tests) = never.
+    IQuotaGate? quotaGate = null)
 {
     private readonly ICardEvents _eventStore = cardEvents ?? NullCardEvents.Instance;
 
@@ -154,6 +156,23 @@ public sealed partial class AgentRunner(
                     AgentOutcome.NEEDS_INFO,
                     $"Card is blocked by unresolved dependencies: {blockers}");
             }
+        }
+
+        // Quota (P4-3): roles whose provider is out run on their fallback this pickup, by policy or the owner's choice.
+        // The swap is the effective role (one seam), so the rerun hash and step_result.provider follow it.
+        var quotaPlan = quotaGate is null
+            ? QuotaRunPlan.None
+            : await quotaGate.PlanRunAsync(targetCard, state, runId, cancellationToken);
+        using var quotaScope = QuotaRunPlan.Enter(quotaPlan);
+        foreach (var swap in quotaPlan.Swaps.Values)
+        {
+            await PostEventAsync(new CardEvent(cardId, CardEventKind.Run,
+                SubstitutionText(swap.RoleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
+                State: state.Name, RunId: runId, Outcome: "substituted",
+                Data: new Dictionary<string, string>
+                {
+                    ["role"] = swap.RoleKey, ["from"] = swap.FromProvider, ["to"] = swap.ToProvider, ["reason"] = swap.Reason,
+                }), cancellationToken);
         }
 
         // Build template context once per run (resolves {{agent}}, etc.)
@@ -640,7 +659,7 @@ public sealed partial class AgentRunner(
                 }
 
                 var step = state.Steps[stepIndex];
-                var stepRole = workflowConfig.Roles[step.Role];
+                var stepRole = QuotaRunPlan.Current.Effective(step.Role, workflowConfig.Roles[step.Role]);
 
                 logger.LogInformation("Executing step {StepIndex}/{StepCount} '{StepName}' (role={Role}, provider={Provider}) for card {CardId}",
                     stepIndex + 1, state.Steps.Count, step.Name, step.Role, stepRole.Provider, cardId);
@@ -1911,7 +1930,9 @@ public sealed partial class AgentRunner(
         var gateCheck = state.GateCheck;
 
         // Resolve gate role
-        if (!workflowConfig.Roles.TryGetValue(gateCheck.Role, out var gateRole))
+        var gateRoleFound = workflowConfig.Roles.TryGetValue(gateCheck.Role, out var gateRole);
+        if (gateRoleFound) gateRole = QuotaRunPlan.Current.Effective(gateCheck.Role, gateRole!);
+        if (!gateRoleFound)
         {
             logger.LogError("Gate check role '{Role}' not found in workflow config — skipping gate", gateCheck.Role);
             return new GateCheckResult(null, null);
@@ -2597,6 +2618,7 @@ public sealed partial class AgentRunner(
                     step.Name, step.Role, cardId);
                 continue;
             }
+            stepRole = QuotaRunPlan.Current.Effective(step.Role, stepRole);
 
             logger.LogInformation(
                 "Executing optional step {Index}/{Count} '{StepName}' (role={Role}) for card {CardId}",
@@ -2869,6 +2891,23 @@ public sealed partial class AgentRunner(
                     attempt.Provider, attempt.Model, RoleInvoker.Classify(ex), stepLabel,
                     nextAttempt.Provider, nextAttempt.Model, i + 1, attempts.Count - 1);
                 lastException = ex;
+
+                // M3: a fallback is never silent. The reason is "usage limit" under `substitute`, else a plain failure.
+                try
+                {
+                    var why = ex is RateLimitException ? "policy" : "failure";
+                    await PostEventAsync(new CardEvent(primaryContext.TargetCardId, CardEventKind.Run,
+                        SubstitutionText(stepLabel, attempt.Provider, nextAttempt.Provider, why),
+                        Step: stepLabel, RunId: runId, Outcome: "substituted",
+                        Data: new Dictionary<string, string>
+                        {
+                            ["role"] = stepLabel, ["from"] = attempt.Provider, ["to"] = nextAttempt.Provider, ["reason"] = why,
+                        }), cancellationToken);
+                }
+                catch (Exception postEx) when (postEx is not OperationCanceledException)
+                {
+                    logger.LogWarning(postEx, "Could not record the fallback for '{StepLabel}' in the history", stepLabel);
+                }
             }
         }
 
@@ -3528,6 +3567,14 @@ public sealed partial class AgentRunner(
 
     /// <summary>Writes one run-log entry (card_event). Callers decide whether a failure is fatal.</summary>
     private Task PostEventAsync(CardEvent e, CancellationToken ct) => _events.AddAsync(e, ct);
+
+    /// <summary>The history line for a role that ran on a fallback (P4-3): who, instead of whom, and why.</summary>
+    internal static string SubstitutionText(string roleKey, string from, string to, string reason) => reason switch
+    {
+        "owner" => $"Ran role **{roleKey}** on **{to}** instead of **{from}**, as you chose: the {from} usage limit was reached.",
+        "policy" => $"Ran role **{roleKey}** on **{to}** instead of **{from}**: the {from} usage limit was reached and this role substitutes.",
+        _ => $"Ran role **{roleKey}** on **{to}** instead of **{from}**: {from} failed on this call and the role's fallback took over.",
+    };
 
     /// <summary>
     /// The web tools of one step (P3-3): null unless the step's role has any. Seeds are the URLs in the card's brief. The

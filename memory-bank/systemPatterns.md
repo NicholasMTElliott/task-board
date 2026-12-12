@@ -610,7 +610,7 @@ Schema:
 
 ### Role-Level Fallback
 
-A `WorkflowRole` may declare an ordered `Fallbacks` chain — list of `RoleFallback(Provider, Model?, ProviderParams?)` — that the runtime walks when the role's primary provider throws an exception classified to a `FailureReason` in the role's `FallbackOn` set. Default `FallbackOn` = `[RATE_LIMIT, AGENT_ERROR, INFRASTRUCTURE, TIMEOUT]`: every non-cancellation executor failure category before a valid `AgentResult` exists. An in-band `AgentResult{Outcome=ERROR}` is not an exception and never triggers role fallback; it follows workflow transitions. Cancellation (`OperationCanceledException`) is never a fallback trigger. Operators may set `FallbackOn` to a narrower exception-category subset.
+A `WorkflowRole` may declare an ordered `Fallbacks` chain — list of `RoleFallback(Provider, Model?, ProviderParams?)` — that the runtime walks when the role's primary provider throws an exception classified to a `FailureReason` in the role's `FallbackOn` set. Default `FallbackOn` = `[AGENT_ERROR, INFRASTRUCTURE, TIMEOUT]` (P4-3: `RATE_LIMIT` is owned by `onQuotaOut`, see Quota; `onQuotaOut: substitute` adds it at runtime; an explicit `RATE_LIMIT` in `fallbackOn` is a validator error): executor failure categories before a valid `AgentResult` exists. Every fallback writes a `run` event with `outcome=substituted`, `data {role, from, to, reason: policy|owner|failure}`. An in-band `AgentResult{Outcome=ERROR}` is not an exception and never triggers role fallback; it follows workflow transitions. Cancellation (`OperationCanceledException`) is never a fallback trigger. Operators may set `FallbackOn` to a narrower exception-category subset.
 
 Wired into the **single-agent invocation sites only**: gate check, optional reviewer, simple-step main path (no slots/candidates), and the evaluator role inside `CandidateExecutor`. **NOT wired** into `CandidateExecutor.ExecuteSingleCandidateAsync` — candidates already have per-candidate `Retries` / `RetryOn` and slot-level chain mechanisms, and adding role-level fallback there would overlap.
 
@@ -632,7 +632,8 @@ Schema (additions to `WorkflowRole` JSON):
     "fallbacks": [
       { "provider": "docker-codex", "model": "gpt-5.4-mini" }
     ],
-    "fallbackOn": ["RATE_LIMIT", "AGENT_ERROR", "INFRASTRUCTURE", "TIMEOUT"]
+    "fallbackOn": ["AGENT_ERROR", "INFRASTRUCTURE", "TIMEOUT"],
+    "onQuotaOut": "wait"
   }
 }
 ```

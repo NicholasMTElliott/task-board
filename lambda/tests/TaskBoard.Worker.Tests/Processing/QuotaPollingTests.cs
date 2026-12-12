@@ -51,6 +51,8 @@ public class QuotaPollingTests
                 : QuotaVerdict.Free;
         public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, QuotaVerdict verdict, CancellationToken ct) =>
             Task.FromResult(ProbeLost ? new QuotaProbes(false, new Dictionary<string, DateTime>()) : QuotaProbes.None);
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) =>
+            Task.FromResult(QuotaRunPlan.None);
         public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) { Interlocked.Increment(ref Released); return Task.CompletedTask; }
     }
 
