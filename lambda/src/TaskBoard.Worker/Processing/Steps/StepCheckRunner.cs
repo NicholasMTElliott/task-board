@@ -166,6 +166,7 @@ public sealed class StepCheckRunner(StepLoopOptions options, ProjectKey project,
     internal static string[] BuildArgs(StepLoopOptions options, string container, CheckMountSet mountSet, string checkCommand) =>
     [
         "run", "--rm", "--name", container,
+        .. (Clients.AgentRunProfile.WorkerId is { } worker ? new[] { "--label", $"{Clients.AgentRunProfile.WorkerLabel}={worker}" } : []),
         "--network", "none",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",

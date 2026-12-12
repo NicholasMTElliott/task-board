@@ -14,7 +14,7 @@ import { noteServerTime } from "./serverTime";
 export type LiveStatus = "off" | "connecting" | "live" | "down";
 
 /** What a stream frame can tell a page: which cards changed (`list` = the card list may differ, `detail` = only the card's detail) or "reload everything". */
-export type LiveEvent = { type: "change"; list: string[]; detail: string[]; quota: boolean } | { type: "reset" };
+export type LiveEvent = { type: "change"; list: string[]; detail: string[]; workers: boolean; quota: boolean } | { type: "reset" };
 
 export type LiveApi = {
   status: LiveStatus;
@@ -172,7 +172,7 @@ export function useLiveStream(project: string | undefined): LiveApi {
         heard();
         const d = json(ev);
         // `quota`: a provider's quota state changed; the cards that wait for it start or stop waiting (P4-3).
-        deliver({ type: "change", list: ids(d.list), detail: ids(d.detail), quota: d.quota === true });
+        deliver({ type: "change", list: ids(d.list), detail: ids(d.detail), workers: d.workers === true, quota: d.quota === true });
       });
       source.addEventListener("reset", () => {
         heard();

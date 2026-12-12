@@ -32,6 +32,8 @@ builder.Services.TryAddSingleton(TimeProvider.System);
 builder.Services.Configure<TaskBoard.Api.Live.LiveOptions>(builder.Configuration.GetSection(TaskBoard.Api.Live.LiveOptions.SectionName));
 builder.Services.AddSingleton<TaskBoard.Api.Live.LiveHub>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskBoard.Api.Live.LiveHub>());
+builder.Services.Configure<TaskBoard.Api.Board.WorkersOptions>(builder.Configuration.GetSection(TaskBoard.Api.Board.WorkersOptions.SectionName));
+builder.Services.AddHostedService<TaskBoard.Api.Board.WorkerSweeper>();
 builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
 // P4-3 quota: the same account labels and rule as the worker (Quota:ClaudeAccount / Quota:CodexAccount in config).
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
