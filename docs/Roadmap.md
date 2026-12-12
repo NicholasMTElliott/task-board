@@ -364,6 +364,8 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - A whitehole frame-rate run on the laptop through the broker.
 - A "quota out → Wait" card.
 
+**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). Open: lease length (1b), quota, capability matching, the laptop.
+
 ### Phase 5: Close the loops
 
 - Decompose buttons.

@@ -70,6 +70,7 @@ Tiers, standing rules, notifications and review-queue backpressure come after P4
 - **W5. Reaping on other hosts:** at startup and at each takeover, a worker reaps the containers on ITS host whose card's `claimed_worker_id` is not a live worker on this host. Stale rows are swept by the API on a timer.
 - **W6. P4-1 splits in two.**
   - 1a: registry + Workers screen + the kill proof on today's lease. Run the kill test against mainline first; the exit row may already hold. The test uses two workers on one host and asserts on the shared worktree and the container.
+  - **Slice 0 result (2026-12-12, `spikes/p4-1a/results.md`):** the exit row already holds on one host. Kill and suspend both resume in about 120 s (the lease). Two gaps: stub-mode workers have no container reaper, and a dead `agent_run` leaves no row, so the registry must take lost runs from the card's claimed worker id, not `agent_run`.
   - 1b: lease length (owner decision).
 
 **P4-3**

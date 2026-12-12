@@ -50,7 +50,8 @@ test.describe("Elapsed time on working cards", () => {
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
     let reads = 0;
-    await owner.route(/\/api\/projects\/[^/]+\/cards$/, async (route) => {
+    // (The Workers read counts too: its answer carries the same Date header.)
+    await owner.route(/\/api\/projects\/[^/]+\/(cards|workers)$/, async (route) => {
       if (route.request().method() === "GET") { reads++; await held; }
       await route.continue();
     });
