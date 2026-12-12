@@ -137,6 +137,30 @@ public class LiveStreamTests
     }
 
     [Fact]
+    public async Task WorkersOnlyChange_IsAFrame_AndAHeartbeatIsNot()
+    {
+        await using var f = new ApiFactory();
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            var id = Guid.NewGuid();
+            await db.ExecAsync("INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state) VALUES ($1, $2, 'W', 'H', 'O', 'polling', '1', 'running')", id, db.Project);
+            var change = await sse.ExpectAsync("change", 3);
+            Assert.Empty(Ids(change, "list"));
+            Assert.Empty(Ids(change, "detail"));
+            Assert.True(change.Data.GetProperty("workers").GetBoolean());
+
+            // A heartbeat alone sends nothing; the next frame is the card change we make ourselves.
+            await db.ExecAsync("UPDATE worker SET last_seen_utc = now() WHERE worker_id = $1", id);
+            var card = await db.NewCardAsync("Backlog");
+            var next = await sse.ExpectAsync("change", 3);
+            Assert.Equal([card.ToString()], Ids(next, "list"));
+            Assert.False(next.Data.GetProperty("workers").GetBoolean());
+        });
+    }
+
+    [Fact]
     public async Task ChangeReachesItsOwnProjectOnly()
     {
         await using var f = new ApiFactory();
@@ -293,14 +317,14 @@ public class LiveStreamTests
         var sub = new LiveSubscriber("p");
         for (var i = 0; i < LiveSubscriber.MaxPending + 1; i++) sub.Add(i, true);
         sub.Down();
-        var (down, reset, list, _) = sub.Drain();
+        var (down, reset, list, _, _) = sub.Drain();
         Assert.True(down);
         Assert.True(reset); // data invalidation survives the health change (LiveApi writes it first, then down)
         Assert.Empty(list);
 
         sub.Down();
         sub.Reset(); // the listener came back before the frame was written: the client only needs a reconcile
-        var (down2, reset2, _, _) = sub.Drain();
+        var (down2, reset2, _, _, _) = sub.Drain();
         Assert.False(down2);
         Assert.True(reset2);
         await Task.CompletedTask;
@@ -324,7 +348,7 @@ public class LiveStreamTests
             {
                 await Task.WhenAny(sub.Signaled, Task.Delay(5000));
                 Assert.True(sub.Signaled.IsCompleted, "no reset after the first LISTEN");
-                var (down, reset, _, _) = sub.Drain();
+                var (down, reset, _, _, _) = sub.Drain();
                 Assert.True(reset);
                 Assert.False(down);
             }

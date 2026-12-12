@@ -35,8 +35,12 @@ public sealed class ShutdownCoordinator : IDisposable
         var wasFirst = Interlocked.CompareExchange(ref _shutdownRequested, 1, 0) == 0;
         if (wasFirst && !_idleCts.IsCancellationRequested)
             _idleCts.Cancel();
+        if (wasFirst) ShutdownRequested?.Invoke();
         return wasFirst;
     }
+
+    /// <summary>Raised once, on the first shutdown request (the worker registry shows "stopping"). Handlers must not throw or block.</summary>
+    public event Action? ShutdownRequested;
 
     public void Dispose() => _idleCts.Dispose();
 }

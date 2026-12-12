@@ -99,15 +99,17 @@ public static class LiveApi
                 if (signaled.IsCompleted)
                 {
                     if (sub.OnlyIds && coalesce > TimeSpan.Zero) await Task.Delay(coalesce, time, ct);
-                    var (down, reset, list, detail) = sub.Drain();
+                    var (down, reset, list, detail, workers) = sub.Drain();
                     // Data first, health last: a reset queued before the listener died must not bring the client back to "live".
                     if (reset) await WriteAsync(res, Frame("reset", "{}"), ct);
                     if (down) await WriteAsync(res, Frame("down", "{}"), ct);
-                    if (list.Length + detail.Length > 0)
+                    // A change that only touches the workers list (no card ids) is still a frame.
+                    if (list.Length + detail.Length > 0 || workers)
                         await WriteAsync(res, Frame("change", JsonSerializer.Serialize(new
                         {
                             list = list.Select(i => i.ToString(CultureInfo.InvariantCulture)),
                             detail = detail.Select(i => i.ToString(CultureInfo.InvariantCulture)),
+                            workers,
                         })), ct);
                 }
                 else

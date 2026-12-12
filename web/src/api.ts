@@ -132,6 +132,19 @@ export type Step = {
 };
 export type StepsInfo = { approvalMode: "checkpoints" | "every_step"; contractStatus: string | null; steps: Step[] };
 
+/** The card a worker holds right now (the working rule). `secondsLeft` is the lease left when the response was made. */
+export type WorkerCard = { id: string; title: string; column: string; workingSince: string; secondsLeft: number };
+/**
+ * One worker process. `status` is derived by the server on the database clock; `secondsSinceSeen` is its age when the response
+ * was made (the page adds the time since). Names, hosts and versions are plain text.
+ */
+export type Worker = {
+  id: string; name: string; host: string; os: string; mode: string; version: string;
+  state: "running" | "stopping" | "stopped"; status: "running" | "stopping" | "stopped" | "lost";
+  startedAt: string; secondsSinceSeen: number; card: WorkerCard | null;
+};
+export type WorkersInfo = { lostAfterSeconds: number; workers: Worker[] };
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -195,6 +208,7 @@ export const api = {
   projects: () => call<Project[]>("GET", "/api/projects"),
   createProject: (id: string, name: string) => call<Project>("POST", "/api/projects", { id, name }),
   cards: (project: string) => call<CardSummary[]>("GET", `${p(project)}/cards`),
+  workers: (project: string) => call<WorkersInfo>("GET", `${p(project)}/workers`),
   card: (project: string, id: string) => call<CardDetail>("GET", `${p(project)}/cards/${encodeURIComponent(id)}`),
   createCard: (project: string, req: { title: string; body: string; type?: string; parentId?: string }) =>
     call<{ id: string }>("POST", `${p(project)}/cards`, req),
