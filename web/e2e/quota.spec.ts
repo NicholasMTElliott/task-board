@@ -9,6 +9,10 @@ import { axeBoth, settled, tapTargets, waitLive, zoomText } from "./ux";
 
 const waiting = (seed: Seed) => seed.card("Design the greeter", "Ready for Design");
 
+// A time today reads "00:06"; one on another day adds the date ("Sun 13 Dec, 00:06"). Seeded resets are an hour or so
+// ahead, so near midnight they land tomorrow: accept both.
+const AT = String.raw`(?:[A-Z][a-z]{2} \d{1,2} [A-Z][a-z]{2}, )?\d\d:\d\d`;
+
 test.describe("A card waiting for quota", () => {
   test("says why and until when on Home, the Agents pane and its own page, and offers only what makes sense", async ({ owner, seed }) => {
     const id = await waiting(seed);
@@ -18,7 +22,7 @@ test.describe("A card waiting for quota", () => {
 
     await owner.goto(projectUrl(seed));
     const tile = owner.locator("a.row", { hasText: "Design the greeter" });
-    await expect(tile.locator(".tag")).toHaveText(/Waiting for Claude quota · resets \d\d:\d\d/);
+    await expect(tile.locator(".tag")).toHaveText(new RegExp(`Waiting for Claude quota · resets ${AT}`));
     await expect(tile.locator(".tag")).toHaveClass(/tag-queued/);
 
     // The split's Agents pane names the quota, not "queued".
@@ -28,7 +32,7 @@ test.describe("A card waiting for quota", () => {
     // The card: status, no Wait button (nothing to choose), Try now.
     await owner.goto(projectUrl(seed, id));
     const status = owner.locator(".quota-status");
-    await expect(status).toHaveText(/Claude quota is out until \d\d:\d\d\. Other cards keep running\./);
+    await expect(status).toHaveText(new RegExp(String.raw`Claude quota is out until ${AT}\. Other cards keep running\.`));
     await expect(owner.getByRole("button", { name: "Wait", exact: true })).toHaveCount(0);
     await expect(owner.getByRole("button", { name: /^Use .* for this run$/ })).toHaveCount(0);
     await expect(owner.getByRole("button", { name: "Try now" })).toBeVisible();
@@ -41,7 +45,7 @@ test.describe("A card waiting for quota", () => {
     const id = await waiting(seed);
     await seed.quotaOut({ resetsInMinutes: null });
     await owner.goto(projectUrl(seed, id));
-    await expect(owner.locator(".quota-status")).toHaveText(/Claude quota is out, reset time unknown \(trying again at \d\d:\d\d\)\./);
+    await expect(owner.locator(".quota-status")).toHaveText(new RegExp(String.raw`Claude quota is out, reset time unknown \(trying again at ${AT}\)\.`));
     await expect(owner.locator(".ticket-head .tag")).toHaveText(/reset time unknown, trying again at/);
 
     await seed.quotaOut({ resetsInMinutes: 30 * 60, limitType: "seven_day" });
@@ -133,12 +137,12 @@ test.describe("A card that asks about quota", () => {
 
     await owner.goto(projectUrl(seed));
     const tile = owner.locator("a.decision", { hasText: "Design the greeter" });
-    await expect(tile.locator(".decision-ask")).toHaveText(/Claude quota is out until \d\d:\d\d\. Wait, or run this step on Codex\?/);
+    await expect(tile.locator(".decision-ask")).toHaveText(new RegExp(String.raw`Claude quota is out until ${AT}\. Wait, or run this step on Codex\?`));
 
     await owner.goto(projectUrl(seed, id));
     await expect(owner.locator(".ticket-focus")).toBeVisible(); // a decision card: the split on a wide screen
     const decide = owner.getByRole("region", { name: "Decision" });
-    await expect(decide.locator(".ask")).toHaveText(/Claude quota is out until \d\d:\d\d\. Wait, or run this step on Codex\?/);
+    await expect(decide.locator(".ask")).toHaveText(new RegExp(String.raw`Claude quota is out until ${AT}\. Wait, or run this step on Codex\?`));
     await expect(decide.getByRole("button", { name: "Use Codex for this run" })).toBeVisible();
     // Focus (phone and split) keeps Try now one tap away, under More.
     await expect(decide.getByRole("button", { name: "Try now" })).toBeHidden();
