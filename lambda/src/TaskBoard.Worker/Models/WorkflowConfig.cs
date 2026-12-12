@@ -596,7 +596,12 @@ public sealed record WorkflowRole(
     /// Built-in tools the agent may use (JSON <c>builtInTools</c>). Null = <see cref="BuiltInToolPolicy.Default"/>;
     /// an empty list = no tools. Never <c>*</c>; web and hosted tools are refused by the validator (P3-2, D18).
     /// </summary>
-    List<string>? BuiltInTools = null)
+    List<string>? BuiltInTools = null,
+    /// <summary>
+    /// MCP tools from the tool gateway (P3-3, JSON <c>tools</c>). Null = none. A role with tools may only be used by
+    /// untrusted steps (validator): its agent reads the outside world.
+    /// </summary>
+    RoleTools? Tools = null)
 {
     /// <summary>The list an agent run gets: the role's own, else the default.</summary>
     public IReadOnlyList<string> EffectiveBuiltInTools => BuiltInTools ?? BuiltInToolPolicy.Default;

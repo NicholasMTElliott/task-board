@@ -121,6 +121,18 @@ public abstract class DockerMountBuilderBase
     }
 
     /// <summary>
+    /// The mount of an isolated workspace (P3-3, a plain folder with no repository): the folder at <c>/workspace</c> and nothing
+    /// else, so there is no <c>.git</c> to mount, shadow or reach.
+    /// </summary>
+    protected static void AddWorkspaceOnlyMount(
+        string folderPath, List<DockerMount> mounts, List<(string HostPrefix, string ContainerPrefix)> pathMap)
+    {
+        var normalized = NormalizeHostPath(folderPath);
+        mounts.Add(new DockerMount { HostPath = normalized, ContainerPath = WorkspaceMountPoint, ReadOnly = false });
+        pathMap.Add((normalized.TrimEnd('/'), WorkspaceMountPoint));
+    }
+
+    /// <summary>
     /// Reads the <c>gitdir:</c> path from the worktree's <c>.git</c> file.
     /// Returns null if the path does not exist, is a directory (base repo), or is not a valid gitfile.
     /// </summary>

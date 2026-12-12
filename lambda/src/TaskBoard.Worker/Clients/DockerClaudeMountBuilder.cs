@@ -38,7 +38,9 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
         string worktreePath,
         DockerClaudeAgentOptions options,
         CancellationToken cancellationToken = default,
-        RunCredential? run = null)
+        RunCredential? run = null,
+        ToolCredential? tools = null,
+        bool noRepo = false)
     {
         var mounts = new List<DockerMount>();
         var tempFiles = new List<string>();
@@ -48,8 +50,16 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
 
         try
         {
-            await AddWorkspaceAndGitMountsAsync(
-                worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
+            if (noRepo)
+            {
+                // An isolated workspace (a plain folder, P3-3): the folder and nothing else. No .git, no override, no git environment.
+                AddWorkspaceOnlyMount(worktreePath, mounts, pathMap);
+            }
+            else
+            {
+                await AddWorkspaceAndGitMountsAsync(
+                    worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
+            }
 
             var configDir = await SyntheticClaudeConfig.StageAsync(
                 "aiboard-claude-config", new { hasCompletedOnboarding = true }, credentialsJson: null, tempDirs, cancellationToken);
@@ -62,7 +72,7 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
             });
 
             if (run is not null)
-                await AddRunEnvFileAsync(options, run, tempDirs, envFiles, cancellationToken);
+                await AddRunEnvFileAsync(options, run, tools, tempDirs, envFiles, cancellationToken);
         }
         catch
         {
@@ -74,13 +84,16 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
 
         var envVars = new Dictionary<string, string>
         {
-            // Prevents git from acquiring index locks on read-only operations.
-            // Required because the base .git directory is mounted read-only.
-            ["GIT_OPTIONAL_LOCKS"] = "0",
             // Docker --user does not reliably update HOME. Keep Claude pointed at the config mount's home directory.
             ["HOME"] = ParentOfConfigMount(ClaudeConfigMountPoint),
         };
-        AddGitEnvironment(envVars);
+        if (!noRepo)
+        {
+            // Prevents git from acquiring index locks on read-only operations.
+            // Required because the base .git directory is mounted read-only.
+            envVars["GIT_OPTIONAL_LOCKS"] = "0";
+            AddGitEnvironment(envVars);
+        }
 
         return new DockerMountContext(mounts, envVars, pathMap, tempFiles, tempDirs, envFiles);
     }
@@ -92,6 +105,7 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
     private async Task AddRunEnvFileAsync(
         DockerClaudeAgentOptions options,
         RunCredential run,
+        ToolCredential? tools,
         List<string> tempDirs,
         List<string> envFiles,
         CancellationToken cancellationToken)
@@ -108,8 +122,10 @@ public sealed class DockerClaudeMountBuilder(ILogger<DockerClaudeMountBuilder> l
             streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         await using (var stream = new FileStream(envFile, streamOptions))
         {
+            // The tool token (P3-3) sits in the same file: one line, set only for a step with web tools.
+            var toolLine = tools is null ? "" : $"AIBOARD_TOOL_TOKEN={tools.Token}\n";
             var bytes = ProcessRunner.Utf8NoBom.GetBytes(
-                $"{ClaudeTokenFile.KeyName}={run.Value}\nANTHROPIC_BASE_URL={run.GatewayUrl}\n");
+                $"{ClaudeTokenFile.KeyName}={run.Value}\nANTHROPIC_BASE_URL={run.GatewayUrl}\n{toolLine}");
             await stream.WriteAsync(bytes, cancellationToken);
         }
         envFiles.Add(envFile);

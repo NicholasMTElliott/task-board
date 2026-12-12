@@ -38,7 +38,9 @@ public sealed partial class AgentRunner(
     TaskBoard.Board.Steps.PgStepStore? stepStore = null,
     Steps.QuestionRecorder? questionRecorder = null,
     // Agent output about the card lives in card sections, not in the description. Null (tests only) = no sections.
-    ICardSections? cardSections = null)
+    ICardSections? cardSections = null,
+    // Web tools (P3-3): copies the tool gateway's call log into the database after a step with tools. Null (tests) = not collected.
+    ToolCallIngest? toolIngest = null)
 {
     private readonly ICardEvents _eventStore = cardEvents ?? NullCardEvents.Instance;
 
@@ -158,19 +160,22 @@ public sealed partial class AgentRunner(
         var templateContext = await BuildTemplateContextAsync(cancellationToken);
 
         // 3. Resolve branch name (slug-based with prefix reuse)
-        var (branchName, isExistingBranch) = await ResolveBranchNameAsync(workspacePath, cardId, targetCard.Title, cancellationToken);
         var gitBehavior = state.GitBehavior ?? "discard";
+        // An untrusted step (R1) runs in an isolated workspace: a plain empty folder, no repository, and no git call at all.
         var untrustedRunState = state.Steps.Any(s => s.Untrusted);
+        var (branchName, isExistingBranch) = untrustedRunState
+            ? ($"aiboard/{cardId}-isolated", false)
+            : await ResolveBranchNameAsync(workspacePath, cardId, targetCard.Title, cancellationToken);
 
         try
         {
             // 4. Create git worktree (isolated working directory for the agent).
-            // An untrusted step (R1) gets a fresh detached worktree at a path never used before, removed at the end:
-            // nothing its agent leaves behind can reach a later agent.
+            // An untrusted step (R1) gets a fresh folder at a path never used before, removed at the end:
+            // nothing its agent leaves behind can reach a later agent, and it never sees the project's files.
             string worktreePath;
             if (untrustedRunState)
             {
-                worktreePath = await gitWorkspaceManager.CreateDetachedWorktreeAsync(workspacePath, cardId, cancellationToken);
+                worktreePath = gitWorkspaceManager.CreateIsolatedWorkspace(workspacePath, cardId);
                 _untrustedRun.Value = new UntrustedRun(workspacePath, worktreePath, cardId);
             }
             else
@@ -224,7 +229,7 @@ public sealed partial class AgentRunner(
             // empty `git diff HEAD`. Falls back to null on failure (gate
             // check then defaults to HEAD — uncommitted-only — same behaviour
             // as before this change).
-            var runStartCanonicalSha = await gitWorkspaceManager.GetCurrentShaAsync(
+            var runStartCanonicalSha = untrustedRunState ? null : await gitWorkspaceManager.GetCurrentShaAsync(
                 worktreePath, cancellationToken);
 
             // 4c. Resolve state-entry canonical SHA (rerun redesign Problem 3 +
@@ -292,14 +297,17 @@ public sealed partial class AgentRunner(
                 cardSections is null ? [] : await cardSections.ListAsync(cardId, cancellationToken));
 
             // 5.1 Resolve cross-references for target card (the brief and the sections both mention tickets)
-            var referenceContext = await ResolveCrossReferencesAsync(
+            // An isolated workspace (untrusted step) gets the target card alone: no referenced cards, no calibration card.
+            var referenceContext = untrustedRunState ? null : await ResolveCrossReferencesAsync(
                 targetCard, cards, comments, runStartEvents, runSections.Ordered, cancellationToken);
 
             // 5.2 Write filtered task files into the worktree (with reference annotations)
             var referencedCardIds = referenceContext?.References
                 .Select(r => r.ReferencedCardId)
                 .ToHashSet();
-            var contextCards = GetContextCards(cards, cardId, workflowConfig, referencedCardIds);
+            IReadOnlyList<BoardCard> contextCards = untrustedRunState
+                ? new List<BoardCard> { targetCard }
+                : GetContextCards(cards, cardId, workflowConfig, referencedCardIds);
 
             // Fetch any referenced cards not already in allCards
             if (referenceContext is not null)
@@ -339,7 +347,7 @@ public sealed partial class AgentRunner(
             }
 
             // 5.4 Include calibration ticket in context cards if estimation is configured
-            if (workflowConfig.Estimation is { } estimationConfig)
+            if (!untrustedRunState && workflowConfig.Estimation is { } estimationConfig)
             {
                 var existingIds = contextCards.Select(c => c.Id).ToHashSet();
                 if (!existingIds.Contains(estimationConfig.CalibrationTicketId))
@@ -405,7 +413,8 @@ public sealed partial class AgentRunner(
 
             // 5.3 Write comments file for the active card
             string? commentsFilePath = null;
-            if (comments.Count + runStartEvents.Count > 0)
+            // An isolated workspace gets no comments and no Agent History: the brief and the sections it reads are all it sees.
+            if (!untrustedRunState && comments.Count + runStartEvents.Count > 0)
             {
                 await taskFileManager.WriteCommentsFileAsync(
                     worktreePath, targetCard.Id, targetCard.Title, comments, runStartEvents, cancellationToken);
@@ -460,7 +469,8 @@ public sealed partial class AgentRunner(
                 }
             }
 
-            await WritePriorStepContextAsync(worktreePath, cardId, state.Name, cancellationToken);
+            if (!untrustedRunState)
+                await WritePriorStepContextAsync(worktreePath, cardId, state.Name, cancellationToken);
 
             // 5.5 Build mount context for Docker workspace/credential mounts (if builder is available).
             // Only a session uses it, so build it only when the primary executor can create one (none do today):
@@ -902,6 +912,7 @@ public sealed partial class AgentRunner(
                 }
                 else
                 {
+                    var toolRun = BuildToolRun(stepRole, targetCard, runId);
                     var context = new AgentExecutionContext(
                         TargetCardId: cardId,
                         TargetCardTitle: targetCard.Title,
@@ -911,10 +922,34 @@ public sealed partial class AgentRunner(
                         Model: stepRole.Model,
                         ProviderParams: state.ProviderParams,
                         CommentsFilePath: commentsFilePath,
-                        BuiltInTools: stepRole.EffectiveBuiltInTools);
+                        BuiltInTools: stepRole.EffectiveBuiltInTools,
+                        Tools: toolRun);
 
-                    var (sr, ms, actualProvider, actualModel) = await ExecuteWithSessionAndRoleFallbackAsync(
-                        session, stepRole, context, step.Name, runId, cancellationToken);
+                    // Web tools: whatever the run does (completes, fails, times out, is cancelled), the gateway's call log is copied
+                    // into the database afterwards, and a credential in it outranks the run's own outcome.
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo? failure = null;
+                    (AgentResult Result, int? SessionExecMs, string ActualProvider, string ActualModel)? executed = null;
+                    try
+                    {
+                        executed = await ExecuteWithSessionAndRoleFallbackAsync(
+                            session, stepRole, context, step.Name, runId, cancellationToken);
+                    }
+                    catch (Exception ex) when (toolRun is not null)
+                    {
+                        failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                    }
+                    if (toolRun is not null)
+                    {
+                        var leaked = await IngestToolCallsAsync(toolRun, targetCard, state, step.Name, runId);
+                        if (leaked)
+                        {
+                            const string leakMessage =
+                                "The agent put one of the run's own credentials into a web tool call. The run was stopped; its tool calls are on the card.";
+                            throw failure is null ? new SecretLeakException(leakMessage) : new SecretLeakException(leakMessage, failure.SourceException);
+                        }
+                        failure?.Throw();
+                    }
+                    var (sr, ms, actualProvider, actualModel) = executed!.Value;
                     stepResult = sr;
                     stepSessionExecMs = ms;
                     stepActualProvider = actualProvider;
@@ -1211,7 +1246,7 @@ public sealed partial class AgentRunner(
                 // 6e-ii. Refresh comments file so the next step sees this step's output
                 comments = await boardClient.GetCardCommentsAsync(cardId, cancellationToken);
                 var historyEvents = await _events.ListAsync(cardId, cancellationToken);
-                if (comments.Count + historyEvents.Count > 0)
+                if (!untrustedRunState && comments.Count + historyEvents.Count > 0)
                 {
                     await taskFileManager.WriteCommentsFileAsync(
                         worktreePath, targetCard.Id, targetCard.Title, comments, historyEvents, cancellationToken);
@@ -1701,6 +1736,8 @@ public sealed partial class AgentRunner(
             case "discard":
             default:
             {
+                // An isolated workspace has no repository to ask: it is deleted whole at the end of the run.
+                if (_untrustedRun.Value is not null) return null;
                 if (await gitWorkspaceManager.HasUncommittedChangesAsync(worktreePath, cancellationToken))
                 {
                     logger.LogWarning(
@@ -1769,7 +1806,7 @@ public sealed partial class AgentRunner(
         bool gone;
         try
         {
-            gone = await gitWorkspaceManager.RemoveDetachedWorktreeAsync(run.RepoPath, run.WorktreePath, CancellationToken.None);
+            gone = gitWorkspaceManager.RemoveIsolatedWorkspace(run.WorktreePath);
         }
         catch (Exception ex)
         {
@@ -3473,6 +3510,68 @@ public sealed partial class AgentRunner(
 
     /// <summary>Writes one run-log entry (card_event). Callers decide whether a failure is fatal.</summary>
     private Task PostEventAsync(CardEvent e, CancellationToken ct) => _events.AddAsync(e, ct);
+
+    /// <summary>
+    /// The web tools of one step (P3-3): null unless the step's role has any. Seeds are the URLs in the card's brief. The
+    /// run id is the budget's key, so a role fallback in the same run does not get a fresh budget.
+    /// </summary>
+    private ToolRun? BuildToolRun(WorkflowRole role, BoardCard card, string runId)
+    {
+        if (role.Tools is not { Any: true } tools) return null;
+        _ = long.TryParse(card.Id, out var cardNumber);
+        // Seeds come only from a brief a person wrote: an agent-created card's brief holds text an agent produced (B7).
+        var seeds = string.Equals(card.CreatedKind, "owner", StringComparison.Ordinal) ? ToolSeeds.FromBrief(card.Body) : [];
+        return new ToolRun(runId, project.Id, cardNumber, tools.Allow!, tools.SearchBudget, tools.FetchBudget, seeds);
+    }
+
+    /// <summary>
+    /// Copies the run's tool calls into the database and posts the one <c>tool</c> summary event (always untrusted: it holds
+    /// URLs and queries an agent chose). Returns true when a credential showed up in the calls. The call log is the run's audit
+    /// trail and its credential check, so this fails closed: a container whose log could not be collected, or whose collected
+    /// log could not be stored, throws <see cref="ToolLogUnavailableException"/> after a <c>tool</c> event says so (the card
+    /// goes to Error and no section is written). A log that is only incomplete (cut, or lines skipped) is a warning event.
+    /// </summary>
+    private async Task<bool> IngestToolCallsAsync(ToolRun run, BoardCard card, WorkflowState state, string stepName, string runId)
+    {
+        ToolIngestResult? result = null;
+        string? storeFailure = null;
+        if (toolIngest is not null)
+        {
+            try { result = await toolIngest.IngestAsync(run, card.Id, CancellationToken.None); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex, "Could not store the tool calls of run {RunId} for card {CardId}", runId, card.Id);
+                storeFailure = "The tool calls of this run could not be stored (" + ex.GetType().Name + ").";
+            }
+        }
+
+        if (result?.Summary is not null)
+            await PostToolEventAsync(card, state, stepName, runId, result.Summary, result.Leaked ? "leak" : null);
+        if (result?.Warning is not null)
+            await PostToolEventAsync(card, state, stepName, runId, "Web tools warning: " + result.Warning, "warning");
+
+        var failure = run.ExportFailure ?? storeFailure;
+        if (failure is not null)
+        {
+            await PostToolEventAsync(card, state, stepName, runId,
+                "Web tools: the call log of this run could not be collected, so the run was stopped and its output was not kept. " + failure, "error");
+            throw new ToolLogUnavailableException(failure);
+        }
+        return result?.Leaked ?? false;
+    }
+
+    private async Task PostToolEventAsync(BoardCard card, WorkflowState state, string stepName, string runId, string body, string? outcome)
+    {
+        try
+        {
+            await PostEventAsync(new CardEvent(card.Id, CardEventKind.Tool, body,
+                State: state.Name, Step: stepName, RunId: runId, Outcome: outcome, Untrusted: true), CancellationToken.None);
+        }
+        catch (TaskBoard.Board.Claims.ClaimLostException)
+        {
+            logger.LogWarning("The claim on card {CardId} was lost; a tool event was not written", card.Id);
+        }
+    }
 
     private async Task PostRunCommentAsync(
         string cardId,

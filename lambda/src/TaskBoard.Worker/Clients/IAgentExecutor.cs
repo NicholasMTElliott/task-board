@@ -16,7 +16,9 @@ public sealed record AgentExecutionContext(
     string? CommentsFilePath = null,
     string? SchemaOverride = null,
     // Built-in tools from the role (P3-2). Null (tests building a context by hand) = BuiltInToolPolicy.Default, never "*".
-    IReadOnlyList<string>? BuiltInTools = null);
+    IReadOnlyList<string>? BuiltInTools = null,
+    // Web tools from the tool gateway (P3-3): set by the runner for a step whose role has tools. Claude executor only.
+    ToolRun? Tools = null);
 
 public sealed record AgentResult(
     AgentOutcome Outcome,

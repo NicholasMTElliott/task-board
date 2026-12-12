@@ -26,8 +26,12 @@ internal static class TestAssemblyInit
         var keyFile = Path.Combine(FixtureDir, "model-gw.key");
         File.WriteAllText(keyFile, RunTokenKeyFile.Generate());
 
+        var toolsKeyFile = Path.Combine(FixtureDir, "tools.key");
+        File.WriteAllText(toolsKeyFile, RunTokenKeyFile.Generate());
+
         ClaudeTokenFile.DefaultPathOverride = tokenFile;
         ModelGatewayKey.DefaultPathOverride = keyFile;
+        ToolsKey.DefaultPathOverride = toolsKeyFile;
 
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {

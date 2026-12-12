@@ -203,6 +203,7 @@ export function toChunk(e: HistoryEntry): Chunk {
     shutdown_notice: "Run paused",
     rate_limit_notice: "Rate limited",
     cross_card_notification: "Note from another card",
+    tool: "Web tools",
   };
   return { title: titles[kind] ?? kind.replaceAll("_", " "), kind, text: stripBoilerplate(raw), author: e.author, when, isAgent: true, eventId: e.eventId ?? null, state: e.state ?? null, untrusted: e.untrusted === true };
 }

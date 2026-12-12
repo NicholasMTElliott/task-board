@@ -10,6 +10,11 @@ const http = require('node:http');
 
 const seen = [];
 
+// P3-3: POST /__script with a JSON array [{name, input}] makes the fake answer the next requests of a conversation with those
+// tool calls, one per request, before the usual StructuredOutput answer. Stateless per conversation: the index is the number of
+// tool_result blocks already in the messages, so parallel conversations do not interfere.
+let script = [];
+
 function sse(res, events) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'request-id': 'req_fake' });
   for (const [name, data] of events) res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -27,6 +32,18 @@ function toolUseAnswer(model, name) {
   return [
     start(model),
     ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_fake', name, input: {} } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: input } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 20 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ];
+}
+
+function scriptedToolUse(model, index, call) {
+  const input = JSON.stringify(call.input ?? {});
+  return [
+    start(model),
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_script_${index}`, name: call.name, input: {} } }],
     ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: input } }],
     ['content_block_stop', { type: 'content_block_stop', index: 0 }],
     ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 20 } }],
@@ -54,6 +71,11 @@ http.createServer((req, res) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     const url = new URL(req.url, 'http://fake');
+    if (req.method === 'POST' && url.pathname === '/__script') {
+      try { script = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { script = []; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end('{}');
+    }
     if (req.method !== 'POST' || url.pathname !== '/v1/messages') {
       seen.push({ method: req.method, path: url.pathname, unexpected: true });
       res.writeHead(404);
@@ -76,6 +98,13 @@ http.createServer((req, res) => {
     });
     const structured = tools.find((n) => /structuredoutput/i.test(n));
     const model = body.model ?? 'claude-fake';
+    if (script.length > 0) {
+      const results = messages.reduce((n, m) => n + (Array.isArray(m.content) ? m.content.filter((b) => b && b.type === 'tool_result').length : 0), 0);
+      if (results < script.length) return sse(res, scriptedToolUse(model, results, script[results]));
+      const answered = messages.some((m) => m.role === 'assistant' && Array.isArray(m.content)
+        && m.content.some((b) => b && b.type === 'tool_use' && /structuredoutput/i.test(b.name ?? '')));
+      return sse(res, structured && !answered ? toolUseAnswer(model, structured) : textAnswer(model));
+    }
     sse(res, structured && !hasToolResult ? toolUseAnswer(model, structured) : textAnswer(model));
   });
 }).listen(8080, () => console.log('fake-anthropic listening on 8080'));

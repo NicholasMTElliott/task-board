@@ -1,0 +1,31 @@
+# SearXNG for the web reader (P3-3, D23). Mounted read-only at /etc/searxng/settings.yml.
+# Only the web reader reaches it (the tools network); it queries public search engines from the owner's IP.
+use_default_settings:
+  engines:
+    # Keep a short list of general web engines; everything else in the default settings is removed.
+    keep_only:
+      - duckduckgo
+      - brave
+      - bing
+      - github
+      - stackoverflow
+      - mdn
+server:
+  secret_key: "overridden-by-SEARXNG_SECRET"  # the real value comes from SEARXNG_SECRET, random per start
+  limiter: false          # internal service: no bot detection; the reader sends X-Real-IP: 127.0.0.1
+  image_proxy: false
+  public_instance: false
+  method: "GET"
+search:
+  formats:
+    - json
+  safe_search: 1
+  autocomplete: ""
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 8.0
+  pool_connections: 20
+  pool_maxsize: 5
+  enable_http2: false
+ui:
+  static_use_hash: false

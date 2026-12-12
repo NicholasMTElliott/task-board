@@ -51,8 +51,13 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
         var tempDirs = new List<string>();
         var pathMap = new List<(string HostPrefix, string ContainerPrefix)>();
 
-        await AddWorkspaceAndGitMountsAsync(
-            worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
+        // An isolated workspace (untrusted step, P3-3) is a plain folder: the folder alone, no .git, no git environment.
+        var noRepo = TaskBoard.Worker.Processing.GitWorkspaceManager.IsUntrustedWorktree(worktreePath);
+        if (noRepo)
+            AddWorkspaceOnlyMount(worktreePath, mounts, pathMap);
+        else
+            await AddWorkspaceAndGitMountsAsync(
+                worktreePath, mounts, tempFiles, pathMap, logger, cancellationToken);
 
         var effectiveModel = !string.IsNullOrWhiteSpace(modelOverride)
             ? modelOverride
@@ -80,8 +85,6 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
 
         var envVars = new Dictionary<string, string>
         {
-            // Lets git read commands proceed against the RO base .git mount.
-            ["GIT_OPTIONAL_LOCKS"] = "0",
             // Docker --user does not reliably update HOME. Keep Claude pointed
             // at the synthetic config directory's parent when a numeric/user
             // override is configured.
@@ -97,7 +100,12 @@ public sealed class DockerClaudeQwenMountBuilder(ILogger<DockerClaudeQwenMountBu
             // can change per call.
             ["ANTHROPIC_MODEL"] = effectiveModel,
         };
-        AddGitEnvironment(envVars);
+        if (!noRepo)
+        {
+            // Lets git read commands proceed against the RO base .git mount.
+            envVars["GIT_OPTIONAL_LOCKS"] = "0";
+            AddGitEnvironment(envVars);
+        }
 
         // Cache-friendliness toggles per the local-llm/Qwen-3.6.md card. The
         // attribution header changes per request and busts llama.cpp's prefix

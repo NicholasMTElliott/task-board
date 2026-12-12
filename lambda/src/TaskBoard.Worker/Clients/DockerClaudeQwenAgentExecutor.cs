@@ -94,10 +94,11 @@ public sealed class DockerClaudeQwenAgentExecutor(
                 context.SystemPromptFilePath);
 
             var claudeArgs = BuildClaudeArgumentList(context, effectiveModel, containerPromptPath);
+            var noRepo = Processing.GitWorkspaceManager.IsUntrustedWorktree(context.WorkspacePath);
             var dockerArgs = BuildDockerArgumentList(
-                containerName, hostPromptDir, claudeArgs, mountContext);
+                containerName, hostPromptDir, claudeArgs, mountContext, noRepo, noRepo ? context.SystemPromptFilePath : null);
 
-            if (mountContext is not null)
+            if (mountContext is not null && !noRepo)
             {
                 await DockerPerformanceVolumeManager.EnsureAsync(
                     _options, context.WorkspacePath, _runProcess, logger, cancellationToken);
@@ -366,7 +367,9 @@ public sealed class DockerClaudeQwenAgentExecutor(
         string containerName,
         string hostPromptDir,
         string[] claudeArgs,
-        DockerMountContext? mountContext = null)
+        DockerMountContext? mountContext = null,
+        bool noRepo = false,
+        string? hostPromptFile = null)
     {
         var args = new List<string>
         {
@@ -399,10 +402,14 @@ public sealed class DockerClaudeQwenAgentExecutor(
                 args.Add(spec);
             }
 
-            foreach (var mount in DockerPerformanceVolumeManager.BuildVolumeMounts(_options, mountContext))
+            // No dependency-cache overlays in an isolated workspace: it has no project.
+            if (!noRepo)
             {
-                args.Add("-v");
-                args.Add($"{mount.HostPath}:{mount.ContainerPath}");
+                foreach (var mount in DockerPerformanceVolumeManager.BuildVolumeMounts(_options, mountContext))
+                {
+                    args.Add("-v");
+                    args.Add($"{mount.HostPath}:{mount.ContainerPath}");
+                }
             }
 
             foreach (var (key, value) in mountContext.EnvironmentVariables)
@@ -415,15 +422,24 @@ public sealed class DockerClaudeQwenAgentExecutor(
             args.Add(DockerMountBuilderBase.WorkspaceMountPoint);
         }
 
-        if (!string.IsNullOrEmpty(hostPromptDir))
+        // An isolated workspace gets the one prompt file of its role, not the folder, and no operator mounts.
+        if (noRepo && !string.IsNullOrEmpty(hostPromptFile))
+        {
+            args.Add("-v");
+            args.Add($"{DockerMountBuilderBase.NormalizeHostPath(hostPromptFile)}:{_options.PromptMountPoint.TrimEnd('/')}/{Path.GetFileName(hostPromptFile)}:ro");
+        }
+        else if (!string.IsNullOrEmpty(hostPromptDir))
         {
             args.Add("-v");
             args.Add($"{hostPromptDir}:{_options.PromptMountPoint}:ro");
         }
 
-        foreach (var (label, mount) in _options.AdditionalMounts)
+        if (!noRepo)
         {
-            AddVolumeMount(args, $"additional mount '{label}'", mount);
+            foreach (var (label, mount) in _options.AdditionalMounts)
+            {
+                AddVolumeMount(args, $"additional mount '{label}'", mount);
+            }
         }
 
         args.Add(_options.ImageName);

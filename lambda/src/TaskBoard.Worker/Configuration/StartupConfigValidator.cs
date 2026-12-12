@@ -268,6 +268,20 @@ public static class StartupConfigValidator
         if (gateway.GetChildren().Any(c => string.Equals(c.Key, nameof(ModelGatewayOptions.KeyFile), StringComparison.OrdinalIgnoreCase)))
             findings.Add(new Finding(Severity.Error, $"{ModelGatewayOptions.SectionName}:KeyFile",
                 $"{ModelGatewayOptions.SectionName}:KeyFile is not a setting: the run-token key path comes only from the {ModelGatewayKey.PathVariable} environment variable or ~/.aiboard/model-gw.key."));
+
+        // The tool gateway (P3-3) the same way: the address and the container are fixed, the key path comes from the owner file.
+        var tools = config.GetSection(ToolGatewayOptions.SectionName);
+        var toolUrl = tools["Url"];
+        if (!string.IsNullOrWhiteSpace(toolUrl) && !string.Equals(toolUrl.Trim(), ToolGatewayOptions.DefaultUrl, StringComparison.Ordinal))
+            findings.Add(new Finding(Severity.Error, $"{ToolGatewayOptions.SectionName}:Url",
+                $"{ToolGatewayOptions.SectionName}:Url must be {ToolGatewayOptions.DefaultUrl} (the compose service on the agents network); got '{toolUrl}'."));
+        var toolContainer = tools["Container"];
+        if (!string.IsNullOrWhiteSpace(toolContainer) && !string.Equals(toolContainer.Trim(), ToolGatewayOptions.DefaultContainer, StringComparison.Ordinal))
+            findings.Add(new Finding(Severity.Error, $"{ToolGatewayOptions.SectionName}:Container",
+                $"{ToolGatewayOptions.SectionName}:Container must be {ToolGatewayOptions.DefaultContainer}; got '{toolContainer}'."));
+        if (tools.GetChildren().Any(c => string.Equals(c.Key, nameof(ToolGatewayOptions.KeyFile), StringComparison.OrdinalIgnoreCase)))
+            findings.Add(new Finding(Severity.Error, $"{ToolGatewayOptions.SectionName}:KeyFile",
+                $"{ToolGatewayOptions.SectionName}:KeyFile is not a setting: the tool-token key path comes only from the {ToolsKey.PathVariable} environment variable or ~/.aiboard/tools.key."));
     }
 
     /// <summary>Option names removed in P3-1 (agents always run on the internal network behind the egress proxy).</summary>
