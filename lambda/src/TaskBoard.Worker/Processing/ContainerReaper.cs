@@ -12,6 +12,12 @@ public interface IContainerReaper
     /// Best effort: never throws; failures are logged.
     /// </summary>
     Task StopCardContainersAsync(string cardId, DateTime claimedAtUtc, CancellationToken ct);
+
+    /// <summary>
+    /// Startup sweep (P4-1a, W5): removes this project's agent and check containers on this Docker host whose card has no
+    /// live claim. Best effort: never throws.
+    /// </summary>
+    Task SweepAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>
@@ -29,8 +35,14 @@ public sealed class DockerContainerReaper(
     ProjectKey project,
     IEnumerable<string> containerNamePrefixes,
     ILogger<DockerContainerReaper> logger,
-    ProcessRunnerDelegate? processRunner = null) : IContainerReaper
+    ProcessRunnerDelegate? processRunner = null,
+    TaskBoard.Board.Claims.PgWorkers? registry = null) : IContainerReaper
 {
+    /// <summary>The container label every agent and check container carries (the worker process that started it).</summary>
+    public const string WorkerLabel = "aiboard.worker";
+
+    private int _dockerWarned;
+
     public const string CheckPrefix = "aiboard-chk";
     public const string SessionPrefix = "aiboard";
 
@@ -52,22 +64,37 @@ public sealed class DockerContainerReaper(
             RegexOptions.CultureInvariant);
 
     /// <summary>One listed container: immutable id, name, creation time (null when the time could not be read).</summary>
-    internal sealed record Listed(string Id, string Name, DateTimeOffset? CreatedAt);
+    internal sealed record Listed(string Id, string Name, DateTimeOffset? CreatedAt, string? Worker = null);
 
-    /// <summary>Parses <c>docker ps --format "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}"</c> lines and keeps those whose name matches.</summary>
+    private const string ListFormat = "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}\t{{.Label \"" + WorkerLabel + "\"}}";
+
+    /// <summary>
+    /// Parses <c>docker ps --format "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}\t{{.Label "aiboard.worker"}}"</c> lines and keeps those whose
+    /// name matches. The fourth column (the worker label) may be missing or empty.
+    /// </summary>
     internal static IReadOnlyList<Listed> MatchingContainers(string dockerPsOutput, Regex pattern)
     {
         var list = new List<Listed>();
-        foreach (var line in dockerPsOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var line in dockerPsOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
-            var parts = line.Split('\t');
+            var parts = line.TrimEnd('\r').Split('\t');
             if (parts.Length < 2) continue;
             var name = parts[1].Trim();
             if (parts[0].Trim().Length == 0 || !pattern.IsMatch(name)) continue;
-            list.Add(new Listed(parts[0].Trim(), name, parts.Length > 2 ? ParseCreatedAt(parts[2]) : null));
+            var worker = parts.Length > 3 && parts[3].Trim() is { Length: > 0 } w ? w : null;
+            list.Add(new Listed(parts[0].Trim(), name, parts.Length > 2 ? ParseCreatedAt(parts[2]) : null, worker));
         }
         return list;
     }
+
+    /// <summary>Every agent, check and session container of THIS project, any card (the capture group is the card id).</summary>
+    internal static Regex AnyCardPattern(IEnumerable<string> prefixes, IEnumerable<string> projectHashes) =>
+        new($"^(?:{string.Join("|", prefixes.Select(Regex.Escape))})(?:-struct)?-(?:{string.Join("|", projectHashes.Distinct().Select(Regex.Escape))})-(?<card>[0-9]+)(?:-|$)",
+            RegexOptions.CultureInvariant);
+
+    /// <summary>The card id in a matching container name, or null.</summary>
+    internal static long? CardIdOf(Regex anyCardPattern, string name) =>
+        anyCardPattern.Match(name) is { Success: true } m && long.TryParse(m.Groups["card"].Value, out var id) ? id : null;
 
     /// <summary>Docker prints <c>2026-12-08 10:30:00 -0500 EST</c>: local time, numeric offset, zone name.</summary>
     internal static DateTimeOffset? ParseCreatedAt(string text)
@@ -90,11 +117,11 @@ public sealed class DockerContainerReaper(
             var pattern = NamePattern(_prefixes, [project.ShortHash, project.LegacyHash], cardId);
             // No name filter: Docker's name filter would hide any configured prefix it does not match; the regex decides.
             var (code, stdout, stderr) = await _run("docker",
-                ["ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.CreatedAt}}"],
+                ["ps", "-a", "--no-trunc", "--format", ListFormat],
                 Directory.GetCurrentDirectory(), 30, ct);
             if (code != 0)
             {
-                logger.LogWarning("Could not list containers for card {CardId}: {Error}", cardId, stderr.Trim());
+                WarnListFailed($"card {cardId}", stderr);
                 return;
             }
             var claimedAt = new DateTimeOffset(DateTime.SpecifyKind(claimedAtUtc, DateTimeKind.Utc));
@@ -119,6 +146,63 @@ public sealed class DockerContainerReaper(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Could not stop the containers of card {CardId}", cardId);
+        }
+    }
+
+    /// <summary>One warning per process when Docker cannot be listed (a host without Docker, or a stopped daemon); later ones are debug lines.</summary>
+    private void WarnListFailed(string what, string stderr)
+    {
+        if (Interlocked.Exchange(ref _dockerWarned, 1) == 0)
+            logger.LogWarning("Could not list Docker containers for {What}: {Error}. Containers left by a stopped worker are not removed here; further failures are not repeated.", what, stderr.Trim());
+        else
+            logger.LogDebug("Could not list Docker containers for {What}: {Error}", what, stderr.Trim());
+    }
+
+    /// <summary>
+    /// The startup sweep (W5, B2): list this project's containers FIRST (H2: a container exists only after its claim, so a
+    /// claim read afterwards is never older than a container it could explain), then read which cards have a live claim, and
+    /// remove by id every container whose card has none. A live claim keeps its containers whoever holds it (W1: only the lease
+    /// says who is alive). A container labelled with a worker id this database does not know is never touched (M4: another
+    /// database with the same project slug, such as a scratch one, must not reap this board's containers).
+    /// </summary>
+    public async Task SweepAsync(CancellationToken ct)
+    {
+        try
+        {
+            var any = AnyCardPattern(_prefixes, [project.ShortHash, project.LegacyHash]);
+            var (code, stdout, stderr) = await _run("docker", ["ps", "-a", "--no-trunc", "--format", ListFormat],
+                Directory.GetCurrentDirectory(), 30, ct);
+            if (code != 0) { WarnListFailed("the startup sweep", stderr); return; }
+
+            var found = MatchingContainers(stdout, any).Select(c => (Container: c, Card: CardIdOf(any, c.Name))).Where(x => x.Card is not null).ToList();
+            if (found.Count == 0) return;
+            if (registry is null)
+            {
+                logger.LogDebug("Startup sweep skipped: no registry to read claims from");
+                return;
+            }
+
+            var labelled = found.Select(x => Guid.TryParse(x.Container.Worker, out var g) ? g : (Guid?)null).Where(g => g is not null).Select(g => g!.Value).Distinct().ToList();
+            var known = labelled.Count == 0 ? new HashSet<Guid>() : await registry.KnownWorkersAsync(labelled, ct);
+            var live = await registry.LiveClaimedCardsAsync(project.Id, found.Select(x => x.Card!.Value).Distinct().ToList(), ct);
+
+            foreach (var (c, card) in found)
+            {
+                if (Guid.TryParse(c.Worker, out var w) && !known.Contains(w))
+                {
+                    logger.LogInformation("Container {Container} belongs to a worker this database does not know; leaving it", c.Name);
+                    continue;
+                }
+                if (live.Contains(card!.Value)) continue; // a live claim keeps its containers
+                var (rc, _, err) = await _run("docker", ["rm", "-f", c.Id], Directory.GetCurrentDirectory(), 60, ct);
+                if (rc == 0) logger.LogWarning("Startup sweep: removed container {Container} of card {CardId}, which has no live claim", c.Name, card);
+                else logger.LogWarning("Startup sweep: could not remove container {Container}: {Error}", c.Name, err.Trim());
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "The startup container sweep failed");
         }
     }
 }

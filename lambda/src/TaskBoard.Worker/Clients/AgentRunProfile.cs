@@ -109,6 +109,8 @@ public static class AgentRunProfile
         if (kind is AgentKind.Claude or AgentKind.ClaudeQwen)
             args.AddRange(["--tmpfs", $"{HomeDir}/.claude:rw,nosuid,nodev,size={ClaudeConfigSize},{owner}"]);
 
+        if (WorkerId is { } worker) args.AddRange(["--label", $"{WorkerLabel}={worker}"]);
+
         args.AddRange([
             "--pids-limit", o.PidsLimit.ToString(CultureInfo.InvariantCulture),
             "--memory", o.MemoryLimit,
@@ -198,6 +200,12 @@ public static class AgentRunProfile
         && decimal.Parse(value.Trim(), CultureInfo.InvariantCulture) > 0;
 
     // ── AdditionalMounts guard ───────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The container label naming the worker process that started the container (the startup sweep reads it).</summary>
+    public const string WorkerLabel = "aiboard.worker";
+
+    /// <summary>This process's worker id (V43), set once at startup by agent and polling workers; null elsewhere (tests, tools): no label.</summary>
+    public static Guid? WorkerId { get; set; }
 
     /// <summary>The database password file the worker resolved (<c>Database:PasswordFile</c> or the variable), set once at startup, so the mount guard also protects its folder. Holds a path, never the value.</summary>
     internal static string? ProtectedFile { get; set; }

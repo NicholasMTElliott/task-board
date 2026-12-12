@@ -62,6 +62,22 @@ public class StepCheckRunnerTests
     }
 
     [Fact]
+    public void BuildArgs_LabelsTheCheckContainerWithTheWorker_OnlyWhenTheProcessHasOne()
+    {
+        var set = new CheckMountSet([], new Dictionary<string, string>(), []);
+        Assert.DoesNotContain("--label", StepCheckRunner.BuildArgs(new StepLoopOptions(), "c", set, "true"));
+        var id = Guid.NewGuid();
+        TaskBoard.Worker.Clients.AgentRunProfile.WorkerId = id;
+        try
+        {
+            var args = StepCheckRunner.BuildArgs(new StepLoopOptions(), "c", set, "true");
+            Assert.Equal($"aiboard.worker={id}", args[Array.IndexOf(args, "--label") + 1]);
+            Assert.True(Array.IndexOf(args, "--label") < Array.IndexOf(args, "--network")); // before the image and command
+        }
+        finally { TaskBoard.Worker.Clients.AgentRunProfile.WorkerId = null; }
+    }
+
+    [Fact]
     public void BuildArgs_OmitsBlankLimits()
     {
         var args = StepCheckRunner.BuildArgs(

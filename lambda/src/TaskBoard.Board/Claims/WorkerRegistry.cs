@@ -42,6 +42,30 @@ public class PgWorkers(NpgsqlDataSource db)
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>Which of these cards have a live claim (any lease still running, whoever holds it). Database clock.</summary>
+    public virtual async Task<HashSet<long>> LiveClaimedCardsAsync(string project, IReadOnlyCollection<long> cardIds, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            $"SELECT card_id FROM board_card WHERE project_id = $1 AND card_id = ANY($2) AND {CardWorkingRule.LiveClaim}");
+        cmd.Parameters.AddWithValue(project);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Bigint, Value = cardIds.ToArray() });
+        var live = new HashSet<long>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) live.Add(r.GetInt64(0));
+        return live;
+    }
+
+    /// <summary>Which of these worker ids have a row in this database.</summary>
+    public virtual async Task<HashSet<Guid>> KnownWorkersAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand("SELECT worker_id FROM worker WHERE worker_id = ANY($1)");
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, Value = ids.ToArray() });
+        var known = new HashSet<Guid>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) known.Add(r.GetGuid(0));
+        return known;
+    }
+
     public virtual async Task SetStateAsync(Guid workerId, string state, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(

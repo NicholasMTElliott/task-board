@@ -9,6 +9,20 @@ public class AgentRunProfileTests
     private static string[] Flags(AgentKind kind, Opts? o = null) => AgentRunProfile.Build(o ?? new Opts(), kind, "aiboard-slot-07").ToArray();
 
     [Fact]
+    public void Build_LabelsTheContainerWithTheWorker_OnlyWhenTheProcessHasOne()
+    {
+        Assert.DoesNotContain("--label", Flags(AgentKind.Claude));
+        var id = Guid.NewGuid();
+        AgentRunProfile.WorkerId = id;
+        try
+        {
+            var flags = Flags(AgentKind.Claude);
+            Assert.Equal($"aiboard.worker={id}", flags[Array.IndexOf(flags, "--label") + 1]);
+        }
+        finally { AgentRunProfile.WorkerId = null; }
+    }
+
+    [Fact]
     public void Build_RequiresANetwork_ThereIsNoDefault()
     {
         Assert.Throws<ArgumentException>(() => AgentRunProfile.Build(new Opts(), AgentKind.Claude, ""));
