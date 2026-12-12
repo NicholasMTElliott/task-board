@@ -129,8 +129,10 @@ test.describe("Split keyboard path", () => {
     await settled(owner);
     const first = await current(owner).innerText();
 
-    // Tab from the top bar: Skip to decision first, then the rows.
+    // Tab from the top bar (the count, then the Workers link): Skip to decision first, then the rows.
     await owner.locator(".need-count").focus();
+    await owner.keyboard.press("Tab");
+    await expect(owner.getByTestId("workers-link")).toBeFocused();
     await owner.keyboard.press("Tab");
     await expect(owner.getByRole("button", { name: "Skip to decision" })).toBeFocused();
     await owner.keyboard.press("Enter");
