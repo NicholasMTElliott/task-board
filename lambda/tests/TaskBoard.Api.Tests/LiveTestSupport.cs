@@ -155,6 +155,8 @@ public sealed class LiveDb : IAsyncDisposable
     /// <summary>
     /// Touches the control card and reads payloads until its own arrives; returns everything before it. Notifications
     /// reach one listener in commit order, so this is a positive control: "nothing" means nothing before the barrier.
+    /// The quota notice (<see cref="QuotaNotice"/>) is skipped: harness_quota has no project, so any test in any process
+    /// that writes a quota row notifies every project, and no test here acts on quota.
     /// </summary>
     public async Task<List<string>> BarrierAsync()
     {
@@ -167,7 +169,25 @@ public sealed class LiveDb : IAsyncDisposable
             var p = await ui.NextAsync(TimeSpan.FromSeconds(10))
                 ?? throw new TimeoutException("The control notification never arrived. Seen: " + string.Join(" | ", seen));
             if (p == control) return seen;
+            if (p == QuotaNotice) continue;
             seen.Add(p);
+        }
+    }
+
+    /// <summary>"{project} 0 Q" (V44): a quota row changed somewhere. Not caused by this project's own writes.</summary>
+    public string QuotaNotice => $"{Project} 0 Q";
+
+    /// <summary>The next notification for this project that is not <see cref="QuotaNotice"/>, or null after <paramref name="wait"/>.</summary>
+    public async Task<string?> NextAsync(TimeSpan wait)
+    {
+        var ui = await UiAsync();
+        var deadline = DateTime.UtcNow + wait;
+        while (true)
+        {
+            var left = deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero) return null;
+            var p = await ui.NextAsync(left);
+            if (p != QuotaNotice) return p;
         }
     }
 

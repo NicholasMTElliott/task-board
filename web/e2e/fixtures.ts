@@ -11,6 +11,9 @@ import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, fixCommand, testDbTarget, versionPr
 
 export const DEV_USER_NAME = DEV_USER;
 
+/** The Claude account label the e2e API uses for quota (`Quota__ClaudeAccount` in playwright.config.ts). */
+export const QUOTA_ACCOUNT = "e2e-quota";
+
 // Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
 // tests can stage any board state without running agents. Deleted after each test.
 
@@ -119,6 +122,7 @@ export class Seed {
   }
 
   async close() {
+    await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);
     await this.db.query("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1", [this.project]);
     await this.db.end();
   }
@@ -203,6 +207,29 @@ export class Seed {
     await this.db.query("DELETE FROM board_card WHERE project_id = $1", [this.project]);
   }
 
+  /**
+   * The Claude quota row (V44, P4-3), as the executor wrapper writes it. The e2e API reads account `e2e-quota`
+   * (`Quota__ClaudeAccount`), so nothing else's quota is touched. `resetsInMinutes` null = the CLI gave no time (next try in 30 min).
+   * `probeOpen` makes the account probe-open (the next run is the probe), `slotTaken` also holds the slot.
+   */
+  async quotaOut(o: { resetsInMinutes?: number | null; limitType?: string; probeOpen?: boolean; slotTaken?: boolean } = {}) {
+    const resets = o.resetsInMinutes === undefined ? 120 : o.resetsInMinutes;
+    await this.db.query(
+      `INSERT INTO harness_quota (provider, account_key, state, out_since_utc, resets_at_utc, limit_type, next_probe_utc, probe_until_utc)
+       VALUES ('claude', $1, 'out', now(), CASE WHEN $2::int IS NULL THEN NULL ELSE now() + make_interval(mins => $2::int) END, $3,
+               CASE WHEN $4 THEN now() - interval '1 second' WHEN $2::int IS NULL THEN now() + interval '30 minutes' ELSE now() + make_interval(mins => $2::int) + interval '60 seconds' END,
+               CASE WHEN $5 THEN now() + interval '10 minutes' ELSE NULL END)
+       ON CONFLICT (provider, account_key) DO UPDATE SET state = 'out', out_since_utc = EXCLUDED.out_since_utc, resets_at_utc = EXCLUDED.resets_at_utc,
+         limit_type = EXCLUDED.limit_type, next_probe_utc = EXCLUDED.next_probe_utc, probe_until_utc = EXCLUDED.probe_until_utc, updated_at_utc = now()`,
+      [QUOTA_ACCOUNT, resets, o.limitType ?? "five_hour", o.probeOpen ?? false, o.slotTaken ?? false],
+    );
+  }
+
+  /** The quota is back: the row goes (the executor wrapper sets state ok, which reads the same). */
+  async quotaBack() {
+    await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);
+  }
+
   /** When the card entered its column. The V38 trigger sets it on a move; tests set a time directly (no move). */
   async waiting(cardId: string, since: Date) {
     await this.db.query("UPDATE board_card SET column_entered_utc = $2 WHERE card_id = $1", [cardId, since.toISOString()]);
@@ -247,6 +274,44 @@ export class Seed {
     });
     await client.query("LISTEN aiboard_ui");
     return { payloads, stop: () => client.end() };
+  }
+
+  /**
+   * A worker process row (V43), as the worker registers and beats it. `seenSecondsAgo` is on the database clock; the API derives the
+   * status from it (running or stopping and silent for 45 s = lost). Deleted with the project.
+   */
+  async worker(name: string, o: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; host?: string; os?: string; version?: string; startedMinutesAgo?: number } = {}): Promise<string> {
+    const r = await this.db.query(
+      `INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, started_at_utc, last_seen_utc)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'polling', $5, $6, NOW() - make_interval(mins => $7), NOW() - make_interval(secs => $8)) RETURNING worker_id`,
+      [this.project, name, o.host ?? "BUILD-PC", o.os ?? "Windows 11", o.version ?? "1.0.0+abc1234", o.state ?? "running", o.startedMinutesAgo ?? 30, o.seenSecondsAgo ?? 2],
+    );
+    return r.rows[0].worker_id as string;
+  }
+
+  /** Changes a worker row behind the page's back (a heartbeat, a state change, the sweeper's lost mark). */
+  async updateWorker(workerId: string, set: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; lost?: boolean }) {
+    if (set.state !== undefined) await this.db.query("UPDATE worker SET state = $2 WHERE worker_id = $1", [workerId, set.state]);
+    if (set.seenSecondsAgo !== undefined) await this.db.query("UPDATE worker SET last_seen_utc = NOW() - make_interval(secs => $2) WHERE worker_id = $1", [workerId, set.seenSecondsAgo]);
+    if (set.lost !== undefined) await this.db.query("UPDATE worker SET lost_at_utc = CASE WHEN $2 THEN NOW() ELSE NULL END WHERE worker_id = $1", [workerId, set.lost]);
+  }
+
+  /** The worker releases the card (what ReleaseAsync writes). */
+  async release(cardId: string) {
+    await this.db.query(
+      "UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL, claimed_by = NULL, claimed_at_utc = NULL, claimed_column = NULL, claimed_worker_id = NULL WHERE card_id = $1",
+      [cardId],
+    );
+  }
+
+  async removeWorker(workerId: string) {
+    await this.db.query("DELETE FROM worker WHERE worker_id = $1", [workerId]);
+  }
+
+  /** The worker holds the card: a claim like `claim`, plus claimed_worker_id. */
+  async claimBy(cardId: string, workerId: string, o: { secondsLeft?: number; minutesAgo?: number } = {}) {
+    await this.claim(cardId, { by: "e2e worker", ...o });
+    await this.db.query("UPDATE board_card SET claimed_worker_id = $2 WHERE card_id = $1", [cardId, workerId]);
   }
 
   async column(cardId: string): Promise<string> {

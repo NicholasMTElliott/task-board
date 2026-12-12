@@ -9,6 +9,8 @@ import { useInboxScroll } from "./useInboxScroll";
 import { InboxPane } from "./InboxPane";
 import { LiveScope, pollMs, useLiveStream } from "./live";
 import { serverNow } from "./serverTime";
+import { Workers } from "./Workers";
+import { useWorkersResource } from "./workersResource";
 import type { TicketLayout } from "./viewport";
 
 /** How long a lease must be gone before the page looks again (the DB doesn't change when a lease runs out, so nothing notifies). */
@@ -123,7 +125,7 @@ export function App() {
   }, [refreshSoon]);
   const { subscribe } = live;
   useEffect(
-    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0) refreshSoon(); }),
+    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0 || e.quota) refreshSoon(); }),
     [subscribe, refreshSoon],
   );
 
@@ -154,6 +156,22 @@ export function App() {
     const t = setTimeout(refreshVisible, Math.max(LEASE_FLOOR_MS, Date.parse(earliestLease) + LEASE_GRACE_MS - serverNow()));
     return () => clearTimeout(t);
   }, [earliestLease, refreshVisible]);
+
+  // A quota that comes back (or a probe that becomes due) changes nothing in the database until a worker acts, so nothing
+  // notifies: look again just after the earliest "next try" of a waiting card (never sooner than 5 s; once per distinct time).
+  const earliestTry = useMemo(() => {
+    let min: string | null = null;
+    for (const c of cardsFor === project ? cards : []) {
+      const at = c.wait?.nextTryAt;
+      if (at && (min === null || Date.parse(at) < Date.parse(min))) min = at;
+    }
+    return min;
+  }, [cards, cardsFor, project]);
+  useEffect(() => {
+    if (!earliestTry) return;
+    const t = setTimeout(refreshVisible, Math.max(LEASE_FLOOR_MS, Date.parse(earliestTry) + LEASE_GRACE_MS - serverNow()));
+    return () => clearTimeout(t);
+  }, [earliestTry, refreshVisible]);
 
   // Cards that newly need the owner are announced (politely, together). Silent on the first read of a project, on reorders,
   // removals and lease renewals (the ids in the "you" lane didn't change), and for a card the owner just decided on this tab.
@@ -209,6 +227,19 @@ export function App() {
     refresh();
   }, [refresh]);
 
+  // The worker registry (display only): one read loop for the top bar and the Workers screen.
+  const workersRes = useWorkersResource(project, live, setError);
+  const workersSummary = useMemo(() => {
+    if (!project || !workersRes.loaded || !workersRes.info) return null;
+    // The server's status, never the page's own guess: heartbeats are silent, so the page asks again instead (workersResource).
+    const running = workersRes.info.workers.filter((w) => w.status === "running").length;
+    const stopping = workersRes.info.workers.filter((w) => w.status === "stopping").length;
+    const list = cardsFor === project ? cards : [];
+    // Cards wait for an agent and nobody is working on one: the warning. Any card being worked on means a worker is alive.
+    const waiting = list.some((c) => laneOf(c, columns) === "queued") && !list.some((c) => c.working);
+    return { running, stopping, warn: running === 0 && waiting };
+  }, [project, workersRes.loaded, workersRes.info, cards, cardsFor, columns]);
+
   // Not live for a while: say so quietly, in the top bar.
   const [offline, setOffline] = useState(false);
   useEffect(() => {
@@ -220,7 +251,7 @@ export function App() {
   return (
     <LiveScope value={live}>
     <div className="shell">
-      <TopBar live={liveStatus} liveOffNote={offline} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} />
+      <TopBar live={liveStatus} liveOffNote={offline} projects={projects} project={project} needYou={project && cardsFor === project ? needYou : null} user={user} workers={workersSummary} />
 
       {/* Polite, merged, never a status role: existing status locators can't match it. */}
       <div className="visually-hidden" aria-live="polite" aria-atomic="true" data-testid="live-announcer">{announcement}</div>
@@ -235,11 +266,12 @@ export function App() {
       <main>
         {projects === null && !error && <p className="quiet">Loading…</p>}
         {projects?.length === 0 && <FirstProject onCreated={(p) => { setProjects([p]); go(p.id); }} />}
-        {project && !route.card && cardsFor !== project && !error && <p className="quiet">Loading…</p>}
-        {project && !route.card && cardsFor === project && (
+        {project && route.workers && <Workers project={project} res={workersRes} focusHeading={navigated.current} />}
+        {project && !route.workers && !route.card && cardsFor !== project && !error && <p className="quiet">Loading…</p>}
+        {project && !route.workers && !route.card && cardsFor === project && (
           <Home project={project} columns={columns} cards={cards} onChanged={refresh} />
         )}
-        {project && route.card && (
+        {project && !route.workers && route.card && (
           // The wrapper is always there, so the ticket's place in the tree is the same with or without the pane and it
           // never remounts when the pane appears.
           <div className={layout === "split" ? "split" : undefined}>

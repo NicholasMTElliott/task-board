@@ -9,6 +9,17 @@ export type Column = {
   /** Section keys an untrusted step writes before sending the card here: the owner reads them in this column. */
   reviewSections?: string[] | null;
 };
+/**
+ * Why a card waits for a provider's quota (P4-3), computed by the server. `resetsAt`: from the CLI when it said so;
+ * `nextTryAt`: the reset, else the next probe. `needsOwner`: asked to choose. `decided`: "wait" (stop asking) or "substitute"
+ * (the card runs on the alternative at its next pickup). `episode` goes back with a decision so a stale page is refused.
+ */
+export type Wait = {
+  reason: "quota"; family: string; provider: string; resetsAt: string | null; nextTryAt: string | null; limitType: string | null;
+  policy: "wait" | "ask"; needsOwner: boolean; canSubstitute: boolean; substituteProvider: string | null;
+  decided: "wait" | "substitute" | null; episode: string;
+};
+export type QuotaChoice = "wait" | "substitute" | "try_now";
 export type CardSummary = {
   id: string;
   title: string;
@@ -30,6 +41,8 @@ export type CardSummary = {
   waitingSince?: string | null;
   /** Open cards that depend on this one (counted whether or not the workflow enforces dependencies). */
   unblocks?: number;
+  /** Set while the card waits for a provider's quota. */
+  wait?: Wait | null;
 };
 export type QuestionOption = {
   label: string; description?: string | null; pros?: string[] | null; cons?: string[] | null;
@@ -132,6 +145,19 @@ export type Step = {
 };
 export type StepsInfo = { approvalMode: "checkpoints" | "every_step"; contractStatus: string | null; steps: Step[] };
 
+/** The card a worker holds right now (the working rule). `secondsLeft` is the lease left when the response was made. */
+export type WorkerCard = { id: string; title: string; column: string; workingSince: string; secondsLeft: number };
+/**
+ * One worker process. `status` is derived by the server on the database clock; `secondsSinceSeen` is its age when the response
+ * was made (the page adds the time since). Names, hosts and versions are plain text.
+ */
+export type Worker = {
+  id: string; name: string; host: string; os: string; mode: string; version: string;
+  state: "running" | "stopping" | "stopped"; status: "running" | "stopping" | "stopped" | "lost";
+  startedAt: string; secondsSinceSeen: number; card: WorkerCard | null;
+};
+export type WorkersInfo = { lostAfterSeconds: number; workers: Worker[] };
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
@@ -195,6 +221,7 @@ export const api = {
   projects: () => call<Project[]>("GET", "/api/projects"),
   createProject: (id: string, name: string) => call<Project>("POST", "/api/projects", { id, name }),
   cards: (project: string) => call<CardSummary[]>("GET", `${p(project)}/cards`),
+  workers: (project: string) => call<WorkersInfo>("GET", `${p(project)}/workers`),
   card: (project: string, id: string) => call<CardDetail>("GET", `${p(project)}/cards/${encodeURIComponent(id)}`),
   createCard: (project: string, req: { title: string; body: string; type?: string; parentId?: string }) =>
     call<{ id: string }>("POST", `${p(project)}/cards`, req),
@@ -213,6 +240,9 @@ export const api = {
   decide: (project: string, id: string, fromColumn: string, to: string, note: string, fromColumnEnteredAt?: string | null) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/decide`,
       { fromColumn, to, note: note || null, fromColumnEnteredAt: fromColumnEnteredAt ?? null }),
+  /** Quota decision for a card waiting on a provider; 409 when the quota state or the card changed since the owner looked. */
+  quotaDecision: (project: string, id: string, choice: QuotaChoice, episode: string) =>
+    call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/quota-decision`, { choice, episode }),
   /** `stepIds` = the plan the owner was shown; the server refuses (409) if the plan was replaced since. */
   approveContract: (project: string, id: string, stepIds: number[]) =>
     call<void>("POST", `${p(project)}/cards/${encodeURIComponent(id)}/contract/approve`, { stepIds }),

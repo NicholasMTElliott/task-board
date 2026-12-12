@@ -16,7 +16,8 @@ public sealed class PollingRunner(
     Steps.StepLoopRunner? stepLoopRunner = null,
     ICardClaimGuard? claimGuard = null,
     TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null,
-    Microsoft.Extensions.Options.IOptions<DbBoardOptions>? dbBoardOptions = null)
+    Microsoft.Extensions.Options.IOptions<DbBoardOptions>? dbBoardOptions = null,
+    IQuotaGate? quotaGate = null)
 {
     /// <summary>With change notifications, polling is only a safety net for a missed notification.</summary>
     public static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(60);
@@ -26,11 +27,17 @@ public sealed class PollingRunner(
     private const double IdleBackoffMultiplier = 1.5;  // each idle cycle multiplies delay
     private const int MaxIdleDelaySeconds = 600;       // cap: 10 minutes
     private const int MaxErrorDelaySeconds = 300;      // cap: 5 minutes
-    private const int AgentRateLimitDelaySeconds = 1800;    // base agent rate-limit backoff: 30 minutes
-    private const int MaxAgentRateLimitDelaySeconds = 7200; // cap: 2 hours
+    private const int NoSignalDeferBaseSeconds = 300;   // a rate limit with no usage window behind it: 5 min per card ...
+    private const int NoSignalDeferMaxSeconds = 1800;   // ... doubling to 30 min
 
     /// <summary>Cards that ran without leaving their column, skipped until the time shown (stops a busy loop).</summary>
     private readonly Dictionary<string, DateTime> _deferred = new(StringComparer.Ordinal);
+
+    /// <summary>Consecutive rate limits without a quota signal, per card (H7). Cleared when the card runs without one.</summary>
+    private readonly Dictionary<string, int> _noSignalStreak = new(StringComparer.Ordinal);
+
+    /// <summary>Cards a quota hold is currently logged for, so a hold is logged when it starts and when it ends, not every cycle.</summary>
+    private readonly HashSet<string> _quotaHeldLogged = new(StringComparer.Ordinal);
 
     private async Task<AgentRunResult> DispatchAsync(BoardCard selected, WorkflowState? state, string boardId,
         string workspacePath, CancellationToken cancellationToken) => state?.GateType switch
@@ -96,6 +103,13 @@ public sealed class PollingRunner(
                 var eligible = selectionResult.Eligible
                     .Where(c => c.ClaimedUntil is null && !_deferred.ContainsKey(c.Id)).ToList();
 
+                // Quota (P4-3): a card that needs a provider whose usage window is used up is skipped; other cards run.
+                if (quotaGate is not null)
+                {
+                    await quotaGate.RefreshAsync(cancellationToken);
+                    eligible = eligible.Where(c => !IsHeldByQuota(c)).ToList();
+                }
+
                 foreach (var skipped in selectionResult.SkippedDueToProviders)
                 {
                     logger.LogWarning(
@@ -139,6 +153,21 @@ public sealed class PollingRunner(
                     }
                 }
 
+                // A probe-open account lets exactly one run through (it is the probe). Losing the slot to another run
+                // means the account is busy being probed: skip this card for a while.
+                var probes = QuotaProbes.None;
+                if (selected is not null && quotaGate is not null && workflowConfig.ResolveState(selected) is { } probeState)
+                {
+                    probes = await quotaGate.TryTakeProbesAsync(selected, probeState, quotaGate.Evaluate(selected, probeState), cancellationToken);
+                    if (!probes.Won)
+                    {
+                        logger.LogInformation("Card {CardId}: another run holds the quota probe; skipping it for {Seconds}s",
+                            selected.Id, SafetyPollInterval.TotalSeconds);
+                        _deferred[selected.Id] = DateTime.UtcNow + SafetyPollInterval;
+                        continue;
+                    }
+                }
+
                 if (selected is null)
                 {
                     consecutiveIdleCycles++;
@@ -147,7 +176,7 @@ public sealed class PollingRunner(
                         // Our own board tells us when something moves; no backoff needed.
                         if (consecutiveIdleCycles == 1)
                             logger.LogInformation("No eligible cards (cycle {Cycle}); waiting for a board change", totalCycles);
-                        await boardChanges.WaitAsync(IdleWait(cards), idleToken);
+                        await boardChanges.WaitAsync(WithQuotaWake(IdleWait(cards)), idleToken);
                     }
                     else
                     {
@@ -168,16 +197,30 @@ public sealed class PollingRunner(
 
                     var selectedState = workflowConfig.ResolveState(selected);
                     AgentRunResult result;
+                    using var probeScope = probes.Episodes.Count > 0 ? QuotaProbeScope.Enter(probes.Episodes) : null;
                     try
                     {
                         result = await claimGuard.RunAsync(selected, selectedState,
                             runCt => DispatchAsync(selected, selectedState, boardId, workspacePath, runCt), cancellationToken);
+                        _noSignalStreak.Remove(selected.Id);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException and not RateLimitException)
+                    catch (RateLimitException ex)
+                    {
+                        // The executor wrapper has recorded a usage-window limit. The card is held by the next snapshot; if
+                        // it is not (no signal, the mark did not land, a fallback provider), defer THIS card, never the worker.
+                        await DeferAfterRateLimitAsync(selected, ex, probes, cancellationToken);
+                        continue;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         // A run that throws leaves the card in place; let other cards go first.
                         _deferred[selected.Id] = DateTime.UtcNow + SafetyPollInterval;
                         throw;
+                    }
+                    finally
+                    {
+                        if (probes.Episodes.Count > 0 && quotaGate is not null)
+                            await quotaGate.ReleaseProbesAsync(probes, CancellationToken.None);
                     }
 
                     logger.LogInformation(
@@ -207,18 +250,6 @@ public sealed class PollingRunner(
             catch (OperationCanceledException)
             {
                 break;
-            }
-            catch (RateLimitException ex)
-            {
-                consecutiveErrors++;
-                var rateLimitDelay = ComputeAgentRateLimitDelay(consecutiveErrors);
-                logger.LogWarning(ex,
-                    "Rate limit hit — source={Source} (cycle {Cycle}, consecutive errors: {ConsecutiveErrors}). " +
-                    "Backing off for {DelaySec}s",
-                    ex.Source, totalCycles, consecutiveErrors, rateLimitDelay.TotalSeconds);
-
-                try { await Task.Delay(rateLimitDelay, idleToken); }
-                catch (OperationCanceledException) { break; }
             }
             catch (AgentEnvironmentUnavailableException ex)
             {
@@ -328,12 +359,82 @@ public sealed class PollingRunner(
     }
 
     /// <summary>
-    /// Agent (Claude) rate limit backoff: 30 minutes * 2^(errors-1), capped at 2 hours.
-    /// Subscription rate-limit windows are 5-hour/7-day/monthly, so short retries are wasteful.
+    /// Per-card defer for a rate limit that did not hold the card (H7, B1): 5 minutes doubling to 30 for a limit with no
+    /// usage window behind it; one safety poll for a signalled limit whose hold did not show up (a failed mark, a
+    /// fallback provider). The worker itself never sleeps for a rate limit and other cards keep running.
     /// </summary>
-    internal static TimeSpan ComputeAgentRateLimitDelay(int consecutiveErrors)
+    internal static TimeSpan NoSignalDefer(int streak)
     {
-        var seconds = AgentRateLimitDelaySeconds * Math.Pow(2, Math.Min(consecutiveErrors - 1, 3));
-        return TimeSpan.FromSeconds(Math.Min(seconds, MaxAgentRateLimitDelaySeconds));
+        var seconds = NoSignalDeferBaseSeconds * Math.Pow(2, Math.Min(Math.Max(streak - 1, 0), 5));
+        return TimeSpan.FromSeconds(Math.Min(seconds, NoSignalDeferMaxSeconds));
     }
+
+    private async Task DeferAfterRateLimitAsync(BoardCard card, RateLimitException ex, QuotaProbes probes, CancellationToken ct)
+    {
+        var held = false;
+        if (quotaGate is not null)
+        {
+            try
+            {
+                // A run that held a probe slot gives it back BEFORE the card is judged: otherwise the account reads ProbeTaken
+                // (so "held"), the slot is released afterwards, and a failed mark would leave the card picked again at once.
+                if (probes.Episodes.Count > 0) await quotaGate.ReleaseProbesAsync(probes, CancellationToken.None);
+                await quotaGate.RefreshAsync(ct);
+                held = workflowConfig.ResolveState(card) is { } st && quotaGate.Evaluate(card, st).Hold is not null;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                logger.LogWarning(e, "Quota: could not judge card {CardId} after its rate limit", card.Id);
+            }
+        }
+
+        // A probe that just failed is never retried at once, whatever the store says: one safety poll at least.
+        if (held && probes.Episodes.Count > 0) _deferred[card.Id] = DateTime.UtcNow + SafetyPollInterval;
+        if (held)
+        {
+            _noSignalStreak.Remove(card.Id);
+            logger.LogWarning("Card {CardId} hit a usage limit ({Message}); it is held until the quota clears. Other cards keep running.",
+                card.Id, ex.Message);
+            return;
+        }
+
+        TimeSpan delay;
+        if (ex.Signal is null && !ex.AlreadyRecorded)
+        {
+            _noSignalStreak[card.Id] = _noSignalStreak.GetValueOrDefault(card.Id) + 1;
+            delay = NoSignalDefer(_noSignalStreak[card.Id]);
+        }
+        else
+        {
+            delay = SafetyPollInterval;
+        }
+        _deferred[card.Id] = DateTime.UtcNow + delay;
+        logger.LogWarning(
+            "Card {CardId} was rate limited ({Message}); not held by the quota state, so it is skipped for {DelaySec}s. Other cards keep running.",
+            card.Id, ex.Message, delay.TotalSeconds);
+    }
+
+    private bool IsHeldByQuota(BoardCard card)
+    {
+        WorkflowState? state;
+        try { state = workflowConfig.ResolveState(card); }
+        catch (InvalidOperationException) { return false; }
+        if (state is null) return false;
+
+        var hold = quotaGate!.Evaluate(card, state).Hold;
+        if (hold is null)
+        {
+            if (_quotaHeldLogged.Remove(card.Id))
+                logger.LogInformation("Card {CardId} is no longer held by the quota state", card.Id);
+            return false;
+        }
+        if (_quotaHeldLogged.Add(card.Id))
+            logger.LogInformation("Card {CardId} is held: {Family} quota is out (next try {Next:u}, policy {Policy})",
+                card.Id, hold.Family, hold.NextProbeUtc, hold.Policy);
+        return true;
+    }
+
+    /// <summary>The idle wait, cut short when an out account becomes probe-open.</summary>
+    private TimeSpan WithQuotaWake(TimeSpan wait) =>
+        quotaGate?.NextWake is { } w && w < wait ? (w < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : w) : wait;
 }

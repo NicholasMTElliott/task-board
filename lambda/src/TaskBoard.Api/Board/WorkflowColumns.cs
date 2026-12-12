@@ -17,7 +17,8 @@ public sealed record WorkflowStepInfo(string Name, string? Section, bool Produce
 /// column it moves the card to (an array form uses its first <c>moveToColumn</c>).
 /// </summary>
 public sealed record WorkflowStateInfo(string Key, string Name, string Column, string GateType,
-    IReadOnlyList<WorkflowStepInfo> Steps, IReadOnlyDictionary<string, string> Transitions);
+    IReadOnlyList<WorkflowStepInfo> Steps, IReadOnlyDictionary<string, string> Transitions,
+    TaskBoard.Board.Quota.QuotaStateSpec? Quota = null);
 
 /// <summary>The worker's <c>dependencyPolicy</c> (the parts the board shows). See <c>DependencyGuard</c>.</summary>
 public sealed record DependencyPolicyInfo(bool Enabled, IReadOnlyList<string> EnforcedStates, IReadOnlyList<string> SatisfiedColumns);
@@ -115,6 +116,9 @@ public sealed class WorkflowColumns
         var columns = new List<WorkflowColumn>();
         var states = new List<WorkflowStateInfo>();
         string? stepLoop = null, contract = null;
+        var roles = QuotaRoles(doc.RootElement);
+        var mergeRole = doc.RootElement.TryGetProperty("mergeResolution", out var mr) && mr.ValueKind == JsonValueKind.Object
+            && mr.TryGetProperty("role", out var mrr) && mrr.ValueKind == JsonValueKind.String ? mrr.GetString() : null;
         foreach (var state in doc.RootElement.GetProperty("states").EnumerateObject())
         {
             var s = state.Value;
@@ -150,7 +154,8 @@ public sealed class WorkflowColumns
                     if (MoveTarget(t.Value) is { } target) transitions[t.Name] = target;
             var stateName = s.TryGetProperty("name", out var nm) && nm.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nm.GetString())
                 ? nm.GetString()! : state.Name;
-            states.Add(new WorkflowStateInfo(state.Name, stateName, name, gate, stepInfos, transitions));
+            states.Add(new WorkflowStateInfo(state.Name, stateName, name, gate, stepInfos, transitions,
+                QuotaSpec(stateName, gate, s, roles, mergeRole)));
             if (columns.Any(x => x.Name == name)) continue;
             var order = s.TryGetProperty("pipelineOrder", out var o) && o.TryGetInt32(out var oi) ? oi : 0;
             columns.Add(new WorkflowColumn(name, gate, order));
@@ -179,6 +184,67 @@ public sealed class WorkflowColumns
             ReviewSections = review.Where(r => string.Equals(r.Column, col.Name, StringComparison.Ordinal)).Select(r => r.Key).Distinct().ToList(),
         }).ToList();
         return new WorkflowColumns(shown, stepLoop, contract, types, states, policy);
+    }
+
+    // ── Quota (P4-3): the roles of a state, as the worker's QuotaSpecs.For reads them (a parity test keeps the two equal) ──
+
+    private sealed record QuotaRole(string? Family, string Policy, IReadOnlyList<string?> FallbackFamilies);
+
+    private static Dictionary<string, QuotaRole> QuotaRoles(JsonElement root)
+    {
+        var map = new Dictionary<string, QuotaRole>(StringComparer.Ordinal);
+        if (!root.TryGetProperty("roles", out var roles) || roles.ValueKind != JsonValueKind.Object) return map;
+        foreach (var r in roles.EnumerateObject())
+        {
+            if (r.Value.ValueKind != JsonValueKind.Object) continue;
+            var provider = r.Value.TryGetProperty("provider", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : "claude-cli";
+            var policy = r.Value.TryGetProperty("onQuotaOut", out var q) && q.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q.GetString())
+                ? q.GetString()!.Trim().ToLowerInvariant() : TaskBoard.Board.Quota.QuotaPolicy.Wait;
+            var fallbacks = new List<string?>();
+            if (r.Value.TryGetProperty("fallbacks", out var fb) && fb.ValueKind == JsonValueKind.Array)
+                foreach (var f in fb.EnumerateArray())
+                    fallbacks.Add(f.ValueKind == JsonValueKind.Object && f.TryGetProperty("provider", out var fp) && fp.ValueKind == JsonValueKind.String
+                        ? TaskBoard.Board.Quota.QuotaFamily.Of(fp.GetString()) : null);
+            map[r.Name] = new QuotaRole(TaskBoard.Board.Quota.QuotaFamily.Of(provider), policy, fallbacks);
+        }
+        return map;
+    }
+
+    private static TaskBoard.Board.Quota.QuotaStateSpec QuotaSpec(string stateName, string gate, JsonElement state,
+        Dictionary<string, QuotaRole> roles, string? mergeRole)
+    {
+        var list = new List<TaskBoard.Board.Quota.QuotaRoleSpec>();
+        void Simple(string? key, string use = "main")
+        {
+            if (key is null || !roles.TryGetValue(key, out var r)) return;
+            list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(key, r.Family is null ? [] : [r.Family], r.Policy, r.FallbackFamilies, Use: use));
+        }
+        static string? Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static IEnumerable<JsonElement> Items(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array ? v.EnumerateArray() : [];
+
+        foreach (var step in Items(state, "steps"))
+        {
+            // Slots and candidates (legacy `candidates` is one slot): a chain, held only when every family of it is out.
+            var chains = Items(step, "slots").Select(sl => (Candidates: Items(sl, "candidates").ToList(), Evaluator: sl.TryGetProperty("evaluator", out var ev) ? ev : default)).ToList();
+            var legacy = Items(step, "candidates").ToList();
+            if (legacy.Count > 0)
+                chains.Add((legacy, step.TryGetProperty("evaluator", out var le) ? le : default));
+            if (chains.Count > 0)
+            {
+                var candidateFamilies = chains.SelectMany(c => c.Candidates).Select(c => TaskBoard.Board.Quota.QuotaFamily.Of(Str(c, "provider"))).ToList();
+                var families = candidateFamilies.Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
+                list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(Str(step, "role") ?? "", families, TaskBoard.Board.Quota.QuotaPolicy.Wait, [],
+                    Chain: true, QuotaFree: candidateFamilies.Any(f => f is null)));
+                foreach (var c in chains) Simple(Str(c.Evaluator, "role"), "evaluator");
+            }
+            else Simple(Str(step, "role"));
+        }
+        if (state.TryGetProperty("gateCheck", out var gc)) Simple(Str(gc, "role"));
+        foreach (var opt in Items(state, "optionalSteps")) Simple(Str(opt, "role"));
+        if (string.Equals(gate, "system_merge", StringComparison.OrdinalIgnoreCase)) Simple(mergeRole, "merge");
+        return new TaskBoard.Board.Quota.QuotaStateSpec(stateName, list);
     }
 
     /// <summary>The column a transition moves to: the string itself, or the first <c>moveToColumn</c> of an action array.</summary>

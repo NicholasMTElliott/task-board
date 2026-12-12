@@ -10,6 +10,7 @@ using TaskBoard.Api.Live;
 namespace TaskBoard.Api.Tests;
 
 /// <summary>UX3 slice 2: <c>GET /api/projects/{p}/live</c> (SSE) against the real database.</summary>
+[Collection("UiNotify")] // see BoardUiNotifyTests: quota tests notify every project
 public class LiveStreamTests
 {
     private sealed record Frame(string Event, JsonElement Data);
@@ -133,6 +134,30 @@ public class LiveStreamTests
             Assert.True(hello.Data.GetProperty("live").GetBoolean());
             Assert.True(DateTimeOffset.TryParse(hello.Data.GetProperty("serverTime").GetString(), out _));
             Assert.Equal(7, hello.Data.GetProperty("heartbeat").GetInt32()); // the client's watchdog is 2.5 x this
+        });
+    }
+
+    [Fact]
+    public async Task WorkersOnlyChange_IsAFrame_AndAHeartbeatIsNot()
+    {
+        await using var f = new ApiFactory();
+        await WithAsync(f, async db =>
+        {
+            await using var sse = await OpenAsync(f, db.Project);
+            await sse.ExpectAsync("hello");
+            var id = Guid.NewGuid();
+            await db.ExecAsync("INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state) VALUES ($1, $2, 'W', 'H', 'O', 'polling', '1', 'running')", id, db.Project);
+            var change = await sse.ExpectAsync("change", 3);
+            Assert.Empty(Ids(change, "list"));
+            Assert.Empty(Ids(change, "detail"));
+            Assert.True(change.Data.GetProperty("workers").GetBoolean());
+
+            // A heartbeat alone sends nothing; the next frame is the card change we make ourselves.
+            await db.ExecAsync("UPDATE worker SET last_seen_utc = now() WHERE worker_id = $1", id);
+            var card = await db.NewCardAsync("Backlog");
+            var next = await sse.ExpectAsync("change", 3);
+            Assert.Equal([card.ToString()], Ids(next, "list"));
+            Assert.False(next.Data.GetProperty("workers").GetBoolean());
         });
     }
 
@@ -288,19 +313,68 @@ public class LiveStreamTests
     }
 
     [Fact]
+    public async Task QuotaChange_ReachesEveryProject_AsAQuotaFlag_AndNothingElse()
+    {
+        // P4-3: harness_quota has no project; its trigger notifies "{project} 0 Q" for each project. The frame carries
+        // quota:true (and no card ids), so the client refetches the card list.
+        await using var f = new ApiFactory();
+        await WithAsync(f, async a =>
+        {
+            await using var s = await OpenAsync(f, a.Project);
+            await s.ExpectAsync("hello");
+            var account = "t-" + Guid.NewGuid().ToString("N")[..10];
+            await using var ds = Npgsql.NpgsqlDataSource.Create(ApiFactory.ConnectionString);
+            var store = new TaskBoard.Board.Quota.PgHarnessQuota(ds);
+            try
+            {
+                await store.MarkOutAsync("claude", account, null, null, null, default);
+                var change = await s.ExpectAsync("change", 3);
+                Assert.True(change.Data.GetProperty("quota").GetBoolean());
+                Assert.Empty(Ids(change, "list"));
+                Assert.Empty(Ids(change, "detail"));
+
+                // A write that changes nothing stays silent.
+                await store.ClearAsync("claude", account, null, default); // not probe-open: changes nothing
+                await Assert.ThrowsAsync<TimeoutException>(() => s.NextAsync(TimeSpan.FromMilliseconds(700)));
+            }
+            finally
+            {
+                await using var del = ds.CreateCommand("DELETE FROM harness_quota WHERE account_key = $1");
+                del.Parameters.AddWithValue(account);
+                await del.ExecuteNonQueryAsync();
+            }
+        });
+    }
+
+    [Fact]
+    public void Subscriber_Quota_IsPending_UntilDrained_AndNeverOverflowsTheIds()
+    {
+        var sub = new LiveSubscriber("p");
+        sub.Quota();
+        Assert.True(sub.Signaled.IsCompleted);
+        var (_, reset, list, detail, workers, quota) = sub.Drain();
+        Assert.True(quota);
+        Assert.False(workers);
+        Assert.False(reset);
+        Assert.Empty(list);
+        Assert.Empty(detail);
+        Assert.False(sub.Drain().Quota);
+    }
+
+    [Fact]
     public async Task Subscriber_OverflowThenDown_KeepsBoth_ResetThenDown_AndUpCancelsDown()
     {
         var sub = new LiveSubscriber("p");
         for (var i = 0; i < LiveSubscriber.MaxPending + 1; i++) sub.Add(i, true);
         sub.Down();
-        var (down, reset, list, _) = sub.Drain();
+        var (down, reset, list, _, _, _) = sub.Drain();
         Assert.True(down);
         Assert.True(reset); // data invalidation survives the health change (LiveApi writes it first, then down)
         Assert.Empty(list);
 
         sub.Down();
         sub.Reset(); // the listener came back before the frame was written: the client only needs a reconcile
-        var (down2, reset2, _, _) = sub.Drain();
+        var (down2, reset2, _, _, _, _) = sub.Drain();
         Assert.False(down2);
         Assert.True(reset2);
         await Task.CompletedTask;
@@ -324,7 +398,7 @@ public class LiveStreamTests
             {
                 await Task.WhenAny(sub.Signaled, Task.Delay(5000));
                 Assert.True(sub.Signaled.IsCompleted, "no reset after the first LISTEN");
-                var (down, reset, _, _) = sub.Drain();
+                var (down, reset, _, _, _, _) = sub.Drain();
                 Assert.True(reset);
                 Assert.False(down);
             }

@@ -60,7 +60,7 @@ public static class CliRateLimitDetector
     /// signal as a <c>rate_limit_event</c> in stdout, not stderr.
     /// </remarks>
     internal static bool IsClaudeRateLimited(string stderr)
-        => Matches(stderr, ClaudePatterns);
+        => Matches(stderr, ClaudePatterns) || HasUsageLimitText(stderr);
 
     /// <summary>
     /// Checks Claude CLI stdout NDJSON for a <c>rate_limit_event</c> whose
@@ -69,6 +69,40 @@ public static class CliRateLimitDetector
     /// </summary>
     internal static bool IsClaudeRateLimitedStdout(string stdout)
         => AgentOutputParser.HasRejectedRateLimitEvent(stdout);
+
+    /// <summary>
+    /// Text that says a usage window (not a burst limit) is used up (P4-3). Only these, and a rejected
+    /// <c>rate_limit_event</c>, make a quota signal; "rate limit", "overloaded" and "too many requests" do not.
+    /// </summary>
+    public static readonly IReadOnlyList<string> UsageLimitPatterns = new[]
+    {
+        "usage limit",
+        "5-hour limit",
+        "five-hour limit",
+        "weekly limit",
+        "out of extra usage",
+        "limit will reset",
+        "insufficient_quota",
+        "quota exceeded",
+    };
+
+    internal static bool HasUsageLimitText(string? text) => Matches(text ?? "", UsageLimitPatterns);
+
+    /// <summary>A quota signal from usage-limit text, or null for any other rate-limit text.</summary>
+    internal static RateLimitSignal? TextSignal(string family, string? text) =>
+        HasUsageLimitText(text) ? new RateLimitSignal(family, Source: "text") : null;
+
+    /// <summary>
+    /// A quota signal from a <c>rejected</c> <c>rate_limit_event</c> in Claude stdout, or null when the event has
+    /// another status (the CLI may emit others) or there is none.
+    /// </summary>
+    internal static RateLimitSignal? ClaudeEventSignal(string stdout, TimeProvider? time = null)
+    {
+        var parsed = AgentOutputParser.ParseRateLimit(stdout, (time ?? TimeProvider.System).GetUtcNow());
+        if (parsed is null || !string.Equals(parsed.Status, "rejected", StringComparison.Ordinal)) return null;
+        return new RateLimitSignal(TaskBoard.Board.Quota.QuotaFamily.Claude, parsed.ResetsAt, parsed.LimitType, "event",
+            SecretRedactor.Redact(parsed.Line));
+    }
 
     /// <summary>
     /// Returns true if <paramref name="stderr"/> contains any of <paramref name="patterns"/>

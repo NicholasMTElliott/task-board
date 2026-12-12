@@ -303,8 +303,21 @@ if (dockerMode)
 builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
 {
     var executors = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase);
+    var quotaStore = sp.GetRequiredService<TaskBoard.Board.Quota.PgHarnessQuota>();
+    var quotaAccounts = sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>();
+    var quotaLog = sp.GetRequiredService<ILoggerFactory>().CreateLogger<QuotaTrackingExecutor>();
     foreach (var (provider, type) in executorTypes)
-        executors[provider] = (IAgentExecutor)sp.GetRequiredService(type);
+    {
+        var executor = (IAgentExecutor)sp.GetRequiredService(type);
+        // P4-3: every Claude and Codex executor (the stub standing in for them too) records usage-window limits.
+        // The probe slot lasts as long as the executor may run (its hard timeout) plus ten minutes.
+        executors[provider] = TaskBoard.Board.Quota.QuotaFamily.Of(provider) is { } family
+            ? new QuotaTrackingExecutor(executor, family, quotaStore, quotaAccounts, quotaLog, TimeSpan.FromSeconds(
+                (family == TaskBoard.Board.Quota.QuotaFamily.Codex
+                    ? sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.TimeoutSeconds
+                    : sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.TimeoutSeconds) + 600))
+            : executor;
+    }
     return new AgentExecutorResolver(executors);
 });
 
@@ -421,21 +434,38 @@ builder.Services.AddSingleton<MetricsRunner>();
 
 // Steps/attempts/evidence live next to the DB board.
 builder.Services.AddSingleton<PgStepStore>();
+// The worker registry (V43, display only): one row per agent or polling process.
+if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
+{
+    builder.Services.AddSingleton<TaskBoard.Board.Claims.PgWorkers>();
+    builder.Services.AddSingleton(sp => new TaskBoard.Board.Claims.WorkerSession(
+        new TaskBoard.Board.Claims.WorkerInfo(Guid.NewGuid(), sp.GetRequiredService<ProjectKey>().Id, agentIdentity.DisplayName,
+            Environment.MachineName, System.Runtime.InteropServices.RuntimeInformation.OSDescription,
+            builder.Configuration["Mode"]!.ToLowerInvariant(),
+            (System.Reflection.Assembly.GetEntryAssembly()?.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "unknown")),
+        sp.GetRequiredService<TaskBoard.Board.Claims.PgWorkers>(),
+        sp.GetRequiredService<ILogger<TaskBoard.Board.Claims.WorkerSession>>()));
+}
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
+// P4-3 quota: account labels from config, the quota rows, the owner's decisions, and the hold rule the poller asks.
+builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
+builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
+builder.Services.AddSingleton<IQuotaGate, QuotaGateService>();
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
-// After a takeover, stop the dead worker's containers. Only when Docker is there.
-if (dockerMode)
-{
-    builder.Services.AddSingleton<IContainerReaper>(sp => new DockerContainerReaper(
-        sp.GetRequiredService<ProjectKey>(),
-        [
-            sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
-            sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
-            sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
-        ],
-        sp.GetRequiredService<ILogger<DockerContainerReaper>>()));
-}
+// After a takeover (and at startup), remove the dead worker's containers. Registered in every mode, stub included: step checks
+// (aiboard-chk-*) run in Docker whatever the agent executor is. A host without Docker logs one warning and goes on.
+builder.Services.AddSingleton<IContainerReaper>(sp => new DockerContainerReaper(
+    sp.GetRequiredService<ProjectKey>(),
+    [
+        sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ContainerNamePrefix,
+        sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ContainerNamePrefix,
+        sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ContainerNamePrefix,
+    ],
+    sp.GetRequiredService<ILogger<DockerContainerReaper>>(),
+    registry: sp.GetService<TaskBoard.Board.Claims.PgWorkers>()));
 builder.Services.AddSingleton<CardClaimGuard>();
 builder.Services.AddSingleton<ICardClaimGuard>(sp => sp.GetRequiredService<CardClaimGuard>());
 // LISTEN holds a connection for the whole run: give it its own non-pooled data source.
@@ -525,17 +555,10 @@ void LogMissingConfig(string requiredKeys)
         string.Join(", ", executorTypes.Where(p => p.Key != "stub").OrderBy(p => p.Key, StringComparer.Ordinal)
             .Select(p => $"{p.Key} -> {p.Value.Name}")));
 
-    // Check for orphaned aiboard-* containers from prior crashed runs
-    var orphanedContainers = await PrerequisiteValidator.DetectOrphanedContainersAsync();
-    if (orphanedContainers.Count > 0)
-    {
-        logger.LogWarning(
-            "Found {Count} orphaned aiboard container(s) from prior runs: {Names}. " +
-            "These may consume resources. Run 'docker rm -f {JoinedNames}' to clean up.",
-            orphanedContainers.Count,
-            string.Join(", ", orphanedContainers),
-            string.Join(" ", orphanedContainers));
-    }
+    // Check for orphaned aiboard-* containers from prior crashed runs. Agent and polling workers sweep first (see the mode
+    // dispatch below) and look afterwards, so the warning never lists containers the sweep is about to remove.
+    if (builder.Configuration["Mode"]?.ToLowerInvariant() is not ("agent" or "polling"))
+        await WarnAboutOrphanedContainersAsync(logger);
 
     var (pgOk, pgError) = await PrerequisiteValidator.ValidatePostgresAsync(dbConnectionString, database: database);
     if (!pgOk)
@@ -632,6 +655,20 @@ var workspacePath = workspacePathRaw is not null ? CliDefinitions.ResolvePath(wo
 
 // ── 9. Mode dispatch ─────────────────────────────────────────────────────────
 var mode = builder.Configuration["Mode"]?.ToLowerInvariant();
+
+// The worker registry (V43): this process shows up on the Workers screen. Display only. Disposed (state "stopped") before
+// the host, on every way out of this method. A failed write never stops the worker.
+await using var workerRegistration = mode is "agent" or "polling" ? host.Services.GetRequiredService<TaskBoard.Board.Claims.WorkerSession>() : null;
+if (workerRegistration is not null)
+{
+    await workerRegistration.StartAsync();
+    shutdownCoordinator.ShutdownRequested += () => _ = workerRegistration.MarkStoppingAsync();
+    // Every container this process starts carries its worker id (the sweep leaves containers of workers this database does not know).
+    AgentRunProfile.WorkerId = workerRegistration.WorkerId;
+    // Remove containers of dead workers whose card has no live claim (W5, B2). Best effort; Docker may not be there at all.
+    await host.Services.GetRequiredService<IContainerReaper>().SweepAsync(CancellationToken.None);
+    if (dockerMode) await WarnAboutOrphanedContainersAsync(logger);
+}
 
 // P3-2: untrusted runs use a fresh worktree each; delete leftovers (a crash, a failed removal, a kept secret-leak worktree) after 24 h.
 if (mode is "agent" or "polling" && !string.IsNullOrWhiteSpace(workspacePath))
@@ -884,6 +921,20 @@ Environment.ExitCode = 1;
 CliDefinitions.PrintHelp();
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+static async Task WarnAboutOrphanedContainersAsync(ILogger logger)
+{
+    var orphanedContainers = await PrerequisiteValidator.DetectOrphanedContainersAsync();
+    if (orphanedContainers.Count > 0)
+    {
+        logger.LogWarning(
+            "Found {Count} orphaned aiboard container(s) from prior runs: {Names}. " +
+            "These may consume resources. Run 'docker rm -f {JoinedNames}' to clean up.",
+            orphanedContainers.Count,
+            string.Join(", ", orphanedContainers),
+            string.Join(" ", orphanedContainers));
+    }
+}
 
 static string? PreParseArg(string[] args, string key)
 {

@@ -635,6 +635,70 @@ internal static class AgentOutputParser
     }
 
     /// <summary>
+    /// Like <see cref="HasRejectedRateLimitEvent"/> but returns what the first non-<c>allowed</c> event says:
+    /// its status, the reset time and the limit type (P4-3). A later event only fills a reset time the first
+    /// one lacked. <c>resetsAt</c> must be a JSON number: below 1e11 it is unix seconds, else milliseconds;
+    /// it is kept only when it lies after <paramref name="now"/> and within 8 days, otherwise null (a bad
+    /// value cannot park a provider for a year, and a past one is not "out until"). The limit type must be
+    /// 1 to 32 characters of <c>[a-z0-9_]</c>. Never throws.
+    /// </summary>
+    internal static ParsedRateLimit? ParseRateLimit(string stdout, DateTimeOffset now)
+    {
+        if (string.IsNullOrEmpty(stdout)) return null;
+
+        ParsedRateLimit? found = null;
+        foreach (var line in stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed[0] != '{') continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("type", out var typeEl) || typeEl.ValueKind != JsonValueKind.String
+                    || typeEl.GetString() != "rate_limit_event") continue;
+                if (!root.TryGetProperty("rate_limit_info", out var info) || info.ValueKind != JsonValueKind.Object) continue;
+                if (!info.TryGetProperty("status", out var statusEl) || statusEl.ValueKind != JsonValueKind.String) continue;
+                var status = statusEl.GetString()!;
+                if (string.Equals(status, "allowed", StringComparison.Ordinal)) continue;
+
+                var resets = ReadResetsAt(info, now);
+                var type = ReadLimitType(info);
+                var text = trimmed.Length <= 2048 ? trimmed : trimmed[..2048];
+                if (found is null) found = new ParsedRateLimit(status, resets, type, text);
+                else if (found.ResetsAt is null && resets is not null) found = found with { ResetsAt = resets };
+            }
+            catch (JsonException)
+            {
+                // Malformed line: keep scanning.
+            }
+        }
+        return found;
+    }
+
+    private static DateTimeOffset? ReadResetsAt(JsonElement info, DateTimeOffset now)
+    {
+        if (!info.TryGetProperty("resetsAt", out var el) || el.ValueKind != JsonValueKind.Number) return null;
+        if (!el.TryGetInt64(out var n) || n <= 0) return null;
+        try
+        {
+            var at = n < 100_000_000_000L ? DateTimeOffset.FromUnixTimeSeconds(n) : DateTimeOffset.FromUnixTimeMilliseconds(n);
+            return at > now && at <= now.AddDays(8) ? at : null;
+        }
+        catch (ArgumentOutOfRangeException) { return null; }
+    }
+
+    private static string? ReadLimitType(JsonElement info)
+    {
+        if (!info.TryGetProperty("rateLimitType", out var el) || el.ValueKind != JsonValueKind.String) return null;
+        var s = el.GetString();
+        if (string.IsNullOrEmpty(s) || s.Length > 32) return null;
+        foreach (var c in s)
+            if (!(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')) return null;
+        return s;
+    }
+
+    /// <summary>
     /// Writes the agent prompt to a temp file and logs a reproduction block with
     /// the exact command, workspace path, and prompt file path. Called on agent failure
     /// to enable local reproduction of the error.
