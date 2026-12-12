@@ -19,6 +19,8 @@ public class EgressCheckSlotsTests
         {
             "network" => (0, "true false\n", ""),
             "exec" => (0, "2\n", ""),
+            // The proxy inspect has two parts (running, networks); the gateways have four.
+            _ when args[1] == AgentRunProfile.ProxyContainer => (0, $"true|{networks}\n", ""),
             _ => (0, $"true|healthy|2|{networks}\n", ""),
         });
 

@@ -91,3 +91,13 @@ Unit tests: lease, busy slot, leftover reap, foreign container skipped, wait and
 - **The file lock fails once workers run in containers** (Phase 4). Replace it with a Postgres advisory lock then.
 - **More than 16 concurrent agent containers on one host wait.** The Claude concurrency cap is 2 by default, so 16 is ample.
 - **The owner's live services gain 16 network attachments** at the next `egress-proxy.ps1 up`. It recreates the proxy and gateways, a short outage for agent runs, so run it while no agent containers are up.
+
+## As built (2026-12-12)
+
+Spike: `spikes/p3-6/spike.md` (10.213.0.0/24 free on the host; compose with 16 slots, recreate and isolation observed).
+
+- **Compose and script.** `x-slots` anchor and 16 slot networks in `docker-compose.yml`; `egress-proxy`, `model-gw`, `tool-gw` list all of them. `egress-proxy.ps1` has `Test-SlotNetworks` (refuses a wrong existing slot, requires all 16 after compose), checks each service's attachments, and `status` prints the count. CI asserts internal, no IPv6, subnet, attachments and the `model-gw` alias for every slot; this is also where an overlapping runner subnet would show.
+- **Worker.** `NetworkSlots`/`INetworkSlots` (`Clients/NetworkSlots.cs`), `AgentRunProfile.Build(…, network)`, the three executors lease around the whole run body, `EgressCheck(slotNames:)`, `DockerAgents:SlotWaitSeconds` (validated), renamed messages and log lines.
+- **Tests.** `NetworkSlotsTests`, `EgressCheckSlotsTests`, compose lint, `AgentIsolationSlotTests` (two real agents, raw TCP probes, controls, proxy relay refusal, services' networks unchanged, executor lease released), `RedTeamTests` check 18, and the tool-stack fixtures now run agents on two test slots (`TestSlotNetworks`, 10.214.x.x, `aiboard-test-*`).
+
+Deviations: no `docker network ls` per run (the proxy being attached to all slots proves they exist); null `INetworkSlots`/`slotNames` keep the old behaviour for tests that script docker; the two-process lease test is two `NetworkSlots` instances in one process; the red-team row is id 18 (15 was taken); the lease-held-during-stop assertion became "held while the container runs" because the Codex executor's stop cleanup does not go through the injected runner.

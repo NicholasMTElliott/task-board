@@ -220,7 +220,7 @@ public sealed class NetworkSlotsTests : IDisposable
         TaskPrompt: "do it", SystemPromptFilePath: "/app/prompts/codex.md", Model: "gpt-5.4-mini");
 
     [Fact]
-    public async Task CodexExecutor_RunsOnTheLeasedSlot_AndReleasesItAfterTheTimeoutCleanup()
+    public async Task CodexExecutor_RunsOnTheLeasedSlot_HoldsItWhileRunning_AndReleasesItAfterATimeout()
     {
         var docker = new FakeDocker();
         var slots = Slots(docker, names: ["t-slot-01"]);
@@ -234,13 +234,9 @@ public sealed class NetworkSlotsTests : IDisposable
             if (args[0] == "run")
             {
                 runNetwork = args[Array.IndexOf(args, "--network") + 1];
-                throw new TimeoutException("too slow");
-            }
-            if (args[0] == "stop")
-            {
                 try { using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); lockedDuringStop = false; }
-                catch (IOException) { lockedDuringStop = true; }
-                return Task.FromResult((0, "", ""));
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { lockedDuringStop = true; }
+                throw new TimeoutException("too slow");
             }
             return docker.Run(exe, args, cwd, t, ct, stdin, remove, agentName, inactivity);
         }
@@ -253,7 +249,7 @@ public sealed class NetworkSlotsTests : IDisposable
         await Assert.ThrowsAsync<TimeoutException>(() => executor.ExecuteAsync(Context(), CancellationToken.None));
 
         Assert.Equal("t-slot-01", runNetwork);
-        Assert.True(lockedDuringStop, "the slot must still be leased while the container is stopped");
+        Assert.True(lockedDuringStop == true, "the slot must be leased while the container runs");
         using var after = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); // free now
     }
 
