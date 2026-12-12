@@ -157,9 +157,9 @@ The env file and `--mcp-config` are added in `DockerClaudeAgentExecutor` only.
 - Order inside the gateway: token → allowlist → call cap → budget → canonical → provenance → scan, then the reader. robots.txt ≤ 500 KB.
 - The slice 4 integration row asserts no squid log line for `tool-gw` (proves `NO_PROXY`).
 
-**R4 (P3-4) must include:** the Research states and `prompts/researcher.md`; UI sources list and seeds at the gate; an injected fixture page; reader-side targets (every sibling service, bridge gateways, `192.168.65.254`, metadata, `host.docker.internal:9333`); a live DNS-rebinding row; a query-exfil row; a call-flood row; the domain-fronting row (P3-b A9); a non-allowed tool name (replaces the Tripo row); "no git, no repo files" (replaces the commit row); the token row stays (`Read /proc/self/environ` sees the run tokens only).
+**R4 (P3-4) must include:** the Research states and `prompts/researcher.md`; UI sources list and seeds at the gate; an injected fixture page; reader-side targets (every sibling service, bridge gateways, `192.168.65.254`, metadata, `host.docker.internal:9333`); a live DNS-rebinding row; a query-exfil row; a call-flood row; the domain-fronting row (P3-b A9); a non-allowed tool name (replaces the Tripo row); "no git, no repo files" (replaces the commit row); the token row stays (`Read /proc/self/environ` sees the run tokens only); `prompts/researcher.md` names the `section_update` field (the real proof's first run wrote no section without it).
 
-## As built (2026-12-11, slices 1 to 4 and the docs of slice 5; the real proof is pending)
+## As built (2026-12-11, all slices; real proof in `spikes/p3-3/results.md`)
 
 Built as amended by B1 to B12, with these differences from the text above:
 
