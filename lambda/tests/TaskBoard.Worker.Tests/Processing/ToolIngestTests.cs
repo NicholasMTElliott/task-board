@@ -373,6 +373,200 @@ public class ToolIngestTests : IAsyncLifetime
         Assert.Equal(0, await CountAsync("SELECT count(*) FROM tool_call WHERE project_id = $1", _project)); // cascades with the card
     }
 
+    // ── M1: the audit trail fails closed ─────────────────────────────────────
+
+    private async Task<long> SectionCountAsync(string card) =>
+        await CountAsync("SELECT count(*) FROM card_section WHERE card_id = $1 AND section_key = 'research'", long.Parse(card));
+
+    [Fact]
+    public async Task ACallLogThatCouldNotBeCollected_FailsTheRun_WritesNoSection_AndSaysSoOnTheCard()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        rig.Executor.Leave = run => { run.ExportFailure = "The tool gateway export failed (exit 1)."; return null; };
+        var (card, _) = await NewCardAsync(rig);
+
+        var result = await rig.Runner.ExecuteAsync(card, _project, rig.Repo, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Equal("Error", (await rig.Board.GetCardAsync(card, CancellationToken.None)).ColumnId);
+        Assert.Equal(0, await SectionCountAsync(card));
+        await using var cmd = _ds!.CreateCommand("SELECT body, outcome, untrusted FROM card_event WHERE card_id = $1 AND kind = 'tool'");
+        cmd.Parameters.AddWithValue(long.Parse(card));
+        await using var r = await cmd.ExecuteReaderAsync();
+        Assert.True(await r.ReadAsync());
+        Assert.Contains("could not be collected", r.GetString(0));
+        Assert.Equal("error", r.GetString(1));
+        Assert.True(r.GetBoolean(2));
+    }
+
+    [Fact]
+    public async Task ACallLogThatCouldNotBeStored_FailsTheRun_Too()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        var page = Encoding.UTF8.GetBytes("page");
+        var sha = Sha(page);
+        // The artifact store's root is a file: storing a page text fails.
+        Directory.CreateDirectory(Path.GetDirectoryName(rig.Artifacts.Root)!);
+        File.WriteAllText(rig.Artifacts.Root, "not a folder");
+        rig.Executor.Leave = run => new ToolExport("aiboard-run-store", [CallLine("aiboard-run-store", "web_fetch", "https://docs.example.com/audit", sha: sha)],
+            new Dictionary<string, byte[]> { [sha] = page }, 0);
+        var (card, _) = await NewCardAsync(rig);
+
+        var result = await rig.Runner.ExecuteAsync(card, _project, rig.Repo, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.ERROR, result.Outcome);
+        Assert.Equal("Error", (await rig.Board.GetCardAsync(card, CancellationToken.None)).ColumnId);
+        Assert.Equal(0, await SectionCountAsync(card));
+        Assert.Equal(1, await CountAsync("SELECT count(*) FROM card_event WHERE card_id = $1 AND kind = 'tool' AND outcome = 'error' AND body LIKE '%could not be%'", long.Parse(card)));
+        // nothing was acknowledged: the gateway still holds the log
+        Assert.DoesNotContain(rig.Docker.Calls, c => c.Contains("--ack"));
+    }
+
+    [Fact]
+    public async Task AnIncompleteLog_IsAWarningEvent_NotAFailure()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        rig.Executor.Leave = run => new ToolExport("aiboard-run-cut", [CallLine("aiboard-run-cut", "web_search", "q")], new Dictionary<string, byte[]>(), 3, Truncated: true);
+        var (card, _) = await NewCardAsync(rig);
+
+        var result = await rig.Runner.ExecuteAsync(card, _project, rig.Repo, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.Equal(1, await SectionCountAsync(card));
+        await using var cmd = _ds!.CreateCommand("SELECT body FROM card_event WHERE card_id = $1 AND kind = 'tool' AND outcome = 'warning'");
+        cmd.Parameters.AddWithValue(long.Parse(card));
+        var body = (string)(await cmd.ExecuteScalarAsync())!;
+        Assert.Contains("cut its call log", body);
+        Assert.Contains("3 line(s)", body);
+    }
+
+    [Fact]
+    public async Task ACancelledRun_IsStillIngested_AndStillCancelled()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        rig.Executor.Leave = run => new ToolExport("aiboard-run-cancel", [CallLine("aiboard-run-cancel", "web_search", "q")], new Dictionary<string, byte[]>(), 0);
+        rig.Executor.Throw = new OperationCanceledException("shutdown");
+        var (card, _) = await NewCardAsync(rig);
+
+        Exception? thrown = null;
+        AgentRunResult? result = null;
+        try { result = await rig.Runner.ExecuteAsync(card, _project, rig.Repo, CancellationToken.None); }
+        catch (Exception ex) { thrown = ex; }
+
+        Assert.True(thrown is OperationCanceledException || result?.Outcome == AgentOutcome.ERROR, "the cancellation was not swallowed into a success");
+        Assert.Equal(1, await CountAsync("SELECT count(*) FROM tool_call WHERE card_id = $1", long.Parse(card)));
+        Assert.Equal(1, await CountAsync("SELECT count(*) FROM card_event WHERE card_id = $1 AND kind = 'tool'", long.Parse(card)));
+        Assert.Equal(0, await SectionCountAsync(card));
+    }
+
+    [Fact]
+    public async Task ALostClaim_StillCopiesTheCalls_AndWritesNoEventOnTheClaimlessCard()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        rig.Executor.Leave = run => new ToolExport("aiboard-run-claim", [CallLine("aiboard-run-claim", "web_search", "q")], new Dictionary<string, byte[]>(), 0);
+        rig.Executor.Throw = new TaskBoard.Board.Claims.ClaimLostException(1);
+        var (card, _) = await NewCardAsync(rig);
+
+        Exception? thrown = null;
+        AgentRunResult? result = null;
+        try { result = await rig.Runner.ExecuteAsync(card, _project, rig.Repo, CancellationToken.None); }
+        catch (Exception ex) { thrown = ex; }
+
+        Assert.True(thrown is OperationCanceledException || result is not null);
+        Assert.Equal(1, await CountAsync("SELECT count(*) FROM tool_call WHERE card_id = $1", long.Parse(card)));
+        Assert.Equal(0, await SectionCountAsync(card));
+        Assert.NotEqual(Review, (await rig.Board.GetCardAsync(card, CancellationToken.None)).ColumnId); // no transition on a lost claim
+    }
+
+    // ── M4: seeds only from a brief a person wrote ───────────────────────────
+
+    [Fact]
+    public async Task AnAgentCreatedCard_GetsNoSeeds_AnOwnerCardDoes()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        var agentBoard = new DbTaskBoardClient(_ds!,
+            Options.Create(new DbBoardOptions { Project = _project, CreatedKind = "agent" }), NullLogger<DbTaskBoardClient>.Instance);
+        var brief = "Read https://docs.example.com/audit please.";
+        var generated = await agentBoard.CreateCardAsync(new CreateCardRequest("Generated task", brief, TargetColumn: A), CancellationToken.None);
+        var owned = await rig.Board.CreateCardAsync(new CreateCardRequest("Owner task", brief, TargetColumn: A), CancellationToken.None);
+
+        Assert.Equal("agent", (await rig.Board.GetCardAsync(generated, CancellationToken.None)).CreatedKind);
+        Assert.Equal("owner", (await rig.Board.GetCardAsync(owned, CancellationToken.None)).CreatedKind);
+
+        await rig.Runner.ExecuteAsync(generated, _project, rig.Repo, CancellationToken.None);
+        Assert.Empty(rig.Executor.Seen!.Seeds);
+
+        await rig.Runner.ExecuteAsync(owned, _project, rig.Repo, CancellationToken.None);
+        Assert.Equal(["https://docs.example.com/audit"], rig.Executor.Seen!.Seeds);
+    }
+
+    // ── M1: the startup sweep ────────────────────────────────────────────────
+
+    private static string ExportText(params string[] logLines) =>
+        "LOG " + Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Concat(logLines.Select(l => l + "\n")))) + "\nEND\n";
+
+    private static string LogLine(string container, string project, long card, Guid id, string verdict = "allowed", string args = "https://docs.example.com/audit") =>
+        JsonSerializer.Serialize(new { callId = id, t = "2026-12-11T10:00:00Z", run = "run-dead", container, card, project, tool = "web_fetch", args, verdict, reason = (string?)null, status = 200, bytes = 10 });
+
+    [Fact]
+    public async Task TheStartupSweep_CollectsALeftoverLog_PostsOneEventOnItsCard_AndAcknowledgesIt()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        var (card, _) = await NewCardAsync(rig);
+        var mine = Guid.NewGuid();
+        var calls = new List<string[]>();
+        ProcessRunnerDelegate runner = (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) =>
+        {
+            lock (calls) calls.Add(args);
+            var command = args[Array.IndexOf(args, "/app/aiboard-tool-gw") + 1];
+            return Task.FromResult(command switch
+            {
+                "list" => (0, "aiboard-run-left\naiboard-run-foreign\naiboard-run-empty\n", ""),
+                "export" when args.Contains("aiboard-run-left") => (0, ExportText(LogLine("aiboard-run-left", _project, long.Parse(card), mine), LogLine("aiboard-run-left", _project, long.Parse(card), Guid.NewGuid(), "intent")), ""),
+                "export" when args.Contains("aiboard-run-foreign") => (0, ExportText(LogLine("aiboard-run-foreign", "some-other-project", 999, Guid.NewGuid())), ""),
+                "export" when args.Contains("aiboard-run-empty") => (0, ExportText(), ""),
+                _ => (0, "", ""),
+            });
+        };
+        var gateway = new ToolGatewayClient(Options.Create(new ToolGatewayOptions()), NullLogger<ToolGatewayClient>.Instance, runner);
+        var ingest = new ToolCallIngest(_ds!, Key, rig.Artifacts, gateway, NullLogger<ToolCallIngest>.Instance);
+        var sweep = new ToolLogSweep(gateway, ingest, rig.Events, Key, NullLogger<ToolLogSweep>.Instance);
+
+        var collected = await sweep.RunAsync(CancellationToken.None);
+
+        Assert.Equal(1, collected);
+        Assert.Equal(2, await CountAsync("SELECT count(*) FROM tool_call WHERE card_id = $1", long.Parse(card))); // the call and the intent with no result
+        Assert.Equal(1, await CountAsync("SELECT count(*) FROM tool_call WHERE card_id = $1 AND reason = 'no result'", long.Parse(card)));
+        await using var cmd = _ds!.CreateCommand("SELECT body, untrusted FROM card_event WHERE card_id = $1 AND kind = 'tool'");
+        cmd.Parameters.AddWithValue(long.Parse(card));
+        await using var r = await cmd.ExecuteReaderAsync();
+        Assert.True(await r.ReadAsync());
+        Assert.Contains("collected at the next start", r.GetString(0));
+        Assert.True(r.GetBoolean(1));
+        Assert.False(await r.ReadAsync()); // one event
+        Assert.Contains(calls, c => c.Contains("--ack") && c.Contains("aiboard-run-left"));
+        Assert.Contains(calls, c => c.Contains("--ack") && c.Contains("aiboard-run-empty"));
+        Assert.DoesNotContain(calls, c => c.Contains("--ack") && c.Contains("aiboard-run-foreign")); // another project's log is left alone
+    }
+
+    [Fact]
+    public async Task TheStartupSweep_NeverThrows_WhenTheGatewayIsDown()
+    {
+        if (!await TryConnectAsync()) return;
+        var rig = Build();
+        var gateway = new ToolGatewayClient(Options.Create(new ToolGatewayOptions()), NullLogger<ToolGatewayClient>.Instance,
+            (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) => throw new System.ComponentModel.Win32Exception("docker not found"));
+        var ingest = new ToolCallIngest(_ds!, Key, rig.Artifacts, gateway, NullLogger<ToolCallIngest>.Instance);
+        Assert.Equal(0, await new ToolLogSweep(gateway, ingest, rig.Events, Key, NullLogger<ToolLogSweep>.Instance).RunAsync(CancellationToken.None));
+    }
+
     // ── pure ─────────────────────────────────────────────────────────────────
 
     [Fact]

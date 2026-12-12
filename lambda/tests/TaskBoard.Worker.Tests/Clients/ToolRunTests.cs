@@ -228,9 +228,78 @@ public class ToolRunTests : IDisposable
 
         var failing = new ToolGatewayClient(Options.Create(new ToolGatewayOptions()), NullLogger<ToolGatewayClient>.Instance,
             (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) => Task.FromResult((1, "", "no such container")));
-        Assert.Null(await failing.ExportAsync("c1", CancellationToken.None));
-        await failing.AckAsync("c1", CancellationToken.None);
-        Assert.Null(await client.ExportAsync("bad;name", CancellationToken.None));
+        // M1: a log that cannot be read is an error, never an empty result (the run's audit trail and leak check depend on it).
+        await Assert.ThrowsAsync<ToolLogUnavailableException>(() => failing.ExportAsync("c1", CancellationToken.None));
+        await failing.AckAsync("c1", CancellationToken.None); // an ack that fails is only logged
+        await Assert.ThrowsAsync<ToolLogUnavailableException>(() => client.ExportAsync("bad;name", CancellationToken.None));
+
+        var throwing = new ToolGatewayClient(Options.Create(new ToolGatewayOptions()), NullLogger<ToolGatewayClient>.Instance,
+            (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) => throw new System.ComponentModel.Win32Exception("docker not found"));
+        await Assert.ThrowsAsync<ToolLogUnavailableException>(() => throwing.ExportAsync("c1", CancellationToken.None));
+
+        // exit 0 with the end of the export missing = cut off
+        var cut = new ToolGatewayClient(Options.Create(new ToolGatewayOptions()), NullLogger<ToolGatewayClient>.Instance,
+            (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) => Task.FromResult((0, "LOG \n", "")));
+        var ex = await Assert.ThrowsAsync<ToolLogUnavailableException>(() => cut.ExportAsync("c1", CancellationToken.None));
+        Assert.Contains("END", ex.Message);
+    }
+
+    [Fact]
+    public void Export_MergesIntentLinesIntoTheirOutcomes_AndKeepsAnIntentWithNoOutcomeAsNoResult()
+    {
+        var done = Guid.NewGuid();
+        var aborted = Guid.NewGuid();
+        string Entry(Guid id, string verdict, string args, int status = 0, int bytes = 0) =>
+            Line(new { callId = id, t = "2026-12-11T10:00:00Z", run = "run-x", container = "c1", card = 42, project = "p", tool = "web_fetch", args, verdict, reason = (string?)null, status, bytes });
+        var stdout = Export("c1", [
+            Entry(done, "intent", "https://a.example.com/"),
+            Entry(aborted, "intent", "https://b.example.com/"),
+            Entry(done, "allowed", "https://a.example.com/", 200, 77),
+        ]);
+
+        var export = ToolGatewayClient.ParseExport("c1", stdout);
+
+        Assert.Equal(2, export.Calls.Count);
+        var first = export.Calls[0];
+        Assert.Equal((done, "allowed", 200, 77), (first.CallId, first.Verdict, first.Status, first.Bytes));
+        var second = export.Calls[1];
+        Assert.Equal((aborted, "allowed", "no result"), (second.CallId, second.Verdict, second.Reason));
+        Assert.Equal("p", second.Project);
+    }
+
+    [Fact]
+    public void Export_ReadsTheTruncationMarker_AndCountsSkippedLinesAsIncomplete()
+    {
+        var plain = ToolGatewayClient.ParseExport("c1", Export("c1", [Line(Call("c1", Guid.NewGuid()))]));
+        Assert.False(plain.Incomplete);
+
+        var cut = ToolGatewayClient.ParseExport("c1", Export("c1", [Line(Call("c1", Guid.NewGuid()))]).Replace("END\n", "TRUNC\nEND\n"));
+        Assert.True(cut.Truncated);
+        Assert.True(cut.Incomplete);
+
+        var skipped = ToolGatewayClient.ParseExport("c1", Export("c1", ["not json"]));
+        Assert.True(skipped.Incomplete);
+    }
+
+    [Fact]
+    public async Task Execute_WhenTheCallLogCannotBeCollected_MarksTheRun_AndStillReturnsTheAgentsResult()
+    {
+        var failing = new ToolGatewayClient(Options.Create(new ToolGatewayOptions { KeyFile = null }), NullLogger<ToolGatewayClient>.Instance,
+            (exe, args, wd, timeout, ct, stdin, remove, name, inactivity) =>
+            {
+                var command = args[Array.IndexOf(args, "/app/aiboard-tool-gw") + 1];
+                if (command == "seed") return Task.FromResult((0, ToolToken.SeedsHash([]) + "\n", ""));
+                return Task.FromResult((1, "", "boom")); // export fails
+            });
+        var executor = Executor((exe, args, wd, timeout, ct, stdin, remove, name, inactivity) =>
+            Task.FromResult((0, args[0] == "run" ? Complete() : "", "")), failing, new Egress());
+        var run = Run();
+
+        var result = await executor.ExecuteAsync(Context(_isolated, run), CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.NotNull(run.ExportFailure);
+        Assert.Empty(run.Exports);
     }
 
     // ── CLI flags ──
