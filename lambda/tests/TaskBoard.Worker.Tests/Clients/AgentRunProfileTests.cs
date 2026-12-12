@@ -50,6 +50,8 @@ public class AgentRunProfileTests
     [Theory]
     [InlineData("AIBOARD_CLAUDE_TOKEN_FILE")]
     [InlineData("AIBOARD_MODEL_GW_KEY_FILE")]
+    [InlineData("AIBOARD_TOOLS_KEY_FILE")]
+    [InlineData("AIBOARD_WEB_READER_KEY_FILE")]
     public void MountProblem_RefusesTheFolderOfAnOwnerSecretFile_WhenItsVariableMovesItOutsideAiboard(string variable)
     {
         var before = Environment.GetEnvironmentVariable(variable);

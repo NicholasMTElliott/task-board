@@ -29,7 +29,9 @@ public sealed class DbTaskBoardClient(
         "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN claim_expires_utc END, " +
         "CASE WHEN " + CardWorkingRule.LiveClaim + " THEN EXTRACT(EPOCH FROM claim_expires_utc - NOW())::float8 END, " +
         // Index 16: when the card entered its column (V38 trigger; moves only).
-        "column_entered_utc";
+        "column_entered_utc, " +
+        // Index 17: who created the card (V42): owner | agent.
+        "created_kind";
 
     public async Task<BoardCard> GetCardAsync(string cardId, CancellationToken cancellationToken)
     {
@@ -184,8 +186,8 @@ public sealed class DbTaskBoardClient(
 
         await using var cmd = dataSource.CreateCommand(
             """
-            INSERT INTO board_card (project_id, title, body, column_name, parent_card_id, labels, fields, card_type, priority, estimate)
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+            INSERT INTO board_card (project_id, title, body, column_name, parent_card_id, labels, fields, card_type, priority, estimate, created_kind)
+            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
             RETURNING card_id
             """);
         cmd.Parameters.AddWithValue(_options.Project);
@@ -198,6 +200,7 @@ public sealed class DbTaskBoardClient(
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)cardType ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)priority ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)estimate ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Numeric });
+        cmd.Parameters.AddWithValue(_options.CreatedKind);
         var newId = (long)(await cmd.ExecuteScalarAsync(cancellationToken))!;
         logger.LogInformation("Created card #{CardId} '{Title}' in {Column}", newId, LogText.Safe(request.Title), LogText.Safe(request.TargetColumn ?? _options.DefaultColumn));
         return newId.ToString();
@@ -362,6 +365,6 @@ public sealed class DbTaskBoardClient(
 
         return new BoardCard(id, r.GetString(1), r.GetString(2), r.GetString(3), metadata,
             r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), working, claimedUntil, remaining,
-            cardType, priority, estimate, r.GetFieldValue<DateTimeOffset>(16));
+            cardType, priority, estimate, r.GetFieldValue<DateTimeOffset>(16), r.GetString(17));
     }
 }

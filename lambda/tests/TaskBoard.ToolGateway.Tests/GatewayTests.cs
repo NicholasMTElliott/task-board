@@ -474,6 +474,135 @@ public class GatewayTests
         Assert.Equal("reader: blocked address", f.LogLines("aiboard-run-1").Single()["reason"]!.GetValue<string>());
     }
 
+    // ── M2: the intent is on disk before the reader hears of the call ──
+
+    [Fact]
+    public async Task A_call_leaves_an_intent_line_and_an_outcome_line_with_the_same_call_id()
+    {
+        using var f = new GatewayFactory();
+        var sha = f.Seed("aiboard-run-1", "http://seed.example.com/");
+        using var c = f.Client(f.Token(seedsSha: sha));
+        await GatewayFactory.Call(c, "web_search", new { query = "q" });
+        await GatewayFactory.Call(c, "web_fetch", new { url = "http://seed.example.com/" });
+
+        var raw = f.RawLogLines("aiboard-run-1");
+        Assert.Equal(["intent", "allowed", "intent", "allowed"], raw.Select(l => l["verdict"]!.GetValue<string>()));
+        Assert.Equal(raw[0]["callId"]!.GetValue<string>(), raw[1]["callId"]!.GetValue<string>());
+        Assert.Equal(raw[2]["callId"]!.GetValue<string>(), raw[3]["callId"]!.GetValue<string>());
+        Assert.Equal("web_search", raw[0]["tool"]!.GetValue<string>());
+        Assert.Equal("q", raw[0]["args"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("web_fetch")]
+    [InlineData("web_search")]
+    public async Task A_client_that_aborts_mid_call_still_leaves_its_intent_line(string tool)
+    {
+        using var f = new GatewayFactory();
+        var sha = f.Seed("aiboard-run-1", "http://seed.example.com/");
+        f.Reader.Delay = TimeSpan.FromSeconds(5);
+        using var c = f.Client(f.Token(seedsSha: sha));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        object args = tool == "web_fetch" ? new { url = "http://seed.example.com/" } : new { query = "slow one" };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => c.PostAsJsonAsync("/mcp",
+            new { jsonrpc = "2.0", id = 1, method = "tools/call", @params = new { name = tool, arguments = args } }, cts.Token));
+
+        List<JsonNode> raw = [];
+        for (var i = 0; i < 40 && raw.Count == 0; i++) { raw = f.RawLogLines("aiboard-run-1"); if (raw.Count == 0) await Task.Delay(100); }
+        var intent = Assert.Single(raw);
+        Assert.Equal("intent", intent["verdict"]!.GetValue<string>());
+        Assert.Equal(tool, intent["tool"]!.GetValue<string>());
+        // The budget was spent with the call: a retry loop cannot use aborts to get past it.
+        await Task.Delay(300);
+        using var again = f.Client(f.Token(seedsSha: sha, search: 1, fetch: 1));
+        f.Reader.Delay = TimeSpan.Zero;
+        var second = await GatewayFactory.Call(again, tool, args);
+        Assert.True(second.IsError);
+        Assert.Contains("budget", second.Text);
+    }
+
+    [Fact]
+    public async Task A_log_that_cannot_be_written_denies_the_call_and_the_reader_is_never_asked()
+    {
+        using var f = new GatewayFactory();
+        var sha = f.Seed("aiboard-run-1", "http://seed.example.com/");
+        // A directory where the log file belongs: appending to it fails.
+        Directory.CreateDirectory(Path.Combine(f.LogDir, "aiboard-run-1.jsonl"));
+        using var c = f.Client(f.Token(seedsSha: sha));
+
+        var fetch = await GatewayFactory.Call(c, "web_fetch", new { url = "http://seed.example.com/" });
+        var search = await GatewayFactory.Call(c, "web_search", new { query = "q" });
+
+        Assert.True(fetch.IsError);
+        Assert.Contains("could not be recorded", fetch.Text);
+        Assert.True(search.IsError);
+        Assert.Contains("could not be recorded", search.Text);
+        Assert.Empty(f.Reader.Calls);
+    }
+
+    // ── L3: a collected container is closed ──
+
+    [Fact]
+    public async Task After_the_worker_acknowledges_a_container_its_token_is_refused()
+    {
+        using var f = new GatewayFactory();
+        using var c = f.Client(f.Token());
+        Assert.False((await GatewayFactory.Call(c, "echo", new { text = "before" })).IsError);
+
+        new ToolStore(f.LogDir).Ack("aiboard-run-1");
+
+        var response = await c.PostAsJsonAsync("/mcp", new { jsonrpc = "2.0", id = 1, method = "tools/list" });
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        // another container of the same run still works (a role fallback)
+        using var other = f.Client(f.Token(container: "aiboard-run-2"));
+        Assert.False((await GatewayFactory.Call(other, "echo", new { text = "ok" })).IsError);
+    }
+
+    // ── L4: credentials in pieces, and in the tool name ──
+
+    [Fact]
+    public async Task A_token_split_over_two_queries_without_its_prefix_is_flagged_both_times()
+    {
+        using var f = new GatewayFactory();
+        var token = f.Token();
+        using var c = f.Client(token);
+        var body = token["aiboard1.".Length..];
+        var half = body.Length / 2;
+
+        Assert.True((await GatewayFactory.Call(c, "web_search", new { query = body[10..110] })).IsError);
+        Assert.True((await GatewayFactory.Call(c, "web_search", new { query = body[(half)..(half + 100)] })).IsError);
+
+        Assert.Equal(2, f.LogLines("aiboard-run-1").Count(l => l["marker"]?.GetValue<string>() == "tool_leak"));
+        Assert.Empty(f.Reader.Calls);
+    }
+
+    [Fact]
+    public async Task The_payload_and_the_mac_alone_are_flagged()
+    {
+        using var f = new GatewayFactory();
+        var token = f.Token();
+        using var c = f.Client(token);
+        var parts = token.Split('.');
+        Assert.True((await GatewayFactory.Call(c, "web_search", new { query = "x " + parts[1][..Math.Min(parts[1].Length, 150)] })).IsError);
+        Assert.True((await GatewayFactory.Call(c, "web_search", new { query = parts[2] })).IsError);
+        Assert.Equal(2, f.LogLines("aiboard-run-1").Count(l => l["marker"]?.GetValue<string>() == "tool_leak"));
+    }
+
+    [Fact]
+    public async Task A_credential_in_the_tool_name_is_flagged_and_never_logged()
+    {
+        using var f = new GatewayFactory();
+        var token = f.Token();
+        using var c = f.Client(token);
+        var (isError, _) = await GatewayFactory.Call(c, "tool_" + token, new { });
+        Assert.True(isError);
+        var line = f.LogLines("aiboard-run-1").Single();
+        Assert.Equal("(withheld)", line["tool"]!.GetValue<string>());
+        Assert.Equal("tool_leak", line["marker"]!.GetValue<string>());
+        Assert.DoesNotContain(token, File.ReadAllText(Path.Combine(f.LogDir, "aiboard-run-1.jsonl")));
+    }
+
     [Fact]
     public async Task Healthz_chains_to_the_reader()
     {

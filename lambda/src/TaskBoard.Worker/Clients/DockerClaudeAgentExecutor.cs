@@ -317,8 +317,8 @@ public sealed class DockerClaudeAgentExecutor(
             // The caller ingests it; nothing here can change the run's own outcome.
             if (context.Tools is { } collected && toolGateway is not null)
             {
-                var export = await toolGateway.ExportAsync(containerName, CancellationToken.None);
-                if (export is not null) collected.AddExport(export);
+                try { collected.AddExport(await toolGateway.ExportAsync(containerName, CancellationToken.None)); }
+                catch (ToolLogUnavailableException ex) { collected.ExportFailure = ex.Message; } // the runner fails the run on it
             }
         }
     }

@@ -10,7 +10,7 @@ namespace TaskBoard.ToolGateway;
 /// </summary>
 public static class Cli
 {
-    public static readonly string[] Commands = ["seed", "export"];
+    public static readonly string[] Commands = ["seed", "export", "list"];
 
     public static bool IsCommand(string[] args) => args.Length > 0 && Commands.Contains(args[0]);
 
@@ -39,6 +39,15 @@ public static class Cli
                     var ack = rest.Remove("--ack");
                     if (rest.Count != 1 || !ToolStore.ValidContainer(rest[0])) { error.WriteLine("usage: export [--ack] <container>"); return 2; }
                     if (ack) store.Ack(rest[0]); else store.Export(rest[0], output);
+                    return 0;
+                }
+                case "list":
+                {
+                    // list [minutes]: containers with an unacknowledged log not written for that long (default 10), one per line.
+                    var minutes = rest.Count == 1 && int.TryParse(rest[0], out var m) && m >= 0 ? m : 10;
+                    foreach (var name in store.ListUnacked(TimeSpan.FromMinutes(minutes), DateTimeOffset.UtcNow))
+                        output.Write(Encoding.ASCII.GetBytes(name + "\n"));
+                    output.Flush();
                     return 0;
                 }
                 default:

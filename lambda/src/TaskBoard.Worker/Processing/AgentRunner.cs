@@ -3519,39 +3519,57 @@ public sealed partial class AgentRunner(
     {
         if (role.Tools is not { Any: true } tools) return null;
         _ = long.TryParse(card.Id, out var cardNumber);
-        return new ToolRun(runId, project.Id, cardNumber, tools.Allow!, tools.SearchBudget, tools.FetchBudget, ToolSeeds.FromBrief(card.Body));
+        // Seeds come only from a brief a person wrote: an agent-created card's brief holds text an agent produced (B7).
+        var seeds = string.Equals(card.CreatedKind, "owner", StringComparison.Ordinal) ? ToolSeeds.FromBrief(card.Body) : [];
+        return new ToolRun(runId, project.Id, cardNumber, tools.Allow!, tools.SearchBudget, tools.FetchBudget, seeds);
     }
 
     /// <summary>
     /// Copies the run's tool calls into the database and posts the one <c>tool</c> summary event (always untrusted: it holds
-    /// URLs and queries an agent chose). Returns true when a credential showed up in the calls. Never throws except for a lost
-    /// claim: a failure here is logged and the run goes on with what it had.
+    /// URLs and queries an agent chose). Returns true when a credential showed up in the calls. The call log is the run's audit
+    /// trail and its credential check, so this fails closed: a container whose log could not be collected, or whose collected
+    /// log could not be stored, throws <see cref="ToolLogUnavailableException"/> after a <c>tool</c> event says so (the card
+    /// goes to Error and no section is written). A log that is only incomplete (cut, or lines skipped) is a warning event.
     /// </summary>
     private async Task<bool> IngestToolCallsAsync(ToolRun run, BoardCard card, WorkflowState state, string stepName, string runId)
     {
-        if (toolIngest is null) return false;
+        ToolIngestResult? result = null;
+        string? storeFailure = null;
+        if (toolIngest is not null)
+        {
+            try { result = await toolIngest.IngestAsync(run, card.Id, CancellationToken.None); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex, "Could not store the tool calls of run {RunId} for card {CardId}", runId, card.Id);
+                storeFailure = "The tool calls of this run could not be stored (" + ex.GetType().Name + ").";
+            }
+        }
+
+        if (result?.Summary is not null)
+            await PostToolEventAsync(card, state, stepName, runId, result.Summary, result.Leaked ? "leak" : null);
+        if (result?.Warning is not null)
+            await PostToolEventAsync(card, state, stepName, runId, "Web tools warning: " + result.Warning, "warning");
+
+        var failure = run.ExportFailure ?? storeFailure;
+        if (failure is not null)
+        {
+            await PostToolEventAsync(card, state, stepName, runId,
+                "Web tools: the call log of this run could not be collected, so the run was stopped and its output was not kept. " + failure, "error");
+            throw new ToolLogUnavailableException(failure);
+        }
+        return result?.Leaked ?? false;
+    }
+
+    private async Task PostToolEventAsync(BoardCard card, WorkflowState state, string stepName, string runId, string body, string? outcome)
+    {
         try
         {
-            var result = await toolIngest.IngestAsync(run, card.Id, CancellationToken.None);
-            if (result.Summary is not null)
-            {
-                try
-                {
-                    await PostEventAsync(new CardEvent(card.Id, CardEventKind.Tool, result.Summary,
-                        State: state.Name, Step: stepName, RunId: runId, Outcome: result.Leaked ? "leak" : null, Untrusted: true),
-                        CancellationToken.None);
-                }
-                catch (TaskBoard.Board.Claims.ClaimLostException)
-                {
-                    logger.LogWarning("The claim on card {CardId} was lost; the tool summary event was not written", card.Id);
-                }
-            }
-            return result.Leaked;
+            await PostEventAsync(new CardEvent(card.Id, CardEventKind.Tool, body,
+                State: state.Name, Step: stepName, RunId: runId, Outcome: outcome, Untrusted: true), CancellationToken.None);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (TaskBoard.Board.Claims.ClaimLostException)
         {
-            logger.LogWarning(ex, "Could not copy the tool calls of run {RunId} for card {CardId}", runId, card.Id);
-            return run.Exports.Any(e => e.Leaked);
+            logger.LogWarning("The claim on card {CardId} was lost; a tool event was not written", card.Id);
         }
     }
 

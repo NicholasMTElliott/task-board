@@ -80,7 +80,9 @@ public sealed record BoardCard(
     string? Priority = null,
     decimal? Estimate = null,
     // When the card entered its current column; set by a database trigger on moves only (V38).
-    DateTimeOffset? ColumnEnteredAt = null);
+    DateTimeOffset? ColumnEnteredAt = null,
+    // Who created the card (V42): "owner" (a person, through the API) or "agent" (the worker, generated child tasks).
+    string CreatedKind = "owner");
 
 /// <summary>A worker is running this card in place: live claim, card still in the column it was claimed in (V35). Display and 409 only.</summary>
 public sealed record CardWorking(string By, DateTimeOffset Since, DateTimeOffset Until);

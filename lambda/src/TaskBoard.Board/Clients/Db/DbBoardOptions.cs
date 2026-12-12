@@ -19,4 +19,7 @@ public sealed class DbBoardOptions
 
     /// <summary>Name the worker writes run-log events as and resolves for <c>{{agent}}</c>; for the web API, the signed-in user (comment author).</summary>
     public string AgentUser { get; init; } = "aiboard-agent";
+
+    /// <summary>Who creates the cards this client makes: <c>owner</c> (the web API) or <c>agent</c> (the worker). Stored as <c>board_card.created_kind</c> (V42).</summary>
+    public string CreatedKind { get; init; } = "owner";
 }

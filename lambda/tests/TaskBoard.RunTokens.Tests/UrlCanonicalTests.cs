@@ -3,8 +3,8 @@ namespace TaskBoard.RunTokens.Tests;
 public class UrlCanonicalTests
 {
     [Theory]
-    [InlineData("HTTP://EX.com:443/", "http://ex.com:443/")]
     [InlineData("HTTP://EX.com:80/", "http://ex.com/")]
+    [InlineData("HTTPS://EX.com:443/x", "https://ex.com/x")]
     [InlineData("https://Ex.COM:443/Path?Q=1", "https://ex.com/Path?Q=1")]
     [InlineData("https://ex.com", "https://ex.com/")]
     [InlineData("http://a.example.com/x#frag", "http://a.example.com/x")]
@@ -29,6 +29,9 @@ public class UrlCanonicalTests
     [Theory]
     [InlineData("http://user@ex.com/")]
     [InlineData("http://user:pass@ex.com/")]
+    [InlineData("http://ex.com:443/")]
+    [InlineData("https://ex.com:80/")]
+    [InlineData("HTTP://EX.com:443/")]
     [InlineData("http://ex.com:8080/")]
     [InlineData("https://ex.com:8443/")]
     [InlineData("http://127.0.0.1/")]
@@ -53,7 +56,7 @@ public class UrlCanonicalTests
     }
 
     [Theory]
-    [InlineData("HTTP://EX.com:443/a/%2e%2e/%41#x")]
+    [InlineData("HTTPS://EX.com:443/a/%2e%2e/%41#x")]
     [InlineData("https://bücher.example/ä?q=ö")]
     public void Canonical_is_idempotent(string input)
     {

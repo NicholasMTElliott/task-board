@@ -148,6 +148,31 @@ public class ReaderTableTests
         Assert.Equal("redirect to an unsupported address", result.Error);
     }
 
+    [Theory]
+    [InlineData("http://a.example.com:443/x")]   // plain text to the TLS port, e.g. from an https page
+    [InlineData("https://a.example.com:80/x")]   // TLS to the plain port
+    [InlineData("http://a.example.com:8080/x")]
+    [InlineData("https://a.example.com:8443/x")]
+    [InlineData("http://user@a.example.com/x")]
+    [InlineData("ftp://a.example.com/x")]
+    [InlineData("http://[::1]:80/x")]
+    public async Task Redirect_with_a_mixed_scheme_and_port_or_an_odd_form_is_refused_and_never_connected(string location)
+    {
+        using var r = new TestReader(req => req.Path == "/robots.txt" ? FakeWeb.Text(404, "text/plain", "") : FakeWeb.Redirect(location));
+        var result = await r.Fetch("http://a.example.com/");
+        Assert.Equal("redirect to an unsupported address", result.Error);
+        Assert.Equal(1, r.Web.Requests.Count(q => q.Path != "/robots.txt")); // only the first hop was ever requested
+    }
+
+    [Fact]
+    public async Task Redirect_with_a_backslash_is_refused_whichever_way_it_is_read()
+    {
+        using var r = new TestReader(req => req.Path == "/robots.txt" ? FakeWeb.Text(404, "text/plain", "") : FakeWeb.Redirect("http://a.example.com\\@b.example.com/x"));
+        var result = await r.Fetch("http://a.example.com/");
+        Assert.NotNull(result.Error);
+        Assert.Equal(1, r.Web.Requests.Count(q => q.Path != "/robots.txt"));
+    }
+
     [Fact]
     public async Task Redirect_to_a_name_that_resolves_to_a_private_address_is_refused()
     {

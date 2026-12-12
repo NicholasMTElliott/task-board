@@ -208,6 +208,8 @@ builder.Services.AddSingleton<WorkflowConfig>(serviceProvider =>
 // NpgsqlDataSource is registered in the Database section below.
 // StartupConfigValidator requires Database:ConnectionString + DbBoard:Project and
 // rejects any BoardProvider other than "db" (unset means db).
+// Every card this process creates (child tasks from a generation step) is agent-created: its brief seeds no web tools (P3-3, B7).
+builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [$"{DbBoardOptions.SectionName}:CreatedKind"] = "agent" });
 builder.Services.Configure<DbBoardOptions>(builder.Configuration.GetSection(DbBoardOptions.SectionName));
 builder.Services.AddSingleton<ITaskBoardClient, DbTaskBoardClient>();
 builder.Services.AddSingleton<ICrossReferenceResolver, DbCrossReferenceResolver>();
@@ -617,6 +619,20 @@ if (mode is "agent" or "polling" && !string.IsNullOrWhiteSpace(workspacePath))
         .SweepStaleUntrustedWorktreesAsync(workspacePath, TimeSpan.FromHours(24), CancellationToken.None);
     if (swept > 0)
         logger.LogInformation("Removed {Count} stale untrusted worktree(s)", swept);
+}
+
+// P3-3: call logs the tool gateway still holds for runs whose worker died before collecting them. Best effort, never fatal.
+if (mode is "agent" or "polling" && dockerMode && host.Services.GetRequiredService<WorkflowConfig>().Roles.Values.Any(r => r.Tools is { Any: true })
+    && host.Services.GetService<ToolGatewayClient>() is not null)
+{
+    try
+    {
+        await ActivatorUtilities.CreateInstance<ToolLogSweep>(host.Services).RunAsync(CancellationToken.None);
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException)
+    {
+        logger.LogWarning(ex, "The tool gateway's leftover call logs could not be collected");
+    }
 }
 
 if (mode == "agent")

@@ -8,7 +8,7 @@ using TaskBoard.Worker.Clients;
 namespace TaskBoard.Worker.Processing;
 
 /// <summary>What one step's tool calls came to.</summary>
-public sealed record ToolIngestResult(int Calls, int Allowed, int Denied, bool Leaked, string? Summary)
+public sealed record ToolIngestResult(int Calls, int Allowed, int Denied, bool Leaked, string? Summary, string? Warning = null)
 {
     public static ToolIngestResult None { get; } = new(0, 0, 0, false, null);
 }
@@ -37,16 +37,20 @@ public sealed class ToolCallIngest(
         int allowed = 0, denied = 0;
         var leaked = false;
         var truncated = 0;
+        var warnings = new List<string>();
 
         foreach (var export in exports)
         {
             leaked |= export.Leaked;
+            if (export.Truncated) warnings.Add("The gateway cut its call log at the size cap: calls after the cut are not recorded.");
+            if (export.SkippedLines > 0) warnings.Add($"{export.SkippedLines} line(s) of the call log could not be read and were skipped.");
             var rows = new List<ToolCallLine>();
             foreach (var call in export.Calls)
             {
                 var clean = Clean(call);
                 if (!string.Equals(clean.Args, call.Args, StringComparison.Ordinal)
                     || !string.Equals(clean.FinalUrl, call.FinalUrl, StringComparison.Ordinal)
+                    || !string.Equals(clean.Tool, call.Tool, StringComparison.Ordinal)
                     || !string.Equals(clean.Reason, call.Reason, StringComparison.Ordinal))
                     leaked = true; // the log held a registered credential: what is stored is the redacted copy
                 rows.Add(clean);
@@ -78,13 +82,14 @@ public sealed class ToolCallIngest(
         }
 
         run.ClearExports();
-        if (allowed + denied == 0) return new ToolIngestResult(0, 0, 0, leaked, null);
+        var warning = warnings.Count == 0 ? null : string.Join(" ", warnings.Distinct());
+        if (allowed + denied == 0) return new ToolIngestResult(0, 0, 0, leaked, null, warning);
 
         var sb = new StringBuilder();
         sb.Append($"Web tools: {allowed + denied} call(s), {allowed} allowed, {denied} denied.\n");
         foreach (var l in lines) sb.Append("- ").Append(l).Append('\n');
         if (truncated > 0) sb.Append($"- ... and {truncated} more (see the tool_call rows).\n");
-        return new ToolIngestResult(allowed + denied, allowed, denied, leaked, sb.ToString().TrimEnd());
+        return new ToolIngestResult(allowed + denied, allowed, denied, leaked, sb.ToString().TrimEnd(), warning);
     }
 
     private static ToolCallLine Clean(ToolCallLine c) => c with
@@ -92,7 +97,7 @@ public sealed class ToolCallIngest(
         Args = StripNul(SecretRedactor.Redact(c.Args)),
         FinalUrl = c.FinalUrl is null ? null : StripNul(SecretRedactor.Redact(c.FinalUrl)),
         Reason = c.Reason is null ? null : StripNul(SecretRedactor.Redact(c.Reason)),
-        Tool = StripNul(c.Tool),
+        Tool = StripNul(SecretRedactor.Redact(c.Tool)),
     };
 
     private static string StripNul(string s) => s.Contains('\0') ? s.Replace("\0", "") : s;

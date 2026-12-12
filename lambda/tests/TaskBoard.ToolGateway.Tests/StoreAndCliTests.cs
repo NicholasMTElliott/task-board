@@ -98,6 +98,7 @@ public class StoreAndCliTests
         Assert.True(logBytes.Length <= ToolStore.MaxLogExportBytes);
         Assert.Equal(0, logBytes.Length % 1000); // whole lines only
         Assert.Contains($"SKIP {sha}\n", stdout);
+        Assert.Contains("\nTRUNC\n", stdout); // the cut is said out loud, not silent
         Assert.DoesNotContain(big, stdout);
     }
 
@@ -112,6 +113,60 @@ public class StoreAndCliTests
         Assert.Equal(1, store.Prune(TimeSpan.FromHours(48), DateTimeOffset.UtcNow));
         Assert.False(File.Exists(Path.Combine(d.Path, "old.jsonl")));
         Assert.True(File.Exists(Path.Combine(d.Path, "new.jsonl")));
+    }
+
+    [Fact]
+    public void List_prints_only_unacknowledged_logs_that_stopped_being_written_to()
+    {
+        using var d = new TempDir();
+        var store = new ToolStore(d.Path);
+        store.AppendLog("old-1", "x");
+        store.AppendLog("fresh-1", "x");
+        store.AppendLog("acked-1", "x");
+        store.Ack("acked-1");
+        File.SetLastWriteTimeUtc(Path.Combine(d.Path, "old-1.jsonl"), DateTime.UtcNow.AddMinutes(-30));
+
+        Assert.Equal("old-1\n", Run(d.Path, "", "list", "10").Out);
+        Assert.Equal("", Run(d.Path, "", "list", "120").Out);
+        Assert.Equal(["fresh-1", "old-1"], Run(d.Path, "", "list", "0").Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Order());
+    }
+
+    [Fact]
+    public void Ack_leaves_a_tombstone_that_Prune_removes_after_the_token_lifetime_not_before()
+    {
+        using var d = new TempDir();
+        var store = new ToolStore(d.Path);
+        store.AppendLog("c1", "x");
+        store.Ack("c1");
+        Assert.True(store.IsClosed("c1"));
+
+        store.Prune(TimeSpan.FromHours(48), DateTimeOffset.UtcNow);
+        Assert.True(store.IsClosed("c1"));
+
+        File.SetLastWriteTimeUtc(Path.Combine(d.Path, "c1.closed"), DateTime.UtcNow.AddHours(-7));
+        store.Prune(TimeSpan.FromHours(48), DateTimeOffset.UtcNow);
+        Assert.False(store.IsClosed("c1"));
+    }
+
+    [Fact]
+    public async Task Prune_keeps_the_state_of_a_run_with_a_call_in_flight_and_drops_only_a_state_whose_files_it_pruned()
+    {
+        using var d = new TempDir();
+        var store = new ToolStore(d.Path);
+        var held = store.Run("run-held");
+        var idle = store.Run("run-idle");
+        var untouched = store.Run("run-untouched");
+        held.Save(); idle.Save(); untouched.Save();
+        foreach (var run in new[] { "run-held", "run-idle" })
+            File.SetLastWriteTimeUtc(Path.Combine(d.Path, "runs", run + ".state"), DateTime.UtcNow.AddDays(-3));
+
+        await held.Gate.WaitAsync(); // a call is in flight
+        store.Prune(TimeSpan.FromHours(48), DateTimeOffset.UtcNow);
+        held.Gate.Release();
+
+        Assert.Same(held, store.Run("run-held"));           // its files went, its in-memory state stayed
+        Assert.NotSame(idle, store.Run("run-idle"));        // pruned and free: evicted, reloaded fresh
+        Assert.Same(untouched, store.Run("run-untouched")); // never pruned: never evicted
     }
 
     [Theory]

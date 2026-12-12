@@ -97,7 +97,10 @@ public sealed class PageFetcher(IOptions<ReaderOptions> options, SafeConnect con
                 if (hop >= _o.MaxRedirects) throw new ReaderException("too many redirects");
                 var location = response.Headers.Location;
                 if (location is null) throw new ReaderException("redirect without a location");
-                var next = Uri.TryCreate(uri, location.OriginalString, out var resolved) ? UrlCanonical.Canonical(resolved.AbsoluteUri) : null;
+                // A backslash or control character in the header is refused before resolving: URI parsers disagree about it.
+                var text = location.OriginalString;
+                var next = text.Any(c => c == '\\' || char.IsControl(c)) ? null
+                    : Uri.TryCreate(uri, text, out var resolved) ? UrlCanonical.Canonical(resolved.AbsoluteUri) : null;
                 current = next ?? throw new ReaderException("redirect to an unsupported address");
                 continue;
             }

@@ -22,6 +22,10 @@ ALTER TABLE card_event ADD CONSTRAINT card_event_kind_check CHECK (kind IN ('run
     'step_loop','shutdown_notice','rate_limit_notice','dependency_blocked','completion_progress','cross_card_notification',
     'created_ticket_dedupe','tool'));
 
+-- Who created a card. Web tool seed URLs come only from the brief of an owner-created card: an agent-created card (generated
+-- child tasks) carries text an agent wrote, so its brief seeds nothing. Existing cards are the owner's.
+ALTER TABLE board_card ADD COLUMN created_kind TEXT NOT NULL DEFAULT 'owner' CHECK (created_kind IN ('owner', 'agent'));
+
 CREATE TABLE tool_call (
     call_id        UUID PRIMARY KEY,
     project_id     TEXT NOT NULL REFERENCES board_project(project_id) ON DELETE CASCADE,

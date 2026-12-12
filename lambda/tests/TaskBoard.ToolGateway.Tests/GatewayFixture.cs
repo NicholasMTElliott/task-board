@@ -123,7 +123,11 @@ internal sealed class GatewayFactory : WebApplicationFactory<Program>
         return (result["isError"]!.GetValue<bool>(), result["content"]![0]!["text"]!.GetValue<string>());
     }
 
-    public List<JsonNode> LogLines(string container)
+    /// <summary>The outcome lines of a container's log (intent lines, written before a call reaches the reader, are left out).</summary>
+    public List<JsonNode> LogLines(string container) =>
+        RawLogLines(container).Where(l => l["verdict"]!.GetValue<string>() != "intent").ToList();
+
+    public List<JsonNode> RawLogLines(string container)
     {
         var path = Path.Combine(LogDir, container + ".jsonl");
         return File.Exists(path) ? File.ReadAllLines(path).Select(l => JsonNode.Parse(l)!).ToList() : [];

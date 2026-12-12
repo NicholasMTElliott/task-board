@@ -29,6 +29,12 @@ public sealed class ToolGatewayOptions
 /// </summary>
 public sealed class ToolGatewayUnavailableException(string message) : AgentEnvironmentUnavailableException(message);
 
+/// <summary>
+/// The tool call log of a container that ran with web tools could not be collected or stored. Not an "unavailable" retry: the
+/// run happened and its audit trail is gone, so the run fails (the card goes to Error) and says so on the card.
+/// </summary>
+public sealed class ToolLogUnavailableException(string message) : InvalidOperationException(message);
+
 /// <summary>The token and the MCP config an agent container gets. Never printed: the token is a credential.</summary>
 public sealed record ToolCredential(string Token, string McpConfigJson)
 {
@@ -38,7 +44,7 @@ public sealed record ToolCredential(string Token, string McpConfigJson)
 /// <summary>One line of the gateway's call log, as the worker reads it.</summary>
 public sealed record ToolCallLine(
     Guid CallId, DateTimeOffset At, string Run, string Container, long Card, string Tool, string Args,
-    string Verdict, string? Reason, int Status, int Bytes, string? TextSha, string? FinalUrl, string? Marker)
+    string Verdict, string? Reason, int Status, int Bytes, string? TextSha, string? FinalUrl, string? Marker, string Project = "")
 {
     /// <summary>The gateway's flag for a call whose arguments held one of the run's own credentials.</summary>
     public const string LeakMarker = "tool_leak";
@@ -48,8 +54,11 @@ public sealed record ToolCallLine(
 
 /// <summary>What one container's run left at the gateway: its calls and the page texts by sha.</summary>
 public sealed record ToolExport(
-    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines)
+    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines, bool Truncated = false)
 {
+    /// <summary>The export is not the whole story: lines were dropped as unreadable, or the gateway cut its log at the size cap.</summary>
+    public bool Incomplete => SkippedLines > 0 || Truncated;
+
     public bool Leaked => Calls.Any(c => c.Leaked);
 }
 
@@ -71,6 +80,9 @@ public sealed class ToolRun(
 
     /// <summary>Set by the executor for the container it is about to start.</summary>
     public ToolCredential? Credential { get; set; }
+
+    /// <summary>Set by the executor when a container that started with tools left no readable call log (the run must then fail).</summary>
+    public string? ExportFailure { get; set; }
 
     private readonly List<ToolExport> _exports = [];
     public IReadOnlyList<ToolExport> Exports { get { lock (_exports) return [.. _exports]; } }
@@ -180,26 +192,52 @@ public sealed partial class ToolGatewayClient(
     }
 
     /// <summary>
-    /// After the container is gone: reads what the gateway logged for it. Never throws except for the caller's own
-    /// cancellation; an unreadable export is logged and returns null (the run's own outcome stays what it was).
+    /// After the container is gone: reads what the gateway logged for it. A log that cannot be read completely is an error
+    /// (<see cref="ToolLogUnavailableException"/>): the run's tool calls are its audit trail and its credential check, so a run
+    /// without them is not trusted.
     /// </summary>
-    public async Task<ToolExport?> ExportAsync(string container, CancellationToken ct)
+    public async Task<ToolExport> ExportAsync(string container, CancellationToken ct)
     {
-        if (!ContainerPattern().IsMatch(container)) return null;
+        if (!ContainerPattern().IsMatch(container)) throw new ToolLogUnavailableException("The container name cannot be used for the tool gateway.");
+        string stdout;
         try
         {
-            var (exit, stdout, stderr) = await Exec(["export", container], null, 60, ct);
+            var (exit, output, stderr) = await Exec(["export", container], null, 60, ct);
             if (exit != 0)
             {
                 logger.LogWarning("The tool gateway export for {Container} failed (exit {Exit}): {Error}", container, exit, First(stderr));
-                return null;
+                throw new ToolLogUnavailableException($"The tool gateway export failed (exit {exit}).");
             }
-            return ParseExport(container, stdout);
+            stdout = output;
         }
+        catch (ToolLogUnavailableException) { throw; }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "The tool gateway export for {Container} could not be read", container);
-            return null;
+            throw new ToolLogUnavailableException("The tool gateway export could not be read (" + ex.GetType().Name + ").");
+        }
+        // The last frame is END: anything shorter was cut off on the way.
+        if (!stdout.Split('\n').Any(l => l.TrimEnd('\r') == "END"))
+            throw new ToolLogUnavailableException("The tool gateway export was cut off (no END frame).");
+        return ParseExport(container, stdout);
+    }
+
+    /// <summary>
+    /// Containers whose call log the gateway still holds and that stopped being written to at least
+    /// <paramref name="minAge"/> ago (a worker died before collecting them). Empty on any failure: the sweep is best effort.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ListUnackedAsync(TimeSpan minAge, CancellationToken ct)
+    {
+        try
+        {
+            var (exit, stdout, _) = await Exec(["list", ((int)minAge.TotalMinutes).ToString(System.Globalization.CultureInfo.InvariantCulture)], null, 30, ct);
+            if (exit != 0) return [];
+            return stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(n => ContainerPattern().IsMatch(n)).ToList();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Could not list the tool gateway's unacknowledged logs");
+            return [];
         }
     }
 
@@ -238,9 +276,11 @@ public sealed partial class ToolGatewayClient(
         var calls = new List<ToolCallLine>();
         var texts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var skipped = 0;
+        var truncated = false;
         foreach (var raw in stdout.Split('\n'))
         {
             var line = raw.TrimEnd('\r');
+            if (line == "TRUNC") { truncated = true; continue; }
             if (line.StartsWith("LOG ", StringComparison.Ordinal))
             {
                 string log;
@@ -264,8 +304,31 @@ public sealed partial class ToolGatewayClient(
                 texts[parts[1]] = bytes;
             }
         }
-        return new ToolExport(container, calls, texts, skipped);
+        return new ToolExport(container, MergeIntents(calls), texts, skipped, truncated);
     }
+
+    /// <summary>
+    /// The gateway writes an intent line before a call reaches the reader and an outcome line after (same call id). An outcome
+    /// replaces its intent; an intent with no outcome (the call was aborted or the gateway died) is kept as "no result".
+    /// </summary>
+    private static List<ToolCallLine> MergeIntents(List<ToolCallLine> lines)
+    {
+        var merged = new List<ToolCallLine>();
+        var at = new Dictionary<Guid, int>();
+        foreach (var l in lines)
+        {
+            if (at.TryGetValue(l.CallId, out var i))
+            {
+                if (l.Verdict != IntentVerdict) merged[i] = l; // the outcome wins, in the intent's place
+                continue;
+            }
+            at[l.CallId] = merged.Count;
+            merged.Add(l);
+        }
+        return merged.Select(l => l.Verdict != IntentVerdict ? l : l with { Verdict = "allowed", Reason = "no result", Status = 0, Bytes = 0 }).ToList();
+    }
+
+    private const string IntentVerdict = "intent";
 
     private static bool TryParseCall(string json, string container, out ToolCallLine call)
     {
@@ -286,7 +349,7 @@ public sealed partial class ToolGatewayClient(
             var run = Str("run", 128);
             if (run is null || !RunPattern().IsMatch(run)) return false;
             var verdict = Str("verdict", 16);
-            if (verdict is not ("allowed" or "denied")) return false;
+            if (verdict is not ("allowed" or "denied" or IntentVerdict)) return false;
             var textSha = Str("textSha", 64);
             if (textSha is not null && !ShaPattern().IsMatch(textSha)) textSha = null;
             var marker = Str("marker", 64);
@@ -300,7 +363,7 @@ public sealed partial class ToolGatewayClient(
                 verdict, Str("reason", 160),
                 r.TryGetProperty("status", out var st) && st.TryGetInt32(out var status) ? status : 0,
                 r.TryGetProperty("bytes", out var by) && by.TryGetInt32(out var bytes) ? bytes : 0,
-                textSha, Str("finalUrl", 2048), marker);
+                textSha, Str("finalUrl", 2048), marker, Str("project", 64) ?? "");
             return true;
         }
         catch (JsonException) { return false; }

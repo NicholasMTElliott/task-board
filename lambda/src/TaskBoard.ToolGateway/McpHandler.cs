@@ -82,6 +82,14 @@ public sealed class McpHandler(
             return;
         }
 
+        // A container whose files were collected and acknowledged is finished: its token buys nothing any more.
+        if (store.IsClosed(claims.Container))
+        {
+            logger.LogWarning("Refused a request: the container is closed ({Container})", claims.Container);
+            await WriteStatus(context, 401, "unauthorized");
+            return;
+        }
+
         var state = store.Run(claims.Run);
         if (!VerifySeeds(claims, state))
         {
@@ -182,6 +190,10 @@ public sealed class McpHandler(
 
     private async Task<JsonObject> DispatchAsync(ToolClaims claims, RunState state, string token, string tool, JsonObject args, CancellationToken ct)
     {
+        var scan = new SecretScan([token, credentials.ReaderKey!]);
+        // The tool name is agent-chosen text that reaches the log: a credential in it is a leak too, and is never logged.
+        if (scan.Contains(tool)) return SecretDenied(claims, "(withheld)");
+
         if (!claims.Tools.Contains(tool) || !KnownTools.Contains(tool))
         {
             Log(claims, tool, "", "denied", "not allowed", 0, 0, null, null);
@@ -190,7 +202,6 @@ public sealed class McpHandler(
 
         // Every string argument is scanned first, whatever else is wrong with the call: a credential in a URL or a
         // query is a leak to fail the run for, not just a bad argument.
-        var scan = new SecretScan([token, credentials.ReaderKey!]);
         foreach (var (_, value) in args)
             if (value is JsonValue v && v.TryGetValue<string>(out var s) && scan.Contains(s)) return SecretDenied(claims, tool);
 
@@ -214,12 +225,15 @@ public sealed class McpHandler(
                 }
                 if (state.Searches >= claims.BudgetWebSearch) { Log(claims, tool, query, "denied", "budget", 0, 0, null, null); return Deny("the search budget for this run is used up"); }
 
+                // The intent is on disk before the reader hears of the call: an aborted or crashed call still leaves a line.
+                var searchId = Guid.NewGuid();
+                if (!Intent(claims, tool, query, searchId)) return Deny("the call could not be recorded, so it was not made");
                 state.Searches++;
                 var found = await reader.SearchAsync(query, count, ct);
-                if (found.Error is not null) { Log(claims, tool, query, "allowed", "reader: " + found.Error, 0, 0, null, null); return Deny("search failed: " + found.Error); }
+                if (found.Error is not null) { Log(claims, tool, query, "allowed", "reader: " + found.Error, 0, 0, null, null, callId: searchId); return Deny("search failed: " + found.Error); }
                 state.Grant(found.Hits.Select(h => h.Url));
                 var json = JsonSerializer.Serialize(found.Hits.Select(h => new { url = h.Url, title = h.Title, snippet = h.Snippet }));
-                Log(claims, tool, query, "allowed", null, 200, Encoding.UTF8.GetByteCount(json), null, null);
+                Log(claims, tool, query, "allowed", null, 200, Encoding.UTF8.GetByteCount(json), null, null, callId: searchId);
                 return Ok(json);
             }
             default: // web_fetch
@@ -241,15 +255,17 @@ public sealed class McpHandler(
                 }
                 if (scan.Contains(canonical)) return SecretDenied(claims, tool);
 
+                var fetchId = Guid.NewGuid();
+                if (!Intent(claims, tool, canonical, fetchId)) return Deny("the call could not be recorded, so it was not made");
                 state.Fetches++;
                 var page = await reader.FetchAsync(claims.Run, canonical, maxChars, ct);
-                if (page.Error is not null) { Log(claims, tool, canonical, "allowed", "reader: " + page.Error, page.Status, 0, null, null); return Deny("fetch failed: " + page.Error); }
+                if (page.Error is not null) { Log(claims, tool, canonical, "allowed", "reader: " + page.Error, page.Status, 0, null, null, callId: fetchId); return Deny("fetch failed: " + page.Error); }
 
                 var links = page.Links.Take(200).ToList();
                 state.Grant(links.Append(page.FinalUrl));
                 var sha = store.SaveText(claims.Container, page.Text);
                 var json = JsonSerializer.Serialize(new { finalUrl = page.FinalUrl, status = page.Status, contentType = page.ContentType, truncated = page.Truncated, text = page.Text, links });
-                Log(claims, tool, canonical, "allowed", null, page.Status, page.Text.Length, sha, page.FinalUrl);
+                Log(claims, tool, canonical, "allowed", null, page.Status, page.Text.Length, sha, page.FinalUrl, callId: fetchId);
                 return Ok(json);
             }
         }
@@ -262,11 +278,37 @@ public sealed class McpHandler(
         return Deny("that request contains a credential and was refused; this run will be failed");
     }
 
-    private void Log(ToolClaims c, string tool, string args, string verdict, string? reason, int status, int bytes, string? textSha, string? finalUrl, string? marker = null)
+    /// <summary>
+    /// Writes the intent line of a call that is about to reach the reader (same <c>callId</c> as its outcome line, verdict
+    /// <c>intent</c>). False when it could not be written: the call is then denied, never made unrecorded.
+    /// </summary>
+    private bool Intent(ToolClaims c, string tool, string args, Guid callId)
     {
         var line = JsonSerializer.Serialize(new
         {
-            callId = Guid.NewGuid().ToString("D"),
+            callId = callId.ToString("D"),
+            t = clock.GetUtcNow().ToString("O"),
+            run = c.Run,
+            container = c.Container,
+            card = c.Card,
+            project = c.Project,
+            tool = Clean(tool, 64),
+            args = Clean(args, 2048),
+            verdict = "intent",
+        });
+        try { store.AppendLog(c.Container, line); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogError(ex, "Could not write the call intent; the call is denied");
+            return false;
+        }
+    }
+
+    private void Log(ToolClaims c, string tool, string args, string verdict, string? reason, int status, int bytes, string? textSha, string? finalUrl, string? marker = null, Guid? callId = null)
+    {
+        var line = JsonSerializer.Serialize(new
+        {
+            callId = (callId ?? Guid.NewGuid()).ToString("D"),
             t = clock.GetUtcNow().ToString("O"),
             run = c.Run,
             container = c.Container,
@@ -283,7 +325,7 @@ public sealed class McpHandler(
             marker,
         });
         try { store.AppendLog(c.Container, line); }
-        catch (IOException ex) { logger.LogError(ex, "Could not write the call log"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { logger.LogError(ex, "Could not write the call log"); }
     }
 
     internal static string Clean(string? value, int max)

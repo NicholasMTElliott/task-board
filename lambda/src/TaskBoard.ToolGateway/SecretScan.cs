@@ -17,14 +17,30 @@ public sealed class SecretScan
     /// <param name="secrets">The strings that must never appear: the presented token and the gateway's own keys.</param>
     public SecretScan(IEnumerable<string> secrets)
     {
-        foreach (var s in secrets.Append(Prefix).Where(s => s.Length >= 8))
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var secret in secrets.Append(Prefix).Where(s => s.Length >= 8))
         {
-            var bytes = Encoding.UTF8.GetBytes(s);
-            _needles.Add((s, true));
-            _needles.Add((Convert.ToHexStringLower(bytes), true));
-            foreach (var form in Base64Forms(bytes))
-                _needles.Add((form, false));
+            AddForms(secret, seen);
+            // A credential can be split over several queries and so appear in pieces: its dot-separated segments (payload, mac)
+            // and overlapping windows of it are needles too. Any stretch of 47 or more characters holds a whole window.
+            foreach (var part in secret.Split('.').Where(p => p.Length >= 16)) AddForms(part, seen);
+            if (secret.Length >= WindowChars * 2)
+                for (var at = 0; at + WindowChars <= secret.Length; at += WindowStride)
+                    AddForms(secret.Substring(at, WindowChars), seen);
         }
+    }
+
+    private const int WindowChars = 32;
+    private const int WindowStride = 16;
+
+    private void AddForms(string s, HashSet<string> seen)
+    {
+        if (!seen.Add(s)) return;
+        var bytes = Encoding.UTF8.GetBytes(s);
+        _needles.Add((s, true));
+        _needles.Add((Convert.ToHexStringLower(bytes), true));
+        foreach (var form in Base64Forms(bytes))
+            _needles.Add((form, false));
     }
 
     /// <summary>True when <paramref name="text"/> (or a percent-decoded form of it) holds a secret.</summary>

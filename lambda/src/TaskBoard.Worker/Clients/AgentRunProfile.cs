@@ -222,6 +222,8 @@ public static class AgentRunProfile
                      protectedFile, ProtectedFile, Environment.GetEnvironmentVariable(TaskBoard.Board.DatabaseConnection.FileVariable),
                      Environment.GetEnvironmentVariable(ClaudeTokenFile.PathVariable),
                      Environment.GetEnvironmentVariable(ModelGatewayKey.PathVariable),
+                     Environment.GetEnvironmentVariable(ToolsKey.PathVariable),
+                     Environment.GetEnvironmentVariable("AIBOARD_WEB_READER_KEY_FILE"), // the reader key: only scripts and compose read it
                  })
         {
             if (string.IsNullOrWhiteSpace(file)) continue;

@@ -348,6 +348,50 @@ public class ToolRunTests : IDisposable
         Assert.DoesNotContain(context.EnvironmentVariables.Values, v => v.Contains("tool-token"));
     }
 
+    // ── the same for docker-claude-qwen (M3): an untrusted step on Qwen gets the plain folder, the prompt file and no extras ──
+
+    private DockerClaudeQwenAgentExecutor QwenExecutor() =>
+        new(Options.Create(new DockerClaudeQwenAgentOptions
+            {
+                AdditionalMounts = new Dictionary<string, DockerMount> { ["docs"] = new() { HostPath = "/host/docs", ContainerPath = "/docs", ReadOnly = true } },
+                PerformanceVolumes = ["node_modules"],
+            }),
+            Helpers.TestProject.Key, NullLogger<DockerClaudeQwenAgentExecutor>.Instance);
+
+    [Fact]
+    public void Qwen_DockerArgs_OfAnIsolatedWorkspace_MountNoExtras_AndOnlyTheRolesPromptFile()
+    {
+        var promptFile = Path.Combine(_dir, "system.md");
+        var context = new DockerMountContext(
+            [new DockerMount { HostPath = _isolated, ContainerPath = DockerMountBuilderBase.WorkspaceMountPoint }],
+            new Dictionary<string, string>(), [(_isolated, DockerMountBuilderBase.WorkspaceMountPoint)], []);
+        var args = QwenExecutor().BuildDockerArgumentList("c1", _dir, ["--print"], context, noRepo: true, hostPromptFile: promptFile);
+        var mounts = args.Where((a, i) => i > 0 && args[i - 1] == "-v").ToList();
+        Assert.Equal(2, mounts.Count);
+        Assert.EndsWith(":/workspace", mounts[0]);
+        Assert.EndsWith("/system.md:/mnt/aiboard/prompts/system.md:ro", mounts[1]);
+        Assert.DoesNotContain("/host/docs", string.Join(' ', args));
+        Assert.DoesNotContain("node_modules", string.Join(' ', args));
+
+        var normal = QwenExecutor().BuildDockerArgumentList("c1", _dir, ["--print"], context);
+        Assert.Contains("/host/docs:/docs:ro", normal);
+        Assert.Contains(normal, a => a.EndsWith(":/mnt/aiboard/prompts:ro", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Qwen_MountBuilder_OfAnIsolatedWorkspace_MountsTheFolderAlone_WithNoGitEnvironment()
+    {
+        var builder = new DockerClaudeQwenMountBuilder(NullLogger<DockerClaudeQwenMountBuilder>.Instance);
+        await using var context = await builder.BuildAsync(_isolated, new DockerClaudeQwenAgentOptions());
+        Assert.DoesNotContain(context.Mounts, m => m.ContainerPath.Contains(".git") || m.ContainerPath.StartsWith("/repo"));
+        Assert.Equal(DockerMountBuilderBase.WorkspaceMountPoint, context.Mounts[0].ContainerPath);
+        Assert.DoesNotContain(context.EnvironmentVariables.Keys, k => k.StartsWith("GIT_", StringComparison.Ordinal));
+        Assert.Contains("ANTHROPIC_BASE_URL", context.EnvironmentVariables.Keys);
+
+        await using var repo = await builder.BuildAsync(_repoWorkspace, new DockerClaudeQwenAgentOptions());
+        Assert.Contains("GIT_OPTIONAL_LOCKS", repo.EnvironmentVariables.Keys);
+    }
+
     [Fact]
     public async Task MountBuilder_OfARepoWorkspace_IsUnchanged()
     {

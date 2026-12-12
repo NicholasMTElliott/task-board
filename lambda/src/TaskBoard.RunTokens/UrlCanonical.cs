@@ -24,7 +24,8 @@ public static class UrlCanonical
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return null;
         if (uri.UserInfo.Length != 0) return null;
         if (uri.HostNameType != UriHostNameType.Dns) return null;
-        if (uri.Port != 80 && uri.Port != 443) return null;
+        // Only each scheme's own port: http on 80, https on 443. http://host:443 (plain text to the TLS port) and https://host:80 are refused.
+        if (uri.Port != (uri.Scheme == Uri.UriSchemeHttps ? 443 : 80)) return null;
 
         var host = uri.IdnHost.ToLowerInvariant();
         if (host.Length == 0 || host.EndsWith('.') || host.Contains("..", StringComparison.Ordinal)) return null;

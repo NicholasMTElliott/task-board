@@ -118,13 +118,16 @@ public sealed partial class ToolStore
     {
         var logPath = Container(container, ".jsonl");
         var log = File.Exists(logPath) ? File.ReadAllBytes(logPath) : [];
+        var truncated = false;
         if (log.Length > MaxLogExportBytes)
         {
-            // Keep the first lines (the start of the run matters most); drop a trailing partial line.
+            // Keep the first lines (the start of the run matters most); drop a trailing partial line. Said out loud (TRUNC).
             var cut = Array.LastIndexOf(log, (byte)'\n', MaxLogExportBytes - 1);
             log = cut < 0 ? [] : log[..(cut + 1)];
+            truncated = true;
         }
         WriteLine(output, "LOG " + Convert.ToBase64String(log));
+        if (truncated) WriteLine(output, "TRUNC");
 
         var dir = Container(container, ".d");
         if (Directory.Exists(dir))
@@ -147,30 +150,66 @@ public sealed partial class ToolStore
     /// <summary>Deletes the container's files (seeds, log, texts). Run counters stay until pruned.</summary>
     public void Ack(string container)
     {
+        // The tombstone first: from here on the container's token is refused, even if a copy of its seed list is still cached.
+        try { File.WriteAllText(Container(container, ".closed"), ""); } catch (IOException) { }
         TryDelete(Container(container, ".seeds"));
         TryDelete(Container(container, ".jsonl"));
         var dir = Container(container, ".d");
         try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch (IOException) { }
     }
 
-    /// <summary>Removes files older than <paramref name="maxAge"/> (runs never exported, finished run counters).</summary>
-    public int Prune(TimeSpan maxAge, DateTimeOffset now)
+    /// <summary>True once the container's files were collected and acknowledged: its token is no longer served.</summary>
+    public bool IsClosed(string container) => File.Exists(Container(container, ".closed"));
+
+    /// <summary>
+    /// Containers with a call log that nobody acknowledged and that has not been written for <paramref name="minAge"/> (their
+    /// run is over; a worker that died before collecting them). Oldest first.
+    /// </summary>
+    public IReadOnlyList<string> ListUnacked(TimeSpan minAge, DateTimeOffset now) =>
+        Directory.EnumerateFiles(_root, "*.jsonl")
+            .Where(f => now - new DateTimeOffset(File.GetLastWriteTimeUtc(f), TimeSpan.Zero) >= minAge)
+            .OrderBy(File.GetLastWriteTimeUtc)
+            .Select(f => Path.GetFileNameWithoutExtension(f))
+            .Where(ValidContainer)
+            .ToList();
+
+    /// <summary>
+    /// Removes files older than <paramref name="maxAge"/> (runs never collected, finished run counters) and tombstones older than
+    /// <paramref name="closedAge"/> (longer than any token lives). An in-memory run state goes only when its own files were pruned
+    /// and no call holds it.
+    /// </summary>
+    public int Prune(TimeSpan maxAge, DateTimeOffset now, TimeSpan? closedAge = null)
     {
         var removed = 0;
+        var prunedRuns = new HashSet<string>(StringComparer.Ordinal);
         foreach (var path in Directory.EnumerateFileSystemEntries(_root, "*", SearchOption.TopDirectoryOnly).Concat(Directory.EnumerateFiles(_runs)))
         {
             if (path == _runs) continue;
+            var limit = path.EndsWith(".closed", StringComparison.Ordinal) ? closedAge ?? TimeSpan.FromHours(6) : maxAge;
             var written = Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path) : File.GetLastWriteTimeUtc(path);
-            if (now - new DateTimeOffset(written, TimeSpan.Zero) < maxAge) continue;
+            if (now - new DateTimeOffset(written, TimeSpan.Zero) < limit) continue;
             try
             {
                 if (Directory.Exists(path)) Directory.Delete(path, true); else File.Delete(path);
                 removed++;
+                if (string.Equals(Path.GetDirectoryName(path), _runs, StringComparison.Ordinal) && RunOf(path) is { Length: > 0 } run)
+                    prunedRuns.Add(run);
             }
             catch (IOException) { }
         }
-        _states.Clear();
+        foreach (var run in prunedRuns)
+            if (_states.TryGetValue(run, out var state) && state.Gate.CurrentCount == 1) // a held gate = a call is in flight: keep it
+                _states.TryRemove(run, out _);
         return removed;
+    }
+
+    // runs/{run}.state or runs/{run}.grants -> {run} (a run id may itself contain dots).
+    private static string RunOf(string path)
+    {
+        var name = Path.GetFileName(path);
+        foreach (var suffix in new[] { ".state", ".grants" })
+            if (name.EndsWith(suffix, StringComparison.Ordinal)) return name[..^suffix.Length];
+        return "";
     }
 
     private static void TryDelete(string path)
@@ -201,7 +240,7 @@ public sealed class RunState
     public HashSet<string> Grants { get; } = new(StringComparer.Ordinal);
 
     /// <summary>Containers whose seed list was checked against their token's seedsSha, with the seeds that passed.</summary>
-    public Dictionary<string, HashSet<string>> Seeds { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, HashSet<string>> Seeds { get; } = new(StringComparer.Ordinal);
 
     private RunState(string statePath, string grantsPath) { _statePath = statePath; _grantsPath = grantsPath; }
 
