@@ -305,35 +305,26 @@ public class DockerClaudeMountBuilderTests : IDisposable
             m => m.ContainerPath == DockerMountBuilderBase.BaseGitMountPoint);
     }
 
-    // ── BuildAsync — Claude config mount (P3-b: a throwaway synthetic ~/.claude, never the host's) ──
+    // ── BuildAsync — no Claude config mount (the agent profile gives ~/.claude a tmpfs; never the host's folder) ──
 
     [Fact]
-    public async Task BuildAsync_Always_MountsASyntheticClaudeConfig_NotTheHostLogin()
+    public async Task BuildAsync_Always_MountsNothingAtTheClaudeConfig_NotTheHostLogin()
     {
         await using var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
 
-        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
-        // RW: the CLI creates session-env/ at runtime. The directory is a per-run throwaway.
-        Assert.False(config.ReadOnly);
-        Assert.Contains("aiboard-claude-config-", config.HostPath);
-        var dir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
-        Assert.Equal(["settings.json"], Directory.GetFileSystemEntries(dir).Select(Path.GetFileName).ToArray());
-        Assert.Contains("hasCompletedOnboarding", File.ReadAllText(Path.Combine(dir, "settings.json")));
-        // Nothing of the host's ~/.claude.json is ever staged.
+        // A bind-mounted host folder at ~/.claude would belong to the worker's uid and the Bash tool could not create session-env
+        // in it on a Linux host (EACCES). The folder is a tmpfs of the profile; the settings are an inline --settings argument.
+        Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.StartsWith(DockerClaudeMountBuilder.ClaudeConfigMountPoint, StringComparison.Ordinal));
         Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.EndsWith(".claude.json", StringComparison.Ordinal));
+        Assert.Equal("/home/agent", ctx.EnvironmentVariables["HOME"]);
     }
 
     [Fact]
-    public async Task BuildAsync_ConfigDirectory_IsDeletedOnDispose()
+    public async Task BuildAsync_StagesNoConfigDirectoryOnTheHost()
     {
-        var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
-        var dir = ctx.Mounts.First(m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint)
-            .HostPath.Replace('/', Path.DirectorySeparatorChar);
-        Assert.True(Directory.Exists(dir));
-
-        await ctx.DisposeAsync();
-
-        Assert.False(Directory.Exists(dir));
+        var before = Directory.GetDirectories(Path.GetTempPath(), "aiboard-claude-config-*").Length;
+        await using var ctx = await Builder.BuildAsync(_tempDir, new DockerClaudeAgentOptions(), CancellationToken.None);
+        Assert.Equal(before, Directory.GetDirectories(Path.GetTempPath(), "aiboard-claude-config-*").Length);
     }
 
     [Fact]

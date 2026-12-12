@@ -52,23 +52,24 @@ public class DockerClaudeQwenMountBuilderTests : IDisposable
             new DockerClaudeQwenAgentOptions(),
             cancellationToken: CancellationToken.None);
 
+        // Only two FILES are bound into ~/.claude (a tmpfs of the agent profile), read-only; never the folder.
         var claudeMounts = ctx.Mounts
-            .Where(m => m.ContainerPath == DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint)
+            .Where(m => m.ContainerPath.StartsWith(DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint, StringComparison.Ordinal))
             .ToList();
 
-        Assert.Single(claudeMounts);
-        // The host path must be inside the OS temp directory — that's the
-        // synthetic staging dir owned by the mount context (cleaned up on
-        // disposal). Anything else (most importantly the user's real
-        // ~/.claude) would leak Anthropic credentials into a Qwen-target run.
+        Assert.Equal(
+            [DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint + "/credentials.json", DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint + "/settings.json"],
+            claudeMounts.Select(m => m.ContainerPath).OrderBy(p => p, StringComparer.Ordinal).ToArray());
+        Assert.All(claudeMounts, m => Assert.True(m.ReadOnly));
+        // The host paths must be inside the OS temp directory — the synthetic staging dir owned by the mount context (cleaned up
+        // on disposal). Anything else (most importantly the user's real ~/.claude) would leak Anthropic credentials into a
+        // Qwen-target run. The directory leaf is one of OUR staging dirs, aiboard-cq-claude-{guid}.
         var tempDirRoot = Path.GetTempPath().Replace('\\', '/').TrimEnd('/');
-        Assert.StartsWith(tempDirRoot, claudeMounts[0].HostPath,
-            StringComparison.OrdinalIgnoreCase);
-
-        // And the directory leaf must look like one of OUR staging dirs — the
-        // builder names them aiboard-cq-claude-{guid}.
-        Assert.Contains("aiboard-cq-claude-", claudeMounts[0].HostPath,
-            StringComparison.Ordinal);
+        Assert.All(claudeMounts, m =>
+        {
+            Assert.StartsWith(tempDirRoot, m.HostPath, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("aiboard-cq-claude-", m.HostPath, StringComparison.Ordinal);
+        });
     }
 
     [Fact]
@@ -81,11 +82,11 @@ public class DockerClaudeQwenMountBuilderTests : IDisposable
             new DockerClaudeQwenAgentOptions(),
             cancellationToken: CancellationToken.None);
 
-        var claudeMount = ctx.Mounts.Single(
-            m => m.ContainerPath == DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint);
+        var settingsMount = ctx.Mounts.Single(
+            m => m.ContainerPath == DockerClaudeQwenMountBuilder.ClaudeConfigMountPoint + "/settings.json");
 
         // Mount HostPath uses forward slashes for Docker; convert back for filesystem ops.
-        var hostDir = claudeMount.HostPath.Replace('/', Path.DirectorySeparatorChar);
+        var hostDir = Path.GetDirectoryName(settingsMount.HostPath.Replace('/', Path.DirectorySeparatorChar))!;
 
         Assert.True(File.Exists(Path.Combine(hostDir, "settings.json")),
             "Synthetic settings.json missing");

@@ -92,23 +92,21 @@ public class DockerClaudeMountBuilderTokenTests : IDisposable
 
         Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains("host-claude"));
         Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.EndsWith(".claude.json"));
-        // The one config mount is a synthetic staged dir.
-        var config = Assert.Single(ctx.Mounts, m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
-        Assert.False(config.ReadOnly);
+        // No config mount at all: ~/.claude is a tmpfs of the profile (a host folder there fails with EACCES on Linux).
+        Assert.DoesNotContain(ctx.Mounts, m => m.ContainerPath.StartsWith(DockerClaudeMountBuilder.ClaudeConfigMountPoint, StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task Run_SyntheticConfigDirHasOnboardingAndNoCredentialsFile()
+    public async Task Run_NoConfigFileHoldsTheTokenOrAHostLogin_AndOnboardingIsAnInlineSetting()
     {
         await using var ctx = await _builder.BuildAsync(_worktree, Options(), CancellationToken.None, Run());
 
-        var config = ctx.Mounts.Single(m => m.ContainerPath == DockerClaudeMountBuilder.ClaudeConfigMountPoint);
-        var hostDir = config.HostPath.Replace('/', Path.DirectorySeparatorChar);
-        Assert.True(File.Exists(Path.Combine(hostDir, "settings.json")));
-        Assert.Contains("hasCompletedOnboarding", File.ReadAllText(Path.Combine(hostDir, "settings.json")));
-        Assert.False(File.Exists(Path.Combine(hostDir, "credentials.json")));
-        Assert.DoesNotContain(Directory.EnumerateFiles(hostDir, "*", SearchOption.AllDirectories),
-            f => File.ReadAllText(f).Contains(_value) || File.ReadAllText(f).Contains("fake-host-login"));
+        // Nothing but the workspace mounts (and no staged claude config folder) carries a credential file.
+        Assert.DoesNotContain(ctx.Mounts, m => m.HostPath.Contains("aiboard-claude-config-"));
+        Assert.Contains("hasCompletedOnboarding", DockerClaudeAgentExecutor.ClaudeSettingsJson);
+        using var settings = System.Text.Json.JsonDocument.Parse(DockerClaudeAgentExecutor.ClaudeSettingsJson);
+        Assert.True(settings.RootElement.GetProperty("hasCompletedOnboarding").GetBoolean());
+        Assert.DoesNotContain(_value, DockerClaudeAgentExecutor.ClaudeSettingsJson);
     }
 
     [Fact]

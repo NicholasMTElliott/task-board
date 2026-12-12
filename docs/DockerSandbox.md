@@ -333,7 +333,7 @@ If the gateway is down, unhealthy (it is healthy only with a valid `claude.env` 
 
 The worker writes a small file in a private per-run folder under `%LOCALAPPDATA%\aiboard\run-secrets` with two lines: `CLAUDE_CODE_OAUTH_TOKEN=<run token>` and `ANTHROPIC_BASE_URL=http://model-gw:8080`. Docker reads that file with `--env-file`. Neither is ever on a command line. The worker deletes the folder when the run ends, and removes leftovers older than the hard timeout plus an hour at the next start. The CLI accepts any string as its token and sends it as the bearer, which is why this works (the spike, `spikes/p3-b/results.md`).
 
-The container gets no copy of `~/.claude` and no `.claude.json`: a blank config folder instead. Your host-level Claude settings, `CLAUDE.md` and skills do not reach the container. Project files in the repo still do. The proxy bypass (`NO_PROXY`) lists `model-gw`, so the CLI reaches the gateway directly on the internal network.
+The container gets no copy of `~/.claude` and no `.claude.json`: `~/.claude` is a small in-memory folder (a tmpfs) that belongs to the agent user, so the Claude CLI and its Bash tool can write their session files there on any host, Linux included (a folder mounted from the host would belong to the worker's user and be refused). Onboarding is switched off by an inline `--settings` argument. Your host-level Claude settings, `CLAUDE.md` and skills do not reach the container. Project files in the repo still do. The proxy bypass (`NO_PROXY`) lists `model-gw`, so the CLI reaches the gateway directly on the internal network.
 
 ### What the worker does to keep secrets out of your data
 

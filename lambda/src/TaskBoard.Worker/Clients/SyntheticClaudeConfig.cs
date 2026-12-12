@@ -4,8 +4,9 @@ namespace TaskBoard.Worker.Clients;
 
 /// <summary>
 /// Stages a throwaway per-run <c>~/.claude</c> directory for a container: a <c>settings.json</c>
-/// (onboarding already done) and, optionally, a <c>credentials.json</c>. Shared by the Qwen builder
-/// (dummy credentials) and the Claude builder in token mode (no credentials file at all).
+/// (onboarding already done) and, optionally, a <c>credentials.json</c>. Used by the Qwen builder (dummy credentials), which binds
+/// the two FILES read-only into the agent's tmpfs <c>~/.claude</c> (never the folder: a host folder there fails for the agent's uid on
+/// Linux). The Claude builder mounts no config; it passes <c>--settings</c> inline.
 /// The caller adds the returned directory to the mount context's temp dirs.
 /// </summary>
 internal static class SyntheticClaudeConfig

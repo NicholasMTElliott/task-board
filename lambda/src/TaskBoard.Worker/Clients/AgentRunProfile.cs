@@ -58,6 +58,9 @@ public static class AgentRunProfile
     /// <summary>Size of the Codex <c>~/.codex</c> tmpfs (credential files are bound inside it).</summary>
     public const string CodexHomeSize = "64m";
 
+    /// <summary>Size of the Claude <c>~/.claude</c> tmpfs (session-env and CLI state).</summary>
+    public const string ClaudeConfigSize = "64m";
+
     /// <summary>The <c>docker run</c> flags of the profile, in the order they must appear.</summary>
     public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, bool withTools = false)
     {
@@ -79,6 +82,11 @@ public static class AgentRunProfile
         };
         if (kind == AgentKind.Codex)
             args.AddRange(["--tmpfs", $"{HomeDir}/.codex:rw,nosuid,nodev,size={CodexHomeSize},{owner}"]);
+        // The Claude CLI writes ~/.claude/session-env (the Bash tool) and caches there. A bind-mounted host folder would belong to the
+        // worker's uid, not the agent's, so on a Linux host that write fails (EACCES). Its own tmpfs, owned by the agent, avoids it
+        // and never lets a host user plant hooks or settings there. Qwen's two config files are bound read-only inside it.
+        if (kind is AgentKind.Claude or AgentKind.ClaudeQwen)
+            args.AddRange(["--tmpfs", $"{HomeDir}/.claude:rw,nosuid,nodev,size={ClaudeConfigSize},{owner}"]);
 
         args.AddRange([
             "--pids-limit", o.PidsLimit.ToString(CultureInfo.InvariantCulture),

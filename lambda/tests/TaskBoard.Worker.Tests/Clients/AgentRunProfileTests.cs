@@ -72,6 +72,10 @@ public class AgentRunProfileTests
     public void Codex_GetsTheExtraCodexTmpfs_OthersDoNot()
     {
         Assert.Contains("/home/agent/.codex:rw,nosuid,nodev,size=64m,uid=1000,gid=1000", Flags(AgentKind.Codex));
+        // ~/.claude is a tmpfs owned by the agent for both Claude kinds (a bind-mounted host folder fails with EACCES on Linux); Codex has none.
+        Assert.Contains("/home/agent/.claude:rw,nosuid,nodev,size=64m,uid=1000,gid=1000", Flags(AgentKind.Claude));
+        Assert.Contains("/home/agent/.claude:rw,nosuid,nodev,size=64m,uid=1000,gid=1000", Flags(AgentKind.ClaudeQwen));
+        Assert.DoesNotContain(Flags(AgentKind.Codex), a => a.Contains(".claude"));
         Assert.DoesNotContain(Flags(AgentKind.Claude), a => a.Contains(".codex"));
         Assert.DoesNotContain(Flags(AgentKind.ClaudeQwen), a => a.Contains(".codex"));
     }
