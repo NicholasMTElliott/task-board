@@ -214,10 +214,10 @@ public sealed class WorkflowColumns
         Dictionary<string, QuotaRole> roles, string? mergeRole)
     {
         var list = new List<TaskBoard.Board.Quota.QuotaRoleSpec>();
-        void Simple(string? key)
+        void Simple(string? key, string use = "main")
         {
             if (key is null || !roles.TryGetValue(key, out var r)) return;
-            list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(key, r.Family is null ? [] : [r.Family], r.Policy, r.FallbackFamilies));
+            list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(key, r.Family is null ? [] : [r.Family], r.Policy, r.FallbackFamilies, Use: use));
         }
         static string? Str(JsonElement e, string name) =>
             e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -233,16 +233,17 @@ public sealed class WorkflowColumns
                 chains.Add((legacy, step.TryGetProperty("evaluator", out var le) ? le : default));
             if (chains.Count > 0)
             {
-                var families = chains.SelectMany(c => c.Candidates).Select(c => TaskBoard.Board.Quota.QuotaFamily.Of(Str(c, "provider")))
-                    .Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
-                list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(Str(step, "role") ?? "", families, TaskBoard.Board.Quota.QuotaPolicy.Wait, [], Chain: true));
-                foreach (var c in chains) Simple(Str(c.Evaluator, "role"));
+                var candidateFamilies = chains.SelectMany(c => c.Candidates).Select(c => TaskBoard.Board.Quota.QuotaFamily.Of(Str(c, "provider"))).ToList();
+                var families = candidateFamilies.Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
+                list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(Str(step, "role") ?? "", families, TaskBoard.Board.Quota.QuotaPolicy.Wait, [],
+                    Chain: true, QuotaFree: candidateFamilies.Any(f => f is null)));
+                foreach (var c in chains) Simple(Str(c.Evaluator, "role"), "evaluator");
             }
             else Simple(Str(step, "role"));
         }
         if (state.TryGetProperty("gateCheck", out var gc)) Simple(Str(gc, "role"));
         foreach (var opt in Items(state, "optionalSteps")) Simple(Str(opt, "role"));
-        if (string.Equals(gate, "system_merge", StringComparison.OrdinalIgnoreCase)) Simple(mergeRole);
+        if (string.Equals(gate, "system_merge", StringComparison.OrdinalIgnoreCase)) Simple(mergeRole, "merge");
         return new TaskBoard.Board.Quota.QuotaStateSpec(stateName, list);
     }
 

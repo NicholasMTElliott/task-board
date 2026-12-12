@@ -13,12 +13,12 @@ public static class QuotaSpecs
     {
         var roles = new List<QuotaRoleSpec>();
 
-        void AddRole(string roleKey)
+        void AddRole(string roleKey, string use = "main")
         {
             if (!config.Roles.TryGetValue(roleKey, out var role)) return;
             var family = QuotaFamily.Of(role.Provider);
             roles.Add(new QuotaRoleSpec(roleKey, family is null ? [] : [family], role.EffectiveOnQuotaOut,
-                (role.Fallbacks ?? []).Select(f => QuotaFamily.Of(f.Provider)).ToList()));
+                (role.Fallbacks ?? []).Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use));
         }
 
         foreach (var step in state.Steps ?? [])
@@ -27,11 +27,13 @@ public static class QuotaSpecs
             if (slots.Count > 0)
             {
                 // Slots and candidates are their own fallback: held only when every family in the chain is out.
-                var families = slots.SelectMany(s => s.Candidates).Select(c => QuotaFamily.Of(c.Provider))
-                    .Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
-                roles.Add(new QuotaRoleSpec(step.Role, families, QuotaPolicy.Wait, [], Chain: true));
+                var candidateFamilies = slots.SelectMany(s => s.Candidates).Select(c => QuotaFamily.Of(c.Provider)).ToList();
+                var families = candidateFamilies.Where(f => f is not null).Select(f => f!).Distinct(StringComparer.Ordinal).ToList();
+                // A candidate on a provider with no quota (a local model) can always run: the chain is never held.
+                roles.Add(new QuotaRoleSpec(step.Role, families, QuotaPolicy.Wait, [], Chain: true,
+                    QuotaFree: candidateFamilies.Any(f => f is null)));
                 foreach (var ev in slots.Select(s => s.Evaluator).Where(e => e is not null))
-                    AddRole(ev!.Role);
+                    AddRole(ev!.Role, "evaluator");
             }
             else AddRole(step.Role);
         }
@@ -40,7 +42,7 @@ public static class QuotaSpecs
         foreach (var opt in state.OptionalSteps ?? []) AddRole(opt.Role);
         if (string.Equals(state.GateType, GateTypes.SystemMerge, StringComparison.OrdinalIgnoreCase)
             && config.MergeResolution is { } merge)
-            AddRole(merge.Role);
+            AddRole(merge.Role, "merge");
 
         return new QuotaStateSpec(state.Name, roles);
     }

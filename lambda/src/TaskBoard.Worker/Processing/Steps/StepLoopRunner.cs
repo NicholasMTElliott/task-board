@@ -73,7 +73,7 @@ public sealed partial class StepLoopRunner(
         {
             role = swap.Role;
             await _events.AddAsync(new CardEvent(cardId, CardEventKind.Run,
-                AgentRunner.SubstitutionText(roleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
+                AgentRunner.SubstitutionPlanText(roleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
                 State: state.Name, Outcome: "substituted",
                 Data: new Dictionary<string, string>
                 {

@@ -363,7 +363,8 @@ export function rankForOwner(cards: CardSummary[]): CardSummary[] {
  */
 export function resetStamp(iso: string, now: Date = new Date(serverNow())): string {
   const d = new Date(iso);
-  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+  // h23, not hour12:false: some locales print midnight as "24:00" with the latter.
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (d.toDateString() === now.toDateString()) return time;
   // Fixed order, whatever the locale: "Mon 14 Dec, 09:00".
   const part = (type: Intl.DateTimeFormatPartTypes) =>

@@ -23,6 +23,18 @@
       ],
       "transitions": { "COMPLETE": "Designed" }
     },
+    "Ready for Mixed": {
+      "name": "Ready for Mixed",
+      "gateType": "agent_run",
+      "steps": [
+        {
+          "name": "mixed", "role": "se3", "taskPrompt": "x",
+          "candidates": [ { "provider": "docker-claude-cli" }, { "provider": "docker-claude-qwen" } ],
+          "evaluator": { "role": "judge", "taskPrompt": "x" }
+        }
+      ],
+      "transitions": { "COMPLETE": "Designed" }
+    },
     "Ready for Local": {
       "name": "Ready for Local",
       "gateType": "agent_run",
@@ -44,6 +56,7 @@
       "fallbacks": [ { "provider": "docker-claude-qwen", "model": "qwen" } ]
     },
     "se2": { "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli" },
+    "se3": { "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli" },
     "judge": { "model": "gpt-5.5", "systemPrompt": "x", "provider": "docker-codex" },
     "local": { "model": "qwen", "systemPrompt": "x", "provider": "docker-claude-qwen" },
     "merger": { "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli" }

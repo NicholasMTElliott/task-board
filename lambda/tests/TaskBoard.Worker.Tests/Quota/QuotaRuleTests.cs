@@ -13,16 +13,17 @@ public class QuotaRuleTests
     internal static readonly string[] ParityExpected =
     [
         "Backlog:",
-        "Ready for Design:se|claude|ask|codex|S;gate|claude|wait|codex|S;sec_role|claude|substitute|-|S",
-        "Ready for Build:se2|claude,codex|wait||C;judge|codex|wait||S",
-        "Ready for Local:local||wait||S",
-        "Approved:merger|claude|wait||S",
+        "Ready for Design:se|claude|ask|codex|S|main;gate|claude|wait|codex|S|main;sec_role|claude|substitute|-|S|main",
+        "Ready for Build:se2|claude,codex|wait||C|main;judge|codex|wait||S|evaluator",
+        "Ready for Mixed:se3|claude|wait||CQ|main;judge|codex|wait||S|evaluator",
+        "Ready for Local:local||wait||S|main",
+        "Approved:merger|claude|wait||S|merge",
         "Designed:",
         "Done:",
     ];
 
     internal static string Describe(QuotaStateSpec spec) => spec.StateName + ":" + string.Join(";", spec.Roles.Select(r =>
-        $"{r.Name}|{string.Join(",", r.Families)}|{r.Policy}|{string.Join(",", r.FallbackFamilies.Select(f => f ?? "-"))}|{(r.Chain ? "C" : "S")}"));
+        $"{r.Name}|{string.Join(",", r.Families)}|{r.Policy}|{string.Join(",", r.FallbackFamilies.Select(f => f ?? "-"))}|{(r.Chain ? (r.QuotaFree ? "CQ" : "C") : "S")}|{r.Use}"));
 
     [Fact]
     public void WorkerSpec_ForTheParityWorkflow_IsTheExpectedOne()

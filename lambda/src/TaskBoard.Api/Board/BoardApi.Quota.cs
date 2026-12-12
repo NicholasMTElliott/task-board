@@ -129,7 +129,7 @@ public static partial class BoardApi
                 await new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, user)).AddAsync(
                     new TaskBoard.Board.Events.CardEvent(id, TaskBoard.Board.Events.CardEventKind.Run, what,
                         State: stateName, Outcome: "quota_decision",
-                        Data: new Dictionary<string, string> { ["choice"] = req.Choice, ["family"] = wait.Family }), ct);
+                        Data: new Dictionary<string, string> { ["choice"] = req.Choice, ["family"] = wait.Family, ["by_owner"] = "true" }), ct);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

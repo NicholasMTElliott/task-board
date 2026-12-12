@@ -38,10 +38,14 @@ public sealed class QuotaTrackingExecutor(
     string family,
     PgHarnessQuota store,
     QuotaAccounts accounts,
-    ILogger logger) : IAgentExecutor
+    ILogger logger,
+    TimeSpan? probeLease = null) : IAgentExecutor
 {
-    /// <summary>How long a probe run keeps the slot: the longest a run may take plus a margin.</summary>
-    public static readonly TimeSpan ProbeCallLease = TimeSpan.FromMinutes(130);
+    /// <summary>Default probe lease when the executor's own timeout is not known: the default hard cap (2 h) plus a margin.</summary>
+    public static readonly TimeSpan DefaultProbeLease = TimeSpan.FromMinutes(130);
+
+    /// <summary>How long a probe run keeps the slot: the executor's hard timeout plus a margin (set by the resolver from its options).</summary>
+    public TimeSpan ProbeCallLease { get; } = probeLease ?? DefaultProbeLease;
 
     private static readonly TimeSpan StoreTimeout = TimeSpan.FromSeconds(10);
 
@@ -74,7 +78,12 @@ public sealed class QuotaTrackingExecutor(
             throw;
         }
 
-        await SafeAsync("clear the account", ct => store.ClearAsync(family, account, episode, ct));
+        // Only a real answer clears the account. An ERROR result is not proof the provider answered (a gateway 403/404 comes back
+        // in-band as one), so it only gives a held probe slot back and the next card probes again.
+        if (result.Outcome != AgentOutcome.ERROR)
+            await SafeAsync("clear the account", ct => store.ClearAsync(family, account, episode, ct));
+        else if (episode is { } slot)
+            await SafeAsync("release the probe", ct => store.ReleaseProbeAsync(family, account, slot, ct));
         return result;
     }
 

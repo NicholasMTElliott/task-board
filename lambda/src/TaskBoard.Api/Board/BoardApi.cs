@@ -364,7 +364,10 @@ public static partial class BoardApi
         var events = new TaskBoard.Board.Events.PgCardEvents(db, Opts(project, null));
         var records = await events.ListAsync(cardId, ct);
         foreach (var e in records)
-            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt, true, e.Id, e.State, e.Outcome, e.Untrusted)));
+            // An event the API wrote for the signed-in owner (a quota decision) is theirs, not an agent's, but is not a comment:
+            // a comment would change the rerun hash of every cached step (only board_comment feeds it).
+            rows.Add((e.CreatedAt, 0, e.Id, new HistoryEntryDto(e.Kind, e.Step, e.Author, e.Body, e.CreatedAt,
+                e.Data.GetValueOrDefault("by_owner") != "true", e.Id, e.State, e.Outcome, e.Untrusted)));
         return (rows.OrderBy(x => x.At).ThenBy(x => x.Source).ThenBy(x => x.Id).Select(x => x.Entry).ToList(), records);
     }
 

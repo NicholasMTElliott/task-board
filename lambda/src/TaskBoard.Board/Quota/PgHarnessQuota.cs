@@ -6,7 +6,7 @@ namespace TaskBoard.Board.Quota;
 /// <summary>The row <see cref="QuotaMarkRule"/> starts from; null when the account has none.</summary>
 public sealed record QuotaRow(
     string State, DateTime? OutSinceUtc, DateTime? ResetsAtUtc, DateTime? NextProbeUtc, int ProbeCount,
-    DateTime UpdatedAtUtc, string? LimitType);
+    DateTime UpdatedAtUtc, string? LimitType, DateTime? TryNowPrevProbeUtc = null);
 
 /// <summary>What a mark writes.</summary>
 public sealed record QuotaMark(
@@ -46,6 +46,15 @@ public static class QuotaMarkRule
         var type = signalType ?? existing.LimitType;
         var exReset = existing.ResetsAtUtc is { } x && x > now ? x : (DateTime?)null;
         var probeOpen = existing.NextProbeUtc is { } np && np <= now;
+
+        if (probeOpen && existing.TryNowPrevProbeUtc is { } prev && prev > now)
+        {
+            // A failed "Try now" probe: the owner asked for an extra try, so the schedule they had comes back unchanged (and the
+            // count stays). A later reset in the signal still wins.
+            if (reset is { } later && (exReset is null || later > exReset) && later + ProbeDelayAfterReset > prev)
+                return new QuotaMark(existing.OutSinceUtc ?? now, later, type, later + ProbeDelayAfterReset, existing.ProbeCount);
+            return new QuotaMark(existing.OutSinceUtc ?? now, existing.ResetsAtUtc is { } rs && rs > now ? rs : reset, type, prev, existing.ProbeCount);
+        }
 
         if (probeOpen)
         {
@@ -120,7 +129,8 @@ public class PgHarnessQuota(NpgsqlDataSource db)
         DateTime now;
         await using (var get = new NpgsqlCommand(
             """
-            SELECT now(), q.state, q.out_since_utc, q.resets_at_utc, q.next_probe_utc, q.probe_count, q.updated_at_utc, q.limit_type
+            SELECT now(), q.state, q.out_since_utc, q.resets_at_utc, q.next_probe_utc, q.probe_count, q.updated_at_utc, q.limit_type,
+                   q.try_now_prev_probe_utc
             FROM (SELECT 1) one
             LEFT JOIN harness_quota q ON q.provider = $1 AND q.account_key = $2
             """, conn, tx))
@@ -132,7 +142,7 @@ public class PgHarnessQuota(NpgsqlDataSource db)
             now = DateTime.SpecifyKind(r.GetDateTime(0), DateTimeKind.Utc);
             if (!r.IsDBNull(1))
                 existing = new QuotaRow(r.GetString(1), Utc(r, 2), Utc(r, 3), Utc(r, 4), r.GetInt32(5), Utc(r, 6)!.Value,
-                    r.IsDBNull(7) ? null : r.GetString(7));
+                    r.IsDBNull(7) ? null : r.GetString(7), Utc(r, 8));
         }
 
         var mark = QuotaMarkRule.Compute(existing, now, resetsAtUtc, limitType);
@@ -144,7 +154,7 @@ public class PgHarnessQuota(NpgsqlDataSource db)
             ON CONFLICT (provider, account_key) DO UPDATE SET
                 state = 'out', out_since_utc = EXCLUDED.out_since_utc, resets_at_utc = EXCLUDED.resets_at_utc,
                 limit_type = EXCLUDED.limit_type, next_probe_utc = EXCLUDED.next_probe_utc, probe_until_utc = NULL,
-                probe_count = EXCLUDED.probe_count, last_message = EXCLUDED.last_message, updated_at_utc = now()
+                try_now_prev_probe_utc = NULL, probe_count = EXCLUDED.probe_count, last_message = EXCLUDED.last_message, updated_at_utc = now()
             """, conn, tx))
         {
             up.Parameters.AddWithValue(family);
@@ -173,7 +183,7 @@ public class PgHarnessQuota(NpgsqlDataSource db)
         await using var cmd = db.CreateCommand(
             """
             UPDATE harness_quota SET state = 'ok', out_since_utc = NULL, resets_at_utc = NULL, limit_type = NULL,
-                   next_probe_utc = NULL, probe_until_utc = NULL, updated_at_utc = now()
+                   next_probe_utc = NULL, probe_until_utc = NULL, try_now_prev_probe_utc = NULL, updated_at_utc = now()
             WHERE provider = $1 AND account_key = $2 AND state = 'out'
               AND (($3::timestamptz IS NOT NULL AND out_since_utc = $3::timestamptz)
                    OR ($3::timestamptz IS NULL AND next_probe_utc IS NOT NULL AND next_probe_utc <= now()))
@@ -208,7 +218,8 @@ public class PgHarnessQuota(NpgsqlDataSource db)
     public virtual async Task ExtendProbeAsync(string family, string account, DateTime episodeUtc, TimeSpan lease, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "UPDATE harness_quota SET probe_until_utc = now() + $3 WHERE provider = $1 AND account_key = $2 AND state = 'out' AND out_since_utc = $4");
+            // Only a slot this run still holds: an expired lease (another run may have taken it since) is never revived.
+            "UPDATE harness_quota SET probe_until_utc = now() + $3 WHERE provider = $1 AND account_key = $2 AND state = 'out' AND out_since_utc = $4 AND probe_until_utc IS NOT NULL AND probe_until_utc > now()");
         cmd.Parameters.AddWithValue(family);
         cmd.Parameters.AddWithValue(account);
         cmd.Parameters.AddWithValue(lease);
@@ -233,7 +244,8 @@ public class PgHarnessQuota(NpgsqlDataSource db)
     public virtual async Task<bool> TryNowAsync(string family, string account, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
-            "UPDATE harness_quota SET next_probe_utc = now() WHERE provider = $1 AND account_key = $2 AND state = 'out' AND (next_probe_utc IS NULL OR next_probe_utc > now())");
+            // The earlier schedule is kept: a failed Try-now probe puts it back (QuotaMarkRule), so an extra try costs nothing.
+            "UPDATE harness_quota SET try_now_prev_probe_utc = next_probe_utc, next_probe_utc = now() WHERE provider = $1 AND account_key = $2 AND state = 'out' AND (next_probe_utc IS NULL OR next_probe_utc > now())");
         cmd.Parameters.AddWithValue(family);
         cmd.Parameters.AddWithValue(account);
         return await cmd.ExecuteNonQueryAsync(ct) == 1;

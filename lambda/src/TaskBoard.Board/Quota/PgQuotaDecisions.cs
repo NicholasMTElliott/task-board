@@ -40,22 +40,43 @@ public class PgQuotaDecisions(NpgsqlDataSource db)
     /// </summary>
     public virtual async Task<bool> ConsumeAsync(long decisionId, long cardId, string claimToken, string runId, CancellationToken ct)
     {
+        // The claim must be live AND on the same column visit the owner decided in: the card is still in the column it was
+        // claimed in, and entered it when the decision says. A card moved away and back is a new visit.
         await using var cmd = db.CreateCommand(
             """
             UPDATE card_quota_decision d SET consumed_at_utc = now(), consumed_run_id = $4
+            FROM board_card c
             WHERE d.decision_id = $1 AND d.card_id = $2 AND d.consumed_at_utc IS NULL
-              AND EXISTS (SELECT 1 FROM board_card c WHERE c.card_id = $2 AND c.claim_token = $3 AND c.claim_expires_utc > now())
+              AND c.card_id = d.card_id AND c.claim_token = $3 AND c.claim_expires_utc > now()
+              AND c.claimed_column = c.column_name AND c.column_entered_utc = d.column_entered_utc
             """);
         cmd.Parameters.AddWithValue(decisionId);
         cmd.Parameters.AddWithValue(cardId);
         cmd.Parameters.AddWithValue(claimToken);
         cmd.Parameters.AddWithValue(runId);
-        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) return false;
+
+        // Older unconsumed rows of the card are superseded by this one: they can never apply again.
+        await using var older = db.CreateCommand(
+            "UPDATE card_quota_decision SET consumed_at_utc = now(), consumed_run_id = $3 WHERE card_id = $1 AND consumed_at_utc IS NULL AND decision_id < $2");
+        older.Parameters.AddWithValue(cardId);
+        older.Parameters.AddWithValue(decisionId);
+        older.Parameters.AddWithValue(runId + " (superseded)");
+        await older.ExecuteNonQueryAsync(ct);
+        return true;
     }
 
     public virtual async Task<long> AddAsync(string project, long cardId, string stateName, DateTime columnEnteredUtc,
         string family, DateTime episodeUtc, string choice, string by, NpgsqlConnection conn, NpgsqlTransaction tx, CancellationToken ct)
     {
+        // A new decision supersedes the card's earlier unconsumed ones (the latest wins), so the set the worker reads each cycle
+        // stays at one row per card instead of growing with every "wait".
+        await using (var prune = new NpgsqlCommand(
+            "UPDATE card_quota_decision SET consumed_at_utc = now(), consumed_run_id = 'superseded' WHERE card_id = $1 AND consumed_at_utc IS NULL", conn, tx))
+        {
+            prune.Parameters.AddWithValue(cardId);
+            await prune.ExecuteNonQueryAsync(ct);
+        }
         await using var cmd = new NpgsqlCommand(
             """
             INSERT INTO card_quota_decision (project_id, card_id, state_name, column_entered_utc, provider, episode_utc, choice, decided_by)

@@ -22,6 +22,7 @@ CREATE TABLE harness_quota (
     next_probe_utc  TIMESTAMPTZ NULL,
     probe_until_utc TIMESTAMPTZ NULL,
     probe_count     INT NOT NULL DEFAULT 0,
+    try_now_prev_probe_utc TIMESTAMPTZ NULL,  -- "Try now" moved next_probe_utc to now(); this is where it was, so a failed Try-now probe puts it back
     last_message    TEXT NULL,
     updated_at_utc  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (provider, account_key)

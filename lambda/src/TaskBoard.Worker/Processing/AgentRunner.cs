@@ -167,7 +167,7 @@ public sealed partial class AgentRunner(
         foreach (var swap in quotaPlan.Swaps.Values)
         {
             await PostEventAsync(new CardEvent(cardId, CardEventKind.Run,
-                SubstitutionText(swap.RoleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
+                SubstitutionPlanText(swap.RoleKey, swap.FromProvider, swap.ToProvider, swap.Reason),
                 State: state.Name, RunId: runId, Outcome: "substituted",
                 Data: new Dictionary<string, string>
                 {
@@ -1455,8 +1455,9 @@ public sealed partial class AgentRunner(
                       "This is not a problem with the ticket: the provider asked for a pause."
                     : $"{rateLimitPrefix}\n\n" +
                       $"**{TaskBoard.Board.Quota.QuotaFamily.Display(signal.Family)} usage limit reached** " +
-                      (signal.ResetsAt is { } resets
-                          ? $"(resets {resets.ToLocalTime():ddd d MMM, HH:mm}). "
+                      // No clock time here: the worker's time zone is not the owner's. The card's status line shows it in theirs.
+                      (signal.ResetsAt is not null
+                          ? "(the card's status shows when it resets). "
                           : "(the reset time is not known; it is tried again later). ") +
                       $"The card stays in **{targetCard.ColumnId}** and waits. Other cards keep running.\n\n" +
                       "This is not a problem with the ticket: the agent's usage limit was reached.";
@@ -1464,9 +1465,7 @@ public sealed partial class AgentRunner(
                 // CLI printed is kept (redacted, cut) so the first real occurrence can become a test fixture.
                 await PostEventAsync(new CardEvent(cardId, CardEventKind.RateLimitNotice, rateLimitComment,
                     ReplaceKey: CardEventKind.RateLimitNotice,
-                    Data: signal?.Evidence is { Length: > 0 } evidence
-                        ? new Dictionary<string, string> { ["rate_limit_event"] = evidence }
-                        : null), cancellationToken);
+                    Data: RateLimitNoticeData(signal)), cancellationToken);
             }
             catch (Exception restoreEx)
             {
@@ -3569,6 +3568,24 @@ public sealed partial class AgentRunner(
     private Task PostEventAsync(CardEvent e, CancellationToken ct) => _events.AddAsync(e, ct);
 
     /// <summary>The history line for a role that ran on a fallback (P4-3): who, instead of whom, and why.</summary>
+    /// <summary>The notice's data: the reset time as ISO UTC (the UI formats it in the owner's time zone) and the matched event line.</summary>
+    private static Dictionary<string, string>? RateLimitNoticeData(RateLimitSignal? signal)
+    {
+        if (signal is null) return null;
+        var d = new Dictionary<string, string> { ["family"] = signal.Family };
+        if (signal.ResetsAt is { } at) d["resets_at"] = at.UtcDateTime.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        if (signal.Evidence is { Length: > 0 } evidence) d["rate_limit_event"] = evidence;
+        return d;
+    }
+
+    /// <summary>
+    /// The history line written when a run STARTS with a role swapped by the quota plan: it says what the run will do, not what it
+    /// did (an early return or a cache hit may follow before the call is made).
+    /// </summary>
+    internal static string SubstitutionPlanText(string roleKey, string from, string to, string reason) => reason == "owner"
+        ? $"This run will use **{to}** for role **{roleKey}** instead of **{from}**, as you chose: the {from} usage limit was reached."
+        : $"This run will use **{to}** for role **{roleKey}** instead of **{from}**: the {from} usage limit was reached and this role substitutes.";
+
     internal static string SubstitutionText(string roleKey, string from, string to, string reason) => reason switch
     {
         "owner" => $"Ran role **{roleKey}** on **{to}** instead of **{from}**, as you chose: the {from} usage limit was reached.",

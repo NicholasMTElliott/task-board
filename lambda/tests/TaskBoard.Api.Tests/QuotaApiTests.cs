@@ -29,17 +29,18 @@ public class QuotaApiTests
         Assert.Equal(
         [
             "Backlog:",
-            "Ready for Design:se|claude|ask|codex|S;gate|claude|wait|codex|S;sec_role|claude|substitute|-|S",
-            "Ready for Build:se2|claude,codex|wait||C;judge|codex|wait||S",
-            "Ready for Local:local||wait||S",
-            "Approved:merger|claude|wait||S",
+            "Ready for Design:se|claude|ask|codex|S|main;gate|claude|wait|codex|S|main;sec_role|claude|substitute|-|S|main",
+            "Ready for Build:se2|claude,codex|wait||C|main;judge|codex|wait||S|evaluator",
+            "Ready for Mixed:se3|claude|wait||CQ|main;judge|codex|wait||S|evaluator",
+            "Ready for Local:local||wait||S|main",
+            "Approved:merger|claude|wait||S|merge",
             "Designed:",
             "Done:",
         ], lines);
     }
 
     private static string Describe(QuotaStateSpec spec) => spec.StateName + ":" + string.Join(";", spec.Roles.Select(r =>
-        $"{r.Name}|{string.Join(",", r.Families)}|{r.Policy}|{string.Join(",", r.FallbackFamilies.Select(f => f ?? "-"))}|{(r.Chain ? "C" : "S")}"));
+        $"{r.Name}|{string.Join(",", r.Families)}|{r.Policy}|{string.Join(",", r.FallbackFamilies.Select(f => f ?? "-"))}|{(r.Chain ? (r.QuotaFree ? "CQ" : "C") : "S")}|{r.Use}"));
 
     // ── card.wait and the decision ───────────────────────────────────────────
 
@@ -224,6 +225,10 @@ public class QuotaApiTests
         Assert.Equal("", await f.ScalarAsync("SELECT coalesce(claim_token, '') FROM board_card WHERE card_id = $1", design));
         Assert.Equal(comments, await f.ScalarAsync("SELECT count(*) FROM board_comment WHERE card_id = $1", design)); // no comment: it would change the rerun hash
         Assert.Equal("1", await f.ScalarAsync("SELECT count(*) FROM card_event WHERE card_id = $1 AND outcome = 'quota_decision'", design));
+        // The history shows it as the owner's, not an agent's (it is still not a comment).
+        var detail = await f.Http.GetFromJsonAsync<JsonElement>($"/api/projects/{f.Project}/cards/{design}");
+        var entry = detail.GetProperty("history").EnumerateArray().Single(h => h.GetProperty("outcome").GetString() == "quota_decision");
+        Assert.False(entry.GetProperty("isAgent").GetBoolean());
 
         // Substitute: the card is no longer held; the decision waits for the worker.
         Assert.Equal(HttpStatusCode.NoContent, (await f.DecideAsync(design, "substitute", episode)).StatusCode);

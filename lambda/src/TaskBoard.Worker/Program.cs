@@ -310,8 +310,12 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
     {
         var executor = (IAgentExecutor)sp.GetRequiredService(type);
         // P4-3: every Claude and Codex executor (the stub standing in for them too) records usage-window limits.
+        // The probe slot lasts as long as the executor may run (its hard timeout) plus ten minutes.
         executors[provider] = TaskBoard.Board.Quota.QuotaFamily.Of(provider) is { } family
-            ? new QuotaTrackingExecutor(executor, family, quotaStore, quotaAccounts, quotaLog)
+            ? new QuotaTrackingExecutor(executor, family, quotaStore, quotaAccounts, quotaLog, TimeSpan.FromSeconds(
+                (family == TaskBoard.Board.Quota.QuotaFamily.Codex
+                    ? sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.TimeoutSeconds
+                    : sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.TimeoutSeconds) + 600))
             : executor;
     }
     return new AgentExecutorResolver(executors);

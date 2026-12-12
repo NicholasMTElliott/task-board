@@ -208,7 +208,7 @@ public sealed class PollingRunner(
                     {
                         // The executor wrapper has recorded a usage-window limit. The card is held by the next snapshot; if
                         // it is not (no signal, the mark did not land, a fallback provider), defer THIS card, never the worker.
-                        await DeferAfterRateLimitAsync(selected, ex, cancellationToken);
+                        await DeferAfterRateLimitAsync(selected, ex, probes, cancellationToken);
                         continue;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -369,13 +369,16 @@ public sealed class PollingRunner(
         return TimeSpan.FromSeconds(Math.Min(seconds, NoSignalDeferMaxSeconds));
     }
 
-    private async Task DeferAfterRateLimitAsync(BoardCard card, RateLimitException ex, CancellationToken ct)
+    private async Task DeferAfterRateLimitAsync(BoardCard card, RateLimitException ex, QuotaProbes probes, CancellationToken ct)
     {
         var held = false;
         if (quotaGate is not null)
         {
             try
             {
+                // A run that held a probe slot gives it back BEFORE the card is judged: otherwise the account reads ProbeTaken
+                // (so "held"), the slot is released afterwards, and a failed mark would leave the card picked again at once.
+                if (probes.Episodes.Count > 0) await quotaGate.ReleaseProbesAsync(probes, CancellationToken.None);
                 await quotaGate.RefreshAsync(ct);
                 held = workflowConfig.ResolveState(card) is { } st && quotaGate.Evaluate(card, st).Hold is not null;
             }
@@ -385,6 +388,8 @@ public sealed class PollingRunner(
             }
         }
 
+        // A probe that just failed is never retried at once, whatever the store says: one safety poll at least.
+        if (held && probes.Episodes.Count > 0) _deferred[card.Id] = DateTime.UtcNow + SafetyPollInterval;
         if (held)
         {
             _noSignalStreak.Remove(card.Id);

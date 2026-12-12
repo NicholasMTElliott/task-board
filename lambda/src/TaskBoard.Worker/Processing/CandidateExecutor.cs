@@ -1215,7 +1215,7 @@ public sealed class CandidateExecutor(
             catch (Exception ex) when (
                 ex is not OperationCanceledException
                 && i < attempts.Count - 1
-                && ShouldFallbackEvaluatorAttempt(ex))
+                && ShouldFallbackEvaluatorAttempt(ex, evaluatorRole))
             {
                 var nextAttempt = attempts[i + 1];
                 logger.LogWarning(ex,
@@ -1223,6 +1223,23 @@ public sealed class CandidateExecutor(
                     attempt.Provider, attempt.Model, request.Step.Name,
                     nextAttempt.Provider, nextAttempt.Model);
                 lastException = ex;
+
+                // A fallback is never silent (P4-3): the same history line as every other role fallback.
+                try
+                {
+                    var why = ex is RateLimitException ? "policy" : "failure";
+                    await _events.AddAsync(new CardEvent(request.CardId, CardEventKind.Run,
+                        AgentRunner.SubstitutionText(evaluatorCfg.Role, attempt.Provider, nextAttempt.Provider, why),
+                        State: request.StateName, Step: request.Step.Name, RunId: request.RunId, Outcome: "substituted",
+                        Data: new Dictionary<string, string>
+                        {
+                            ["role"] = evaluatorCfg.Role, ["from"] = attempt.Provider, ["to"] = nextAttempt.Provider, ["reason"] = why,
+                        }), cancellationToken);
+                }
+                catch (Exception postEx) when (postEx is not OperationCanceledException)
+                {
+                    logger.LogWarning(postEx, "Could not record the evaluator fallback for step '{StepName}' in the history", request.Step.Name);
+                }
             }
             catch (Exception ex) when (
                 ex is not OperationCanceledException
@@ -1313,8 +1330,12 @@ public sealed class CandidateExecutor(
         return (evaluatorResult, tempPromptPath);
     }
 
-    private static bool ShouldFallbackEvaluatorAttempt(Exception ex)
-        => ex is not (OperationCanceledException or SecretLeakException or AgentEnvironmentUnavailableException);
+    // A usage limit (P4-3) falls back only for a role that says `substitute`; wait and ask hold the card instead. Any other
+    // failure before a verdict falls back as before.
+    internal static bool ShouldFallbackEvaluatorAttempt(Exception ex, WorkflowRole role)
+        => ex is RateLimitException
+            ? role.EffectiveOnQuotaOut == TaskBoard.Board.Quota.QuotaPolicy.Substitute
+            : ex is not (OperationCanceledException or SecretLeakException or AgentEnvironmentUnavailableException);
 
     private static bool IsInvalidCompleteEvaluatorVerdict(
         AgentResult evaluatorResult, EvaluatorVerdict verdict)

@@ -23,7 +23,7 @@ public static class QuotaGate
         var ownerSubstitute = new HashSet<string>(StringComparer.Ordinal);
 
         // Chains: held only when every family of a chain is blocked.
-        foreach (var chain in spec.Roles.Where(r => r.Chain && r.Families.Count > 0))
+        foreach (var chain in spec.Roles.Where(r => r.Chain && r.Families.Count > 0 && !r.QuotaFree))
         {
             if (chain.Families.All(snapshot.Blocked))
             {
@@ -32,7 +32,8 @@ public static class QuotaGate
             }
         }
 
-        var simple = spec.Roles.Where(r => !r.Chain && r.Families.Count == 1).ToList();
+        // The merge resolver is needed only on a conflict: a quota never holds a card for it (the per-card defer covers it).
+        var simple = spec.Roles.Where(r => !r.Chain && r.Families.Count == 1 && r.Use != "merge").ToList();
         foreach (var family in simple.Select(r => r.Families[0]).Distinct(StringComparer.Ordinal))
         {
             if (!snapshot.Blocked(family)) continue; // Ok or ProbeFree: the primary runs
@@ -63,9 +64,9 @@ public static class QuotaGate
         return hold is null && ownerSubstitute.Count == 0 ? QuotaVerdict.Free : new QuotaVerdict(hold, ownerSubstitute);
     }
 
-    /// <summary>True when role <paramref name="roleFamily"/> runs on its fallback this pickup because the family is blocked and the role says <c>substitute</c>.</summary>
+    /// <summary>True when <paramref name="role"/> runs on its fallback this pickup because its family is blocked and it says <c>substitute</c>. An evaluator or merge resolver is never swapped by a plan.</summary>
     public static bool SubstitutesByPolicy(QuotaRoleSpec role, QuotaSnapshot snapshot) =>
-        !role.Chain && role.Families.Count == 1 && role.Policy == QuotaPolicy.Substitute
+        !role.Chain && role.Use == "main" && role.Families.Count == 1 && role.Policy == QuotaPolicy.Substitute
         && snapshot.Blocked(role.Families[0])
         && (FirstUsable(role, role.Families[0], snapshot) is not null || HasQuotaFreeFallback(role, role.Families[0]));
 

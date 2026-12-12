@@ -137,7 +137,7 @@ public sealed class QuotaGateService(
     {
         if (Snapshot.IsEmpty) return QuotaProbes.None;
         var spec = _specs.TryGetValue(state.Name, out var s) ? s : (_specs[state.Name] = QuotaSpecs.For(config, state));
-        var open = spec.Roles.Where(r => !r.Chain && r.Families.Count == 1).Select(r => r.Families[0]).Distinct()
+        var open = spec.Roles.Where(r => !r.Chain && r.Families.Count == 1 && r.Use != "merge").Select(r => r.Families[0]).Distinct()
             .Where(f => Snapshot.Status(f) == QuotaStatus.ProbeFree && !verdict.OwnerSubstitute.Contains(f)).ToList();
         if (open.Count == 0) return QuotaProbes.None;
 
@@ -170,7 +170,11 @@ public sealed class QuotaGateService(
 
         if (!_specs.TryGetValue(state.Name, out var spec))
             _specs[state.Name] = spec = QuotaSpecs.For(config, state);
-        var verdict = Evaluate(card, state);
+        // This run's own probe slot is not "taken by someone else": the run IS the probe, so its family runs on the primary
+        // (no swap, no decision consumed). Otherwise a `substitute` role would never probe and the account would never come back.
+        var snap = Snapshot.WithProbeHeld(f => QuotaProbeScope.Episode(f) is not null);
+        _decisions.TryGetValue(card.Id, out var latest);
+        var verdict = QuotaGate.Evaluate(spec, snap, latest, (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
 
         // The owner's "use the alternative" is consumed here, under the claim: a worker that lost the card consumes nothing.
         var owner = verdict.OwnerSubstitute;
@@ -190,17 +194,18 @@ public sealed class QuotaGateService(
         }
 
         var swaps = new Dictionary<string, QuotaSwap>(StringComparer.Ordinal);
-        foreach (var role in spec.Roles.Where(r => !r.Chain && r.Families.Count == 1))
+        // Only main roles are swapped; an evaluator falls back by itself under `substitute`, a merge resolver is not swapped.
+        foreach (var role in spec.Roles.Where(r => !r.Chain && r.Families.Count == 1 && r.Use == "main"))
         {
             if (swaps.ContainsKey(role.Name) || !config.Roles.TryGetValue(role.Name, out var wf)) continue;
             var family = role.Families[0];
             var reason = owner.Contains(family) ? "owner"
-                : QuotaGate.SubstitutesByPolicy(role, Snapshot) ? "policy" : null;
+                : QuotaGate.SubstitutesByPolicy(role, snap) ? "policy" : null;
             if (reason is null) continue;
 
             var fallbacks = wf.Fallbacks ?? [];
             var index = fallbacks.FindIndex(f =>
-                QuotaFamily.Of(f.Provider) is var ff && ff != family && (ff is null || !Snapshot.Blocked(ff)));
+                QuotaFamily.Of(f.Provider) is var ff && ff != family && (ff is null || !snap.Blocked(ff)));
             if (index < 0) continue;
             var fb = fallbacks[index];
             var effective = wf with

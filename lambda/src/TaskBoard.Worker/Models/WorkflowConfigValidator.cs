@@ -109,6 +109,25 @@ public static class WorkflowConfigValidator
         }
     }
 
+    /// <summary>
+    /// An evaluator falls back by itself under <c>substitute</c> (its own loop in CandidateExecutor, which says so in the history),
+    /// but a plan never swaps it, so <c>ask</c> (the owner's choice is carried out by a plan) is refused there. The merge resolver is
+    /// needed only on a conflict and is never held or swapped for quota, so any policy but <c>wait</c> is refused.
+    /// </summary>
+    private static void ValidateQuotaRoleUse(WorkflowConfig config, List<string> errors)
+    {
+        foreach (var (stateId, state) in config.States)
+            foreach (var step in state.Steps ?? [])
+                foreach (var slot in step.GetEffectiveSlots())
+                    if (slot.Evaluator is { } ev && config.Roles.TryGetValue(ev.Role, out var evRole)
+                        && evRole.EffectiveOnQuotaOut == TaskBoard.Board.Quota.QuotaPolicy.Ask)
+                        errors.Add($"State '{stateId}' step '{step.Name}': evaluator role '{ev.Role}' cannot set onQuotaOut \"ask\" (a plan never swaps an evaluator). Use \"substitute\" or \"wait\".");
+
+        if (config.MergeResolution is { } merge && config.Roles.TryGetValue(merge.Role, out var mergeRole)
+            && mergeRole.EffectiveOnQuotaOut != TaskBoard.Board.Quota.QuotaPolicy.Wait)
+            errors.Add($"The merge resolver role '{merge.Role}' cannot set onQuotaOut \"{mergeRole.EffectiveOnQuotaOut}\": it is needed only on a merge conflict, so a quota never holds or swaps it. Use \"wait\".");
+    }
+
     private static void AuditQuota(WorkflowConfig config, List<string> warnings)
     {
         foreach (var (roleId, role) in config.Roles)
@@ -470,6 +489,7 @@ public static class WorkflowConfigValidator
             ValidateRoleFallback(roleId, role, errors);
         }
         ValidateQuotaUse(config, errors);
+        ValidateQuotaRoleUse(config, errors);
 
         // Removed providers (docker-opencode, codex) fail with a migration message: roles,
         // candidates, slots, fallbacks and evaluators all come through here. One error per removed provider.
