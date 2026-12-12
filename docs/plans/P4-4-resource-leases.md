@@ -1,6 +1,6 @@
 # P4-4: exclusive resources and concurrency caps in the database
 
-Status: plan, 2026-12-12. Stage 4 of [P4-worker-pool.md](P4-worker-pool.md), written to its Review amendment S1 (the Claude concurrent-run cap, Codex serialised per login, across processes) and S4. Builds on [P4-1a-worker-registry.md](P4-1a-worker-registry.md) (PR #144: `worker`, display only), [P4-3-quota.md](P4-3-quota.md) (PR #145: account keys, `IQuotaGate`, probe slot, `card.wait`, the `Q` live kind) and [P4-2-capabilities.md](P4-2-capabilities.md) (`ISelectionGate`, `IGpuReader`, `W`). Merge order: #144, #145, P4-2, then this. Style follows P4-1a. The laptop (P4-5), broker jobs that use the GPU (P4-6) and moving the slot networks (see Design 8) are not in this stage.
+Status: plan, 2026-12-12. Stage 4 of [P4-worker-pool.md](P4-worker-pool.md), written to its Review amendment S1 (the Claude concurrent-run cap, Codex serialised per login, across processes) and S4. Builds on [P4-1a-worker-registry.md](P4-1a-worker-registry.md) (PR #144: `worker`, display only), [P4-3-quota.md](P4-3-quota.md) (PR #145: account keys, `IQuotaGate`, probe slot, `card.wait`, the `Q` live kind) and [P4-2-capabilities.md](P4-2-capabilities.md) (`ISelectionGate`, `IGpuReader`, `W`). Merge order: #144 (V43), #145 (V44), P4-2 (V45), then this (V46). The "Review amendments" section at the end is binding and overrides the text above. Style follows P4-1a. The laptop (P4-5), broker jobs that use the GPU (P4-6) and moving the slot networks (see Design 8) are not in this stage.
 
 ## Decisions assumed (owner: flip any of these)
 
@@ -11,7 +11,7 @@ Status: plan, 2026-12-12. Stage 4 of [P4-worker-pool.md](P4-worker-pool.md), wri
 | A3 | The cap is global across projects and workers: one login serves every project in the database (as A6 of P4-3). | Per project would double-count the same login. |
 | A4 | Each worker writes the capacity it has configured into the `resource` row at startup (last start wins); a worker that changes an existing value logs a warning naming both numbers. | The owner sets caps only through a future screen or a CLI verb, and config becomes a seed (`ON CONFLICT DO NOTHING`). Safer against two machines disagreeing; costs a tool. |
 | A5 | The GPU "busy" signal is a read-only `nvidia-smi` sample by the worker on its own host, plus an owner-written hold file `~/.aiboard/gpu-hold`. Both on by default. | Hold file only: no surprise reads, but it relies on the owner remembering to write it. |
-| A6 | A run that waits for a lease holds its card claim and waits up to `Resources:WaitSeconds` (600, as the slot networks do). A cap that is full is also checked before the claim, so a full cap normally costs no claim at all. | Wait zero: any race loses the card back to its column and retries after the idle wait. |
+| A6 | A run's FIRST lease acquisition waits up to `Resources:WaitSeconds` (default 30 s; H2), holding its card claim. Later acquisitions in the same run wait until the claim is lost or shutdown (H1). A full cap is also checked before the claim, so it normally costs no claim at all. | Wait zero: any race loses the card back to its column. Longer first wait: parks the worker on one card. |
 | A7 | The in-process `ResourcePool` is replaced, not kept beside the new lease. The old config is read once as a deprecated alias (Design 7). | Keep both: two meanings of one name. |
 | A8 | `NetworkSlots` stays on its file lock now and moves to `resource_lease` in P4-5 (Design 8). | Move now: no gain until a worker runs in a container. |
 | A9 | Qwen runs need the `local-llm` resource (as today's config). `gpu` is defined and proven here; broker jobs (P4-6) will take `gpu` and `local-llm` together. | Qwen also takes `gpu`: then `local-llm` and `gpu` always move together and one of them is redundant. |
@@ -28,8 +28,9 @@ Status: plan, 2026-12-12. Stage 4 of [P4-worker-pool.md](P4-worker-pool.md), wri
 
 - **Claims:** `PgCardClaims` claims a card in place, 2-minute lease renewed every 40 s, `ClaimFence` fences card writes, a stale worker's renewal never revives an expired lease. A takeover runs `ContainerReaper` on this host.
 - **`ResourcePool`** (`Processing/ResourcePool.cs`): `Pools` (name to `MaxConcurrent`) and `ProviderResources` (provider to names); resources acquired in alphabetical order; released in reverse. Wrapped at `AgentRunner.ExecuteWithSessionAsync`, `CandidateExecutor.ExecuteCandidateWithRetriesAsync` and `RunEvaluatorAsync`. `StartupConfigValidator` rejects bindings on removed providers. The one real use is `local-llm` with `MaxConcurrent: 1` for `docker-claude-qwen` (docs/ClaudeQwenSandbox.md, Agent.md section 10.3).
-- **Executor seam:** `AgentExecutorMap.Build` picks the executor type per provider key. P4-3 wraps the Claude and Codex executors in `QuotaTrackingExecutor` there, "the single place that sees every call".
-- **Account keys:** P4-3 `QuotaAccount.For(provider)` gives `claude:subscription` (or the `Quota:ClaudeAccount` label), `codex:default` (or `Quota:CodexAccount`), none for Qwen and stub, hashed with SHA-256 before the database. This stage uses the same key so the Claude cap and the Claude quota row describe the same login.
+- **Executor seam:** `AgentExecutorMap.Build` picks the executor type per provider key; the wrapping (P4-3's `QuotaTrackingExecutor`, this stage's decorator) happens in the Program.cs resolver factory, the single place that sees every call.
+- **Account keys:** `QuotaAccounts.For(provider)` gives plain labels: `claude:subscription` (or the `Quota:ClaudeAccount` label), `codex:default` (or `Quota:CodexAccount`), none for Qwen and stub. The label is the resource name (no hash; labels come from config, not from credentials), so the Claude cap and the Claude quota row describe the same login. (Amendment M5; where this text or the table below says "hashed", read "the label".)
+- **Stub mode:** the stub executor takes no leases (no resources, as listed in Design 4), so stub-mode tests of the cap use a test provider mapped to a resource, not the stub key. Slice 2's proofs say which.
 - **Codex login:** the Codex executor stages a per-run copy of `~/.codex` credential files (docs/CodexSandbox.md). Serialising runs per login stops two runs refreshing at once; it does not change whether a refresh made in a staged copy is kept. Not this stage's job.
 - **Slot networks (P3-6):** `NetworkSlots` hands out `aiboard-slot-01..16` with `FileShare.None` lock files; its plan says a worker in a container needs a Postgres lock instead.
 - **The GPU is shared** with the owner's other sessions (ComfyUI, llama). `llm-proxy` and `llama-server` control it and are off limits to tests and agents; this stage never talks to them or to their stacks.
@@ -38,7 +39,7 @@ Status: plan, 2026-12-12. Stage 4 of [P4-worker-pool.md](P4-worker-pool.md), wri
 
 ## Design
 
-### 1. Schema (one migration, unnumbered: next after V44; S4)
+### 1. Schema (one migration: V46, after P4-2's V45; S4; see amendments M1, M3 for the changes to the tables above)
 
 ```
 resource(
@@ -91,7 +92,7 @@ index resource_lease (resource_key, expires_at_utc)
 
 ### 3. The decorator and the keeper
 
-- **`ResourceLeasingExecutor : IAgentExecutor`** wraps each provider's executor in `AgentExecutorMap.Build`, outside P4-3's `QuotaTrackingExecutor` (lease first, quota recording inside it, so a rate limit marks quota and the lease is still released). It is built per provider key with that provider's resource names from `resource.providers` as loaded at startup (config; Design 7). A provider with no resources (stub, or a role-less default) is not wrapped.
+- **`ResourceLeasingExecutor : IAgentExecutor`** wraps each provider's executor in the Program.cs resolver factory, **inside** P4-3's `QuotaTrackingExecutor` (amendment H3: quota outside, lease inside, so a probe keeps its slot while it waits for a lease; a rate limit still marks quota and the lease is released on the way out). It is built per provider key with that provider's resource names from `resource.providers` as loaded at startup (config; Design 7). A provider with no resources (stub, or a role-less default) is not wrapped.
 - **Per call:**
   1. Read the fence (`ClaimFence`: card id and token). No fence (direct tooling, tests) = acquire with a null card is refused: the decorator throws `InvalidOperationException` rather than run unleased, like the slot-network executors (fail closed). A test seam allows a fence-less run.
   2. `TryAcquireAsync`. Blocked: wait for the wake (an `aiboard_board` notify, or a 2 s timer), re-try, up to `Resources:WaitSeconds`. Past the limit throw `ResourceBusyException : AgentEnvironmentUnavailableException`: the card stays in its column, the claim is released, `PollingRunner` backs off with `ComputeErrorDelay`, a step-loop attempt is requeued, never an Error transition, never a role fallback. (The same family as `EgressUnavailableException`.)
@@ -203,8 +204,8 @@ Slices 1 and 2 are the whole of the caps (S1). Slice 4 can follow later without 
 - **`nvidia-smi` cost and false readings.** About 100 to 300 ms per call on Windows, once per 5 s and only when a GPU-gated card is waiting. Threshold and sample count are config. A short spike can delay a lease by one cycle; a loaded-but-idle model is invisible to the sample, which is why the hold file exists.
 - **Notify volume.** Two notifies per executor call. Coalesced by `LiveHub` (250 ms), and idle when nothing runs.
 - **Removing `IResourcePool`.** Third-party config or tests may name it. The config alias keeps the owner's file working; code references are internal only.
-- **The decorator order with quota.** Lease outside, quota inside: a rate limit still marks quota and releases the lease. A test pins the order.
-- **Migration number.** Assigned at merge (S4); P4-2 and this stage both add one.
+- **The decorator order with quota.** Quota outside, lease inside (H3): a rate limit still marks quota and the lease is released on the way out. A test pins the order.
+- **Migration number.** V46 after P4-2's V45 (S4: renumber at merge if the order changes).
 
 ## What this stage does NOT do
 
@@ -217,3 +218,43 @@ Slices 1 and 2 are the whole of the caps (S1). Slice 4 can follow later without 
 - **No change to Codex credential refresh persistence,** only serialisation.
 - **The slot networks stay on the file lock** (Design 8).
 - **No quota logic.** Quota (P4-3) decides whether a login has seats left in its window; this stage decides how many may run at once.
+
+## Review amendments (Fable plan review 2026-12-12, "sound with changes", no blockers; binding; they override the design above where they differ)
+
+**High**
+
+- **H1. Fan-out above the cap must not livelock.** `CandidateExecutor` aborts the whole run on `AgentEnvironmentUnavailableException`, so a candidate that times out waiting for a lease would kill its siblings and the slot.
+  - `Resources:WaitSeconds` applies only to a run's FIRST acquisition. Every later acquisition in the same run (further candidates, step 2 and later, the gate, the evaluator) waits until the claim is lost, the call is cancelled or shutdown is requested. The run tracks "has acquired once" next to the claim fence.
+  - `WorkflowConfigValidator.Audit` adds a warning when the same-family candidates (or slot candidates) of one slot exceed that family's configured capacity ("3 Claude candidates, capacity 2: the third waits for a sibling").
+  - Exit row: a slow stub with 3 candidates under cap 2, running longer than `WaitSeconds`, completes with all three results and no abort.
+- **H2. `ResourceBusyException` must not sleep the worker.** It is caught next to `RateLimitException` in `PollingRunner`: defer that card only (the `_deferred` path), `continue` with no error count and no `ComputeErrorDelay`, not recorded as an `INFRASTRUCTURE` error run, and no worktree deletion. The first-acquisition wait defaults to about 30 s (A6 above), not 600. A step-loop attempt is requeued as for other environment exceptions. Proof: a Codex card runs in the same cycle while a Claude card is resource-held; the held card's run is not counted as an error.
+- **H3. A probe must not lose its slot while it waits for a lease.** `QuotaTrackingExecutor` is OUTSIDE and the lease INSIDE (Design 3 fixed). The probe slot lease (P4-3) is sized to executor timeout + `WaitSeconds` + a margin. A test pins the order and that a probe waiting 20 s for a lease still owns its probe slot.
+
+**Medium**
+
+- **M1. No FKs from `resource_lease` to `board_card` or `board_project`.** Expiry and the startup and sweeper cleanup remove rows; `card_id` and `project_id` stay as plain columns. This keeps acquire from ever blocking behind a card `FOR UPDATE` or a cascade delete. The lock claim in Design 2 stands as: acquire takes only `resource` row locks and plain reads. Slice 1's lock-order test covers a held card `FOR UPDATE`, a card delete in flight and a project delete.
+- **M2. Which resources a card is gated on.** `ResourceGate` and the API wait look only at the resources of the FIRST executor call the card will make (the first step's role, or the first slot's candidates). Later calls wait in the run (H1). The gate no longer computes "every family saturated" (supersedes the family rule in Design 6; capability and quota keep their own rules).
+- **M3. External busy state is per `resource_key`.** `external_busy_until_utc` and `external_busy_reason` leave `resource`. New table `resource_external(resource_key text primary key, until_utc timestamptz not null, reason text not null, updated_by text, updated_at_utc timestamptz not null default now())`; `host` scope means a busy GPU on one machine does not block another. `TryAcquireAsync` step 4 joins on `resource_key`. Trigger as for `resource`. A configurable `Worker:Host` (default `Environment.MachineName`) names the host in keys, so two machines with the same name can be told apart.
+- **M4. Only an explicit capacity updates the row.** The startup upsert writes `capacity` with `DO UPDATE` only for values the owner set in `Resources:*`; defaults and legacy-alias values use `ON CONFLICT DO NOTHING`. `Resources:*` joins the P3-5 repo-tracked-config refusal list (the allowlist in `ConfigLayerGuard` / Program.cs permits only `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds`, `GitTimeoutSeconds`, so a tracked `.aiboard/appsettings.json` is already refused; slice 2 adds a test that `Resources:Claude:Capacity` there stops startup).
+- **M5. Facts.** Fixed in the "Facts" section: the wrap is in the Program.cs resolver factory; account keys are plain labels from `QuotaAccounts.For`, used as the resource name. Stub mode takes no leases; stub-mode proofs use a test provider mapped to a resource.
+- **M6. Notifies.** `aiboard_board` (wake workers) is sent on lease DELETE only; an INSERT does not wake anyone. `Q` (UI) fires on insert and delete as before. `resource_external` changes send both.
+
+**Low**
+
+- Test the false positive right after our own `local-llm` lease ends: utilisation lags, so a sample taken in the first seconds after release must not publish an external hold. The utilisation rule ignores samples for 10 s after this host's last lease on `gpu` or `local-llm` ended.
+- Sample `nvidia-smi` in an async refresh (the gate's per-cycle refresh), never inside the synchronous `Evaluate`; the gate reads the cached value.
+- `Worker:Host` is configurable (M3).
+- **Starvation risk (P4-6):** two waiters that each need two resources can starve behind a stream of single-resource takers (no fairness queue). Accepted here; P4-6 broker jobs take `gpu` and `local-llm` together and must revisit it.
+- The exit row for the real `nvidia-smi` read is not automatable and is replaced by the H1, H2 and H3 rows below; the manual read stays as a recorded stage-report check, not an exit row.
+- **Migration:** V46, after P4-2's V45. Slices 1 and 2 do not depend on P4-2; slices 3 to 5 depend on P4-2's gate chain (`ISelectionGate`, `IGpuReader`, `W`).
+
+**Exit rows added**
+
+| Row | Proof |
+|---|---|
+| Three candidates under cap 2 with a slow stub (longer than `WaitSeconds`) all complete; no run abort | slice 2 test (H1) |
+| A resource-held Claude card does not sleep or error the worker; a Codex card runs in the same cycle | `PollingRunnerTests` (H2) |
+| A probe waiting for a lease keeps its probe slot | slice 2/3 test (H3) |
+| `resource_lease` acquire never blocks behind a card or project lock | slice 1 lock-order test (M1) |
+| A host's GPU hold does not block another host's `gpu` | slice 4 test (M3) |
+| `Resources:*` in repo-tracked config stops startup | slice 2 test (M4) |
