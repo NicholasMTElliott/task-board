@@ -110,8 +110,9 @@ public sealed partial class ToolStore
     // ---- export / ack (what the worker reads) ----
 
     /// <summary>
-    /// Framed export for one container: <c>LOG &lt;n&gt;\n&lt;bytes&gt;\n</c>, then per text <c>TEXT &lt;sha&gt; &lt;n&gt;\n&lt;bytes&gt;\n</c>
-    /// (or <c>SKIP &lt;sha&gt;\n</c> when over the cap), then <c>END\n</c>. The log is cut to whole lines within the cap.
+    /// Framed export for one container, one line per frame so a line-reading process runner cannot change the bytes:
+    /// <c>LOG &lt;base64&gt;</c>, then per text <c>TEXT &lt;sha&gt; &lt;base64&gt;</c> (or <c>SKIP &lt;sha&gt;</c> when over the cap), then
+    /// <c>END</c>. The log is cut to whole lines within the cap.
     /// </summary>
     public void Export(string container, Stream output)
     {
@@ -123,7 +124,7 @@ public sealed partial class ToolStore
             var cut = Array.LastIndexOf(log, (byte)'\n', MaxLogExportBytes - 1);
             log = cut < 0 ? [] : log[..(cut + 1)];
         }
-        WriteFrame(output, $"LOG {log.Length}\n", log);
+        WriteLine(output, "LOG " + Convert.ToBase64String(log));
 
         var dir = Container(container, ".d");
         if (Directory.Exists(dir))
@@ -133,23 +134,15 @@ public sealed partial class ToolStore
                 var sha = Path.GetFileNameWithoutExtension(file);
                 if (!ValidSha(sha)) continue;
                 var info = new FileInfo(file);
-                if (info.Length > MaxTextExportBytes) { WriteFrame(output, $"SKIP {sha}\n", []); continue; }
-                WriteFrame(output, $"TEXT {sha} {info.Length}\n", File.ReadAllBytes(file));
+                if (info.Length > MaxTextExportBytes) { WriteLine(output, $"SKIP {sha}"); continue; }
+                WriteLine(output, $"TEXT {sha} {Convert.ToBase64String(File.ReadAllBytes(file))}");
             }
         }
-        output.Write("END\n"u8);
+        WriteLine(output, "END");
         output.Flush();
     }
 
-    private static void WriteFrame(Stream output, string head, byte[] body)
-    {
-        output.Write(Encoding.ASCII.GetBytes(head));
-        if (body.Length > 0 || head.StartsWith("LOG ", StringComparison.Ordinal) || head.StartsWith("TEXT ", StringComparison.Ordinal))
-        {
-            output.Write(body);
-            output.WriteByte((byte)'\n');
-        }
-    }
+    private static void WriteLine(Stream output, string line) => output.Write(Encoding.ASCII.GetBytes(line + "\n"));
 
     /// <summary>Deletes the container's files (seeds, log, texts). Run counters stay until pruned.</summary>
     public void Ack(string container)

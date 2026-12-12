@@ -78,6 +78,9 @@ public static class RunToken
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object || root.GetProperty("v").GetInt32() != 1)
                 return RunTokenVerdict.Fail(BadClaims);
+            // A token for another service (a tool token at the model gateway) is named for what it is, not as a malformed one.
+            if (!string.Equals(root.GetProperty("aud").GetString(), expectedAudience, StringComparison.Ordinal))
+                return RunTokenVerdict.Fail(WrongAudience);
             claims = new RunClaims(
                 root.GetProperty("aud").GetString() ?? "",
                 root.GetProperty("run").GetString() ?? "",

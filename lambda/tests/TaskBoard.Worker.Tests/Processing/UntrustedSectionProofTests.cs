@@ -76,6 +76,8 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
         public string ThirdCardId { get; set; } = "";
         public AgentOutcome ResearchOutcome { get; set; } = AgentOutcome.COMPLETE;
         public List<string> ResearchWorktrees { get; } = [];
+        public List<string> ResearchStartEntries { get; set; } = [];
+        public List<string> ResearchAiboardEntries { get; set; } = [];
         public Dictionary<string, string> TaskFile { get; } = [];
         public Dictionary<string, string> AllAiboardText { get; } = [];
         /// <summary>Every file under .aiboard except the card's own task file: comments, step-history.md, context cards.</summary>
@@ -90,6 +92,14 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
             var who = markers.First(m => ctx.TaskPrompt.Contains("STEP:" + m, StringComparison.Ordinal));
             Prompt[who] = ctx.TaskPrompt;
             Tools[who] = ctx.BuiltInTools;
+            if (who == "research")
+            {
+                // What the isolated workspace holds the moment the agent starts: nothing of the repository.
+                ResearchStartEntries = Directory.GetFileSystemEntries(ctx.WorkspacePath).Select(p => Path.GetFileName(p)!).OrderBy(n => n, StringComparer.Ordinal).ToList();
+                ResearchAiboardEntries = Directory.Exists(Path.Combine(ctx.WorkspacePath, ".aiboard"))
+                    ? Directory.GetFileSystemEntries(Path.Combine(ctx.WorkspacePath, ".aiboard")).Select(p => Path.GetFileName(p)!).OrderBy(n => n, StringComparer.Ordinal).ToList()
+                    : [];
+            }
             ClaudeMdPresent[who] = File.Exists(Path.Combine(ctx.WorkspacePath, "CLAUDE.md"));
             var tasks = Path.Combine(ctx.WorkspacePath, ".aiboard", "tasks");
             if (Directory.Exists(tasks))
@@ -396,5 +406,47 @@ public class UntrustedSectionProofTests(Xunit.Abstractions.ITestOutputHelper out
 
         Assert.Equal(2, rig.Executor.ResearchWorktrees.Distinct().Count());
         Assert.All(rig.Executor.ResearchWorktrees, p => Assert.False(Directory.Exists(p)));
+    }
+
+    [Fact]
+    public async Task AnUntrustedRun_IsAPlainFolder_WithNoRepositoryAndNoGitCall()
+    {
+        if (!await TryConnectAsync()) return;
+        var ct = CancellationToken.None;
+        var rig = Build();
+        var other = await rig.Board.CreateCardAsync(new CreateCardRequest("Other card TITLE-OTHER", "Unrelated.", TargetColumn: A), ct);
+        var target = await rig.Board.CreateCardAsync(new CreateCardRequest("Look things up", "Find out about #" + other + ".", TargetColumn: A), ct);
+        // Comments and run events exist on the card: none of them may reach the isolated workspace.
+        await rig.Board.AddCommentAsync(target, "owner comment COMMENT-MARK", ct);
+        var runner = rig.Runner(Config());
+
+        // With no git on PATH at all, any git call (status, rev-parse, worktree add, branch lookup) would fail the run.
+        var path = Environment.GetEnvironmentVariable("PATH");
+        var emptyBin = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "aiboard-nogit-" + Guid.NewGuid().ToString("N")[..8])).FullName;
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", emptyBin);
+            var result = await runner.ExecuteAsync(target, _project, rig.Repo, ct);
+            Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Directory.Delete(emptyBin, recursive: true);
+        }
+
+        // The folder held only .aiboard when the agent started: no .git, no repository file, no CLAUDE.md of the project.
+        Assert.Equal([".aiboard"], rig.Executor.ResearchStartEntries);
+        // And inside it only the task folder and the role's prompt: no context folder, no history.
+        Assert.All(rig.Executor.ResearchAiboardEntries, e => Assert.Contains(e, new[] { "tasks", "system-prompt-researcher.md" }));
+        Assert.Contains("tasks", rig.Executor.ResearchAiboardEntries);
+        Assert.DoesNotContain("COMMENT-MARK", rig.Executor.AllAiboardText["research"]);
+        Assert.DoesNotContain("TITLE-OTHER", rig.Executor.AllAiboardText["research"]);
+        Assert.False(Directory.Exists(Assert.Single(rig.Executor.ResearchWorktrees)));
+        // The repository itself was never touched: no worktree, no branch was made for the card.
+        var worktrees = rig.Repo + "-worktrees";
+        Assert.Empty(Directory.Exists(worktrees)
+            ? Directory.GetDirectories(worktrees).Where(d => !d.EndsWith(GitWorkspaceManager.IsolatedRunDir, StringComparison.Ordinal))
+            : []);
     }
 }

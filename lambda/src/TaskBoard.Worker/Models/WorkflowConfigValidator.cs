@@ -160,6 +160,60 @@ public static class WorkflowConfigValidator
         }
     }
 
+    /// <summary>
+    /// Tool-role rules (P3-3). A role with <c>tools.allow</c> hands its agent MCP tools, some of which read the web, so the role
+    /// is pinned: Claude provider with no fallback to anything else, no Bash or NotebookEdit, permission mode that auto-approves
+    /// the MCP tools, and it may be used only as the main step of an untrusted state with gitBehavior discard
+    /// (never a gate, optional step, evaluator, candidate, slot or merge resolver).
+    /// </summary>
+    private static void ValidateToolRoles(WorkflowConfig config, List<string> errors)
+    {
+        var toolRoles = config.Roles.Where(r => r.Value.Tools is not null).Select(r => r.Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (roleId, role) in config.Roles)
+        {
+            errors.AddRange(RoleTools.Validate(roleId, role.Tools));
+            if (role.Tools is not { Any: true } tools) continue;
+
+            var provider = role.Provider?.Trim().ToLowerInvariant() ?? "";
+            if (provider is not ("claude-cli" or "docker-claude-cli"))
+                errors.Add($"Role '{roleId}' has tools but provider '{role.Provider}'; tool roles use claude-cli or docker-claude-cli (the tool token reaches only that executor).");
+            if (role.Fallbacks is { Count: > 0 })
+                errors.Add($"Role '{roleId}' has tools and fallbacks; a tool role can't fall back to another provider.");
+            foreach (var banned in new[] { "Bash", "NotebookEdit" }.Where(t => role.EffectiveBuiltInTools.Contains(t)))
+                errors.Add($"Role '{roleId}' has tools and {banned} in its built-in tools. Set builtInTools on the role without it (for example [\"Read\", \"Grep\", \"Glob\"]).");
+        }
+        if (toolRoles.Count == 0) return;
+
+        void Refuse(string roleId, string where) =>
+            errors.Add($"Role '{roleId}' has tools, so only an untrusted step may use it; {where} uses it.");
+
+        foreach (var (stateId, state) in config.States)
+        {
+            foreach (var step in state.Steps ?? [])
+            {
+                if (toolRoles.Contains(step.Role))
+                {
+                    if (!step.Untrusted) Refuse(step.Role, $"state '{stateId}' step '{step.Name}' is not untrusted but");
+                    else
+                    {
+                        if (!string.Equals(state.GitBehavior ?? "discard", "discard", StringComparison.OrdinalIgnoreCase))
+                            errors.Add($"State '{stateId}' step '{step.Name}' uses tool role '{step.Role}': its state must have gitBehavior discard.");
+                        var permission = state.ProviderParams?.GetValueOrDefault("permissionMode");
+                        if (string.Equals(permission, "none", StringComparison.OrdinalIgnoreCase))
+                            errors.Add($"State '{stateId}' step '{step.Name}' uses tool role '{step.Role}': providerParams permissionMode can't be 'none' (the MCP tools would never be approved).");
+                    }
+                }
+                if (step.Evaluator is { } legacy && toolRoles.Contains(legacy.Role)) Refuse(legacy.Role, $"state '{stateId}' step '{step.Name}' evaluator");
+                foreach (var slot in step.Slots ?? [])
+                    if (slot?.Evaluator is { } e && toolRoles.Contains(e.Role)) Refuse(e.Role, $"state '{stateId}' step '{step.Name}' slot evaluator");
+            }
+            foreach (var opt in state.OptionalSteps ?? [])
+                if (toolRoles.Contains(opt.Role)) Refuse(opt.Role, $"state '{stateId}' optional step '{opt.Name}'");
+            if (state.GateCheck is { } gate && toolRoles.Contains(gate.Role)) Refuse(gate.Role, $"state '{stateId}' gateCheck");
+        }
+        if (config.MergeResolution is { } merge && toolRoles.Contains(merge.Role)) Refuse(merge.Role, "mergeResolution");
+    }
+
     private static bool IsRestingGate(string? gateType) =>
         string.Equals(gateType, GateTypes.ManualGate, StringComparison.OrdinalIgnoreCase)
         || string.Equals(gateType, GateTypes.Holding, StringComparison.OrdinalIgnoreCase)
@@ -690,6 +744,7 @@ public static class WorkflowConfigValidator
 
         ValidateSections(config, errors);
         ValidateUntrustedSteps(config, errors);
+        ValidateToolRoles(config, errors);
         ValidateTypedLiterals(config, errors);
 
         if (config.DependencyPolicy is { } dep)

@@ -73,11 +73,12 @@ public class StoreAndCliTests
         Assert.Equal(0, code);
         var log = "{\"a\":1}\n{\"a\":2}\n";
         var text = "page text ä";
-        Assert.Equal($"LOG {log.Length}\n{log}\nTEXT {sha} {Encoding.UTF8.GetByteCount(text)}\n{text}\nEND\n", stdout);
+        string B64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+        Assert.Equal($"LOG {B64(log)}\nTEXT {sha} {B64(text)}\nEND\n", stdout);
 
         Assert.Equal(0, Run(d.Path, "", "export", "--ack", "c1").Code);
         var (_, after, _) = Run(d.Path, "", "export", "c1");
-        Assert.Equal("LOG 0\n\nEND\n", after);
+        Assert.Equal("LOG \nEND\n", after);
         Assert.Empty(store.ReadSeeds("c1"));
     }
 
@@ -93,9 +94,9 @@ public class StoreAndCliTests
 
         var (_, stdout, _) = Run(d.Path, "", "export", "c1");
         var header = stdout[..stdout.IndexOf('\n')];
-        var length = int.Parse(header["LOG ".Length..]);
-        Assert.True(length <= ToolStore.MaxLogExportBytes);
-        Assert.Equal(0, length % 1000); // whole lines only
+        var logBytes = Convert.FromBase64String(header["LOG ".Length..]);
+        Assert.True(logBytes.Length <= ToolStore.MaxLogExportBytes);
+        Assert.Equal(0, logBytes.Length % 1000); // whole lines only
         Assert.Contains($"SKIP {sha}\n", stdout);
         Assert.DoesNotContain(big, stdout);
     }

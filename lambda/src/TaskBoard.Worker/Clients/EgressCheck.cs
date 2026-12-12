@@ -16,6 +16,12 @@ public interface IEgressCheck
     /// running, healthy, on <c>aiboard-agents</c> and built for the policy version this build expects.
     /// </summary>
     Task EnsureModelGatewayAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
+    /// For runs with web tools (P3-3): throws <see cref="EgressUnavailableException"/> unless the tool gateway, the web reader and
+    /// SearXNG run healthy, the tool gateway is on <c>aiboard-agents</c>, and <c>aiboard-tools</c> is internal.
+    /// </summary>
+    Task EnsureToolGatewayAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>
@@ -120,6 +126,56 @@ public sealed class EgressCheck(
         catch (JsonException)
         {
             throw Unavailable($"could not read the networks of {AgentRunProfile.ModelGatewayContainer}. Fix: {FixUp}");
+        }
+    }
+
+    internal const string WebReaderContainer = "aiboard-web-reader";
+    internal const string SearxngContainer = "aiboard-searxng";
+
+    public async Task EnsureToolGatewayAsync(CancellationToken cancellationToken)
+    {
+        if (!enabled) return;
+
+        var (netExit, netOut, netErr) = await Docker(
+            ["network", "inspect", AgentRunProfile.ToolsNetwork, "--format", "{{.Internal}} {{.EnableIPv6}}"], cancellationToken);
+        if (netExit != 0)
+            throw Unavailable($"the network {AgentRunProfile.ToolsNetwork} does not exist ({First(netErr)}). Fix: {FixUp}");
+        var net = netOut.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (net.Length != 2 || net[0] != "true" || net[1] != "false")
+            throw Unavailable($"the network {AgentRunProfile.ToolsNetwork} is not internal without IPv6, so the web reader's neighbours could reach out. " +
+                              $"Remove it (docker network rm {AgentRunProfile.ToolsNetwork}) and run: {FixUp}");
+
+        foreach (var container in new[] { AgentRunProfile.ToolGatewayContainer, WebReaderContainer, SearxngContainer })
+        {
+            var (exit, stdout, err) = await Docker(
+                ["inspect", container, "--format",
+                 "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{index .Config.Labels \"aiboard.policy-version\"}}|{{json .NetworkSettings.Networks}}"],
+                cancellationToken);
+            if (exit != 0)
+                throw Unavailable($"{container} does not exist ({First(err)}). Fix: {FixUp}");
+
+            var parts = stdout.Trim().Split('|', 4);
+            if (parts.Length != 4 || parts[0] != "true")
+                throw Unavailable($"{container} is not running. Fix: {FixUp}");
+            if (parts[1] != "healthy")
+                throw Unavailable($"{container} is {(parts[1].Length == 0 ? "not reporting health" : parts[1])}. Check: pwsh scripts/egress-proxy.ps1 status; then {FixUp}");
+            // SearXNG is a third-party image with no policy label; the two services built here carry the policy they were built for.
+            if (container != SearxngContainer && (!int.TryParse(parts[2], out var built) || built != RequiredPolicyVersion))
+                throw Unavailable($"{container} was built for policy {(parts[2].Length == 0 ? "none" : parts[2])}; this build needs {RequiredPolicyVersion}. Fix: {FixUp}");
+
+            if (container == AgentRunProfile.ToolGatewayContainer)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(parts[3]);
+                    if (!doc.RootElement.EnumerateObject().Any(p => p.Name == AgentRunProfile.AgentsNetwork))
+                        throw Unavailable($"the tool gateway is not on {AgentRunProfile.AgentsNetwork}. Fix: {FixUp}");
+                }
+                catch (JsonException)
+                {
+                    throw Unavailable($"could not read the networks of {container}. Fix: {FixUp}");
+                }
+            }
         }
     }
 

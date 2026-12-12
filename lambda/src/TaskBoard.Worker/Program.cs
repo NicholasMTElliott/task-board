@@ -249,6 +249,10 @@ if (dockerMode)
         builder.Configuration.GetSection(DockerClaudeAgentOptions.SectionName));
     // Claude signs in with a signed run token for the model gateway (P3-b); no host login is ever copied.
     builder.Services.Configure<ModelGatewayOptions>(builder.Configuration.GetSection(ModelGatewayOptions.SectionName));
+    // Web tools (P3-3): the tool gateway client (token, seeds, call log) and the step that copies the log into the database.
+    builder.Services.Configure<ToolGatewayOptions>(builder.Configuration.GetSection(ToolGatewayOptions.SectionName));
+    builder.Services.AddSingleton<ToolGatewayClient>();
+    builder.Services.AddSingleton<ToolCallIngest>();
     builder.Services.AddSingleton<DockerClaudeAgentExecutor>();
 
     // Claude-CLI-on-Qwen executor (provider key: docker-claude-qwen).
@@ -545,6 +549,12 @@ void LogMissingConfig(string requiredKeys)
             ClaudeTokenFile.Load(tokenPath);
             ModelGatewayKey.Load();
             logger.LogInformation("Claude auth: model gateway (token file {Path}; agents get signed run tokens)", tokenPath);
+            // Web tools (P3-3): a workflow with a tool role needs the tool-token key too.
+            if (config.Roles.Values.Any(r => r.Tools is { Any: true }))
+            {
+                ToolsKey.Load();
+                logger.LogInformation("Web tools: the tool gateway issues per-run tool tokens (key {Path})", ToolsKey.DefaultPath());
+            }
         }
         catch (AgentEnvironmentUnavailableException ex)
         {

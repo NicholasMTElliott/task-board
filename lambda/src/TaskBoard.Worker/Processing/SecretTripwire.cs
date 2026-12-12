@@ -53,6 +53,24 @@ internal static class SecretTripwire
             }
         }
 
+        // An isolated workspace (a plain folder, no repository) has no `git status` to ask: every file in it is scanned,
+        // links never followed. Failing to enumerate is a failure, not a pass.
+        if (GitWorkspaceManager.IsUntrustedWorktree(worktree))
+        {
+            var all = new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = false,
+                AttributesToSkip = FileAttributes.ReparsePoint,
+            };
+            foreach (var file in Directory.EnumerateFiles(worktree, "*", all))
+            {
+                ct.ThrowIfCancellationRequested();
+                Check(worktree, file, needles, seen);
+            }
+            return;
+        }
+
         IReadOnlyList<string> changed;
         try
         {

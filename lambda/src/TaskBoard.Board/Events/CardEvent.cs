@@ -16,6 +16,8 @@ public static class CardEventKind
     public const string CompletionProgress = "completion_progress";
     public const string CrossCardNotification = "cross_card_notification";
     public const string CreatedTicketDedupe = "created_ticket_dedupe";
+    /// <summary>V42: the web tool calls of one run (a summary; the rows are in tool_call). Always untrusted: it holds URLs and queries an agent chose.</summary>
+    public const string Tool = "tool";
 }
 
 /// <summary>

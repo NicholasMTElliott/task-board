@@ -15,7 +15,8 @@ public sealed class DockerClaudeAgentExecutor(
     DockerClaudeMountBuilder? mountBuilder = null,
     ProcessRunnerDelegate? processRunner = null,
     IEgressCheck? egressCheck = null,
-    IOptions<ModelGatewayOptions>? gatewayOptions = null) : IAgentExecutor
+    IOptions<ModelGatewayOptions>? gatewayOptions = null,
+    ToolGatewayClient? toolGateway = null) : IAgentExecutor
 {
     private readonly DockerClaudeAgentOptions _options = options.Value;
     private readonly ModelGatewayOptions _gateway = gatewayOptions?.Value ?? new ModelGatewayOptions();
@@ -51,9 +52,15 @@ public sealed class DockerClaudeAgentExecutor(
             await egressCheck.EnsureAsync(needsLlmNet: false, cancellationToken);
             // Claude reaches Anthropic only through the model gateway (P3-b): it must be up before the container starts.
             await egressCheck.EnsureModelGatewayAsync(cancellationToken);
+            // Web tools (P3-3): the tool gateway, the reader and SearXNG must be up too.
+            if (context.Tools is not null) await egressCheck.EnsureToolGatewayAsync(cancellationToken);
         }
+        if (context.Tools is not null && toolGateway is null)
+            throw new InvalidOperationException("A step with web tools needs the tool gateway client; refusing to start the agent without one.");
 
         var containerName = BuildContainerName(context.TargetCardId);
+        // An isolated workspace (the folder of an untrusted step, P3-3) has no repository: mounts and environment shrink to match.
+        var noRepo = Processing.GitWorkspaceManager.IsUntrustedWorktree(context.WorkspacePath);
 
         logger.LogInformation(
             "Launching Docker agent for card {CardId} in {Workspace}, " +
@@ -76,7 +83,18 @@ public sealed class DockerClaudeAgentExecutor(
         if (mountBuilder is null)
             throw new InvalidOperationException(
                 "The Claude executor needs a mount builder (workspace mounts and the run token env file); refusing to launch the agent without one.");
-        var mountContext = await mountBuilder.BuildAsync(context.WorkspacePath, _options, cancellationToken, run);
+        // The tool token (a second credential in the same env file) exists only for a step with web tools. Prepared before the
+        // container starts: the seed list reaches the gateway out of band and the token names this container.
+        ToolCredential? toolCredential = null;
+        if (context.Tools is { } toolRun)
+        {
+            toolCredential = await toolGateway!.PrepareAsync(
+                toolRun, containerName, TimeSpan.FromSeconds(Math.Max(0, _options.TimeoutSeconds)), cancellationToken);
+            toolRun.Credential = toolCredential;
+        }
+
+        var mountContext = await mountBuilder.BuildAsync(
+            context.WorkspacePath, _options, cancellationToken, run, toolCredential, noRepo);
         if (mountContext.EnvFiles.Count == 0)
         {
             await mountContext.DisposeAsync();
@@ -108,9 +126,10 @@ public sealed class DockerClaudeAgentExecutor(
 
             var claudeArgs = BuildClaudeArgumentList(context, containerPromptPath);
             var dockerArgs = BuildDockerArgumentList(
-                containerName, hostPromptDir, claudeArgs, mountContext);
+                containerName, hostPromptDir, claudeArgs, mountContext,
+                noRepo, noRepo ? context.SystemPromptFilePath : null, withTools: context.Tools is not null);
 
-            if (mountContext is not null)
+            if (mountContext is not null && !noRepo)
             {
                 await DockerPerformanceVolumeManager.EnsureAsync(
                     _options, context.WorkspacePath, _runProcess, logger, cancellationToken);
@@ -293,6 +312,14 @@ public sealed class DockerClaudeAgentExecutor(
         {
             if (mountContext is not null)
                 await mountContext.DisposeAsync();
+
+            // After the container is gone (on every path, a timeout or a cancel too): collect what the gateway logged for it.
+            // The caller ingests it; nothing here can change the run's own outcome.
+            if (context.Tools is { } collected && toolGateway is not null)
+            {
+                var export = await toolGateway.ExportAsync(containerName, CancellationToken.None);
+                if (export is not null) collected.AddExport(export);
+            }
         }
     }
 
@@ -455,7 +482,10 @@ public sealed class DockerClaudeAgentExecutor(
         string containerName,
         string hostPromptDir,
         string[] claudeArgs,
-        DockerMountContext? mountContext = null)
+        DockerMountContext? mountContext = null,
+        bool noRepo = false,
+        string? hostPromptFile = null,
+        bool withTools = false)
     {
         var args = new List<string>
         {
@@ -472,7 +502,7 @@ public sealed class DockerClaudeAgentExecutor(
         };
 
         // Hardened profile (internal network + proxy, caps dropped, read-only root, tmpfs, limits): AgentRunProfile.
-        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude));
+        args.AddRange(AgentRunProfile.Build(_options, AgentKind.Claude, withTools));
 
         // Container user (empty = image default)
         if (!string.IsNullOrWhiteSpace(_options.ContainerUser))
@@ -494,10 +524,14 @@ public sealed class DockerClaudeAgentExecutor(
                 args.Add(spec);
             }
 
-            foreach (var mount in DockerPerformanceVolumeManager.BuildVolumeMounts(_options, mountContext))
+            // No dependency-cache overlays in an isolated workspace: it has no project.
+            if (!noRepo)
             {
-                args.Add("-v");
-                args.Add($"{mount.HostPath}:{mount.ContainerPath}");
+                foreach (var mount in DockerPerformanceVolumeManager.BuildVolumeMounts(_options, mountContext))
+                {
+                    args.Add("-v");
+                    args.Add($"{mount.HostPath}:{mount.ContainerPath}");
+                }
             }
 
             // Environment variables (e.g., GIT_OPTIONAL_LOCKS=0)
@@ -520,17 +554,25 @@ public sealed class DockerClaudeAgentExecutor(
             args.Add(DockerMountBuilderBase.WorkspaceMountPoint);
         }
 
-        // Mount the system prompt directory read-only
-        if (!string.IsNullOrEmpty(hostPromptDir))
+        // Mount the system prompt directory read-only. An isolated workspace gets the one prompt file of its role, not the folder.
+        if (noRepo && !string.IsNullOrEmpty(hostPromptFile))
+        {
+            args.Add("-v");
+            args.Add($"{DockerMountBuilderBase.NormalizeHostPath(hostPromptFile)}:{_options.PromptMountPoint.TrimEnd('/')}/{Path.GetFileName(hostPromptFile)}:ro");
+        }
+        else if (!string.IsNullOrEmpty(hostPromptDir))
         {
             args.Add("-v");
             args.Add($"{hostPromptDir}:{_options.PromptMountPoint}:ro");
         }
 
-        // Additional configured mounts (operator-supplied extras)
-        foreach (var (label, mount) in _options.AdditionalMounts)
+        // Additional configured mounts (operator-supplied extras): never in an isolated workspace.
+        if (!noRepo)
         {
-            AddVolumeMount(args, $"additional mount '{label}'", mount);
+            foreach (var (label, mount) in _options.AdditionalMounts)
+            {
+                AddVolumeMount(args, $"additional mount '{label}'", mount);
+            }
         }
 
         // Image to run

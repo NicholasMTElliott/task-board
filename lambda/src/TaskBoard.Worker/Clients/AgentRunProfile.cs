@@ -34,6 +34,15 @@ public static class AgentRunProfile
     /// <summary>The gateway's compose service name, which resolves on <see cref="AgentsNetwork"/>.</summary>
     public const string ModelGatewayHost = "model-gw";
 
+    /// <summary>Container name of the tool gateway (docker-compose.yml, scripts/egress-proxy.ps1).</summary>
+    public const string ToolGatewayContainer = "aiboard-tool-gw";
+
+    /// <summary>The tool gateway's compose service name, which resolves on <see cref="AgentsNetwork"/>.</summary>
+    public const string ToolGatewayHost = "tool-gw";
+
+    /// <summary>The internal network of the tool gateway, web reader and SearXNG. Agents are never on it.</summary>
+    public const string ToolsNetwork = "aiboard-tools";
+
     /// <summary>
     /// Nothing answers here (TEST-NET-1, RFC 5737). With it as the only upstream, Docker's embedded resolver still
     /// answers container names but cannot forward an outside name anywhere.
@@ -50,7 +59,7 @@ public static class AgentRunProfile
     public const string CodexHomeSize = "64m";
 
     /// <summary>The <c>docker run</c> flags of the profile, in the order they must appear.</summary>
-    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind)
+    public static IReadOnlyList<string> Build(DockerAgentOptionsBase o, AgentKind kind, bool withTools = false)
     {
         var problems = LimitProblems(o);
         if (problems.Count > 0)
@@ -80,7 +89,9 @@ public static class AgentRunProfile
         foreach (var name in new[] { "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy" })
             args.AddRange(["-e", $"{name}={ProxyUrl}"]);
         // Claude reaches the model gateway directly on the agents network; it must not go through the proxy (P3-b).
+        // The tool gateway (P3-3) the same way: a direct hop on the agents network, never through the proxy.
         var noProxy = kind == AgentKind.Claude ? $"localhost,127.0.0.1,{ModelGatewayHost}" : "localhost,127.0.0.1";
+        if (withTools && kind == AgentKind.Claude) noProxy += $",{ToolGatewayHost}";
         foreach (var name in new[] { "NO_PROXY", "no_proxy" })
             args.AddRange(["-e", $"{name}={noProxy}"]);
 

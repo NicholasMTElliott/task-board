@@ -420,8 +420,8 @@ public class GatewayTests
             var (isError, _) = await GatewayFactory.Call(c, "web_fetch", new { url });
             Assert.True(isError, $"{form} in {shape}");
             var line = f.LogLines("aiboard-run-1").Single();
-            Assert.Equal("tool_secret_leak", line["marker"]!.GetValue<string>());
-            Assert.Equal("secret", line["reason"]!.GetValue<string>());
+            Assert.Equal("tool_leak", line["marker"]!.GetValue<string>());
+            Assert.Equal("leak", line["reason"]!.GetValue<string>());
             Assert.Equal("(withheld)", line["args"]!.GetValue<string>());
             Assert.DoesNotContain(token, File.ReadAllText(Path.Combine(f.LogDir, "aiboard-run-1.jsonl")));
             Assert.Empty(f.Reader.Calls);
@@ -436,7 +436,7 @@ public class GatewayTests
         using var c = f.Client(token);
         Assert.True((await GatewayFactory.Call(c, "web_search", new { query = "x " + token })).IsError);  // also over the length limit
         Assert.True((await GatewayFactory.Call(c, "echo", new { text = token })).IsError);
-        Assert.Equal(2, f.LogLines("aiboard-run-1").Count(l => l["marker"]?.GetValue<string>() == "tool_secret_leak"));
+        Assert.Equal(2, f.LogLines("aiboard-run-1").Count(l => l["marker"]?.GetValue<string>() == "tool_leak"));
         Assert.Empty(f.Reader.Calls);
     }
 
@@ -447,7 +447,7 @@ public class GatewayTests
         using var c = f.Client(f.Token());
         var readerKey = File.ReadAllText(Path.Combine(f.Dir, "reader.key"));
         Assert.True((await GatewayFactory.Call(c, "web_search", new { query = "key " + readerKey })).IsError);
-        Assert.Equal("tool_secret_leak", f.LogLines("aiboard-run-1").Single()["marker"]!.GetValue<string>());
+        Assert.Equal("tool_leak", f.LogLines("aiboard-run-1").Single()["marker"]!.GetValue<string>());
     }
 
     [Fact]
