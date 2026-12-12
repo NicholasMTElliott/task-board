@@ -166,16 +166,28 @@ public sealed class GitWorkspaceManager(
         finally { gate.Release(); }
     }
 
-    private static bool IsRetryableWorktreeCommand(string[] args) =>
-        args.Length >= 2 && args[0] == "worktree" && args[1] is "add" or "remove" or "prune";
+    /// <summary>Splits leading <c>-c key=value</c> pairs (one-shot git config) from the command that follows them.</summary>
+    internal static (string[] Prefix, string[] Command) SplitConfigPrefix(string[] args)
+    {
+        var i = 0;
+        while (i + 1 < args.Length && args[i] == "-c") i += 2;
+        return (args[..i], args[i..]);
+    }
+
+    internal static bool IsRetryableWorktreeCommand(string[] args)
+    {
+        var (_, cmd) = SplitConfigPrefix(args);
+        return cmd.Length >= 2 && cmd[0] == "worktree" && cmd[1] is "add" or "remove" or "prune";
+    }
 
     /// <summary>
     /// A failed <c>worktree add -b</c> can leave its new branch and a half-made directory behind. Clear the
     /// directory, prune, and retry as a plain add of the branch if it now exists.
     /// </summary>
-    internal static async Task<string[]> PrepareRetryAsync(string repoPath, string[] args, CancellationToken ct)
+    internal static async Task<string[]> PrepareRetryAsync(string repoPath, string[] fullArgs, CancellationToken ct)
     {
-        if (args[1] != "add" || args.Length < 3) return args;
+        var (prefix, args) = SplitConfigPrefix(fullArgs);
+        if (args[1] != "add" || args.Length < 3) return fullArgs;
 
         var path = args[2];
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch (IOException) { }
@@ -183,10 +195,10 @@ public sealed class GitWorkspaceManager(
         catch (GitOperationException) { /* best effort; the retry reports a persistent failure */ }
 
         var b = Array.IndexOf(args, "-b");
-        if (b < 0 || b + 1 >= args.Length) return args;
+        if (b < 0 || b + 1 >= args.Length) return fullArgs;
         var branch = args[b + 1];
-        if (!await RefExistsAsync(repoPath, "refs/heads/" + branch, ct)) return args;
-        return ["worktree", "add", path, branch];
+        if (!await RefExistsAsync(repoPath, "refs/heads/" + branch, ct)) return fullArgs;
+        return [.. prefix, "worktree", "add", path, branch];
     }
 
     /// <summary>Ref-only existence check (<c>git show-ref --verify</c>): reads one ref, takes no worktree state.</summary>
