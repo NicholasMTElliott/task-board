@@ -19,6 +19,12 @@ Status: plan, 2026-12-12. Stage 5 of [P4-worker-pool.md](P4-worker-pool.md), wri
 | A11 | The **machine key is the Docker daemon id** (`docker info --format '{{.ID}}'`), not the host name. Two workers on one daemon share it. | Host name: wrong when two engines run on one machine, or a name is reused. |
 | A12 | The **server mints claim tokens** for HTTP workers (today the worker mints them). | Worker-minted tokens: a stolen credential could pre-pick tokens. No gain. |
 | A13 | A remote worker needs an **`origin` remote** for the target repo and its own credential for it (a deploy key limited to that repo). **Merges stay on a trusted host.** | Merge from the laptop: the laptop could push to the default branch. |
+| A14 | **Remote attempts never auto-accept.** A remote attempt stays `verifying` until a trusted host recomputes the diff (and optionally re-runs the check), then it is presented. (Owner decision 1; Review amendments B2, H2.) | Auto-accept on the worker's own check: a compromised laptop could self-approve. |
+| A15 | **Remote-written text is treated like the worker's own words, not fenced as `untrusted`** for downstream readers, but its author credential is recorded and shown. (Owner decision 2; H5.) | Fence it: safer, but design and review agents then read remote output as quoted data. |
+| A16 | **The laptop may not claim review or gate states for work its credential produced.** The ceiling is an allowlist of state names. (Owner decision 3; H5.) | Allow it: one machine could produce and approve its own work. |
+| A17 | **Branch protection on the default branch is a precondition**, not a recommendation. (Owner decision 4; M5.) | Without it the D14 merge guard is the only barrier. |
+| A18 | **BD1 gets a second, separate writable mount** (`/data/artifacts-incoming`), recorded as a Decisions entry. (Owner decision 5; M1.) | Make the main mount writable: rejected. |
+| A19 | **Slice 6's Claude ceiling is test-only:** the second PC worker may run a Haiku step through HTTP in the proof, but the laptop's ceiling never lists Claude. (Owner decision 6.) | Allow Claude on the laptop: needs its own `claude.env` and gateway, against "no logins". |
 
 ## Bottom line
 
@@ -109,7 +115,7 @@ Every row is one seam. "Direct" means the same code as today; "HTTP" means a new
 
 | Asset the attacker holds | Can | Cannot |
 |---|---|---|
-| Both worker secrets, nothing else | Register as the worker; list claimable card summaries of **one project**; claim cards inside the ceiling; write sections, events, steps, runs and artifacts for cards **it** holds; move those cards along existing transitions; create children of a claimed story | Read other projects; read unclaimed card detail (brief, comments, sections); decide, approve, accept, answer, comment or edit owner sections; move an unclaimed card; touch the database; read any owner file or gateway key; claim `system_merge` cards or tool and untrusted roles; keep acting after revoke |
+| Both worker secrets, nothing else | Register as the worker; list claimable card summaries of **one project**; **read every card in the claimable columns by claiming it** (claims are rate limited and alerted, H4); claim cards inside the ceiling; write sections, events, steps, runs and uploads for cards **it** holds (author recorded); request a transition of a held card, which the server resolves; create children of a claimed story | Read other projects; read unclaimed, unreachable card detail; decide, approve, accept, answer, comment or edit owner sections; move a card directly; self-accept an attempt; set `MoveTo`, `merge_receipt`, `final` or trust flags; write to another card's or a decided attempt; touch the database; read any owner file or gateway key; claim `system_merge`, tool, untrusted or review states for its own work; keep acting after revoke |
 | Plus the laptop's git deploy key | Push any branch to that one repository | Merge to the default branch through the board (merge needs a trusted-host worker; D14 refuses a merge when the remote tip is not a recorded worker SHA). Branch protection on the default branch is the owner's job and is recommended |
 | Only the Access service token | Reach the edge | Pass the API's own checks (no worker credential) |
 | Only the worker credential, from another network | Nothing: the origin is only reachable through the tunnel and requires the edge JWT | |
@@ -247,6 +253,90 @@ Slices 0 to 7 run on this PC alone. Slices 8 and 9 need the laptop.
 - No signed commits or attestation of what ran on the laptop beyond the merge-time diff check.
 - No cross-host worktree cleanup, no shared artifact store between hosts, no multi-project credential, no multi-owner access (D19 still applies).
 - No change to the owner's decision endpoints or to how the owner signs in.
+
+## Review amendments (Fable security review 2026-12-12, "sound with changes", two blockers; binding, they override the text above where they differ)
+
+**Blockers**
+
+- **B1. Step and run stores are not fenced; ids are global.** `PgStepStore` `StartAttempt`, `RecordAttemptResult`, `RecordCheck`, `AddEvidence`, `Present` take bare ids and `PgRunStore` is keyed by `runId`. The section 1 table's "claim held" cannot be met by exposing them as they are.
+  - Slice 4 adds **card-scoped variants** at `/worker/v1/cards/{card}/attempts/{id}/...`. Each is one transaction: `CardLock.LockAsync` (fence token, live lease, `claimed_column`, and `claimed_credential_id` equal to the caller), then a chain check attempt → step → card → project (every link must match the route and the credential's project), and the attempt must be the card's current `running|verifying` attempt.
+  - Accepted, presented and failed attempts are **immutable**: commit, base, evidence and check cannot change. Run-store writes follow the same rule (run → card → claim held; a run id of another card or project is refused).
+  - **Idempotency fix.** `StartAttempt`, `AddEvidence` and the run writes are not idempotent today, so the section 1 "state-conditional" claim is withdrawn for them: they carry `clientOpId`, stored unique per `(card_id, client_op_id)` (not globally), and a replay returns the first result.
+  - A **fenced `RecordAttemptCommit` precedes every push** (already the order; now a stale or foreign worker is refused before it can push).
+  - **Pre-existing gap, both transports.** The local worker's step writes are equally unfenced today: a stale local worker (its claim lost) can still write attempt rows. Slice 4 fixes it for the Pg path as well, with the same locked-chain check, and the shared contract tests assert it on both.
+- **B2. Worker-supplied fields that carry owner or orchestrator authority.**
+  - `Ask`: the endpoint **ignores `QuestionOption.MoveTo`** (it is orchestrator-authored only), computes `return_column` on the server from the asking state's column, and checks `attempt_id` against the claimed card's current attempt. Evidence file references are validated against the uploads ledger (M1).
+  - **Auto-accept moves server-side** into the attempt `finish` call. For a remote credential the default is **never auto-accept** (the attempt is presented) unless a trusted host re-ran the check (H2). Owner decision 1.
+  - **Event allowlist.** The server accepts only listed `kind`, `outcome`, `data` keys and `replace_key` values per gate type (a table in `WorkerEvents.cs`, tested). `merge_receipt`, `final`, `untrusted` and `created_kind` are **server-set only** and refused if sent.
+
+**High**
+
+- **H1. A second audience.** `CloudflareAccess:WorkerAudience` is validated per path group: `/worker/*` accepts only it, `/api/*` only `Audience`; never a shared list. Both keys (`WorkerAudience`, `WorkerServiceTokens`) join the `board.ps1` `board.env` allowlist and its validation. `/worker/*` is **404 when `WorkerAudience` is unset** (off by default). The Worker policy requires both identities explicitly (edge JWT with the worker audience and service token, plus the bearer). `/worker/{**rest}` maps to an authenticated 404, as `/api` does, so an unknown route is never anonymous.
+- **H2. The trust anchor is `(base_sha, commit_sha)`.** A remote attempt stays `verifying`. A **trusted-host worker** (ceiling-free, local) fetches the attempt ref, **computes the diff itself** (stored as the server's evidence, one per attempt; the worker's own diff is kept only as labelled "reported by worker"), optionally re-runs the check (`StepLoop:VerifyRemoteChecks`), then presents. The owner reviews only trusted diffs. The merge-time check is **tree/commit equality** (the merged commit's tree equals the verified attempt's), not a hash of diff text. This replaces the slice 4 "lying diff" design (diff-hash comparison).
+- **H3. One transition endpoint.** `POST /worker/v1/cards/{id}/transition {outcome, clientOpId, templateValues}`. The server resolves the target column and actions from **its own** workflow for the card's state, checks preconditions (a step-loop COMPLETE needs all live steps accepted), runs parent effects (`updateParentSum`, `completeParentIfReady`) itself, and replays by op id. **Removed from the worker API:** raw move, field, label, assign and unassign endpoints (the section 1 rows for them are replaced by this). A validator **warning** fires when a state claimable under any ceiling has a COMPLETE target that goes straight to a `system_merge` column.
+- **H4. The reachable read set** is: parent, children, dependency rows and `#N` references that appear in **owner-authored text only** (brief and human comments), depth 1, excluding links this credential created. Run-store reads are for the claimed card only. Claims per credential are rate limited (about 20 per hour) with an owner-visible alert (Workers screen and event). The theft table says "can read every card in claimable columns by claiming it".
+- **H5. Review independence and provenance.** The ceiling lists **state names**, not only gate types. A state that reviews or gates work is not claimable by the credential that produced that work (the claim check compares `written_by_credential` of the card's sections, events and attempts). Sections, events and created cards record `written_by_credential`; the UI shows "written by worker {label}". Whether remote text is fenced as untrusted for later readers is owner decision 2 (A15).
+
+**Medium**
+
+- **M1. Artifacts.** `/data/artifacts` stays `:ro` for the API. A second mount `/data/artifacts-incoming:rw` is added; the API writes hash-verified temp-then-rename files there. The **trusted worker promotes** a file into the main store during the H2 verify, so the API never writes where the owner's evidence is read from. An **upload ledger** (`credential`, `sha256`, `bytes`, `uploaded_at`) is written in the same step; evidence attach requires "uploaded by this credential". Orphans and temp files are cleaned by the API sweeper after 24 h. A uid note: the incoming directory must be writable by the container user (`APP_UID`) and readable by the worker. The earlier "no exec" claim is dropped; the mount is `noexec` where the platform supports it. CI asserts **exactly one writable mount** in the API container, at that destination.
+- **M2. Quota and lease endpoints** accept only provider families and resource names inside the ceiling. The server stamps account labels and `@{machine}` suffixes; the worker cannot name them. Worker rows per credential are capped (5).
+- **M3. Machine key for reaping and physical resources.** The Docker daemon id keys reaping and slot networks. `gpu` and `local-llm` key on a **machine id** (`~/.aiboard/machine-id`, created once, or config), because a daemon id can change on an engine reinstall while the GPU stays. This changes P4-4's text: its `slot-net@host` and any physical resource name become `{name}@{machine id}`, and its `resource` rows or migration need a `machine_id` column or a name convention. The first PR to merge among P4-4 and this stage fixes it; the other rebases.
+- **M4. Slices.**
+  - Slice 0 also **moves `PgRunStore` and `PgDependencyWaitStore` into `TaskBoard.Board`** (no worker-assembly dependency from the server group).
+  - Slice 6: the API-mode worker gets **its own clone with a bare origin** (as the laptop will), not a shared checkout. The "no database reachability" claim becomes: a DI test that **no `NpgsqlDataSource` is registered in `api` mode**, plus one run with the Postgres port firewalled or the worker in a container with no route to it.
+  - The dev edge skip is an **explicit `Worker:DevSkipEdge` flag**, honoured only in Development and refused otherwise (startup error). The slice 1 auth matrix **also runs under Production config** with the flag absent.
+  - **Add slice 6b: the second worker through the PUBLIC hostname** (the real second Access app and a service token, SSE through Cloudflare, a 50 MB upload). This needs owner dashboard setup but no laptop.
+- **M5. Branch protection** is a stated precondition (A17), an owner question, and `worker-doctor` warns loudly when the default branch of the configured repo lacks it.
+
+**Low**
+
+- A test pins that a client with **no `Origin` and no `Sec-Fetch-Site`** passes the CSRF middleware on `/worker/*` (the worker is not a browser) and that the browser rule still applies to `/api`.
+- A claim **replay** (same `requestId`) returns the token only when `claim_request_id`, the credential **and a live lease** all match; otherwise it is a fresh claim attempt.
+- `clientOpId` uniqueness is `(card_id, client_op_id)` everywhere.
+- Add `scripts/worker-credential.ps1 rotate -Now` (no overlap). The docs say: suspected theft means **revoke**, not rotate.
+- The workflow hash is a **safety check against skew, not a security control**; the doc says so.
+- The ceiling's provider check uses the state's **full provider set** (main steps, gate, optional steps, every candidate and slot provider, evaluator), not the primary.
+- The install doc **requires disk encryption or an OS keychain** for the laptop's secrets and the deploy key.
+
+**Slice changes (summary)**
+
+| Slice | Change |
+|---|---|
+| 0 | Also move `PgRunStore` and `PgDependencyWaitStore` to `TaskBoard.Board` |
+| 1 | `WorkerAudience`, per-group audience, 404 when unset, board.env keys, `DevSkipEdge`, matrix under Production config, CSRF pin |
+| 3 | Replace move/field/label/assign with `transition`; event allowlist; reachable read set; `written_by_credential`; state-name ceiling; claim rate limit |
+| 4 | Card-scoped attempt and run endpoints in one locked transaction; immutability; `finish` with server-side accept rule; trusted-host verification and tree-equality merge check; uploads ledger and incoming mount; fix the local unfenced writes too |
+| 6 | Own clone with a bare origin; DI test and firewalled run |
+| 6b | New: through the public hostname |
+
+**Exit rows added**
+
+| Row | Proof |
+|---|---|
+| An attempt id of another card, another project, or a decided attempt is refused (reads and writes, both transports) | slice 4 chain table |
+| A stale local or remote worker cannot write step or run rows after losing its claim | slice 4 contract tests |
+| `MoveTo`, `merge_receipt`, `final`, `untrusted` and `created_kind` sent by a worker are refused or ignored | slice 3 and 4 tables |
+| A remote attempt is never auto-accepted; the owner sees only a diff the trusted host computed; a commit whose tree differs from the verified one is not merged | slice 4 |
+| `/worker/*` is 404 with `WorkerAudience` unset; a `/api` audience token cannot call `/worker/*` and the reverse | slice 1 matrix, Production config |
+| The API container has exactly one writable mount (`artifacts-incoming`) | CI board-image job |
+| A credential cannot claim a review or gate state for work it produced | slice 3 |
+| The second worker completes a card through the public hostname, including SSE and a 50 MB upload | slice 6b |
+
+**Risks added**
+
+- The local worker's unfenced step writes are a pre-existing gap (stale local worker). Slice 4 closes it for both transports.
+- A trusted-host verify step adds latency to every remote attempt and needs a trusted worker to be running; a card waits in `verifying` otherwise (shown on the card).
+- Per-credential claim limits can slow a legitimate laptop that drains a long queue; the limit is configurable.
+
+**Owner decisions to answer (assumed above as A14 to A19)**
+
+1. Remote auto-accept: never (assumed), or only after a trusted re-run of the check.
+2. Remote text: unfenced for trusted readers (assumed), or fenced like `untrusted`.
+3. May the laptop run review or gate states (assumed: not for its own work).
+4. Branch protection on the target repos' default branch as a precondition (assumed yes).
+5. The BD1 change (a separate writable `artifacts-incoming` mount) as a Decisions entry.
+6. Slice 6's Claude ceiling: test-only (assumed), or also allowed on the laptop.
 
 ## Questions only the owner can answer
 
