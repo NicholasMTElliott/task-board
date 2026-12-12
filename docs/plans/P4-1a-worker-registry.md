@@ -52,7 +52,7 @@ board_card.claimed_worker_id uuid null references worker(worker_id) on delete se
 
 - No `current_card_id` and no `current_stage` (W4). The screen joins `board_card` on `claimed_worker_id` where the working rule holds (`claim_expires_utc > now()` and `column_name = claimed_column`).
 - No capabilities column yet (P4-2 adds it with its own migration).
-- Index on `(project_id, state, last_seen_utc)`.
+- Index on `(project_id)` only (M2: no index on `last_seen_utc`, which is written every beat).
 - `claimed_worker_id` is set in `TryClaimAsync` and cleared in `ReleaseAsync`, in the same statements that set and clear the token.
 - Deleting a `worker` row does not touch a live claim: the column goes to NULL, the token keeps its lease.
 - The V39 card trigger's `WHEN` list is unchanged: `claimed_worker_id` always changes together with `claim_token`, which is already in it.
@@ -62,7 +62,7 @@ board_card.claimed_worker_id uuid null references worker(worker_id) on delete se
 - **`IWorkerSession`** (new singleton, worker process): holds `WorkerId`, registers the row at startup (`INSERT … state='running'`) in `agent` and `polling` modes, and owns the state changes. Other modes (metrics, validation, diagnose, init) register nothing.
 - **One liveness path.** Two writers, one meaning:
   - **While a card is held:** the lease renewal statement also bumps the worker row. It is one data-modifying statement:
-    `WITH r AS (UPDATE board_card SET claim_expires_utc = now() + $3 WHERE card_id = $1 AND claim_token = $2 AND claim_expires_utc > now() RETURNING 1) UPDATE worker SET last_seen_utc = now() WHERE worker_id = $4 AND EXISTS (SELECT 1 FROM r) RETURNING (SELECT count(*) FROM r)`.
+    `WITH r AS (UPDATE board_card SET claim_expires_utc = now() + $3 WHERE card_id = $1 AND claim_token = $2 AND claim_expires_utc > now() RETURNING 1), w AS (UPDATE worker SET last_seen_utc = now(), lost_at_utc = NULL WHERE worker_id IN (SELECT worker_id FROM worker WHERE worker_id = $4 FOR NO KEY UPDATE SKIP LOCKED) AND EXISTS (SELECT 1 FROM r)) SELECT count(*) FROM r` (B1: the result is the card update only).
     A renewal that fails (claim lost, expired) bumps nothing.
   - **Every 15 s, from a timer** (the idle worker has no lease): `UPDATE worker SET last_seen_utc = now() WHERE worker_id = $1 AND state <> 'stopped'`. The timer skips its beat when `IWorkerSession.LeaseHealthy` is false. `LeaseHealthy` is true when no card is held, or every held lease still has a confirmed end in the future by the same monotonic clock `ClaimLease` uses. So a stuck or failing renewal cannot be hidden by the timer: the worker stops reporting at the same moment it would cancel its run. This keeps W2: the heartbeat feeds, and is fed by, the self-fence clock.
 - **DB clock only (W3).** Every timestamp is `now()` in SQL. The API returns `secondsSinceSeen = extract(epoch from now() - last_seen_utc)` computed in the query. No worker or API wall clock is compared with another.
@@ -97,13 +97,14 @@ board_card.claimed_worker_id uuid null references worker(worker_id) on delete se
 ### 5. Reaping: W5 and slice 0's gap 1
 
 - **Stub-mode gap (cheap, in scope).** The reaper is registered only inside `if (dockerMode)`, because its prefixes come from the Docker executors' options. Step-check containers (`aiboard-chk-*`) exist in every mode. Register `DockerContainerReaper` in every mode that claims cards, with the agent prefixes taken from the options' default constants when the Docker options are not configured. If `docker` is unavailable, the reaper already logs a warning and returns; it logs it once per process instead of once per takeover. Slice 0's "YES, the check container survived" assertion becomes "no".
-- **W5: two reap points, one rule.** The existing takeover reap (containers of the taken card created before the new claim) stays. A startup sweep is added: after registration, the worker lists this project's agent and check containers on its Docker host (`docker ps -a`, name pattern with the project hash, any card) and removes each one unless its card is held by a worker that owns it:
-  - **Keep** the container when its card has a live claim (`claim_expires_utc > now()`) whose `claimed_worker_id` is a worker on THIS host (same `host`) with status `running` or `stopping` (not lost). That includes the sweeping worker itself.
-  - **Remove** it otherwise: no live claim, a claim held by a lost or stopped worker, or a claim held by a worker on another host (the container is stale; that worker runs its own containers on its own host).
-  - Containers whose name does not match this project's pattern, or whose card id is not a number, are left alone (as today).
-  - The sweep reads the claim and the worker rows in one query per container batch and removes by container id. It never runs while the process is shutting down.
-- **Same-host live workers are safe:** the proof runs A and B on one host; B's startup sweep must not remove A's live container. That is a test (slice 3).
-- **Host identity.** `host` is `Environment.MachineName`. Two machines with the same name would be treated as one host. Recorded under Risks; the laptop stage can add a Docker daemon id then.
+- **W5: two reap points, one rule (B2).** The existing takeover reap (containers of the taken card created before the new claim) stays. A startup sweep is added: after registration, the worker lists this project's agent and check containers on its Docker host (`docker ps -a`, name pattern with the project hash, any card), THEN reads the cards' claims (H2), and:
+  - **Keep** a container when its card has a live claim (`claim_expires_utc > now()`), whoever holds it. W5's "live worker" means "live claim" (W1: only the lease says who is alive). No heartbeat status, no host compare.
+  - **Remove** it (by container id) only when its card has no live claim.
+  - Containers whose name does not match this project's pattern, or whose card id is not a number, are left alone.
+  - A container labelled `aiboard.worker={id}` whose id is not in this database's `worker` table is left alone (M4).
+  - It never runs while the process is shutting down.
+- **Same-host live workers are safe:** the proof runs A and B on one host; B's startup sweep must not remove A's live container (its card has a live claim).
+- **Cross-host removal** (a claim held by a worker on another host while a container sits on this one) needs a Docker daemon id and moves to P4-5.
 - **Stale rows:** the API sweeper (design 4) deletes old rows. A worker never edits another worker's row.
 
 ### 6. The Workers screen
@@ -134,7 +135,7 @@ board_card.claimed_worker_id uuid null references worker(worker_id) on delete se
 |---|---|---|
 | 1 | Migration; `IWorkerSession` (register, state, timer heartbeat); `claimed_worker_id` in claim and release; renewal bumps the worker row in the same statement; `LeaseHealthy`; wall-clock jump check in `ClaimLease` (`TimeProvider`) | DB tests: registers and stops; renewal and heartbeat move `last_seen_utc` with the DB clock; a failed renewal bumps nothing; the timer skips while the lease is unhealthy; `claimed_worker_id` set, cleared, kept after takeover; a fake-clock jump of 10 s with a stopwatch gap forces a renewal and, when it fails, `onLost`; the existing `CardClaimGuardTests` still pass |
 | 2 | Graceful states; API endpoint; sweeper; `W` trigger; `LiveHub` and `change.workers`; `live.ts` and its tests | API tests: scoping (another project's workers are invisible; unknown project 404), `secondsSinceSeen` and `status` for seeded `last_seen` values, a heartbeat never notifies, an insert and a state change do, the sweeper marks and deletes and a later heartbeat clears; `BoardUiNotifyTests` and `LiveStreamTests` extended; Ctrl+C test for `stopping` and `stopped` |
-| 3 | Reaper: register in every mode; once-only unavailable warning; startup sweep (keep/remove rule); worker-aware takeover log | `ContainerReaperTests` with the fake docker covering every keep/remove row (live same-host worker kept; lost, stopped, other-host and unclaimed removed; foreign names untouched; a claim between expiry and the next claim); one in-process real-Docker test; the slice 0 test flips its stub-mode assertion |
+| 3 | Reaper: register in every mode; once-only unavailable warning; startup sweep (keep/remove rule); worker-aware takeover log | `ContainerReaperTests` with the fake docker covering every keep/remove row (live claim kept whoever holds it, incl. NULL worker id, lost worker, different host string; no live claim removed; foreign names and unknown-worker labels untouched; a claim landing between the container list and the claim read); one in-process real-Docker test; the slice 0 test flips its stub-mode assertion |
 | 4 | Workers screen, TopBar link, route, styles | Playwright `workers.spec.ts`: running, working with card link, lost, stopped folded, empty state, live insert and live lost, age text, 401 and failed-read banner; axe light and dark; keyboard path (skip to a card link and activate it); phone 412 and 390 (no horizontal scroll, tap targets); screenshots into `test-results/screens/` |
 | 5 | Kill proof extended (design 7); docs and memory bank | the extended test, three runs in a row; `docs/WebBoard.md` Workers section; Roadmap Phase 4 row; memory bank (`systemPatterns` working flag and live stream, `techContext` migration chain); README index entry |
 
@@ -146,22 +147,66 @@ Slices 1 to 3 do not change what the owner sees except a log line, so each can s
 |---|---|
 | A worker registers, heartbeats on the DB clock and shows `running` | slice 1 tests |
 | The heartbeat shares the lease's statement and its fence clock (W2) | renewal statement test; timer-skip test |
-| A killed worker reads `lost` within 45 s plus one sweep; the card is still its claim until the lease ends | extended kill proof |
+| A killed worker reads `lost` within 45 s (API status); the page within one sweep or one minute; the card is still its claim until the lease ends | extended kill proof |
 | A taken-over card shows B as its worker; A shows no card | extended kill proof |
 | Ctrl+C shows `stopping` then `stopped` | slice 2 test; extended kill proof |
 | A system suspend is detected without relying on the sleep inhibitor (W3) | fake-clock jump test |
-| The registry changes nothing about takeover (W1) | `TryClaimAsync` unchanged; test that a lost-but-leased worker's card is not claimable |
-| A stopped worker's containers are reaped on takeover and at startup; a live same-host worker's are not (W5) | reaper tests; kill proof |
+| The registry changes nothing about takeover (W1, B1): the WHERE clause of claim and renewal is unchanged and no registry state can make a claim or renewal fail | worker row deleted mid-hold, row lock held on `worker`, a lost-but-leased worker's card not claimable |
+| Mixed versions: an old worker's claim gets `claimed_worker_id` NULL and is not reaped | trigger test with the old statement text; sweep keep row |
+| A worker row deleted mid-run does not stop the run; the next heartbeat re-registers | slice 1 test |
+| A W-only change frame (`{list:[],detail:[],workers:true}`) is delivered | `LiveStreamTests` |
+| A container with no live claim is reaped on takeover and at startup; one with a live claim, whoever holds it, is not (W5, B2) | reaper tests; kill proof |
 | Stub-mode workers reap check containers (gap 1) | kill proof |
 | The Workers screen works on desktop and phone, light and dark, with a keyboard, with axe clean | `workers.spec.ts` |
 | Live: a worker appearing, changing state or going lost updates the page without a reload | `workers.spec.ts`, `LiveStreamTests` |
+
+## Review amendments (Fable plan review 2026-12-12, "sound with changes"; binding; they override the design above where they differ)
+
+**Blockers**
+
+- **B1. A missing `worker` row never breaks a claim or a renewal.**
+  - The renewal result is the card update only (statement in design 2; the worker update takes `FOR NO KEY UPDATE SKIP LOCKED`, so a locked or missing row skips the bump and the renewal still returns).
+  - `TryClaimAsync` sets `claimed_worker_id = (SELECT worker_id FROM worker WHERE worker_id = $6)`: NULL when the row is gone.
+  - The timer heartbeat is an upsert: when 0 rows were updated it re-registers the row.
+  - Tests: delete the row mid-hold, renewal true, run not cancelled, next claim wins; a row lock held on `worker`, renewal still returns.
+- **B2. Reap rule for 1a:** keep iff the card has a live claim, whoever holds it; remove only with no live claim. No heartbeat status, no host compare. W5's "live worker" reads as "live claim" (W1). Cross-host removal keyed on a Docker daemon id moves to P4-5. Slice 3's table adds three keep rows: live claim + NULL worker id; live claim + lost worker; live claim + different host string.
+
+**High**
+
+- **H1.** The migration adds a BEFORE UPDATE OF `claim_token` trigger on `board_card`: when the token changed and `claimed_worker_id` did not change in the same statement, set `claimed_worker_id` to NULL (old workers, e2e fixtures). No backfill. Test with the old statement text.
+- **H2. Sweep order:** list containers first, then read claims (a container exists only after its claim). A fake-docker test lands a claim between the two. Remove by container id.
+- **H3. The jump check.**
+  - On a jump the lease clock is charged (`confirmedUntil -= jump`), then renew at once: `false` → `onLost`; an exception or timeout → the normal retry until the (charged) cutoff.
+  - One in-process detector (1 to 2 s tick, no DB) signals every held lease. The bound: a renewal is attempted within 2 s of wake.
+  - The baseline is the last confirmed renewal.
+  - The code uses `TimeProvider.GetTimestamp()` and `Task.Delay(…, timeProvider)` so a fake clock can create the gap.
+  - Windows `QueryPerformanceCounter` does count time in system sleep, so on Windows the stopwatch alone catches a suspend; Linux `CLOCK_MONOTONIC` does not. The check is cheap on both. (Source: Microsoft's QPC documentation; not observable in CI.)
+
+**Medium**
+
+- **M1.** `LeaseHealthy` = `clock < cutoff` (confirmed end minus margin). The timer also beats while a card is held.
+- **M2.** The heartbeat is a `PeriodicTimer`, non-overlapping, 5 s command timeout, failures swallowed with one log line per outage, never touching the run token. No index on `last_seen_utc`.
+- **M3.** `LiveApi` writes `change` only when there are ids; `LiveSubscriber.Drain` and `OnlyIds` are updated so a W-only change is a frame. `LiveStreamTests` case for `{list:[],detail:[],workers:true}`.
+- **M4.** Every agent and check container gets the label `aiboard.worker={workerId}`. The sweep leaves containers whose label is a worker id unknown to this database (the same project slug in a scratch DB must never reap the live board). Unlabelled containers follow B2.
+- **M5.** `App` owns one workers resource (project load, `workers:true`, `reset`, `pollMs`); the TopBar and the Workers page read it. On the phone "Workers" sits in the Account panel, and so does the "No worker running" warning. The warning is suppressed while any card has `working`.
+- **M6.** Words: "Not responding" instead of "Lost"; "Finishing its card, then stopping". A not-responding worker's card shows "Card #5 will be retried in about 1 min" from `working.until`. (API `status` value stays `lost`; the UI maps it.)
+- **M7.** Playwright adds: dark on the phone, `zoomText`, TopBar states on desktop and phone, focus kept on live updates, the `killLive` poll fallback, a 200-character name and title with no horizontal scroll at 390, and status asserted as text.
+
+**Low**
+
+- **L1.** `DetectOrphanedContainersAsync` runs after the sweep, or its warning skips swept containers.
+- **L2.** Check container names are `aiboard-chk-{hash}-{cardId}-{label}-{n}-{suffix}` (`StepLoopRunner.cs` `DockerSafe($"{cardId}-{label}-{n}")`): the card id follows the hash, so the card-id rule matches.
+- **L3.** Delete and FK lock order: the sweeper's DELETE and a claim's `claimed_worker_id` subselect cannot deadlock because the claim only reads the worker row (the renewal's lock is SKIP LOCKED).
+- **L4.** The graceful-stop test uses a new process group (`CREATE_NEW_PROCESS_GROUP` then `GenerateConsoleCtrlEvent` on that group) or the `--mode agent` exit path, never the test's own group.
+- **L5.** Exit-row wording fixed (above).
+- **L6.** Exit rows added: mixed version, row deleted mid-run, W-only frame. The H1 trigger is in slice 1.
 
 ## Risks
 
 - **Two meanings of "lost".** An owner may read "lost" as "the card is already moving". The page and the API doc say it is a report about the worker, and the card is retried at lease end. If this still confuses, 1b (a shorter lease) narrows the gap; the registry must not paper over it.
 - **A database outage looks like every worker lost.** Heartbeats fail together, and the lease fails the same way. The API cannot read the table either, so the screen shows its failed-read banner, not a wall of lost workers.
-- **Host name collisions.** Two machines with one name would share a reap decision. Unlikely for one owner; the startup sweep keeps a container only when its card's worker is on the same `host`, so a collision can only make it keep something, not remove a live worker's container, because the claim must also be live.
-- **The startup sweep removes the wrong thing.** The rule keeps a container when a live same-host worker holds its card, and the takeover reap's "created before the new claim" rule stays. The sweep never runs for a name that does not match the project pattern. Slice 3's table covers both.
+- **The startup sweep removes the wrong thing.** The rule keeps a container whenever its card has a live claim, and the takeover reap's "created before the new claim" rule stays. Unmatched names and unknown-worker labels are never touched. Slice 3's table covers each row.
+- **The sweep keeps too much.** A dead worker's container on a card that another worker has since claimed is kept until that claim's takeover reap or its end. That is accepted; the takeover reap already covers the common case.
 - **`ClaimLease` change.** The renewal statement and the jump check touch the code the fencing proofs rely on. The existing `CardClaimGuardTests` (stuck renewal, stale worker, expired lease never revived) and the slice 0 proof must stay green; they are the gate for slice 1.
 - **Several workers, one project, many rows.** A worker that restarts often leaves rows. The sweeper deletes them after a day; the screen shows at most 100 and folds the stopped ones.
 - **Notification load.** Heartbeats do not notify, so the stream sees only inserts, deletes and state or lost changes.
