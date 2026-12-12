@@ -47,7 +47,7 @@ Status: plan, 2026-12-12. Stage 3 of [P4-worker-pool.md](P4-worker-pool.md), wri
 
 - `QuotaAccount.For(provider)`:
   - Claude: constant `claude:subscription`. There is one login behind the gateway and subscription is the only allowed auth (see Facts).
-  - Codex: `codex:` + the first 16 hex of SHA-256 of the login's account id. The id is read by `DockerCodexMountBuilder`, which already stages `auth.json` per run; the field is parsed in memory, never logged, never written to the database in clear, never returned by the API. If the field is missing or unreadable: `codex:default` (one login per worker today). **Slice 1 must confirm the field name against a copy of a real `auth.json` without printing it**; until then the fallback is the behaviour.
+  - Codex: `codex:default`, or the optional config label `Quota:CodexAccount` (H6: no step reads a real `auth.json`). Claude likewise takes the optional label `Quota:ClaudeAccount`.
   - Qwen, stub: no account, no quota.
 - The key is hashed before it reaches the database (`SHA-256("{provider}:{id}")`, hex). The API shows the provider name only.
 - **apiKey mode:** unsupported for Claude today (startup refuses it), so there is nothing to build. The design leaves a seam: `QuotaAccount` returns `claude:apikey` when `Harness:Auth=apiKey` is ever allowed for Claude, and a signal for that account is not stored; the run backs off in process (60 s doubling to 5 min, the existing `ComputeErrorDelay` shape) and no Wait card is shown, since an API key has no window to wait for. A unit test pins the branch so the day the refusal is lifted, this is already decided.
@@ -171,8 +171,8 @@ Slices 1 and 2 change what the owner sees only in the notice text and in other p
 | `wait` and `ask` never auto-fall back; `substitute` is the only automatic path and is announced in the history | slice 3 tests |
 | The owner can Wait or Use the alternative for one run; the run records the substitute's provider and hash | slice 3 + 4 tests, slice 5 end-to-end |
 | The card says why it waits and until when; the reset-unknown case says so | Playwright `quota.spec.ts` |
-| Quota writes no claim and weakens no fence | decision and consume tests; grep-style test that the quota stores never name `claim_*` columns |
-| Phase 4 exit row "a quota out → Wait card" | slice 5 end-to-end, then one live card when a real limit next occurs (below) |
+| Quota writes no claim and weakens no fence | decision and consume tests; grep-style test that the quota stores write no claim column |
+| Phase 4 exit row "a quota out → Wait card" | slice 5 end-to-end (a live card on a real limit is a follow-up) |
 
 ## Risks
 
@@ -181,13 +181,59 @@ Slices 1 and 2 change what the owner sees only in the notice text and in other p
   2. The plausibility window bounds a wrong unit.
   3. Opportunistic capture (slice 1): the first time any run throws a `RateLimitException` with a signal, the worker stores the one matched `rate_limit_event` line (or the stderr line that matched), redacted and cut to 2 KB, in the `rate_limit_notice` event's `data` and in the log. Only that line, never surrounding output. The first real occurrence then becomes the fixture, added to `Fixtures/Cli/claude/` in a follow-up commit, and the exit row's live card is taken from it.
   4. The gateway already forwards `anthropic-ratelimit-*` response headers and logs one JSON line per request with status. If the event turns out to lack a reset, the same information may be in those headers; that would be a gateway change and a separate plan.
-- **Account key for Codex.** The field name inside `auth.json` is not verified here. The fallback `codex:default` is correct for one login per worker; two workers with two logins would share a state until the field is confirmed.
+- **Account key for Codex.** `codex:default` is correct for one login per worker; two workers with two logins share a state unless `Quota:CodexAccount` differs per worker.
 - **Probe cost.** A probe is a real card on a still-limited account and fails fast; that burns one attempt of one card, not a rate limit of its own. Doubling caps at 4 h.
 - **Shared-state race.** Two workers may both see "out" and both run before either marks it. Cost: one extra failed run. Accepted; the probe slot only governs the reopened state.
 - **Hold rule drift between worker and API.** One pure function and a parity test. A divergence would show as a card queued in the UI that the worker runs, or the reverse.
 - **One-run substitution and review quality.** A step review written by Codex is judged by the owner as usual; the history names the provider. Not a risk to the board, noted for the owner.
 - **Migration order with P4-1a.** Both add migrations; numbers are assigned at merge (S4). The two share no table, but both extend the `LiveHub` payload parsing. Whichever merges second rebases `live.ts` and the `change` frame tests.
 - **Clock.** All comparisons use the database clock (`now()`), as W3 requires. The worker's 30-minute/doubling arithmetic happens in SQL; the worker only waits.
+
+## Review amendments (Fable plan review 2026-12-12, "sound with changes"; binding, they override the text above)
+
+**Blocker and hold rule**
+
+- **B1. No hot loop.**
+  - After ANY `RateLimitException` the poller defers that card in `_deferred` until `min(next_probe_utc, SafetyPollInterval)`, unless the fresh snapshot already holds it. If the mark did not land (store failure), the card is deferred per card (H7); the loop never spins.
+  - The primary-provider set (`GetPrimaryProviders`) also includes the evaluator and merge-resolver roles.
+  - Test: a signalled throw plus a store failure leaves no second pickup inside the defer window.
+- **H7.** A no-signal `RateLimitException` (Qwen, unrecognised) defers that card 5 min, doubling to 30 min. The `catch (RateLimitException)` worker sleep in `PollingRunner` is deleted.
+- **H1. `next_probe_utc` is never in the past.** `next_probe_utc = GREATEST(resets_at_utc + 60 s, now() + backoff(probe_count))` when the mark comes from a probe or `resets_at_utc <= now()`. The parser's lower bound is now, not now − 5 min. A non-probe mark while already out never moves `next_probe_utc` unless it brings a later reset. Test: a failed probe with a known reset.
+- **H2. Hold table** (policy × quota state):
+
+| Quota state | `wait` | `ask` | `substitute` |
+|---|---|---|---|
+| out (before `next_probe_utc`) | hold | hold; owner asked when the state can substitute (H3) | run the fallback |
+| probe-open, slot free | run the PRIMARY (it is the probe); `needsOwner` false | same | same |
+| probe-open, slot taken | hold | hold | run the fallback |
+
+  In probe-open the API shows `wait` only when the slot is taken; with the slot free it shows none (the worker will run it). Worker/API parity is asserted for out and slot-taken; probe-open-slot-free is documented as "may run any moment".
+- **H3. Per-state aggregation.** `canSubstitute` is true only when EVERY role of the state on the out family (main steps, gate, and optional steps: optional steps are included) has a fallback on a family that is not out. `needsOwner` only then; otherwise the card is plain `wait`. The decision row stores the state name (M5). The validator warns when one state mixes `ask`/`substitute` roles with same-family roles that cannot substitute.
+- **H4. "overloaded" is not quota.** Only a rejected `rate_limit_event` or usage-limit text yields a signal. `overloaded` (`ClaudePatterns` still matches it) yields a `RateLimitException` with no signal: a short per-card defer (H7). Added to the parser table and the "no quota from non-quota signals" tests.
+- **H5. Model-specific limits.** `harness_quota.out_model` is stored when `limit_type` is model-scoped (type not `five_hour`/`seven_day`-style account windows). That is more than this stage can finish safely, so this stage does the fallback the review allows: `probe_count` is not reset by a clear that is followed by a mark within 10 minutes, and the model-scoped behaviour is recorded as a Risk. Account-wide hold applies.
+- **H6. No real credential files.** No step reads `~/.codex/auth.json` or `~/.claude`. Account labels `Quota:CodexAccount` / `Quota:ClaudeAccount`, defaults `codex:default` / `claude:subscription`. Hash derivation inside `DockerCodexMountBuilder` is skipped.
+
+**Probe, clear, announce**
+
+- **M1. Probe lease.** The decorator extends `probe_until_utc` at call start to now + `TimeoutSeconds` and releases it on the verdict. The poller marks the probe with an AsyncLocal. The slot is taken after the dependency check.
+- **M2. Episode-bound clear.** `ClearAsync(account, episode)` with `WHERE out_since_utc = $episode`; the in-process flag is dropped. Clear only on a structured result, not an `is_error` result.
+- **M3. Silent substitution.** The `substituted` run event is written for EVERY fallback (`reason: policy|owner|failure`). Usage-limit text patterns are added to the parser in slice 1.
+- **M4. Validator change breaks documented config.** The error text gives the fix. `Audit` warns "has fallbacks; a rate limit now waits". `Agent.md` and `memory-bank/systemPatterns.md` (Role-Level Fallback example) are updated in slice 3. `substitute` is allowed on the evaluator (its own fallback loop, `CandidateExecutor.cs:1229`); it stays refused on roles used by slot/candidate steps.
+- **M5. Decision row.** `card_quota_decision` adds `state_name` and `column_entered_utc`; both are in the consume `WHERE`. The latest unconsumed row wins; a `wait` after a `substitute` cancels it.
+- **M6.** Account labels come from config; tests use a unique label per test (the scratch DB row is shared).
+- **M7.** The API emits `wait` only when the column maps to one actionable state, else none. Risks: the API and worker are assumed to read the same workflow file.
+- **M8. Live.** A `quota` change triggers `refreshSoon` in `App` and `loadSoon` in a `Ticket` whose card has `wait` or sits in an agent column. A client timer fires at `nextTryAt` + 2 s (like the lease timer).
+- **M9. Dates.** A reset not today reads "resets Mon 14 Dec, 09:00" (local time); a Playwright case covers it.
+
+**Low**
+
+- **L1. Try now.** The endpoint's "out" = `state='out'`. A Try-now probe does not raise `probe_count`. It is account-wide from a project-scoped endpoint: fine under D19.
+- **L2.** A `wait` card with no fallback shows status text and "Try now" only (no no-op Wait button). On 390 px, "Try now" is in the folded extras.
+- **L3.** An `ask` card in an `agent_run` column: `QuotaDecision` replaces the generic note+move form. It counts in `decisionCount` while `needsOwner && !decided`; `NoLongerNeeds` applies only when none remains.
+- **L4.** Role swap only (no `BuildAttempts` start index); the swapped role keeps only the later fallbacks. A mid-run fallback under `substitute` stores the primary's input hash with the fallback's output: the history event says so.
+- **L5.** The decorator wraps where executor instances are built, keyed by provider family, in stub mode too. A bool `AlreadyRecorded` on the exception replaces the signal list on the slot throw.
+- **L6. Exit table.** "One live card when a real limit occurs" is a follow-up, not an exit row. The grep row reads "no write to claim columns". A captured event line is scrubbed before it becomes a committed fixture.
+- **Migration.** V44 (V43 is used by P4-1a, PR #144; if #144 changes, rename at merge).
 
 ## What this does NOT do
 
