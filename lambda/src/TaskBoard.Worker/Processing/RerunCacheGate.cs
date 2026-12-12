@@ -111,6 +111,8 @@ public sealed class RerunCacheGate(
                 // null (everything visible) and an explicit list are different configurations.
                 // A set: order and duplicates don't matter. Omitted (null, dropped from the JSON) stays distinct from [].
                 reads = step.Reads?.Distinct(StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal).ToArray(),
+                // null when unset, so caches written before P3-4 still hit.
+                readsUntrusted = step.ReadsUntrusted?.Distinct(StringComparer.Ordinal).OrderBy(k => k, StringComparer.Ordinal).ToArray(),
                 writesSection = step.WritesDescriptionSection,
                 generationConfig = step.GenerationConfig,
                 candidates = step.Candidates,

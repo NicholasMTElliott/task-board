@@ -2,6 +2,23 @@
   "states": {
     "Backlog": { "name": "Backlog", "gateType": "manual_entry", "transitions": {} },
 
+    "Ready for Research": {
+      "name": "Ready for Research",
+      "gateType": "agent_run",
+      "gitBehavior": "discard",
+      "pipelineOrder": 6,
+      "providerParams": { "effort": "medium" },
+      "steps": [
+        { "name": "research", "role": "researcher", "section": "research", "untrusted": true, "reads": [], "taskPromptFile": "prompts/states/steps/research.md" }
+      ],
+      "transitions": {
+        "COMPLETE": "Research Review",
+        "NEEDS_INFO": "Error",
+        "ERROR": "Error"
+      }
+    },
+    "Research Review": { "name": "Research Review", "gateType": "manual_gate", "transitions": {} },
+
     "Ready for Design": {
       "name": "Ready for Design",
       "gateType": "agent_run",
@@ -9,7 +26,7 @@
       "pipelineOrder": 1,
       "providerParams": { "effort": "high" },
       "steps": [
-        { "name": "create_design", "role": "senior_engineer", "section": "design", "taskPromptFile": "prompts/states/ready_for_design.md" }
+        { "name": "create_design", "role": "senior_engineer", "section": "design", "readsUntrusted": ["research"], "taskPromptFile": "prompts/states/ready_for_design.md" }
       ],
       "transitions": {
         "COMPLETE": "Designed",
@@ -87,6 +104,13 @@
     "Error": { "name": "Error", "gateType": "holding", "transitions": {} }
   },
   "roles": {
+    "researcher": {
+      "provider": "docker-claude-cli",
+      "model": "claude-sonnet-4-6",
+      "systemPromptFile": "prompts/researcher.md",
+      "builtInTools": ["Read", "Grep", "Glob"],
+      "tools": { "allow": ["web_search", "web_fetch"], "perRun": { "web_search": 6, "web_fetch": 12 } }
+    },
     "senior_engineer": {
       "provider": "docker-claude-cli",
       "model": "claude-opus-5-5",

@@ -54,7 +54,8 @@ public sealed record ToolCallLine(
 
 /// <summary>What one container's run left at the gateway: its calls and the page texts by sha.</summary>
 public sealed record ToolExport(
-    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines, bool Truncated = false)
+    string Container, IReadOnlyList<ToolCallLine> Calls, IReadOnlyDictionary<string, byte[]> Texts, int SkippedLines, bool Truncated = false,
+    IReadOnlyList<string>? Seeds = null)
 {
     /// <summary>The export is not the whole story: lines were dropped as unreadable, or the gateway cut its log at the size cap.</summary>
     public bool Incomplete => SkippedLines > 0 || Truncated;
@@ -277,10 +278,22 @@ public sealed partial class ToolGatewayClient(
         var texts = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var skipped = 0;
         var truncated = false;
+        IReadOnlyList<string> seeds = [];
         foreach (var raw in stdout.Split('\n'))
         {
             var line = raw.TrimEnd('\r');
             if (line == "TRUNC") { truncated = true; continue; }
+            if (line.StartsWith("SEEDS ", StringComparison.Ordinal))
+            {
+                try
+                {
+                    // The gateway wrote canonical URLs; they are checked again here (the export is data from a service an agent can influence).
+                    var text = Encoding.UTF8.GetString(Convert.FromBase64String(line[6..]));
+                    seeds = ToolToken.CanonicalSeeds(text.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+                }
+                catch (FormatException) { skipped++; }
+                continue;
+            }
             if (line.StartsWith("LOG ", StringComparison.Ordinal))
             {
                 string log;
@@ -304,7 +317,7 @@ public sealed partial class ToolGatewayClient(
                 texts[parts[1]] = bytes;
             }
         }
-        return new ToolExport(container, MergeIntents(calls), texts, skipped, truncated);
+        return new ToolExport(container, MergeIntents(calls), texts, skipped, truncated, seeds);
     }
 
     /// <summary>

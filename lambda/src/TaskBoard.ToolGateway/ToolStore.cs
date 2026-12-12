@@ -112,7 +112,7 @@ public sealed partial class ToolStore
     /// <summary>
     /// Framed export for one container, one line per frame so a line-reading process runner cannot change the bytes:
     /// <c>LOG &lt;base64&gt;</c>, then per text <c>TEXT &lt;sha&gt; &lt;base64&gt;</c> (or <c>SKIP &lt;sha&gt;</c> when over the cap), then
-    /// <c>END</c>. The log is cut to whole lines within the cap.
+    /// <c>SEEDS &lt;base64&gt;</c> when the run had seed URLs, then <c>END</c>. The log is cut to whole lines within the cap.
     /// </summary>
     public void Export(string container, Stream output)
     {
@@ -141,6 +141,9 @@ public sealed partial class ToolStore
                 WriteLine(output, $"TEXT {sha} {Convert.ToBase64String(File.ReadAllBytes(file))}");
             }
         }
+        // P3-4 (A17): the seed list the gateway enforced for this container, so the card can show what the run was allowed to start from.
+        var seeds = ReadSeeds(container);
+        if (seeds.Count > 0) WriteLine(output, "SEEDS " + Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', seeds))));
         WriteLine(output, "END");
         output.Flush();
     }

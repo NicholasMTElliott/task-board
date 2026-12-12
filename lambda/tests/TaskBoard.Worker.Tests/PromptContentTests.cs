@@ -147,7 +147,7 @@ public class PromptContentTests
     public void WriterPrompts_TellTheAgentTheTaskFileIsReadOnly_AndOwnerEditsWin()
     {
         foreach (var name in new[] { "senior_engineer.md", "code_reviewer.md", "qa.md", "estimator.md",
-                     "specialist_reviewer.md", "senior_specialist_reviewer.md", "board_analyst.md" })
+                     "specialist_reviewer.md", "senior_specialist_reviewer.md", "board_analyst.md", "researcher.md" })
         {
             var text = File.ReadAllText(Path.Combine(RepoRoot, "prompts", name));
             Assert.Contains("task file is read-only", text, StringComparison.OrdinalIgnoreCase);

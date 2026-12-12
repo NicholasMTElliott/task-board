@@ -74,7 +74,8 @@ public class StoreAndCliTests
         var log = "{\"a\":1}\n{\"a\":2}\n";
         var text = "page text ä";
         string B64(string s) => Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
-        Assert.Equal($"LOG {B64(log)}\nTEXT {sha} {B64(text)}\nEND\n", stdout);
+        // P3-4 (A17): the seed list the run was held to travels with the export, before END.
+        Assert.Equal($"LOG {B64(log)}\nTEXT {sha} {B64(text)}\nSEEDS {B64("http://seed.example.com/")}\nEND\n", stdout);
 
         Assert.Equal(0, Run(d.Path, "", "export", "--ack", "c1").Code);
         var (_, after, _) = Run(d.Path, "", "export", "c1");

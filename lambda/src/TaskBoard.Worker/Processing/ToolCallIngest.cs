@@ -8,9 +8,16 @@ using TaskBoard.Worker.Clients;
 namespace TaskBoard.Worker.Processing;
 
 /// <summary>What one step's tool calls came to.</summary>
-public sealed record ToolIngestResult(int Calls, int Allowed, int Denied, bool Leaked, string? Summary, string? Warning = null)
+public sealed record ToolIngestResult(
+    int Calls, int Allowed, int Denied, bool Leaked, string? Summary, string? Warning = null, IReadOnlyList<string>? Seeds = null)
 {
     public static ToolIngestResult None { get; } = new(0, 0, 0, false, null);
+
+    /// <summary>The summary event's data (A17): the seed URLs the gateway enforced for the run, as a JSON array under <c>seeds</c>. Null when the run had none.</summary>
+    public IReadOnlyDictionary<string, string>? SeedData =>
+        Seeds is { Count: > 0 } s
+            ? new Dictionary<string, string> { ["seeds"] = System.Text.Json.JsonSerializer.Serialize(s) }
+            : null;
 }
 
 /// <summary>
@@ -27,6 +34,7 @@ public sealed class ToolCallIngest(
     ILogger<ToolCallIngest> logger)
 {
     public const int MaxSummaryLines = 60;
+    public const int MaxSeeds = 20;
 
     public async Task<ToolIngestResult> IngestAsync(ToolRun run, string cardId, CancellationToken ct)
     {
@@ -38,10 +46,16 @@ public sealed class ToolCallIngest(
         var leaked = false;
         var truncated = 0;
         var warnings = new List<string>();
+        var seeds = new List<string>();
 
         foreach (var export in exports)
         {
             leaked |= export.Leaked;
+            foreach (var seed in export.Seeds ?? [])
+            {
+                var clean = StripNul(SecretRedactor.Redact(seed));
+                if (seeds.Count < MaxSeeds && !seeds.Contains(clean, StringComparer.Ordinal)) seeds.Add(clean);
+            }
             if (export.Truncated) warnings.Add("The gateway cut its call log at the size cap: calls after the cut are not recorded.");
             if (export.SkippedLines > 0) warnings.Add($"{export.SkippedLines} line(s) of the call log could not be read and were skipped.");
             var rows = new List<ToolCallLine>();
@@ -83,13 +97,18 @@ public sealed class ToolCallIngest(
 
         run.ClearExports();
         var warning = warnings.Count == 0 ? null : string.Join(" ", warnings.Distinct());
-        if (allowed + denied == 0) return new ToolIngestResult(0, 0, 0, leaked, null, warning);
+        if (allowed + denied == 0)
+        {
+            // A run that was given seed URLs and made no call still says so: the owner sees what it could have started from.
+            var none = seeds.Count == 0 ? null : $"Web tools: no calls were made. The run could start from {seeds.Count} URL(s) in the brief.";
+            return new ToolIngestResult(0, 0, 0, leaked, none, warning, seeds);
+        }
 
         var sb = new StringBuilder();
         sb.Append($"Web tools: {allowed + denied} call(s), {allowed} allowed, {denied} denied.\n");
         foreach (var l in lines) sb.Append("- ").Append(l).Append('\n');
         if (truncated > 0) sb.Append($"- ... and {truncated} more (see the tool_call rows).\n");
-        return new ToolIngestResult(allowed + denied, allowed, denied, leaked, sb.ToString().TrimEnd(), warning);
+        return new ToolIngestResult(allowed + denied, allowed, denied, leaked, sb.ToString().TrimEnd(), warning, seeds);
     }
 
     private static ToolCallLine Clean(ToolCallLine c) => c with

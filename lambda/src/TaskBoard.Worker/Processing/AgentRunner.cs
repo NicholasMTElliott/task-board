@@ -3546,7 +3546,7 @@ public sealed partial class AgentRunner(
         }
 
         if (result?.Summary is not null)
-            await PostToolEventAsync(card, state, stepName, runId, result.Summary, result.Leaked ? "leak" : null);
+            await PostToolEventAsync(card, state, stepName, runId, result.Summary, result.Leaked ? "leak" : null, result.SeedData);
         if (result?.Warning is not null)
             await PostToolEventAsync(card, state, stepName, runId, "Web tools warning: " + result.Warning, "warning");
 
@@ -3560,12 +3560,14 @@ public sealed partial class AgentRunner(
         return result?.Leaked ?? false;
     }
 
-    private async Task PostToolEventAsync(BoardCard card, WorkflowState state, string stepName, string runId, string body, string? outcome)
+    private async Task PostToolEventAsync(
+        BoardCard card, WorkflowState state, string stepName, string runId, string body, string? outcome,
+        IReadOnlyDictionary<string, string>? data = null)
     {
         try
         {
             await PostEventAsync(new CardEvent(card.Id, CardEventKind.Tool, body,
-                State: state.Name, Step: stepName, RunId: runId, Outcome: outcome, Untrusted: true), CancellationToken.None);
+                State: state.Name, Step: stepName, RunId: runId, Outcome: outcome, Data: data, Untrusted: true), CancellationToken.None);
         }
         catch (TaskBoard.Board.Claims.ClaimLostException)
         {

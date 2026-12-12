@@ -81,6 +81,7 @@ export function askFor(card: CardSummary, columns: Column[] = []): string {
   if (c === "Designed") return isStory(card) && canSplit ? "Approve the design and split it into tasks?" : "Approve the design?";
   if (c === "Tested") return "Approve and merge?";
   if (c === "Contract Review") return "Approve the plan for this task?";
+  if (c === "Research Review") return "Check the research and its sources.";
   if (c === "Step Review") {
     const p = card.steps;
     if (p?.currentLabel) {
@@ -118,7 +119,15 @@ export function actionsFor(card: CardSummary, columns: Column[] = []): Action[] 
 function suggested(card: CardSummary, has: (name: string) => boolean): Action[] {
   switch (card.column) {
     case "Backlog":
-      return [{ label: "Send to design", to: "Ready for Design", primary: true }];
+      return [
+        { label: "Send to design", to: "Ready for Design", primary: true },
+        { label: "Start research", to: "Ready for Research" },
+      ];
+    case "Research Review":
+      return [
+        { label: "Continue to design", to: "Ready for Design", primary: true },
+        { label: "Redo research", to: "Ready for Research" },
+      ];
     case "Designed":
       return [
         isStory(card) && has("Ready for Tasking")

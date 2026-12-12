@@ -40,7 +40,7 @@ public sealed class ToolLogSweep(
                            + (result.Summary ?? "No calls were recorded.")
                            + (result.Warning is null ? "" : "\nWarning: " + result.Warning);
                 await events.AddAsync(new CardEvent(card, CardEventKind.Tool, body,
-                    RunId: first.Run, Outcome: result.Leaked ? "leak" : "warning", Untrusted: true), ct);
+                    RunId: first.Run, Outcome: result.Leaked ? "leak" : "warning", Data: result.SeedData, Untrusted: true), ct);
                 collected++;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

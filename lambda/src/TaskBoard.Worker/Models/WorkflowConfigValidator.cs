@@ -166,6 +166,27 @@ public static class WorkflowConfigValidator
     /// the MCP tools, and it may be used only as the main step of an untrusted state with gitBehavior discard
     /// (never a gate, optional step, evaluator, candidate, slot or merge resolver).
     /// </summary>
+    /// <summary>
+    /// <c>readsUntrusted</c> (P3-4, A19): every key is the section of an untrusted step; the reader is not itself untrusted
+    /// and uses no slots or candidates (one agent only sees outside text).
+    /// </summary>
+    private static void ValidateReadsUntrusted(WorkflowConfig config, List<string> errors)
+    {
+        var untrustedKeys = config.UntrustedSectionKeys();
+        foreach (var (stateId, state) in config.States)
+        foreach (var step in state.Steps ?? [])
+        {
+            if (step.ReadsUntrusted is not { } keys) continue;
+            var where = $"State '{stateId}' step '{step.Name}' readsUntrusted:";
+            if (step.Untrusted) errors.Add($"{where} an untrusted step can't read another untrusted section.");
+            if (step.GetEffectiveSlots().Count > 0 || step.Candidates is { Count: > 0 } || step.Slots is { Count: > 0 })
+                errors.Add($"{where} it can't be used with candidates or slots; an untrusted section can only be read by a single-agent step.");
+            foreach (var key in keys)
+                if (!untrustedKeys.Contains(key))
+                    errors.Add($"{where} '{key}' is not the section of an untrusted step.");
+        }
+    }
+
     private static void ValidateToolRoles(WorkflowConfig config, List<string> errors)
     {
         var toolRoles = config.Roles.Where(r => r.Value.Tools is not null).Select(r => r.Key).ToHashSet(StringComparer.Ordinal);
@@ -744,6 +765,7 @@ public static class WorkflowConfigValidator
 
         ValidateSections(config, errors);
         ValidateUntrustedSteps(config, errors);
+        ValidateReadsUntrusted(config, errors);
         ValidateToolRoles(config, errors);
         ValidateTypedLiterals(config, errors);
 

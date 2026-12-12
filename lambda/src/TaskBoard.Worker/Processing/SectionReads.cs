@@ -68,11 +68,14 @@ internal static class SectionReads
             var declared = new HashSet<string>(reads, StringComparer.Ordinal);
             if (own is not null)
                 declared.Add(own);
+            foreach (var key in step.ReadsUntrusted ?? []) declared.Add(key);
             return new SectionView(own, declared, new HashSet<string>());
         }
 
         var excluded = ExcludedForState(state, stepIndex + 1);
         AddUntrusted(excluded, untrustedKeys, own);
+        // readsUntrusted (A19): these stay visible (fenced) on top of the default view.
+        foreach (var key in step.ReadsUntrusted ?? []) excluded.Remove(key);
         return new SectionView(own, null, excluded);
     }
 
