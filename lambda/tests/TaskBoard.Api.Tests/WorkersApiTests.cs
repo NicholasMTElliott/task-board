@@ -161,22 +161,25 @@ public class WorkersApiTests
         var oldStopped = await AddWorkerAsync(db, "stopped", 3 * 86400, "Old stopped");
         var recentStopped = await AddWorkerAsync(db, "stopped", 3600, "Recent stopped");
 
+        // The sweep is global and every test API host runs one at startup, so a parallel test may sweep these rows first:
+        // assert on this test's rows, never on the returned counts.
         object? LostAt(Guid id) => db.ScalarAsync("SELECT lost_at_utc FROM worker WHERE worker_id = $1", id).Result;
-        var (marked, deleted) = await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None);
-        Assert.Equal(1, marked);
-        Assert.Equal(1, deleted);
-        Assert.NotEqual(DBNull.Value, LostAt(silent));
+        await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None);
+        var firstMark = LostAt(silent);
+        Assert.NotEqual(DBNull.Value, firstMark);
         Assert.Equal(DBNull.Value, LostAt(fresh));
         Assert.Equal(0L, await db.ScalarAsync("SELECT count(*) FROM worker WHERE worker_id = $1", oldStopped));
         Assert.Equal(1L, await db.ScalarAsync("SELECT count(*) FROM worker WHERE worker_id = $1", recentStopped));
 
-        // idempotent: nothing more to mark
-        Assert.Equal((0, 0), await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None));
+        // idempotent: a second sweep keeps the first mark
+        await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None);
+        Assert.Equal(firstMark, LostAt(silent));
 
-        // the worker was only slow: its next beat clears the mark
+        // the worker was only slow: its next beat clears the mark, and a sweep leaves it clear
         await db.ExecAsync("UPDATE worker SET last_seen_utc = now(), lost_at_utc = NULL WHERE worker_id = $1", silent);
         Assert.Equal(DBNull.Value, LostAt(silent));
-        Assert.Equal((0, 0), await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None));
+        await WorkerSweeper.SweepAsync(db.Db, o, CancellationToken.None);
+        Assert.Equal(DBNull.Value, LostAt(silent));
     });
 
     [Fact]

@@ -75,6 +75,57 @@ public class PgBoardChangesTests : IAsyncLifetime
         await cmd.ExecuteNonQueryAsync();
     }
 
+    /// <summary>
+    /// "No wake" checks. The V44 quota trigger wakes every project's workers when any harness_quota row changes, and the
+    /// quota tests (this assembly and the API tests, which run in parallel) write those rows. That trigger also sends
+    /// "{project} 0 Q" on aiboard_ui in the same transaction, so a wake that comes with one is not the card change under test.
+    /// </summary>
+    private async Task AssertNoWakeAsync(PgBoardChanges changes, QuotaNoise noise, TimeSpan wait)
+    {
+        if (!await changes.WaitAsync(wait, CancellationToken.None)) return;
+        var sw = Stopwatch.StartNew();
+        while (!noise.Seen && sw.Elapsed < TimeSpan.FromSeconds(1)) await Task.Delay(20);
+        Assert.True(noise.Seen, "woke with no quota change to explain it");
+    }
+
+    /// <summary>Listens on aiboard_ui and records whether the quota notice for one project arrived.</summary>
+    private sealed class QuotaNoise : IAsyncDisposable
+    {
+        private readonly NpgsqlConnection _conn;
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _loop;
+        private volatile bool _seen;
+
+        private QuotaNoise(NpgsqlConnection conn, string project)
+        {
+            _conn = conn;
+            var notice = project + " 0 Q";
+            _conn.Notification += (_, e) => { if (e.Payload == notice) _seen = true; };
+            _loop = Task.Run(async () =>
+            {
+                try { while (!_stop.IsCancellationRequested) await _conn.WaitAsync(_stop.Token); }
+                catch (OperationCanceledException) { }
+            });
+        }
+
+        public bool Seen => _seen;
+
+        public static async Task<QuotaNoise> StartAsync(NpgsqlDataSource ds, string project)
+        {
+            var conn = await ds.OpenConnectionAsync();
+            await using (var cmd = new NpgsqlCommand("LISTEN aiboard_ui", conn)) await cmd.ExecuteNonQueryAsync();
+            return new QuotaNoise(conn, project);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            try { await _loop; } catch (Exception) { /* the connection closes next */ }
+            await _conn.DisposeAsync();
+            _stop.Dispose();
+        }
+    }
+
     private static async Task ListeningAsync(PgBoardChanges changes)
     {
         var sw = Stopwatch.StartNew();
@@ -107,9 +158,10 @@ public class PgBoardChangesTests : IAsyncLifetime
         await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
         changes.Start(_project);
         await ListeningAsync(changes);
+        await using var noise = await QuotaNoise.StartAsync(_ds!, _project);
 
         await MoveAsync(foreign, "Ready for Design");
-        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+        await AssertNoWakeAsync(changes, noise, TimeSpan.FromMilliseconds(500));
     }
 
     [Fact]
@@ -125,7 +177,8 @@ public class PgBoardChangesTests : IAsyncLifetime
         await MoveAsync(card, "Designed");
         await Task.Delay(300);
         Assert.True(await changes.WaitAsync(TimeSpan.Zero, CancellationToken.None)); // remembered
-        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None)); // one signal, not a backlog
+        await using var noise = await QuotaNoise.StartAsync(_ds!, _project);
+        await AssertNoWakeAsync(changes, noise, TimeSpan.FromMilliseconds(200)); // one signal, not a backlog
     }
 
     [Fact]
@@ -154,7 +207,8 @@ public class PgBoardChangesTests : IAsyncLifetime
         // The claim UPDATE sets the V35 columns too; it is still one notification.
         await ExecAsync("UPDATE board_card SET claim_token = 't', claim_expires_utc = NOW() + interval '2 minutes', claimed_by = 'Test on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1", card);
         Assert.True(await changes.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
-        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+        await using var noise = await QuotaNoise.StartAsync(_ds!, _project);
+        await AssertNoWakeAsync(changes, noise, TimeSpan.FromMilliseconds(500));
     }
 
     [Fact]
@@ -166,9 +220,10 @@ public class PgBoardChangesTests : IAsyncLifetime
         await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
         changes.Start(_project);
         await ListeningAsync(changes);
+        await using var noise = await QuotaNoise.StartAsync(_ds!, _project);
 
         await ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() + interval '2 minutes' WHERE card_id = $1", card);
-        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+        await AssertNoWakeAsync(changes, noise, TimeSpan.FromMilliseconds(500));
     }
 
     [Fact]
@@ -179,6 +234,7 @@ public class PgBoardChangesTests : IAsyncLifetime
         await using var changes = new PgBoardChanges(_ds!, NullLogger<PgBoardChanges>.Instance);
         changes.Start(_project);
         await ListeningAsync(changes);
+        await using var noise = await QuotaNoise.StartAsync(_ds!, _project);
 
         await using (var conn = await _ds!.OpenConnectionAsync())
         await using (var tx = await conn.BeginTransactionAsync())
@@ -188,6 +244,6 @@ public class PgBoardChangesTests : IAsyncLifetime
             await cmd.ExecuteNonQueryAsync();
             await tx.RollbackAsync();
         }
-        Assert.False(await changes.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None));
+        await AssertNoWakeAsync(changes, noise, TimeSpan.FromMilliseconds(500));
     }
 }
