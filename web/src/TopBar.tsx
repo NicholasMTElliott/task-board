@@ -17,6 +17,17 @@ function usePhone() {
 }
 
 /**
+ * The Workers link's words. "No worker running" is the warning and appears only when it applies (cards wait for an agent and
+ * nothing is being worked on); an idle board with no worker just says "0 workers", and a worker finishing its card says so.
+ */
+export function workersLabel(w: { running: number; stopping: number; warn: boolean }): string {
+  if (w.running > 0) return w.running === 1 ? "1 worker" : `${w.running} workers`;
+  if (w.warn) return "No worker running";
+  if (w.stopping > 0) return w.stopping === 1 ? "1 worker finishing" : `${w.stopping} workers finishing`;
+  return "0 workers";
+}
+
+/**
  * The wordmark, project picker, "N need you" link and the signed-in user. `needYou` is null until the project's cards have loaded.
  * On a phone it is one row: the picker (shortened to fit), the count, "+ Card" (the New card page) and an Account
  * disclosure that holds the email; the wordmark is left out (the count links to the inbox).
@@ -27,7 +38,7 @@ export function TopBar({ projects, project, needYou, user, live, liveOffNote, wo
    * Running workers (null until the first read). `warn`: none is running while cards wait for an agent and no card is being worked
    * on. On a phone the link and the warning are in the Account panel.
    */
-  workers?: { running: number; warn: boolean } | null;
+  workers?: { running: number; stopping: number; warn: boolean } | null;
   /** Live-update status, exposed as `data-live` for tests; nothing is shown. */
   live: LiveStatus;
   /** Not live for a while: say so quietly (on a phone inside the Account panel, where there is room). Plain text, never a live region. */
@@ -38,7 +49,7 @@ export function TopBar({ projects, project, needYou, user, live, liveOffNote, wo
   const workersLink = project && workers
     ? (
       <a className={workers.warn ? "workers-link warn" : "workers-link"} href={`#/p/${encodeURIComponent(project)}/workers`} data-testid="workers-link">
-        {workers.running === 0 ? "No worker running" : workers.running === 1 ? "1 worker" : `${workers.running} workers`}
+        {workersLabel(workers)}
       </a>
     )
     : null;

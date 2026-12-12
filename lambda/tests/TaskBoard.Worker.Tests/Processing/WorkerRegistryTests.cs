@@ -298,6 +298,61 @@ public class WorkerRegistryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AClaim_UnderALockOnTheWorkerRow_Wins_WithANullWorkerId_AndDoesNotWait()
+    {
+        if (await TryCreateAsync() is not { } board) return;
+        var cardId = await NewCardAsync(board);
+        var id = long.Parse(cardId);
+        var s = NewSession();
+        await s.StartAsync();
+        var claims = new PgCardClaims(_ds!, s);
+
+        await using var other = await _ds!.OpenConnectionAsync();
+        await using var tx = await other.BeginTransactionAsync();
+        await using (var lockCmd = new NpgsqlCommand("SELECT 1 FROM worker WHERE worker_id = $1 FOR UPDATE", other, tx))
+        {
+            lockCmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = s.WorkerId });
+            await lockCmd.ExecuteScalarAsync(); // e.g. the sweeper's DELETE in progress
+        }
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var claim = await claims.TryClaimAsync(id, "Ready for Design", "tok", "Test on HOST", TimeSpan.FromMinutes(2), cts.Token);
+        Assert.True(claim.Won, "the claim must not wait for, or fail on, a locked worker row");
+        Assert.Null(await ClaimedWorker(cardId));
+        await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task AClaim_AfterTheWorkerRowWasDeleted_Wins_WithANullWorkerId()
+    {
+        if (await TryCreateAsync() is not { } board) return;
+        var cardId = await NewCardAsync(board);
+        var s = NewSession();
+        await s.StartAsync();
+        await ScalarAsync("DELETE FROM worker WHERE worker_id = $1", s.WorkerId); // committed
+        var claim = await new PgCardClaims(_ds!, s).TryClaimAsync(long.Parse(cardId), "Ready for Design", "tok", "Test on HOST", TimeSpan.FromMinutes(2), CancellationToken.None);
+        Assert.True(claim.Won);
+        Assert.Null(await ClaimedWorker(cardId));
+    }
+
+    [Fact]
+    public async Task AWorkerThatTakesOverItsOwnExpiredClaim_StillShowsAsTheCardsWorker()
+    {
+        if (await TryCreateAsync() is not { } board) return;
+        var cardId = await NewCardAsync(board);
+        var id = long.Parse(cardId);
+        var s = NewSession();
+        await s.StartAsync();
+        var claims = new PgCardClaims(_ds!, s);
+        Assert.True((await claims.TryClaimAsync(id, "Ready for Design", "t1", "Test on HOST", TimeSpan.FromMinutes(2), CancellationToken.None)).Won);
+        await ScalarAsync("UPDATE board_card SET claim_expires_utc = now() - interval '1 second' WHERE card_id = $1", id);
+        // Same worker again: the token changes, the worker id does not, so the V43 guard trigger clears it; the claim puts it back.
+        var again = await claims.TryClaimAsync(id, "Ready for Design", "t2", "Test on HOST", TimeSpan.FromMinutes(2), CancellationToken.None);
+        Assert.True(again.Won);
+        Assert.Equal("Test on HOST", again.TookOverFrom);
+        Assert.Equal(s.WorkerId, await ClaimedWorker(cardId));
+    }
+
+    [Fact]
     public async Task OnlyTheFirstShutdownRequest_RaisesTheEvent_AndTheSessionShowsStopping()
     {
         if (await TryCreateAsync() is not { } board) return;
@@ -388,20 +443,27 @@ public class WorkerRegistryTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task AJump_WithAThrowingRenewal_RetriesUntilTheChargedCutoff()
+    public async Task AJump_WithAThrowingRenewal_IsNotACancellation_UntilTheUnchargedCutoff()
     {
+        // L3: a 105 s step of the wall clock with the database unreachable. The charge marks the lease unconfirmed (Healthy false, so
+        // the heartbeat goes quiet) but never cancels the run by itself: a stepped wall clock must not kill a healthy run.
         var t = new JumpTimeProvider();
         var claims = new FakeClockClaims(t, () => throw new InvalidOperationException("db down"));
         var lost = new List<Exception?>();
         await using var hold = claims.Hold(1, "t", TimeSpan.FromSeconds(120), e => { lock (lost) lost.Add(e); });
         await Pump(t, 3);
-        t.Jump(TimeSpan.FromSeconds(110));
-        await Pump(t, 3);
+        t.Jump(TimeSpan.FromSeconds(105));
+        await Pump(t, 5);
         lock (lost)
         {
-            Assert.Contains(lost, e => e is not null); // the transient failure was reported
-            Assert.Contains(lost, e => e is null);     // and the charged cutoff then lost the claim
+            Assert.NotEmpty(lost);
+            Assert.All(lost, e => Assert.NotNull(e)); // transient failures only: no "claim lost"
         }
         Assert.False(hold.Healthy);
+        Assert.True(claims.Renewals >= 3, "while the sleep is suspected it keeps asking, once a second"); // not once per third of the lease
+
+        // The monotonic clock then reaches the uncharged cutoff (lease minus margin) with no answer: now the claim is given up.
+        await Pump(t, 105);
+        lock (lost) Assert.Contains(lost, e => e is null);
     }
 }

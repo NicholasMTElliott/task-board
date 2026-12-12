@@ -20,14 +20,20 @@ export type WorkersRes = {
 export type WorkerStatus = Worker["status"];
 
 /**
- * A worker's status now, from the server's answer plus the time since it arrived. The server derives "lost" on the database
- * clock; this keeps the page right between reads (a worker that went quiet turns "not responding" without waiting for the
- * next read). A stopped worker is never lost.
+ * Milliseconds until a worker the server called running or stopping could have crossed the "not responding" line, if it has not
+ * reported since the answer arrived; null when none can. Heartbeats send no message, so the page cannot know a worker is still
+ * beating: it never decides "not responding" itself. At this time it asks the server (which reads the database clock) and keeps
+ * the server's status until the answer comes. A worker that went quiet is therefore shown within a read of crossing the line,
+ * and a healthy one never flaps.
  */
-export function statusNow(w: Worker, lostAfterSeconds: number, secondsSinceFetch: number): WorkerStatus {
-  if (w.state === "stopped") return "stopped";
-  if (w.status === "lost") return "lost";
-  return w.secondsSinceSeen + Math.max(0, secondsSinceFetch) >= lostAfterSeconds ? "lost" : w.state;
+export function msUntilWorthAsking(workers: Worker[], lostAfterSeconds: number, secondsSinceFetch: number): number | null {
+  let soonest: number | null = null;
+  for (const w of workers) {
+    if (w.state === "stopped" || w.status === "lost") continue;
+    const ms = (lostAfterSeconds - w.secondsSinceSeen - Math.max(0, secondsSinceFetch)) * 1000;
+    if (soonest === null || ms < soonest) soonest = ms;
+  }
+  return soonest === null ? null : Math.max(1000, soonest);
 }
 
 /** When the card a not-responding worker holds can be taken by another worker, as a sentence fragment. */
@@ -74,20 +80,37 @@ export function useWorkersResource(project: string | undefined, live: LiveApi, o
     load();
   }, [load]);
 
+  // At most one read a second, however many things ask: the first ask sets the deadline and later ones fold into it.
+  const lastStart = useRef(0);
   const soon = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const loadSoon = useCallback(() => {
     if (soon.current !== undefined) return;
-    soon.current = setTimeout(() => { soon.current = undefined; visibleLoad(); }, SOON_MS);
+    soon.current = setTimeout(() => {
+      soon.current = undefined;
+      lastStart.current = Date.now();
+      visibleLoad();
+    }, Math.max(SOON_MS, 1000 - (Date.now() - lastStart.current)));
   }, [visibleLoad]);
   useEffect(() => () => { clearTimeout(soon.current); soon.current = undefined; }, [loadSoon]);
 
   useEffect(() => { load(); }, [load]);
+  // Heartbeats are silent, so the page asks: at least every third of the "not responding" limit, even with a live stream.
+  const lostAfterMs = (state?.info.lostAfterSeconds ?? 45) * 1000;
   useEffect(() => {
-    const t = setInterval(visibleLoad, pollMs(live.status));
+    const t = setInterval(visibleLoad, Math.min(pollMs(live.status), Math.max(1000, lostAfterMs / 3)));
     return () => clearInterval(t);
-  }, [visibleLoad, live.status]);
+  }, [visibleLoad, live.status, lostAfterMs]);
   const { subscribe } = live;
-  useEffect(() => subscribe((e) => { if (e.type === "reset" || e.workers) loadSoon(); }), [subscribe, loadSoon]);
+  // A change in the card list can be a claim or a release (the card a worker holds), so it asks too.
+  useEffect(() => subscribe((e) => { if (e.type === "reset" || e.workers || e.list.length > 0) loadSoon(); }), [subscribe, loadSoon]);
+  // When a worker the server called running could have crossed the line by now, ask; keep the server's status until it answers.
+  useEffect(() => {
+    if (!state) return;
+    const ms = msUntilWorthAsking(state.info.workers, state.info.lostAfterSeconds, (serverNow() - state.fetchedAt) / 1000);
+    if (ms === null) return;
+    const t = setTimeout(loadSoon, ms);
+    return () => clearTimeout(t);
+  }, [state, loadSoon]);
   useEffect(() => {
     const onShow = () => {
       if (document.visibilityState === "visible" && missed.current) { missed.current = false; loadSoon(); }

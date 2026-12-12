@@ -92,7 +92,7 @@ board_card.claimed_worker_id uuid null references worker(worker_id) on delete se
 - **Trigger:** AFTER INSERT OR DELETE on `worker`, and AFTER UPDATE `WHEN (OLD.state, OLD.lost_at_utc) IS DISTINCT FROM (NEW.state, NEW.lost_at_utc)`. A heartbeat alone (`last_seen_utc`) never notifies. Payload `{project} 0 W` (card id `0`, kind `W`).
 - **`LiveHub`:** a payload with kind `W` sets a `workers` flag on the project's subscribers. The `change` frame gains `workers: true` (coalesced with the card ids in the same `CoalesceMs` window). `reset` and `down` need no change. Old clients ignore the unknown field.
 - **`live.ts`:** `LiveEvent` change gets `workers: boolean`. The Workers page refetches on `workers: true` and on `reset`; `pollMs(status)` gives the fallback (60 s when live, else 10 s). The existing live tests and `ids()` handling are updated for the new field.
-- **Staleness on screen without a notification:** a worker going stale crosses 45 s with no row change until the next sweep (at most 30 s later). The page therefore also recomputes `status` client-side from `secondsSinceSeen` plus the time since the response, once a minute (`useMinuteClock`), so a stale worker turns "lost" without waiting for the sweeper.
+- **Staleness on screen without a notification (code review H1):** heartbeats are silent, so the page cannot extrapolate `secondsSinceSeen`: a healthy worker would flap to "Not responding" between reads. The page shows the server's `status` only (never derives lost), reads at least every `lostAfter/3` (15 s) whatever the stream says, reads at the moment a worker the server called running could have crossed the line (`msUntilWorthAsking`), and reads on any change of the card list (≤1 read/s; chosen over a V43 `W` on `claimed_worker_id`, which would need a migration for something the card list already announces).
 
 ### 5. Reaping: W5 and slice 0's gap 1
 
@@ -211,7 +211,16 @@ All five slices are built (one commit each). Deviations from the plan and the am
 - **Graceful stop.** The unit test covers `ShutdownRequested` raising once and the session writing `stopping` and `stopped`. The process-level test uses `--mode agent` (exit writes `stopped`, mode `agent`). A real Ctrl+C on a child console (`stopping` in a live process) was not automated: `GenerateConsoleCtrlEvent` needs a new process group with `CREATE_NEW_PROCESS_GROUP`, which .NET's `Process` cannot start. It is a manual check.
 - **Heartbeat and DB clock.** The kill proof reads the registry with the API's own rule in SQL (the API host is not started by the worker test project); the API endpoint is tested separately.
 - **Kill proof numbers** (stub workers, one host): A reads "lost" 41 to 45 s after the kill or suspend, 75 s before the card is taken over (about 119 s); B is named as the card's worker while it runs it; A's check container is removed by B's reaper at the takeover (slice 0 found it still running); after waking, a suspended A reports again as running with no card.
-- **Playwright** adds `workers.spec.ts` (10 tests on desktop, 9 on each phone project). The 75 s "turns not responding on the minute without a read" test runs on desktop only.
+- **Playwright** adds `workers.spec.ts`. Desktop-only: the "keeps beating for over 70 s, never flaps" test (about 80 s) and the top-bar tests.
+- **Code review fixes (2026-12-12):**
+  - H1 (no flapping, see design 4).
+  - M1: the page also reads on card-list changes.
+  - M2: top-bar words ("0 workers", "1 worker finishing"; "No worker running" only as the warning).
+  - M3: the claim's worker lookup is `FOR KEY SHARE SKIP LOCKED`, so a locked or deleted worker row yields a NULL id and the claim still wins.
+  - L1: a worker that takes over its own expired claim restores its id after the guard trigger cleared it.
+  - L2: the takeover reap skips containers labelled with a worker id this database does not know. A label naming a worker row deleted after `Workers:KeepHours` cannot be told from another database's id (ids are random), so such a container is left for the orphan warning and a manual `docker rm -f`.
+  - L3: a suspected sleep marks the lease unconfirmed (`Healthy` false, heartbeat quiet) and renews at once, retrying every second; it cancels only when the renewal says the claim is gone, is stuck, or the uncharged cutoff passes. A stepped wall clock plus a brief database outage therefore cannot kill a healthy run.
+  - L4: the kill proof removes a claimless decoy container at B's startup, and a real-Docker sweep test covers keep, remove and unknown-worker rows.
 - **Reaper in stub mode** is the cheap fix for slice 0's gap 1, done in slice 3: the reaper is registered in every mode.
 
 Proof runs: see the commit messages of the five slices; the full-suite results are in the stage report.

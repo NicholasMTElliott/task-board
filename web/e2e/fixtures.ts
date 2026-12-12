@@ -269,6 +269,14 @@ export class Seed {
     if (set.lost !== undefined) await this.db.query("UPDATE worker SET lost_at_utc = CASE WHEN $2 THEN NOW() ELSE NULL END WHERE worker_id = $1", [workerId, set.lost]);
   }
 
+  /** The worker releases the card (what ReleaseAsync writes). */
+  async release(cardId: string) {
+    await this.db.query(
+      "UPDATE board_card SET claim_token = NULL, claim_expires_utc = NULL, claimed_by = NULL, claimed_at_utc = NULL, claimed_column = NULL, claimed_worker_id = NULL WHERE card_id = $1",
+      [cardId],
+    );
+  }
+
   async removeWorker(workerId: string) {
     await this.db.query("DELETE FROM worker WHERE worker_id = $1", [workerId]);
   }

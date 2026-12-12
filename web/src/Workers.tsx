@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import "./workers.css";
 import type { Worker } from "./api";
 import { elapsed, stageName } from "./board";
-import { retryText, statusNow, type WorkerStatus, type WorkersRes } from "./workersResource";
+import { retryText, type WorkerStatus, type WorkersRes } from "./workersResource";
 import { useMinuteClock } from "./useMinuteClock";
 
 const WORD: Record<WorkerStatus, string> = {
@@ -26,8 +26,8 @@ export function Workers({ project, res, focusHeading }: { project: string; res: 
 
   const { info, fetchedAt } = res;
   const lostAfter = info?.lostAfterSeconds ?? 45;
-  const sinceFetch = (now - fetchedAt) / 1000;
-  const rows = (info?.workers ?? []).map((w) => ({ w, status: statusNow(w, lostAfter, sinceFetch) }));
+  // The server's status: the page never decides "not responding" itself (heartbeats are silent); it asks again instead.
+  const rows = (info?.workers ?? []).map((w) => ({ w, status: w.status as WorkerStatus }));
   const active = rows.filter((r) => r.status !== "stopped");
   const stopped = rows.filter((r) => r.status === "stopped");
   const running = active.filter((r) => r.status === "running").length;

@@ -115,6 +115,38 @@ public class KillWorkerProofTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Sweep_WithRealDocker_RemovesAContainerWithNoLiveClaim_AndKeepsTheOthers()
+    {
+        if (!Enabled) return;
+        await using var rig = await Rig.CreateAsync(withRepo: false);
+        var ct = CancellationToken.None;
+        var live = long.Parse(await rig.Board.CreateCardAsync(new CreateCardRequest("Has a claim", "x"), ct));
+        var none = long.Parse(await rig.Board.CreateCardAsync(new CreateCardRequest("No claim", "x"), ct));
+        var card = await rig.Board.GetCardAsync(live.ToString(), ct);
+        Assert.True((await new TaskBoard.Board.Claims.PgCardClaims(rig.Ds).TryClaimAsync(live, card.ColumnId, "tok", "Someone on HOST", TimeSpan.FromMinutes(2), ct)).Won);
+
+        async Task<string> Run(string name, params string[] extra)
+        {
+            var r = await Exec("docker", ["run", "-d", "--name", name, "--network", "none", .. extra, "--entrypoint", "sleep", "aiboard-agent-sandbox:latest", "300"]);
+            Assert.True(r.Exit == 0, r.Err);
+            return name;
+        }
+        var claimed = await Run($"aiboard-run-{rig.Hash}-{live}-a1b2c3d4");
+        var orphan = await Run($"aiboard-run-{rig.Hash}-{none}-a1b2c3d4");
+        var foreign = await Run($"aiboard-chk-{rig.Hash}-{none}-1-1-e5f6a7b8", "--label", $"aiboard.worker={Guid.NewGuid()}"); // a worker this DB does not know
+
+        var reaper = new DockerContainerReaper(new ProjectKey(rig.Project), ["aiboard-run", "aiboard-cdx", "aiboard-cq"],
+            NullLogger<DockerContainerReaper>.Instance, registry: new TaskBoard.Board.Claims.PgWorkers(rig.Ds));
+        await reaper.SweepAsync(ct);
+
+        var left = await rig.DockerNamesAsync($"aiboard-");
+        output.WriteLine("left after the sweep: " + string.Join(", ", left.Where(n => n.Contains(rig.Hash))));
+        Assert.DoesNotContain(orphan, left);
+        Assert.Contains(claimed, left);
+        Assert.Contains(foreign, left);
+    }
+
+    [Fact]
     public async Task AgentMode_RegistersAsAgent_RunsTheCard_AndWritesStopped()
     {
         if (!Enabled) return;
@@ -131,7 +163,6 @@ public class KillWorkerProofTests(ITestOutputHelper output)
         var row = (await rig.WorkerRowAsync(Rig.IdentityOf(w)))!;
         Assert.Equal("agent", row.Mode);
         Assert.Equal("stopped", row.State); // the exit path (Program.cs disposes the session before the host)
-        Assert.False(row.Lost);             // a stopped worker is never lost
         output.WriteLine($"agent mode: row '{row.Name}' mode={row.Mode} state={row.State}");
     }
 
@@ -173,16 +204,23 @@ public class KillWorkerProofTests(ITestOutputHelper output)
         Assert.Equal(rowA.Id.ToString(), await rig.ContainerLabelAsync(aContainer));
         Note($"registry: A is running, holds card {id}; its container carries the label aiboard.worker={rowA.Id.ToString()[..8]}");
 
+        // A leftover from a long-dead worker: a container of ANOTHER card of this project, which has no claim at all.
+        var decoy = $"aiboard-chk-{rig.Hash}-{id + 1000}-1-1-decoy000";
+        var started = await Exec("docker", "run", "-d", "--name", decoy, "--network", "none", "--entrypoint", "sleep", "aiboard-agent-sandbox:latest", "300");
+        Assert.True(started.Exit == 0, "decoy container: " + started.Err);
+
         var b = rig.Start("B");
         await Until("B registers and finishes its startup sweep", TimeSpan.FromSeconds(60), () => Task.FromResult(b.Log.Contains("Polling started")));
         var nameB = Rig.IdentityOf(b);
         var rowB = (await rig.WorkerRowAsync(nameB))!;
         Assert.Equal("running", rowB.State);
         Assert.NotEqual(rowA.Id, rowB.Id);
-        // B's startup sweep leaves A's container alone: its card has a live claim.
+        // B's startup sweep leaves A's container alone (its card has a live claim) and removes the decoy (its card has none).
         Assert.Contains(aContainer, await rig.DockerNamesAsync(chk));
-        Assert.DoesNotContain("Startup sweep: removed", b.Log);
-        Note("B's startup sweep left A's container alone (live claim)");
+        Assert.DoesNotContain(decoy, await rig.DockerNamesAsync(chk));
+        Assert.Contains($"Startup sweep: removed container {decoy}", b.Log);
+        Assert.DoesNotContain($"removed container {aContainer}", b.Log);
+        Note("B's startup sweep removed a claimless leftover container and left A's alone (live claim)");
 
         var tKill = clock.Elapsed;
         if (suspend) a.Suspend(); else a.Kill();

@@ -125,8 +125,20 @@ public sealed class DockerContainerReaper(
                 return;
             }
             var claimedAt = new DateTimeOffset(DateTime.SpecifyKind(claimedAtUtc, DateTimeKind.Utc));
-            foreach (var c in MatchingContainers(stdout, pattern))
+            var matching = MatchingContainers(stdout, pattern);
+            // Same rule as the startup sweep (M4): a container labelled with a worker id this database does not know belongs to
+            // another database with the same project slug and card id (a scratch DB). It is left alone.
+            // Known limit: a label naming a worker row that was DELETED from this database (rows go after Workers:KeepHours) cannot be
+            // told from another database's id, since worker ids are random. Such a container (a worker dead for over a day whose
+            // container is still running) is left for the orphan warning at startup and a manual `docker rm -f`.
+            var known = await KnownLabelledWorkersAsync(matching, ct);
+            foreach (var c in matching)
             {
+                if (known is not null && Guid.TryParse(c.Worker, out var labelled) && !known.Contains(labelled))
+                {
+                    logger.LogInformation("Card {CardId}: container {Container} belongs to a worker this database does not know; leaving it", cardId, c.Name);
+                    continue;
+                }
                 if (c.CreatedAt is not { } created)
                 {
                     logger.LogWarning("Card {CardId}: container {Container} has no readable creation time; leaving it", cardId, c.Name);
@@ -147,6 +159,14 @@ public sealed class DockerContainerReaper(
         {
             logger.LogWarning(ex, "Could not stop the containers of card {CardId}", cardId);
         }
+    }
+
+    /// <summary>The labelled worker ids among these containers that have a row in this database; null when there is no registry to ask.</summary>
+    private async Task<HashSet<Guid>?> KnownLabelledWorkersAsync(IReadOnlyList<Listed> containers, CancellationToken ct)
+    {
+        if (registry is null) return null;
+        var labelled = containers.Select(x => Guid.TryParse(x.Worker, out var g) ? g : (Guid?)null).Where(g => g is not null).Select(g => g!.Value).Distinct().ToList();
+        return labelled.Count == 0 ? new HashSet<Guid>() : await registry.KnownWorkersAsync(labelled, ct);
     }
 
     /// <summary>One warning per process when Docker cannot be listed (a host without Docker, or a stopped daemon); later ones are debug lines.</summary>

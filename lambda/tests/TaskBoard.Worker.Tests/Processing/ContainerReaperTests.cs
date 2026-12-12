@@ -303,6 +303,22 @@ public class ContainerReaperTests
     }
 
     [Fact]
+    public async Task TakeoverReap_AppliesTheSameLabelRule_AsTheSweep()
+    {
+        var known = Guid.NewGuid();
+        var foreign = Guid.NewGuid();
+        var docker = new FakeDocker(
+            new("foreign", "aiboard-run-9f86d081-12-a", Before, foreign.ToString()),
+            new("known", "aiboard-run-9f86d081-12-b", Before, known.ToString()),
+            new("plain", "aiboard-chk-9f86d081-12-1-1-c", Before));
+        var reaper = SweepReaper(docker, new FakeWorkers(liveCards: [], knownWorkers: [known]));
+
+        await reaper.StopCardContainersAsync("12", ClaimedAt, CancellationToken.None);
+
+        Assert.Equal(["known", "plain"], docker.Removed.ToArray()); // a worker this database does not know is left alone
+    }
+
+    [Fact]
     public void ListedContainers_CarryTheWorkerLabel_WhenThereIsOne()
     {
         var any = DockerContainerReaper.AnyCardPattern(Prefixes, [Hash]);

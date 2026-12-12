@@ -77,14 +77,49 @@ test.describe("Workers screen", () => {
     expect(await axeBoth(owner)).toEqual([]);
   });
 
-  test("a worker whose row says running but has been silent reads not responding without waiting for a sweep", async ({ owner, seed }) => {
-    await seed.worker("Quiet one", { seenSecondsAgo: 44 }); // 1 s from the limit when the page reads it
+  test("a worker that goes quiet turns not responding when the page asks again, not before", async ({ owner, seed }) => {
+    await seed.worker("Quiet one", { seenSecondsAgo: 40 }); // 5 s from the limit when the page reads it
     await owner.goto(workersUrl(seed));
     const row = owner.getByTestId("worker");
     await expect(row.getByTestId("worker-status")).toHaveText(/Running/);
-    // the page keeps its own clock between reads (the minute clock), so this flips on the minute without a new read or a notification
-    await expect(row).toHaveAttribute("data-status", "lost", { timeout: 75_000 });
+    // Heartbeats send no message, so the page cannot know the worker still beats: it asks the server once the limit could have
+    // passed, keeps the server's status until the answer, and the server (the database clock) says not responding.
+    await expect(row).toHaveAttribute("data-status", "lost", { timeout: 25_000 });
     await expect(row.getByTestId("worker-status")).toHaveText(/Not responding/);
+  });
+
+  test("a worker that keeps beating stays Running for over 70 s, on the page and in the top bar (no flapping)", async ({ owner, seed }) => {
+    test.setTimeout(150_000);
+    const w = await seed.worker("Steady worker", { seenSecondsAgo: 2 });
+    await owner.goto(workersUrl(seed));
+    const row = owner.getByTestId("worker");
+    await expect(row).toHaveAttribute("data-status", "running");
+    await expect(owner.getByTestId("workers-link")).toHaveText("1 worker");
+    // Beats every 10 s on the database clock; nothing notifies. Past 45 s since the page's last answer the page must not guess.
+    for (let i = 0; i < 8; i++) {
+      await seed.updateWorker(w, { seenSecondsAgo: 0 });
+      await owner.waitForTimeout(10_000);
+      await expect(row).toHaveAttribute("data-status", "running", { timeout: 1_000 });
+      await expect(owner.getByTestId("workers-link")).toHaveText("1 worker", { timeout: 1_000 });
+    }
+  });
+
+  test("a call that claims a card after the page opened shows the card on its worker @phone", async ({ owner, seed }) => {
+    const w = await seed.worker("Claiming worker");
+    await owner.goto(workersUrl(seed));
+    await waitLive(owner);
+    await expect(owner.getByTestId("worker-card")).toHaveCount(0);
+    const c = await seed.card("Claimed after load", "Ready for Design");
+    await seed.claimBy(c, w);
+    await expect(owner.getByTestId("worker-card")).toContainText(`#${c} Claimed after load`);
+    await seed.release(c); // the claim ends: the card leaves the worker row
+    await expect(owner.getByTestId("worker-card")).toHaveCount(0);
+  });
+
+  test("a signed-out answer shows the sign-in banner @phone", async ({ owner, seed }) => {
+    await owner.route("**/api/projects/*/workers", (r) => r.fulfill({ status: 401, body: "{}", contentType: "application/json" }));
+    await owner.goto(workersUrl(seed));
+    await expect(owner.getByRole("alert").filter({ hasText: "You are signed out" })).toBeVisible();
   });
 
   test("a long name, host and card title wrap: no side scroll, even at 200% text; plain text only @phone", async ({ owner, seed }) => {
@@ -110,7 +145,8 @@ test.describe("Workers screen", () => {
     await seed.claimBy(c, w);
     await owner.goto(workersUrl(seed));
     const link = owner.getByRole("link", { name: /Add audit logging/ });
-    await link.focus();
+    await owner.getByRole("link", { name: "Back to inbox" }).focus();
+    await owner.keyboard.press("Tab"); // a real Tab: the next stop after the crumb is the worker's card
     await expect(link).toBeFocused();
     await owner.keyboard.press("Enter");
     await expect(owner).toHaveURL(new RegExp(`#/p/${seed.project}/c/${c}$`));
@@ -172,8 +208,8 @@ test.describe("Workers screen", () => {
 test.describe("Top bar link", () => {
   test("desktop: the count of running workers, and a warning only when cards wait and no agent works", async ({ owner, seed }) => {
     await owner.goto(projectUrl(seed));
-    await expect(owner.getByTestId("workers-link")).toHaveText("No worker running");
-    await expect(owner.getByTestId("workers-link")).not.toHaveClass(/warn/); // nothing is waiting for an agent yet
+    await expect(owner.getByTestId("workers-link")).toHaveText("0 workers");
+    await expect(owner.getByTestId("workers-link")).not.toHaveClass(/warn/); // nothing is waiting for an agent yet: no warning words
 
     const queued = await seed.card("Waiting for an agent", "Ready for Design");
     await owner.reload();
@@ -184,6 +220,7 @@ test.describe("Top bar link", () => {
     await seed.claim(queued);
     await owner.reload();
     await expect(owner.getByTestId("workers-link")).not.toHaveClass(/warn/);
+    await expect(owner.getByTestId("workers-link")).toHaveText("0 workers");
 
     await seed.worker("Worker one");
     await owner.reload();
@@ -202,7 +239,8 @@ test.describe("Top bar link", () => {
     await seed.worker("Silent", { seenSecondsAgo: 300 });
     await seed.worker("Old", { state: "stopped", seenSecondsAgo: 5000 });
     await owner.goto(projectUrl(seed));
-    await expect(owner.getByTestId("workers-link")).toHaveText("No worker running");
+    await expect(owner.getByTestId("workers-link")).toHaveText("1 worker finishing"); // no running worker, and no card waiting: no warning
+    await expect(owner.getByTestId("workers-link")).not.toHaveClass(/warn/);
   });
 
   test("phone: the link and the warning are in the Account panel @phone-only", async ({ owner, seed }) => {

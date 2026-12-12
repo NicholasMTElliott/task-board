@@ -10,8 +10,7 @@ import { InboxPane } from "./InboxPane";
 import { LiveScope, pollMs, useLiveStream } from "./live";
 import { serverNow } from "./serverTime";
 import { Workers } from "./Workers";
-import { statusNow, useWorkersResource } from "./workersResource";
-import { useMinuteClock } from "./useMinuteClock";
+import { useWorkersResource } from "./workersResource";
 import type { TicketLayout } from "./viewport";
 
 /** How long a lease must be gone before the page looks again (the DB doesn't change when a lease runs out, so nothing notifies). */
@@ -214,16 +213,16 @@ export function App() {
 
   // The worker registry (display only): one read loop for the top bar and the Workers screen.
   const workersRes = useWorkersResource(project, live, setError);
-  const minuteNow = useMinuteClock();
   const workersSummary = useMemo(() => {
     if (!project || !workersRes.loaded || !workersRes.info) return null;
-    const sinceFetch = (minuteNow - workersRes.fetchedAt) / 1000;
-    const running = workersRes.info.workers.filter((w) => statusNow(w, workersRes.info!.lostAfterSeconds, sinceFetch) === "running").length;
+    // The server's status, never the page's own guess: heartbeats are silent, so the page asks again instead (workersResource).
+    const running = workersRes.info.workers.filter((w) => w.status === "running").length;
+    const stopping = workersRes.info.workers.filter((w) => w.status === "stopping").length;
     const list = cardsFor === project ? cards : [];
     // Cards wait for an agent and nobody is working on one: the warning. Any card being worked on means a worker is alive.
     const waiting = list.some((c) => laneOf(c, columns) === "queued") && !list.some((c) => c.working);
-    return { running, warn: running === 0 && waiting };
-  }, [project, workersRes.loaded, workersRes.info, workersRes.fetchedAt, minuteNow, cards, cardsFor, columns]);
+    return { running, stopping, warn: running === 0 && waiting };
+  }, [project, workersRes.loaded, workersRes.info, cards, cardsFor, columns]);
 
   // Not live for a while: say so quietly, in the top bar.
   const [offline, setOffline] = useState(false);
