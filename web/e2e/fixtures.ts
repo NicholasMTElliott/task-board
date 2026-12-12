@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, testDbTarget } from "../playwright.config";
+import { ARTIFACTS, DEV_KEY, DEV_USER, PORT, fixCommand, testDbTarget, versionProblem } from "../playwright.config";
 
 export const DEV_USER_NAME = DEV_USER;
 
@@ -40,12 +40,15 @@ function ensureReady(): Promise<void> {
   readiness ??= (async () => {
     const config = dbConfig();
     const name = config.database ?? "";
-    const fix = `Run: pwsh scripts/test-db.ps1 -Name ${name}`;
+    const fix = fixCommand(name, false);
     const client = new pg.Client(config);
     try {
       await client.connect();
     } catch (e) {
-      if ((e as { code?: string }).code === "3D000") throw new Error(`Test database '${name}' does not exist. ${fix}`);
+      const code = (e as { code?: string }).code;
+      if (code === "3D000") throw new Error(`Test database '${name}' does not exist. ${fix}`);
+      if (code === "ECONNREFUSED" || code === "ETIMEDOUT")
+        throw new Error(`Postgres is not reachable on ${config.host}:${config.port}. Start it: docker compose up -d --wait postgres`);
       throw e;
     }
     try {
@@ -61,8 +64,8 @@ function ensureReady(): Promise<void> {
       const want = fs.existsSync(dir)
         ? Math.max(0, ...fs.readdirSync(dir).map((f) => /^V(\d+)__/.exec(f)?.[1]).filter((v): v is string => !!v).map(Number))
         : 0;
-      if (want > 0 && have !== want)
-        throw new Error(`Test database '${name}' is at schema version ${have ?? "none"}, but the newest migration is V${want}. ${fix} -Reset`);
+      const problem = versionProblem(have, want > 0 ? want : null, name);
+      if (problem) throw new Error(problem);
     } finally {
       await client.end();
     }

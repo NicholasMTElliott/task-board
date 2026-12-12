@@ -348,6 +348,10 @@ If Postgres is running but `aiboard_test` is missing, or its schema is not at th
 - `TASKBOARD_TEST_ALLOW_LIVE_DB=1` uses the live `aiboard` database on purpose. It can't be combined with `TASKBOARD_TEST_PG_DATABASE`.
 - `TASKBOARD_TEST_PG_CONNECTION` is a whole connection string (Npgsql form, or a `postgres://` URL for Playwright) and wins over the rest, but one that names `aiboard` (or names no database) is refused unless `TASKBOARD_TEST_ALLOW_LIVE_DB=1` is set.
 
+A missing or out-of-date `aiboard_test` fails every test that needs the API, not only the ones that read the database directly, because the API tests build their host on the same connection. The message names the command that fixes it.
+
+**One scratch database per branch.** Every checkout shares the one Postgres, so every checkout shares `aiboard_test`. If you work on two branches whose migrations differ (one has a V43 the other lacks), give each worktree its own name, for example `TASKBOARD_TEST_PG_DATABASE=aiboard_feature_x` and `pwsh scripts/test-db.ps1 -Name aiboard_feature_x`. Otherwise each branch's check sees a schema "ahead of" or "behind" its own newest migration and fails. `-Reset` force-drops the database (it disconnects anyone still using it, including a test run in another worktree), so don't use it while another run is going.
+
 `start.ps1 -Smoke` is the one exception: it is a smoke run, not a test suite, and uses the live database with a throwaway project. CI creates `aiboard_test` after the migrate step in both the .NET and the web jobs.
 
 Each test seeds its own throwaway project straight into the database and deletes it afterwards. Screenshots for a visual check land in `web/test-results/screens/`.

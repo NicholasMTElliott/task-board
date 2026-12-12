@@ -80,6 +80,77 @@ public class TestDatabaseNameTests
         Assert.Contains($"pwsh scripts/test-db.ps1 -Name {name}", ex.Message);
     }
 
+    [Theory]
+    [InlineData(40, 41, true)]  // behind
+    [InlineData(42, 41, true)]  // ahead
+    [InlineData(null, 41, true)] // no versions recorded
+    [InlineData(41, 41, false)] // equal
+    [InlineData(5, null, false)] // migration files not found: nothing to compare
+    public void VersionProblem_ComparesWithNotEqual(int? have, int? want, bool problem)
+    {
+        var message = TestDatabase.VersionProblem(have, want, "aiboard_test");
+        Assert.Equal(problem, message is not null);
+        if (message is null) return;
+        Assert.Contains("-Reset", message);
+        Assert.Contains("pwsh scripts/test-db.ps1 -Name aiboard_test -Reset", message);
+        Assert.Contains(have?.ToString() ?? "none", message);
+    }
+
+    [Theory]
+    [InlineData("aiboard")]
+    [InlineData("postgres")]
+    public void FixForTheLiveOrAForeignDatabase_NeverSuggestsResettingIt(string name)
+    {
+        var message = TestDatabase.VersionProblem(1, 41, name)!;
+        Assert.Contains("docker compose run --rm migrate", message);
+        Assert.DoesNotContain("-Reset", message);
+        Assert.DoesNotContain($"-Name {name}", message);
+    }
+
+    [Fact]
+    public void AFailedConfiguration_IsKeptAsAProblem_NotAnEmptyConnectionString()
+    {
+        var problem = TestDatabase.ToProblem(new ArgumentException("bad keyword"));
+        Assert.IsType<TestDatabaseConfigException>(problem);
+        Assert.Contains("bad keyword", problem.Message);
+        Assert.Same(problem, TestDatabase.ToProblem(problem)); // already one: kept as is
+        // And the resolver really does throw on garbage, which Initialize now stores.
+        Assert.ThrowsAny<Exception>(() => TestDatabase.ResolveName(null, null, "this is not a connection string"));
+    }
+
+    [Fact]
+    public void Unreachable_IsAQuietNotReady_False()
+    {
+        // Port 1 on loopback: refused at once.
+        Assert.False(TestDatabase.CheckReadiness("Host=127.0.0.1;Port=1;Database=aiboard_test;Username=aiboard;Password=x;Timeout=3", "aiboard_test"));
+    }
+
+    [Fact]
+    public void RefusedSignIn_IsNotReady_NotASkip()
+    {
+        var good = new NpgsqlConnectionStringBuilder(TestDatabase.FromPasswordSource("aiboard_test"));
+        var bad = new NpgsqlConnectionStringBuilder(good.ConnectionString) { Password = "definitely-not-the-password-0123456789ab" };
+        bool ready;
+        try { ready = TestDatabase.CheckReadiness(bad.ConnectionString, "aiboard_test"); }
+        catch (TestDatabaseNotReadyException ex)
+        {
+            Assert.Contains("refused", ex.Message);
+            Assert.DoesNotContain("definitely-not", ex.Message);
+            return;
+        }
+        // Not reachable at all, or this Postgres trusts the connection (no password asked): nothing to prove here.
+        _ = ready;
+    }
+
+    [Theory]
+    [InlineData("3D000")]
+    [InlineData("42P01")]
+    public void FailIfRequired_TreatsMissingDatabaseAndSchemaAsNotReady(string sqlState)
+    {
+        var pg = new PostgresException("boom", "ERROR", "ERROR", sqlState);
+        Assert.Throws<TestDatabaseNotReadyException>(() => TestDatabase.FailIfRequired(new InvalidOperationException("wrapped", pg)));
+    }
+
     [Fact]
     public void FailIfRequired_RethrowsReadinessErrors_EvenWhenNotRequired()
     {

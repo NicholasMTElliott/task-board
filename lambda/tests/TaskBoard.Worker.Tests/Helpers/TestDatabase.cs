@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
@@ -8,10 +9,10 @@ namespace TaskBoard.Worker.Tests.Helpers;
 /// <summary>Base of every "the test database is wrong" error. Probes let it fail the test; they never skip on it.</summary>
 public class TestDatabaseException(string message) : InvalidOperationException(message);
 
-/// <summary>The environment names a database the tests refuse to use.</summary>
+/// <summary>The environment names a database the tests refuse to use, or the connection could not be built.</summary>
 public sealed class TestDatabaseConfigException(string message) : TestDatabaseException(message);
 
-/// <summary>Postgres is reachable but the test database is missing or out of date.</summary>
+/// <summary>Postgres is reachable but the test database is missing, refused us, or is out of date.</summary>
 public sealed class TestDatabaseNotReadyException(string message) : TestDatabaseException(message);
 
 /// <summary>
@@ -23,8 +24,9 @@ public sealed class TestDatabaseNotReadyException(string message) : TestDatabase
 /// <item>TASKBOARD_TEST_PG_CONNECTION wins whole, but one naming the live database is refused without ALLOW_LIVE_DB=1.</item>
 /// <item>The password comes from AIBOARD_DB_PASSWORD_FILE, else the owner file ~/.aiboard/db-password (the one owner file tests may read). No secret is registered.</item>
 /// </list>
-/// Postgres reachable but the database missing, or its schema not at the newest migration, throws <see cref="TestDatabaseNotReadyException"/>
-/// from <see cref="ConnectionString"/> (checked once per process). Postgres unreachable stays a quiet skip (a failure under AIBOARD_TEST_REQUIRE_DB=1).
+/// Postgres reachable but the database missing, out of date, or refusing us throws <see cref="TestDatabaseNotReadyException"/> from
+/// <see cref="ConnectionString"/>; a configuration error throws <see cref="TestDatabaseConfigException"/>. Both are kept and rethrown on every access.
+/// Postgres unreachable (refused, timed out) stays a quiet skip (a failure under AIBOARD_TEST_REQUIRE_DB=1) and is checked again after 30 seconds.
 /// </summary>
 internal static class TestDatabase
 {
@@ -62,16 +64,30 @@ internal static class TestDatabase
         return database!;
     }
 
+    /// <summary>The command that fixes a missing or out-of-date database. Only <c>aiboard_*</c> names are scratch databases.</summary>
+    internal static string FixCommand(string name, bool reset) =>
+        ScratchName.IsMatch(name)
+            ? $"Run: pwsh scripts/test-db.ps1 -Name {name}{(reset ? " -Reset" : "")}"
+            : "Run: pwsh scripts/db-password.ps1 ensure, then docker compose run --rm migrate (that is the live database; test-db.ps1 never touches it)";
+
+    /// <summary>Null when the schema is at the newest migration (or the migration files could not be found); else what to tell the developer.</summary>
+    internal static string? VersionProblem(int? have, int? want, string name) =>
+        want is null || have == want
+            ? null
+            : $"Test database '{name}' is at schema version {have?.ToString() ?? "none"}, but the newest migration is V{want}. {FixCommand(name, reset: true)}";
+
     private static readonly object Gate = new();
-    private static string? _connectionString;
-    private static string? _name;
-    private static Exception? _problem;
-    private static bool _initialized;
+    private static bool _configured;
+    private static string _connectionString = "";
+    private static string _name = DefaultName;
+    private static TestDatabaseException? _problem;
+    private static bool _verified;
+    private static DateTime _retryAfter = DateTime.MinValue;
 
     /// <summary>The database the tests use.</summary>
     public static string DatabaseName
     {
-        get { Initialize(); return _name!; }
+        get { Initialize(); return _name; }
     }
 
     /// <summary>
@@ -84,15 +100,22 @@ internal static class TestDatabase
         {
             Initialize();
             if (_problem is not null) throw _problem;
-            return _connectionString!;
+            return _connectionString;
         }
     }
 
-    /// <summary>Call from the catch of a DB probe. Config or readiness errors always fail; anything else fails only under AIBOARD_TEST_REQUIRE_DB=1.</summary>
+    /// <summary>
+    /// Call from the catch of a DB probe. A readiness or configuration error always fails; so does Postgres saying the database or the
+    /// schema is missing (3D000, 42P01). Anything else fails only under AIBOARD_TEST_REQUIRE_DB=1.
+    /// </summary>
     public static void FailIfRequired(Exception cause)
     {
         for (Exception? e = cause; e is not null; e = e.InnerException)
+        {
             if (e is TestDatabaseException) throw new TestDatabaseException(e.Message);
+            if (e is PostgresException { SqlState: PostgresErrorCodes.InvalidCatalogName or PostgresErrorCodes.UndefinedTable } pg)
+                throw new TestDatabaseNotReadyException($"The test database is not ready ({pg.SqlState}: {pg.MessageText}). {FixCommand(DatabaseName, reset: false)}");
+        }
         if (Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1")
             throw new InvalidOperationException("AIBOARD_TEST_REQUIRE_DB=1 but the test database is not usable: " + cause.Message, cause);
     }
@@ -101,28 +124,39 @@ internal static class TestDatabase
     {
         lock (Gate)
         {
-            if (_initialized) return;
-            _initialized = true;
-            _name = DefaultName;
-            _connectionString = "";
+            if (!_configured)
+            {
+                _configured = true;
+                try
+                {
+                    var explicitConnection = Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION");
+                    _name = ResolveName(
+                        Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_DATABASE"),
+                        Environment.GetEnvironmentVariable("TASKBOARD_TEST_ALLOW_LIVE_DB"),
+                        explicitConnection);
+                    _connectionString = !string.IsNullOrWhiteSpace(explicitConnection)
+                        ? explicitConnection
+                        : FromPasswordSource(_name);
+                }
+                catch (Exception ex) { _problem = ToProblem(ex); }
+            }
+
+            if (_problem is not null || _verified || DateTime.UtcNow < _retryAfter) return;
             try
             {
-                var explicitConnection = Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_CONNECTION");
-                _name = ResolveName(
-                    Environment.GetEnvironmentVariable("TASKBOARD_TEST_PG_DATABASE"),
-                    Environment.GetEnvironmentVariable("TASKBOARD_TEST_ALLOW_LIVE_DB"),
-                    explicitConnection);
-                _connectionString = !string.IsNullOrWhiteSpace(explicitConnection)
-                    ? explicitConnection
-                    : FromPasswordSource(_name);
-                CheckReadiness(_connectionString, _name);
+                if (CheckReadiness(_connectionString, _name)) _verified = true;
+                else _retryAfter = DateTime.UtcNow.AddSeconds(30);
             }
-            catch (TestDatabaseException ex)
-            {
-                _problem = ex;
-            }
+            catch (TestDatabaseException ex) { _problem = ex; }
         }
     }
+
+    /// <summary>
+    /// What a failed configuration is kept as. A bad connection string or a missing password file is not an empty connection string
+    /// that later looks like "Postgres unreachable"; it is a failure rethrown on every access.
+    /// </summary>
+    internal static TestDatabaseException ToProblem(Exception ex) =>
+        ex as TestDatabaseException ?? new TestDatabaseConfigException("The test database connection could not be built: " + ex.Message);
 
     internal static string FromPasswordSource(string name)
     {
@@ -136,10 +170,14 @@ internal static class TestDatabase
         return DatabaseConnection.Resolve(config).ConnectionString;
     }
 
-    internal static void CheckReadiness(string connectionString, string name)
+    /// <summary>
+    /// True when the database is ready; false when Postgres could not be reached (a quiet skip for the probe). Throws
+    /// <see cref="TestDatabaseNotReadyException"/> for everything Postgres itself says: a missing database, no schema, a refused sign-in,
+    /// a schema that is not at the newest migration.
+    /// </summary>
+    internal static bool CheckReadiness(string connectionString, string name)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString) { Pooling = false, Timeout = 5 };
-        var fix = $"Run: pwsh scripts/test-db.ps1 -Name {name}";
         try
         {
             using var conn = new NpgsqlConnection(builder.ConnectionString);
@@ -153,22 +191,25 @@ internal static class TestDatabase
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
             {
-                throw new TestDatabaseNotReadyException($"Test database '{name}' has no schema. {fix}");
+                throw new TestDatabaseNotReadyException($"Test database '{name}' has no schema. {FixCommand(name, reset: false)}");
             }
 
-            var want = NewestMigration();
-            if (want is not null && have != want)
-                throw new TestDatabaseNotReadyException(
-                    $"Test database '{name}' is at schema version {have?.ToString() ?? "none"}, but the newest migration is V{want}. {fix} -Reset");
-        }
-        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
-        {
-            throw new TestDatabaseNotReadyException($"Test database '{name}' does not exist. {fix}");
+            if (VersionProblem(have, NewestMigration(), name) is { } problem)
+                throw new TestDatabaseNotReadyException(problem);
+            return true;
         }
         catch (TestDatabaseException) { throw; }
-        catch (Exception)
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidCatalogName)
         {
-            // Unreachable or sign-in trouble: leave it to the probe, which skips (or fails under AIBOARD_TEST_REQUIRE_DB=1).
+            throw new TestDatabaseNotReadyException($"Test database '{name}' does not exist. {FixCommand(name, reset: false)}");
+        }
+        catch (PostgresException ex)
+        {
+            throw new TestDatabaseNotReadyException($"Postgres refused the test database '{name}' ({ex.SqlState}: {ex.MessageText}). {FixCommand(name, reset: false)}");
+        }
+        catch (Exception ex) when (ex is SocketException or TimeoutException or NpgsqlException or IOException)
+        {
+            return false; // unreachable: the probe's own connect fails and skips (or fails under AIBOARD_TEST_REQUIRE_DB=1)
         }
     }
 

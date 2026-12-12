@@ -22,7 +22,9 @@ export const LISTENER = process.env.AIBOARD_E2E_LISTENER;
 //   - TASKBOARD_TEST_PG_DATABASE picks another scratch database, ^aiboard_[a-z0-9_]{1,40}$;
 //   - TASKBOARD_TEST_ALLOW_LIVE_DB=1 selects the live one (not together with TASKBOARD_TEST_PG_DATABASE);
 //   - TASKBOARD_TEST_PG_CONNECTION (a postgres:// URL or the Npgsql form) wins whole, but one naming `aiboard` is refused without ALLOW_LIVE_DB=1.
-export type DbTarget = { host: string; port: number; database: string; user: string; password?: string };
+const SAFE_NAME = /^[A-Za-z0-9_.-]+$/;
+
+export type DbTarget ={ host: string; port: number; database: string; user: string; password?: string };
 
 export function parseConnection(explicit: string): DbTarget {
   if (/^postgres(ql)?:\/\//i.test(explicit)) {
@@ -58,6 +60,12 @@ export function testDbTarget(env: NodeJS.ProcessEnv = process.env): DbTarget {
   const explicit = env.TASKBOARD_TEST_PG_CONNECTION;
   if (explicit?.trim()) {
     const target = parseConnection(explicit);
+    // Host, database and user go into a connection string for the API: plain names only, so quotes, ';' or spaces can't smuggle in
+    // another `Database=`. (The password is quoted instead, see apiConnectionString.)
+    for (const [field, value] of [["host", target.host], ["database", target.database], ["user", target.user]] as const) {
+      if (value && !SAFE_NAME.test(value))
+        throw new Error(`TASKBOARD_TEST_PG_CONNECTION: the ${field} may only hold letters, digits, '_', '.' and '-'.`);
+    }
     // No database named: the server would use the user name, which is the live database.
     const database = target.database || "aiboard";
     if (database.toLowerCase() === "aiboard" && !allowLive)
@@ -75,10 +83,24 @@ export function testDbTarget(env: NodeJS.ProcessEnv = process.env): DbTarget {
   return { host: "localhost", port: 5432, database, user: "aiboard" };
 }
 
+/** The command that fixes a missing or out-of-date database. Only `aiboard_*` names are scratch databases. */
+export function fixCommand(name: string, reset: boolean): string {
+  return /^aiboard_[a-z0-9_]{1,40}$/.test(name)
+    ? `Run: pwsh scripts/test-db.ps1 -Name ${name}${reset ? " -Reset" : ""}`
+    : "Run: pwsh scripts/db-password.ps1 ensure, then docker compose run --rm migrate (that is the live database; test-db.ps1 never touches it)";
+}
+
+/** Null when the schema is at the newest migration (or no migration files were found); else what to tell the developer. */
+export function versionProblem(have: number | null, want: number | null, name: string): string | null {
+  if (want === null || have === want) return null;
+  return `Test database '${name}' is at schema version ${have ?? "none"}, but the newest migration is V${want}. ${fixCommand(name, true)}`;
+}
+
 /** The Npgsql connection string the e2e API gets. The password is left out when the owner file supplies it. */
 export function apiConnectionString(target: DbTarget): string {
   const parts = [`Host=${target.host}`, `Port=${target.port}`, `Database=${target.database}`, `Username=${target.user}`];
-  if (target.password) parts.push(`Password=${target.password}`);
+  // Quoted, with ' doubled, so a password holding ';' or '=' can't add a setting.
+  if (target.password) parts.push(`Password='${target.password.replaceAll("'", "''")}'`);
   return parts.join(";");
 }
 
