@@ -16,6 +16,12 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="TaskBoard.Worker.Tests.Helpers" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- One shared test-database helper (P3-5): the scratch-database default, the live-database refusal and the readiness check. -->
+    <Compile Include="..\TaskBoard.Worker.Tests\Helpers\TestDatabase.cs" Link="Shared\TestDatabase.cs" />
   </ItemGroup>
 
   <ItemGroup>

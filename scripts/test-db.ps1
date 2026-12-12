@@ -4,7 +4,7 @@
   Creates (and migrates) a scratch database in the board's Postgres for tests, so a new migration never lands on the live `aiboard` database before it is merged.
 
 .DESCRIPTION
-  Then run tests against it:  $env:TASKBOARD_TEST_PG_DATABASE = 'aiboard_test'; dotnet test ...; npm run test:e2e
+  Tests use `aiboard_test` by default (dotnet test, npm run test:e2e). For another name:  $env:TASKBOARD_TEST_PG_DATABASE = 'aiboard_other'
   The tests keep using the password from the owner file; only the database name changes.
     - The name must match ^aiboard_[a-z0-9_]{1,40}$ (never `aiboard` itself).
     - The database is created over the container socket (docker exec ... psql -U aiboard, trusted) when it is missing.
@@ -62,4 +62,5 @@ try {
 }
 finally { Pop-Location }
 
-Write-Host "Ready. Run tests with: `$env:TASKBOARD_TEST_PG_DATABASE = '$Name'"
+if ($Name -ceq 'aiboard_test') { Write-Host "Ready. Tests use $Name by default." }
+else { Write-Host "Ready. Run tests with: `$env:TASKBOARD_TEST_PG_DATABASE = '$Name'" }

@@ -17,14 +17,69 @@ export const ARTIFACTS = path.join(here, ".e2e", "artifacts");
 process.env.AIBOARD_E2E_LISTENER ??= `aiboard-api-live-e2e-${Math.random().toString(16).slice(2, 10)}`;
 export const LISTENER = process.env.AIBOARD_E2E_LISTENER;
 
-// TASKBOARD_TEST_PG_DATABASE: a scratch database from scripts/test-db.ps1. Lower-case letters, digits and '_' only (it goes into a
-// connection string), never the live `aiboard`; anything else throws. Unset = undefined (the live default).
-export function scratchDatabase(): string | undefined {
-  const name = process.env.TASKBOARD_TEST_PG_DATABASE?.trim();
-  if (!name) return undefined;
-  if (!/^[a-z0-9_]+$/.test(name) || name === "aiboard")
-    throw new Error("TASKBOARD_TEST_PG_DATABASE must be a scratch database name (lower-case letters, digits, '_'; not 'aiboard'). Create one with scripts/test-db.ps1.");
-  return name;
+// Which database the tests use (P3-5; mirrors TestDatabase.ResolveName in the .NET helpers). Never the live `aiboard` by default:
+//   - default `aiboard_test` (create it with `pwsh scripts/test-db.ps1`);
+//   - TASKBOARD_TEST_PG_DATABASE picks another scratch database, ^aiboard_[a-z0-9_]{1,40}$;
+//   - TASKBOARD_TEST_ALLOW_LIVE_DB=1 selects the live one (not together with TASKBOARD_TEST_PG_DATABASE);
+//   - TASKBOARD_TEST_PG_CONNECTION (a postgres:// URL or the Npgsql form) wins whole, but one naming `aiboard` is refused without ALLOW_LIVE_DB=1.
+export type DbTarget = { host: string; port: number; database: string; user: string; password?: string };
+
+export function parseConnection(explicit: string): DbTarget {
+  if (/^postgres(ql)?:\/\//i.test(explicit)) {
+    const u = new URL(explicit);
+    return {
+      host: u.hostname || "localhost",
+      port: u.port ? Number(u.port) : 5432,
+      database: decodeURIComponent(u.pathname.replace(/^\//, "")),
+      user: decodeURIComponent(u.username),
+      password: u.password ? decodeURIComponent(u.password) : undefined,
+    };
+  }
+  const kv = Object.fromEntries(
+    explicit.split(";").map((p) => p.trim()).filter(Boolean).map((p) => {
+      const i = p.indexOf("=");
+      return [p.slice(0, i).trim().toLowerCase(), p.slice(i + 1).trim()];
+    }),
+  );
+  return {
+    host: kv.host || "localhost",
+    port: kv.port ? Number(kv.port) : 5432,
+    database: kv.database ?? "",
+    user: kv.username ?? kv.user ?? "aiboard",
+    password: kv.password,
+  };
+}
+
+export function testDbTarget(env: NodeJS.ProcessEnv = process.env): DbTarget {
+  const allowLive = env.TASKBOARD_TEST_ALLOW_LIVE_DB?.trim() === "1";
+  const override = env.TASKBOARD_TEST_PG_DATABASE?.trim();
+  if (allowLive && override) throw new Error("TASKBOARD_TEST_ALLOW_LIVE_DB=1 cannot be combined with TASKBOARD_TEST_PG_DATABASE. Pick one.");
+
+  const explicit = env.TASKBOARD_TEST_PG_CONNECTION;
+  if (explicit?.trim()) {
+    const target = parseConnection(explicit);
+    // No database named: the server would use the user name, which is the live database.
+    const database = target.database || "aiboard";
+    if (database.toLowerCase() === "aiboard" && !allowLive)
+      throw new Error("TASKBOARD_TEST_PG_CONNECTION names the live database 'aiboard'. Tests use a scratch database (pwsh scripts/test-db.ps1); set TASKBOARD_TEST_ALLOW_LIVE_DB=1 to use the live one on purpose.");
+    return { ...target, database };
+  }
+
+  let database = "aiboard_test";
+  if (allowLive) database = "aiboard";
+  else if (override) {
+    if (!/^aiboard_[a-z0-9_]{1,40}$/.test(override))
+      throw new Error("TASKBOARD_TEST_PG_DATABASE must be a scratch database name: 'aiboard_' then lower-case letters, digits or '_' (1-40). Create one with scripts/test-db.ps1.");
+    database = override;
+  }
+  return { host: "localhost", port: 5432, database, user: "aiboard" };
+}
+
+/** The Npgsql connection string the e2e API gets. The password is left out when the owner file supplies it. */
+export function apiConnectionString(target: DbTarget): string {
+  const parts = [`Host=${target.host}`, `Port=${target.port}`, `Database=${target.database}`, `Username=${target.user}`];
+  if (target.password) parts.push(`Password=${target.password}`);
+  return parts.join(";");
 }
 
 export default defineConfig({
@@ -64,10 +119,9 @@ export default defineConfig({
       LiveUpdates__ReconnectSeconds: "1",
       LiveUpdates__RetryMs: "500",
       LiveUpdates__ListenerName: LISTENER,
-      // A scratch database (scripts/test-db.ps1): the API follows the same name the seeds use. The password still comes from the owner file.
-      ...(scratchDatabase()
-        ? { Database__ConnectionString: `Host=localhost;Port=5432;Database=${scratchDatabase()};Username=aiboard` }
-        : {}),
+      // ALWAYS set: the API follows the same database the seeds use (the scratch one by default), never its own default.
+      // The password comes from the owner file unless TASKBOARD_TEST_PG_CONNECTION carries one.
+      Database__ConnectionString: apiConnectionString(testDbTarget()),
     },
   },
 });

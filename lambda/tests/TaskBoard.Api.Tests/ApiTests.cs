@@ -46,11 +46,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public static string ConnectionString => TestDatabase.ConnectionString;
 
     /// <summary>AIBOARD_TEST_REQUIRE_DB=1 (CI): an unusable test database fails the test instead of skipping it.</summary>
-    public static void FailIfDbRequired(Exception cause)
-    {
-        if (Environment.GetEnvironmentVariable("AIBOARD_TEST_REQUIRE_DB") == "1")
-            throw new InvalidOperationException("AIBOARD_TEST_REQUIRE_DB=1 but the test database is not usable: " + cause.Message, cause);
-    }
+    public static void FailIfDbRequired(Exception cause) => TestDatabase.FailIfRequired(cause);
 
     public string HostEnvironment { get; init; } = "Production";
     public string? DevUser { get; init; }
