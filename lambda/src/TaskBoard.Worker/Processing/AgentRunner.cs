@@ -904,7 +904,11 @@ public sealed partial class AgentRunner(
                                 $"All {effectiveSlots.Count} slot(s) for step '{step.Name}' " +
                                 $"on card {cardId} exhausted retries on RATE_LIMIT. " +
                                 $"Last detail: {lastSlotResult.AgentResult.Detail}",
-                                RateLimitSource.AgentCli);
+                                RateLimitSource.AgentCli)
+                            {
+                                // Each slot's own executor call was already recorded by the quota decorator.
+                                AlreadyRecorded = true,
+                            };
                         }
 
                         stepResult = lastSlotResult.AgentResult;
