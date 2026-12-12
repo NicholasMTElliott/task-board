@@ -320,7 +320,7 @@ Multiple providers can share the same external resource and shouldn't all hammer
 
 **This is required, not optional, when more than one Qwen-target candidate is present in the same candidate slot.** Earlier versions of aiboard happened to mask the contention by serialising same-provider candidates, but candidates now run fully in parallel (see Concurrency model above), so explicit declaration is mandatory.
 
-Declare resources with caps in `appsettings.json` (or `./.aiboard/appsettings.json`):
+Declare resources with caps in the worker's `appsettings.json` (or `./.aiboard/appsettings.user.json`; the tracked `.aiboard/appsettings.json` refuses this key):
 
 ```json
 "ResourcePool": {

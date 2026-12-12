@@ -497,7 +497,7 @@ public sealed class MergeRunner(
             {
                 // Agent resolved conflicts — stage and commit the resolution with the message we chose
                 // (checked for the token, together with the staged objects, before Git runs).
-                await GitWorkspaceManager.RunGitAsync(mergePath, ["add", "."], cancellationToken);
+                await GitWorkspaceManager.StageWorkAsync(mergePath, logger, cancellationToken);
                 await gitWorkspaceManager.CommitPreparedMergeAsync(mergePath, mergeMessage, cancellationToken);
                 return true;
             }
