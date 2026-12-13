@@ -792,6 +792,14 @@ if (mode == "agent")
         return;
     }
 
+    // P4-2: quota changed and nothing here can run the card. Nothing ran; say so and fail the command (polling just defers the card).
+    if (result.Held)
+    {
+        logger.LogError("Card {CardId} was not run: {Reason}", cardId, result.ErrorDetail);
+        Environment.ExitCode = 1;
+        return;
+    }
+
     logger.LogInformation("Agent run complete: outcome={Outcome}, error={ErrorDetail}",
         result.Outcome, result.ErrorDetail ?? "(none)");
     return;

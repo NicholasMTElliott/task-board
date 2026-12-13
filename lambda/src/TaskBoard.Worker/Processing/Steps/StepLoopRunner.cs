@@ -70,7 +70,7 @@ public sealed partial class StepLoopRunner(
             : await quotaGate.PlanRunAsync(card, state, $"steploop-{cardId}-{Guid.NewGuid():N}"[..40], ct);
         // P4-2 (H3): held after selection (this worker can run no fallback): no attempt starts; the claim is released by the caller.
         if (plan.IsHeld)
-            return new AgentRunResult(AgentOutcome.COMPLETE, "Held: no usable provider on this worker while its quota is out.");
+            return new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage, Held: true);
         using var quotaScope = QuotaRunPlan.Enter(plan);
         if (plan.Swaps.TryGetValue(roleKey, out var swap))
         {

@@ -247,6 +247,7 @@ public class QuotaReviewTests
             using var fence = ClaimFence.Enter(f.CardId, f.Token);
             var plan = await gate.PlanRunAsync(f.Card, state, "run", default);
             Assert.True(plan.IsEmpty, "the probe runs on the primary");
+            Assert.False(plan.IsHeld, "a run that holds its own probe slot sees ProbeFree, so it is never held");
             if (policy == "ask") Assert.Single(await f.Decisions.LoadLatestAsync(f.Project, null, default)); // not consumed
 
             // Another run, not holding the slot, does see it taken and (policy substitute) goes to the fallback.

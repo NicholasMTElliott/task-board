@@ -63,9 +63,12 @@ public sealed class QuotaRunPlan(IReadOnlyDictionary<string, QuotaSwap> swaps)
 
     public bool IsEmpty => Swaps.Count == 0;
 
+    public const string HeldMessage = "Held: its provider's quota is out and no fallback can run on this worker. Nothing was run.";
+
     /// <summary>
-    /// P4-2 (H3): quota changed between selection and this plan, and what is left here (the fallbacks THIS worker can run) gives the
-    /// card no way to run. The caller releases the claim without executing anything; the card is selected again when something changes.
+    /// Quota changed between selection and this plan (the account went out, the policy is `wait`, every fallback is out or this
+    /// worker can run none): the card has no way to run here now. The caller returns a held result without executing anything, so
+    /// the claim is released; the card is selected again when something changes.
     /// </summary>
     public bool IsHeld { get; private init; }
 
@@ -214,11 +217,9 @@ public sealed class QuotaGateService(
         var entered = (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime;
         var verdict = QuotaGate.Evaluate(spec, snap, latest, entered);
 
-        // P4-2 (H3): held only because THIS worker cannot run any fallback (the unfiltered spec would let the card through by
-        // substitution): quota changed after selection. Run nothing; the caller releases the claim.
-        if (capabilities is not null && verdict.Hold is not null
-            && QuotaGate.Evaluate(QuotaSpecs.For(config, state), snap, latest, entered).Hold is null)
-            return QuotaRunPlan.Held();
+        // A fresh hold means quota changed after selection (or no fallback is usable on this worker, H3): run nothing, the caller
+        // releases the claim. `snap` already treats this run's own probe slot as ProbeFree, so a probe run is never held.
+        if (verdict.Hold is not null) return QuotaRunPlan.Held();
 
         // The owner's "use the alternative" is consumed here, under the claim: a worker that lost the card consumes nothing.
         var owner = verdict.OwnerSubstitute;
