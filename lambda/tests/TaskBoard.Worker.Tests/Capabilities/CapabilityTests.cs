@@ -359,6 +359,21 @@ public class CapabilityTests
         Assert.Contains("godot", hold.Reason);
     }
 
+    [Fact]
+    public void DirectRun_AHeldResultExitsOne_WithItsReason_AndAnOrdinaryResultDoesNot()
+    {
+        var held = new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage, Held: true);
+        Assert.True(DirectRunOutcome.NotRun(held, out var reason));
+        Assert.Equal(QuotaRunPlan.HeldMessage, reason);
+        Assert.Equal(1, DirectRunOutcome.ExitCode(held));
+
+        var ordinary = new AgentRunResult(AgentOutcome.COMPLETE, "ok");
+        Assert.False(DirectRunOutcome.NotRun(ordinary, out _));
+        Assert.Null(DirectRunOutcome.ExitCode(ordinary));
+        // A message that merely looks like the held one is not held: the status is explicit, never matched on text.
+        Assert.False(DirectRunOutcome.NotRun(new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage), out _));
+    }
+
     // ── Worker config ────────────────────────────────────────────────────────
 
     private static Microsoft.Extensions.Configuration.IConfiguration Settings(params (string Key, string? Value)[] values) =>

@@ -212,7 +212,11 @@ public sealed class QuotaGateService(
             _specs[state.Name] = spec = SpecFor(state);
         // This run's own probe slot is not "taken by someone else": the run IS the probe, so its family runs on the primary
         // (no swap, no decision consumed). Otherwise a `substitute` role would never probe and the account would never come back.
-        var snap = Snapshot.WithProbeHeld(f => QuotaProbeScope.Episode(f) is not null);
+        // Owned only for the CURRENT episode: if quota cleared and went out again (a new episode that someone else probes), a stale
+        // slot from the old one is not this run's probe. Compared to the microsecond, like the owner's decisions (Postgres precision).
+        var current = Snapshot;
+        var snap = current.WithProbeHeld(f => QuotaProbeScope.Episode(f) is { } held
+            && current.ByFamily.TryGetValue(f, out var st) && st.OutSinceUtc is { } since && Math.Abs((held - since).Ticks) < 10);
         _decisions.TryGetValue(card.Id, out var latest);
         var entered = (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime;
         var verdict = QuotaGate.Evaluate(spec, snap, latest, entered);
