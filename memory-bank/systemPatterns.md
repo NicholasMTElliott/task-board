@@ -1,778 +1,1091 @@
 # System Patterns
 
 ## Architecture Overview
+Every mode needs `DbBoard:Project` + `Database:ConnectionString`; `BoardProvider` unset = `db`, other value → startup error; GitHub is only a git remote.
+`--board-id` defaults to `DbBoard:Project`; a different value is refused.
 
-### Direct Agent Mode (current primary flow)
-```
-CLI invocation: dotnet run -- --mode agent --card-id N --workspace .   (--board-id defaults to DbBoard:Project; a different value is refused)
-    ↓
-AgentRunner (C#)
-    ↓ fetch cards
-ITaskBoardClient (DbTaskBoardClient, Postgres)
-    ↓ claim the card in place (it stays in its column)
-    ↓ create git worktree, write task files + comments file
-    ↓ execute steps sequentially (each step = Claude CLI subprocess)
-Post-process: update card body, write step events, move to outcome column
-```
+### Direct Agent Mode
+`--mode agent --card-id N --workspace .`: Program.cs dispatches by gate type (`system_merge` → `MergeRunner`, `step_loop` → `StepLoopRunner`,
+`children_complete` → `CompletionRunner`, else `AgentRunner`). `AgentRunner`: fetch card → claim in place → worktree, task + comments files
+→ steps in order (each one agent `docker run`, or the stub) → write sections + step events → move to outcome column.
 
 ### Polling Mode
-```
-dotnet run -- --mode polling --workspace .
-    ↓ scans all cards on the board
-    ↓ finds cards in "Ready for" trigger columns
-    ↓ picks highest-priority card (via the `priority` column)
-    ↓ runs AgentRunner.ExecuteAsync() same as agent mode
-```
-DB board: `PgBoardChanges` (V32 trigger `board_card_changed` on INSERT / UPDATE OF column_name, claim_token → `pg_notify('aiboard_board', project_id)`; one LISTEN connection on its own non-pooled `NpgsqlDataSource` (Program.cs DI), reconnect every 5s on failure, one pending signal so changes during a run aren't lost). `PollingRunner` uses `DbBoard:Project` as the project for the listener; polling mode on the DB board defaults `--board-id` to it and fails at startup if they differ. Idles on `WaitAsync(min(SafetyPollInterval=60s, IdleWait))` instead of exponential backoff; `IdleWait` = remaining lease (computed in SQL, `BoardCard.ClaimRemaining`) of the earliest live claim + 2s, so a dead worker's card is retried right after its lease ends. Selection skips cards with a live claim (`BoardCard.ClaimedUntil`). A card whose run throws is deferred for `SafetyPollInterval` (selection skips it; expired entries dropped); so is one still in the state that was picked after the run (incl. `ClaimedElsewhere`) unless the result has `RunAgain` (`ShouldDefer`; a null re-read or a card that moved to another state = do not defer). Auto-accepted steps return `RunAgain`, so the next step starts at once. Without a listener (tests only) the runner falls back to adaptive backoff.
+- `CardSelector`: resolved gate type `agent_run|system_merge|children_complete|step_loop`; order `pipelineOrder` desc → `polling.priorityOrder` rank of
+  `priority` → board position → card id. Then dependency guard, selection gates, claim, `PollingRunner.DispatchAsync` (same runners as agent mode).
+- Wake: `PgBoardChanges`; V32 trigger `board_card_changed` (INSERT / UPDATE OF column_name, claim_token) → `pg_notify('aiboard_board', project_id)`.
+  One LISTEN on its own non-pooled `NpgsqlDataSource`, reconnect every 5 s, one pending signal (changes during a run aren't lost).
+- Idle: `WaitAsync(min(SafetyPollInterval=60s, IdleWait))`; `IdleWait` = earliest live claim's remaining lease (SQL, `BoardCard.ClaimRemaining`) + 2 s,
+  so a dead worker's card is retried right after its lease. No listener (tests only) → adaptive backoff.
+- Skips cards with a live claim (`BoardCard.ClaimedUntil`).
+- `ShouldDefer`: a run that throws, or a card still in the picked state after the run (incl. `ClaimedElsewhere`) without `RunAgain`, is skipped for
+  `SafetyPollInterval`. Null re-read or moved to another state = no defer. Auto-accepted steps return `RunAgain` (next step starts at once).
 
 ### Metrics Mode
-```
-dotnet run -- --mode metrics [--card-id N | --since 7d]
-    ↓
-MetricsRunner (C#)
-    ↓ queries PostgreSQL via IMetricsStore / PgMetricsStore
-    ↓ aggregates agent_run + step_result data (SQL views)
-Formats and prints metrics table to stdout
-```
-
-Every mode requires `DbBoard:Project` + `Database:ConnectionString`. `BoardProvider` unset = `db`; any other value → startup error. GitHub is only a git remote.
+`--mode metrics [--card-id N | --since 7d]` → `MetricsRunner` → `PgMetricsStore` (SQL views over `agent_run` + `step_result`) → stdout table.
 
 ## Core Design Patterns
 
 ### State Machine
-Board columns are the authoritative state of a card. By default, each state key in the workflow config equals the column name. With `WorkflowState.Column`, multiple states can share a single column, disambiguated by card filters (field values, assignee, labels). The centralized `WorkflowConfig.ResolveState(BoardCard)` method replaces all direct dictionary lookups — it matches card column name to effective column, evaluates filters, and throws `InvalidOperationException` on ambiguity. The AgentRunner determines transitions deterministically based on workflow config.
+Columns are the authoritative state. State key = column unless `WorkflowState.Column` is set; states sharing a column are told apart by filters
+(fields, assignee, labels). `WorkflowConfig.ResolveState(BoardCard)` is the only lookup; ambiguity → `InvalidOperationException`. Transitions are deterministic.
 
 ### Multi-Step Execution
-States can define multiple sequential steps, each with its own role (and therefore model) and task prompt. Steps execute in order within the same worktree. Communication between steps happens via:
-- **Task file on disk** (`/.aiboard/tasks/{id}.md`) — READ-ONLY view: front matter (incl. `type`) + brief + visible sections (`CardDocument.Render`, `## {Title}` each; owner-edited sections add "Edited by the owner; this text overrides earlier agent output."). Rewritten before every step that runs, before the gate and before each optional step, with that step's visible sections (`SectionReads.Resolve`). Agent edits are dropped; a `run` event (outcome `warning`) is logged. Agents write only via `section_update` → `card_section` row (key = step `section`, default step name; optional steps `optional:{name}`; `leave` = no write; whitespace-only `replace` skipped).
-- **Comments file on disk** — refreshed after each step's event is written, so subsequent steps see prior step output as a conversation chain.
-- **Step events** — each step appends a `card_event` (`kind=step`, `step_name`) on the card. `board_comment` holds only what people write; the worker has no comment-writing API.
-- **Run event** — `kind=run` when run lifecycle feedback is needed: merge kickback, git post-processing note, or unexpected run error.
+Steps run in order in one worktree, each with its own role and task prompt. A non-COMPLETE step halts the chain; the card transitions on that outcome.
+- Task file `/.aiboard/tasks/{id}.md` (also the prompt placeholder `{TaskBody}`) = READ-ONLY view: front matter (incl. `type`) + brief + visible sections (`CardDocument.Render`, `## {Title}`;
+  owner-edited ones add "Edited by the owner; this text overrides earlier agent output."). Rewritten before every running step, the gate and each
+  optional step with that step's view (`SectionReads.Resolve`). Agent edits are dropped + `run` event (outcome `warning`).
+- Agents write only via `section_update` → `card_section` (key = step `section`, default step name; optional steps `optional:{name}`; `leave` = no write;
+  whitespace-only `replace` skipped).
+- Comments file: refreshed after each step's event, so later steps see earlier output.
+- `card_event` `kind=step` (`step_name`) per step; `kind=run` for merge kickback, git note, unexpected run error. `board_comment` = people only;
+  the worker has no comment-writing API.
 
-If any step returns non-COMPLETE, the chain halts and the card transitions based on that outcome.
+**Step-only state shape.** `agent_run` needs non-empty `Steps`; `WorkflowConfigValidator.Validate` rejects `state.Role|TaskPrompt|TaskPromptFile`
+(kept on `WorkflowState` for deserialisation only). `WorkflowConfig.Normalised()` is a no-op.
 
-**Step-only state shape.** Valid `agent_run` states declare a non-empty `Steps` array. `WorkflowConfigValidator.Validate` rejects `state.Role`, `state.TaskPrompt`, `state.TaskPromptFile`, and any `agent_run` state without `Steps`. Legacy fields remain on `WorkflowState` only for JSON deserialisation. `WorkflowConfig.Normalised()` is a no-op pass-through kept for compatibility with existing callers.
-
-**Deterministic re-run cache (v2).** `RerunCacheGate.EvaluateAsync` runs before each step (single-agent and candidate-group). Input hash (`v2\n` prefix, `RerunHashBuilder`) = title + type + brief, human comments (`board_comment`, id order; `card_event` never hashed), the step's **read** sections sorted `key=hash|absent`, step config JSON (provider/model/candidates/slots/`section`/`reads`/`writesDescriptionSection`/prompts), system prompt, task prompt. Priority and estimate are not hashed. Read set (`SectionReads.Resolve`): explicit `reads` = those ∪ own key; no `reads` = every section on the card except those written by later main steps of the state and the state's optional steps; hashed = visible minus own key. Hit iff most recent `COMPLETE` canonical `step_result` for `(card, state, step)` (`candidate_group_id IS NULL`) has equal `input_hash` AND (`section_output_hash` null OR own section still exists). Owner edit of own section = hit (owner text stays); readers miss; deleted own section = miss. On hit `AgentRunner` skips the LLM call, returns synthetic `COMPLETE` from `output_summary`, persists a cache-hit row, appends `cache_hit` event. Gate hashes the state's step sections. Not cached: producesContract/producesFixes, optional steps, step loop. Proof: `TypedCardDataProofTests.DesignEdit_RerunsExactlyTheStepsThatReadIt`. Human doc: `docs/RerunRedesign.md`.
+**Deterministic re-run cache (v2; docs/RerunRedesign.md).** `RerunCacheGate.EvaluateAsync` before each step (single-agent and candidate-group).
+- Hash (`RerunHashBuilder`, prefix `v2\n`): title + type + brief; human comments (`board_comment`, id order; never `card_event`); read sections sorted
+  `key=hash|absent`; step config JSON (provider/model/candidates/slots/`section`/`reads`/`writesDescriptionSection`/prompts); system + task prompt.
+  Not priority/estimate.
+- Read set: explicit `reads` ∪ own key; no `reads` = all card sections except those of later main steps and the state's optional steps. Hashed = visible − own key.
+- Hit iff latest `COMPLETE` canonical `step_result` for `(card, state, step)` (`candidate_group_id IS NULL`) has equal `input_hash` AND
+  (`section_output_hash` null OR own section exists). Owner edit of own section = hit (text stays); readers miss; deleted own section = miss.
+- Hit: no LLM call, synthetic `COMPLETE` from `output_summary`, cache-hit row, `cache_hit` event. Gate hashes the state's step sections.
+- Never cached: `producesContract`/`producesFixes`, optional steps, step loop. Proof `TypedCardDataProofTests.DesignEdit_RerunsExactlyTheStepsThatReadIt`.
 
 ### Current Multi-Step Configurations
-**Ready for Design** (4 steps: opus 4.6 via `senior_engineer` + haiku via `estimator`):
-1. `review_related_tickets` — scan related tickets, assess impact
-2. `create_design` — produce technical design
-3. `review_design_conflicts` — verify no cross-ticket conflicts
-4. `estimate_ticket` — calibration-based size estimation (haiku via `estimator`)
-
-**Ready for Tasking** (1 step: opus 4.6 via `senior_engineer`):
-1. `generate_tasks` — decompose user story into child tasks with best-guess estimates; `generationConfig` creates `task`-typed cards in "Ready for Design" linked to parent, copies priority
-
-**Ready for Implementation** (2 steps):
-1. `implement` — write code (sonnet 4.6 via `implementer`)
-2. `code_review` — review changes (sonnet 4.6 via `code_reviewer`)
-
-**Ready for Test** (2 steps):
-1. `qa_validation` — test validation (opus 4.6 via `qa`)
-2. `update_documentation` — memory bank documentation update (sonnet 4.6 via `implementer`)
+`workflow.classic.json`; `senior_engineer`/`qa` opus 4.6, `implementer`/`code_reviewer` sonnet 4.6, `estimator` haiku 4.5.
+- Ready for Design: `review_related_tickets`, `create_design`, `review_design_conflicts` (`senior_engineer`), `estimate_ticket` (`estimator`).
+- Ready for Tasking: `generate_tasks` (`senior_engineer`): `generationConfig` → `task` children in Ready for Design, parent-linked, priority copied, estimates.
+- Ready for Implementation: `implement` (`implementer`), `code_review` (`code_reviewer`).
+- Ready for Test: `qa_validation` (`qa`), `update_documentation` (`implementer`).
 
 ### Gate Checks
-After all steps complete for a state, a `gateCheck` runs a lightweight agent (`gate_checker` on Haiku) to validate the output before transitioning. Gate checks are configured for all three agent states: **design, implementation, and test**. On failure, card moves to `GATE_FAIL` target (typically back to the trigger column for retry).
-
-Gate checks can also request **optional specialist-reviewer steps** from a per-state catalog (see below).
+`gateCheck` (`gate_checker`, Haiku) after all steps on design, implementation, test (not tasking); fail → `GATE_FAIL` target (usually the trigger column).
 
 ### Optional Specialist-Reviewer Steps
-Each agent state defines an `optionalSteps` catalog of specialist reviews. The gate check agent sees the catalog and can request any subset via `requestedSteps` in its output. If requested, `AgentRunner.ExecuteOptionalStepsAsync` executes them sequentially before transitioning.
-
-**Catalogs by state:**
-- **Ready for Design** — 12 optional reviews (UX, UI, infrastructure, data modeling, API, security threat model, performance, accessibility, legal/regulatory, migration, cost, observability)
-- **Ready for Implementation** — 12 optional reviews (security audit, SOC2 compliance, infrastructure, performance, accessibility, API contract, database, dependency, UI/visual, error handling, i18n, privacy)
-- **Ready for Test** — 10 optional reviews (security, performance, accessibility, integration, edge cases, regression risk, data integrity, compliance, disaster recovery, monitoring/alerting)
-
-**Roles used:**
-- `specialist_reviewer` (sonnet 4.6) — most optional steps
-- `senior_specialist_reviewer` (opus 4.6, `effort: max`) — high-stakes reviews (legal/regulatory, SOC2 compliance, privacy)
-
-**Prompt files:** `prompts/optional-steps/{design,impl,test}/<step_name>.md`
+- Per-state `optionalSteps` catalog (design 12, impl 12, test 10; prompts `prompts/optional-steps/{design,impl,test}/<step_name>.md`).
+- The gate requests a subset via `requestedSteps`; `AgentRunner.ExecuteOptionalStepsAsync` runs them in order before transitioning.
+- `specialist_reviewer` (sonnet 4.6) runs most; `senior_specialist_reviewer` (opus 4.6) runs `legal_regulatory_review`, `soc2_compliance_audit`,
+  `privacy_review`, `compliance_test_review`, each with step `providerParams` `effort: max`.
 
 ### Working flag (no working columns)
-A card stays in its stage column while a worker runs it. The live claim is the only working signal. `board_card` V35: `claimed_by` (worker display name), `claimed_at_utc`, `claimed_column` next to V31 `claim_token`/`claim_expires_utc`. Working rule (`CardWorkingRule`, one SQL constant, DB time): `claim_token IS NOT NULL AND claim_expires_utc > NOW() AND column_name = claimed_column`, evaluated `IS TRUE`; `ClaimedUntil` = any live lease. `CardClaimGuard` claims every gate type in place (`PgCardClaims.TryClaimAsync(card, column, token, claimedBy, lease)` → `ClaimResult(Won, TookOverFrom, ClaimedAtUtc)`), lease 2 min renewed every 40s. A card the owner moves (API / `CardEffect`) gets `claimed_column = NULL`: the lock stays, the flag goes. Takeover of an expired claim logs a warning and `ContainerReaper` removes (by container id) that card's agent containers on this host created BEFORE the new claim (`docker ps -a` ID/Names/CreatedAt, no name prefilter) before the run. No recovery pass: a dead worker's card is picked up again when the lease ends. Workflow files may not contain `IN_PROGRESS` transitions or `in_progress` gate types; `WorkflowConfigValidator` and `WorkflowColumns.Load` reject them.
+- The card stays in its column while worked; the live claim is the only working signal. `board_card`: V31 `claim_token`, `claim_expires_utc`;
+  V35 `claimed_by` (worker display name), `claimed_at_utc`, `claimed_column`.
+- Working rule (`CardWorkingRule`, one SQL constant, DB time): `claim_token IS NOT NULL AND claim_expires_utc > NOW() AND column_name = claimed_column`,
+  evaluated `IS TRUE`. `ClaimedUntil` = any live lease.
+- `CardClaimGuard` claims every gate type: `PgCardClaims.TryClaimAsync(cardId, column, token, claimedBy, lease)` → `ClaimResult(Won, TookOverFrom, ClaimedAtUtc)`;
+  `DefaultLease` 2 min, renewed every lease/3 (40 s).
+- Owner move (API / `CardEffect`) sets `claimed_column = NULL`: lock stays, flag goes.
+- Expired-claim takeover: warning; `ContainerReaper` removes by id that card's agent containers on this host created BEFORE the new claim
+  (`docker ps -a` ID/Names/CreatedAt, no name prefilter) before the run. No recovery pass.
+- `IN_PROGRESS` transitions and `in_progress` gate types are rejected (`WorkflowConfigValidator`, `WorkflowColumns.Load`).
 
-**Fencing (stale worker).** `PgCardClaims.RenewAsync` never revives an expired lease (`claim_expires_utc > NOW()`). `ClaimLease` cancels the run (`onLost`) when no renewal is confirmed before the last confirmed lease end minus `SafetyMargin` (15 s, max lease/4), by a local monotonic clock, even if a renewal call is stuck. `CardClaimGuard` sets `ClaimFence(cardId, token)` (AsyncLocal) for the run; for THAT card `DbTaskBoardClient` writes (move, body, labels, fields) and `PgCardEvents.AddAsync` add `claim_token = token` in the same statement; 0 rows → `ClaimLostException` (an `OperationCanceledException`: runners stop, no transitions/events; guard returns `ClaimedElsewhere`). Other cards (parent progress, created children) are not fenced; release is token-matched. `ProcessRunner`/`GitWorkspaceManager.RunGitAsync` rethrow caller cancellation (never `TimeoutException`/`GitOperationException`), so a lost claim never sends a card to Error; `StepLoopRunner` skips requeue/fail on `ClaimLostException`. Step and run stores (plan docs/plans/P4-fence-step-run-stores.md): under a fence every `PgStepStore` attempt write (`StartAttempt`, `RecordAttemptCommit|Result`, `RecordCheck`, `AddEvidence`, `Present`, `FailAttempt`, `Requeue`, `Accept/Reject` via `DecideAttemptAsync`) and every `PgRunStore` write is one transaction through `FencedScope` (`TaskBoard.Board.Claims`): `CardLock.LockAsync` on the fenced card first (token, live lease, `claimed_column`), then the id's card must equal the fenced card (else `InvalidOperationException`, nothing written); attempt writes also need the card's current non-stale attempt in running|verifying (`StartAttempt`: step queued); the four formerly unguarded writes carry a status guard with or without a fence (0 rows → `InvalidOperationException`). No fence (owner/API) = no lock, no check. A run id absent from the project is refused (lookup `FOR KEY SHARE`). `DecideAttemptAsync` locks the fenced card before resolving the attempt's card. `AgentRunner.SafeDbCallAsync` and the `CandidateExecutor` persistence catches rethrow `OperationCanceledException`. Secret-leak paths in `StepLoopRunner` close the attempt with `FailAttemptAfterLeakAsync` (fail-only, outside the fence), so a successor sends the card to the owner and never re-runs the agent. Proof `StepRunStoreFenceTests` (incl. barrier races; fails without Postgres), `StepLoopRunnerTests` leak and caller tests. Owner-side moves (`CardEffect`, `MoveUnlessWorkingAsync`) `SELECT … FOR UPDATE` the row, judge "working" on the locked row, then update; refusal → `CardWorkingException` (tx rolls back).
+**Fencing (stale worker).**
+- `RenewAsync` never revives an expired lease (`claim_expires_utc > NOW()`). `ClaimLease` cancels the run (`onLost`) when no renewal is confirmed before
+  the last confirmed lease end − `SafetyMargin` (15 s, max lease/4), by a local monotonic clock, even if a renewal call is stuck.
+- `ClaimFence(cardId, token)` (AsyncLocal) set by `CardClaimGuard`. For THAT card, `DbTaskBoardClient` writes (move, labels, assignees, fields) and
+  `PgCardEvents.AddAsync` add `claim_token = token`; 0 rows → `ClaimLostException` (`OperationCanceledException`: runners stop, no transitions/events;
+  guard returns `ClaimedElsewhere`). Other cards (parent progress, created children) unfenced; release is token-matched.
+- `ProcessRunner`/`GitWorkspaceManager.RunGitAsync` rethrow caller cancellation (never `TimeoutException`/`GitOperationException`): a lost claim never
+  sends a card to Error. `StepLoopRunner` skips requeue/fail on `ClaimLostException`.
+- Step/run stores (docs/plans/P4-fence-step-run-stores.md): under a fence every `PgStepStore` attempt write (`StartAttempt`, `RecordAttemptCommit|Result`,
+  `RecordCheck`, `AddEvidence`, `Present`, `FailAttempt`, `Requeue`, accept/reject via `DecideAttemptAsync`) and every `PgRunStore` write = one tx via
+  `FencedScope` (`TaskBoard.Board.Claims`): `CardLock.LockAsync` on the fenced card first (token, live lease, `claimed_column`), then the id's card must be
+  the fenced card, else `InvalidOperationException`, nothing written.
+  - Attempt writes also need the card's current non-stale attempt running|verifying (`StartAttempt`: step queued).
+  - `RecordAttemptResult`, `RecordCheck`, `AddEvidence`, `Present` carry a status guard fenced or not (0 rows → `InvalidOperationException`).
+  - No fence (owner/API) = no lock, no check. Run id not in the project → refused (lookup `FOR KEY SHARE`).
+  - `DecideAttemptAsync` locks the fenced card before resolving the attempt's card.
+  - `AgentRunner.SafeDbCallAsync` and `CandidateExecutor` persistence catches rethrow `OperationCanceledException`.
+  - `StepLoopRunner` secret-leak paths close the attempt via `FailAttemptAfterLeakAsync` (fail-only, outside the fence): a successor sends the card to
+    the owner, never re-runs the agent.
+  - Proof: `StepRunStoreFenceTests` (barrier races; fails without Postgres), `StepLoopRunnerTests`.
+- Owner moves (`CardEffect`, `MoveUnlessWorkingAsync`): `SELECT … FOR UPDATE`, judge "working" on the locked row, update; refusal → `CardWorkingException` (rollback).
 
-**Worker registry (P4-1a, display only; plan docs/plans/P4-1a-worker-registry.md; human doc docs/WebBoard.md → Workers).**
-- `worker` (V43): `worker_id` uuid per process start, `project_id`, `display_name` (= `AgentIdentity.DisplayName` = `claimed_by`), `host` (`MachineName`), `os`, `mode` polling|agent, `version`, `state` running|stopping|stopped, `last_seen_utc`, `stopped_at_utc`, `lost_at_utc` (set by the API sweeper only; cleared by a beat). "Lost" is derived: state ≠ stopped AND `last_seen_utc` < now − `Workers:LostAfterSeconds` (45), in SQL (`WorkersApi`). `board_card.claimed_worker_id` (FK `ON DELETE SET NULL`) is set in `TryClaimAsync` via `(SELECT worker_id FROM worker WHERE worker_id = $6 FOR KEY SHARE SKIP LOCKED)` (NULL when the row is gone or locked; a worker that takes over its own expired claim gets it restored by a best-effort follow-up UPDATE), cleared in release; BEFORE UPDATE OF `claim_token` trigger nulls it when a statement changes the token but not the worker id (old workers).
-- W1/B1: the registry never authorises a takeover and no registry state can fail a claim or renewal: claim and renewal WHERE clauses are unchanged; `RenewAsync` = `WITH r AS (card update RETURNING 1), w AS (worker update … FOR NO KEY UPDATE SKIP LOCKED WHERE EXISTS r) SELECT count(*) FROM r`.
-- `WorkerSession` (`TaskBoard.Board.Claims`, agent and polling modes; started in Program.cs after `ProjectGuard`, `await using` so `stopped` is written before the host is disposed): registers (upsert, failure swallowed), 15 s `PeriodicTimer` beat (`UpsertAsync` re-registers a deleted row; never revives `stopped`; skipped while a held lease is unhealthy = `ClaimLease.Healthy` false, so a stuck renewal is not hidden), `ShutdownCoordinator.ShutdownRequested` (first Ctrl+C) → `stopping`. `AgentRunProfile.WorkerId` (static) labels every agent and check container `aiboard.worker={id}`.
-- `ClaimLease` (TimeProvider-based): ticks every `JumpTick` (1 s); wall-clock delta minus monotonic delta since the last confirmed renewal > `JumpThreshold` (5 s) → charge = jump (`Healthy` false, so the heartbeat goes quiet), renew at once and retry each tick; the charge never cancels by itself: `onLost` only when a renewal returns false, is stuck (≥5 s), or the UNcharged cutoff passes. Windows QPC counts suspend; Linux `CLOCK_MONOTONIC` does not.
-- API: `GET /api/projects/{p}/workers` → `{lostAfterSeconds, workers[{id,name,host,os,mode,version,state,status,startedAt,secondsSinceSeen,card{id,title,column,workingSince,secondsLeft}|null}]}` (project-scoped, card = working rule joined on `claimed_worker_id`, text through `BoardApi.Plain`, ≤100 rows). `WorkerSweeper` (BackgroundService, `Workers:SweepSeconds`): marks `lost_at_utc`, deletes stopped/lost rows older than `KeepHours`. Triggers `worker_ui_*` notify `{project} 0 W` on insert/delete/(state, lost_at_utc) change only (heartbeats silent); `LiveSubscriber.AddWorkers` → `change {list,detail,workers}` (a workers-only change is a frame).
-- UI: route `#/p/{p}/workers`; `useWorkersResource` (App; project load, `workers:true`/`reset`, `pollMs`, hidden-tab deferral) feeds `Workers.tsx` and `TopBar` (`workersLabel`: "N workers"; "No worker running" only when `warn` = running 0, queued cards exist and no card has `working`; else "0 workers" / "N workers finishing"; phone: Account panel). The page never derives "lost" itself (heartbeats are silent): it shows the server's `status`, polls every `min(pollMs, lostAfter/3)`, asks at `msUntilWorthAsking` (when a worker could have crossed the line) and on any card-list change (≤1 read/s). Words: Running / Finishing its card, then stopping / Not responding / Stopped.
-- Reaper: `DockerContainerReaper` registered in every mode (step checks run in Docker even with the stub). Startup `SweepAsync` (after registration): list this project's containers FIRST, then `PgWorkers.LiveClaimedCardsAsync`; remove by id only containers whose card has NO live claim (whoever holds it); a container labelled with a worker id unknown to this DB is left alone (the takeover reap applies the same label rule; a label naming a worker row deleted after `KeepHours` cannot be told from another DB's id and is left for the orphan warning). Docker unavailable → one warning per process.
+**Worker registry (display only; docs/plans/P4-1a-worker-registry.md; docs/WebBoard.md → Workers).**
+- `worker` (V43): `worker_id` uuid per process start, `project_id`, `display_name` (= `AgentIdentity.DisplayName` = `claimed_by`), `host`, `os`,
+  `mode` polling|agent, `version`, `state` running|stopping|stopped, `last_seen_utc`, `stopped_at_utc`, `lost_at_utc` (API sweeper sets; a beat clears).
+- Lost (SQL, `WorkersApi`) = state ≠ stopped AND `last_seen_utc` < now − `Workers:LostAfterSeconds` (45).
+- `board_card.claimed_worker_id` (FK `ON DELETE SET NULL`): `TryClaimAsync` sets `(SELECT worker_id FROM worker WHERE worker_id = $6 FOR KEY SHARE SKIP LOCKED)`
+  (NULL if gone/locked); release clears it; a self-takeover restores it by best-effort follow-up UPDATE. BEFORE UPDATE OF `claim_token` trigger nulls it
+  when the token changes but the worker id doesn't.
+- The registry never authorises a takeover nor fails a claim/renewal (their WHERE clauses never read `worker`).
+  `RenewAsync` = `WITH r AS (card update RETURNING 1), w AS (worker update … FOR NO KEY UPDATE SKIP LOCKED WHERE EXISTS r) SELECT count(*) FROM r`.
+- `WorkerSession` (`TaskBoard.Board.Claims`; agent + polling; Program.cs after `ProjectGuard`, `await using` so `stopped` is written before host dispose):
+  upsert register (failure swallowed); 15 s `PeriodicTimer` beat (re-registers a deleted row, never revives `stopped`, skipped while a held lease has
+  `ClaimLease.Healthy` false so a stuck renewal isn't hidden); first Ctrl+C → `stopping`. `AgentRunProfile.WorkerId` labels agent/check containers `aiboard.worker={id}`.
+- `ClaimLease` (TimeProvider): tick `JumpTick` 1 s; wall delta − monotonic delta since last confirmed renewal > `JumpThreshold` 5 s → charge (`Healthy` false),
+  renew at once, retry each tick. A charge never cancels alone: `onLost` only on renewal false, stuck ≥5 s, or the UNcharged cutoff.
+  Windows QPC counts suspend; Linux `CLOCK_MONOTONIC` does not.
+- `GET /api/projects/{p}/workers` → `{lostAfterSeconds, workers[{id,name,host,os,mode,version,state,status,startedAt,secondsSinceSeen,`
+  `card{id,title,column,workingSince,secondsLeft}|null, can}]}`; project-scoped, card via working rule on `claimed_worker_id`, `BoardApi.Plain`, ≤100 rows.
+- `WorkerSweeper` (`Workers:SweepSeconds`): marks `lost_at_utc`, deletes stopped/lost rows older than `KeepHours`.
+- Triggers `worker_ui_*` → `{project} 0 W` on insert/delete/change of `state`, `lost_at_utc`, `capabilities` (heartbeats silent);
+  `LiveSubscriber.AddWorkers` → `change {list,detail,workers}`.
+- UI `#/p/{p}/workers`: `useWorkersResource` (App) feeds `Workers.tsx` and `TopBar` `workersLabel` ("N workers"; "No worker running" only when running 0,
+  queued cards exist and none `working`; else "0 workers" / "N workers finishing"; phone: Account panel). The page never derives "lost": shows server
+  `status`, polls `min(pollMs, lostAfter/3)`, asks at `msUntilWorthAsking` and on card-list change (≤1/s).
+  Words: Running / Finishing its card, then stopping / Not responding / Stopped.
+- `DockerContainerReaper` in every mode (step checks use Docker even with the stub). Startup `SweepAsync`: list this project's containers FIRST, then
+  `PgWorkers.LiveClaimedCardsAsync`; remove by id only containers whose card has no live claim. A worker-id label unknown to this DB is left alone
+  (takeover reap too; a row deleted after `KeepHours` looks like another DB's → orphan warning). No Docker → one warning per process.
 
-**Capabilities and selection gates (P4-2, V45; plan docs/plans/P4-2-capabilities.md; human doc docs/WebBoard.md → Which worker can run a card).** Advice for placement, never security: claims, leases and fencing are untouched; a card a worker can't run is skipped before any claim.
-- Grammar (`TaskBoard.Board.Capabilities.Requirements`): one lower-case string ≤40 chars: flag (`docker|gpu|harness:claude|codex|qwen|os:windows|linux|macos|executor:stub` or owner tag `^[a-z][a-z0-9_-]{0,31}$`) or `ram|vram|cpu>=N` (N 1..99999, GB for memory). ≤16 per list. `Requirement(Name, Min?)`. `WorkflowRole.Requires` + `WorkflowState.Requires` (validator `Requirements.Validate`; `--mode validation` warns per requirement no running worker nor this one meets).
-- Union (A1), `CapabilitySpecs.For(config, state)` (worker) = `WorkflowColumns.Needs` (API, from JSON; parity fixture `lambda/tests/fixtures/capability-parity.workflow.json`): `Requirements.Implicit(provider)` (`docker-claude-cli`/`claude-cli` → docker+harness:claude, `docker-codex` → docker+harness:codex, `docker-claude-qwen` → docker+harness:qwen, stub none) of main step roles, ALL slot/candidate providers, evaluator roles, gate check, optional steps, plus every such role's `requires`, plus state `requires`, plus `docker` for `step_loop`. Slot steps contribute the step role's `requires` but not its provider. Fallback roles and the merge resolver excluded. Equal collapse, numbers keep the highest bound, sorted.
-- `WorkerCapabilities {os, ramGb, cpu, gpu{name,vramGb}, flags[], probedAt}` JSON on `worker.capabilities` (+ `capabilities_at_utc` = last change; `{}` = unknown = old build: `IsUnknown`, never a reason to wait). `CapabilityMatch.Missing/Meets/WaitFor` (pure, shared): flags exact, `os:` vs `os`, numbers vs `ramGb|gpu.vramGb|cpu`; `WaitFor` = smallest missing set of any live worker (fewest items, then lexicographic), null when no live worker, any unknown worker, or any worker able.
-- Probe (`CapabilityProbe : ICapabilityProbe`, worker): `Worker:Capabilities:{Tags[], Harnesses[]?}` (`WorkerCapabilityOptions`); Docker mode: `docker info` (3 s) → `docker`; derived harnesses = referenced Docker providers whose image (`docker image inspect`) is present, whatever `docker-*` mode; `harness:qwen` also needs `aiboard-egress-proxy` on `llm-net` (only that fact; no request to any model server); stub mode (A2) advertises `executor:stub, docker` and all harnesses; GPU via `IGpuReader` (`NvidiaSmiGpuReader`: one `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`, MiB→GB rounded, absent/non-zero = none; P4-4 reuses it). No credential file read/stat'd (a test greps the probe source). `WorkerSession` takes the probe: runs at start and when `DefaultProbe` (5 min) is due on the beat tick, `PgWorkers.SetCapabilitiesAsync` = one UPDATE `WHERE capabilities IS DISTINCT FROM $2` (equal = no write, no notify; heartbeat statement never carries it; a re-registered row gets its set back at the next due probe). V45 widens `worker_ui_update` `WHEN` with `OLD.capabilities IS DISTINCT`, so a change notifies `W`. `WorkerSession.Reported` = last probe result.
-- Gates (`Processing/SelectionGates.cs`): `ISelectionGate {RefreshAsync, Evaluate(card,state)→SelectionHold(Kind Capability|Quota|Resource, Reason)?, NextWake}`; `SelectionGates` (ordered; first hold wins) injected into `PollingRunner` (`gates:`; absent = built from `quotaGate:` alone so quota tests are unchanged); `CapabilityGate` (this worker's `IWorkerCapabilitySource.Current` vs cached `CapabilitySpecs.For`; unknown own caps hold nothing; `Refusal(cardId, state)` for `--mode agent`: exit 1, "This worker cannot run card #N: it needs `gpu`. Capabilities of this worker: ...", quota and resources not checked), `QuotaSelectionGate` (wraps `IQuotaGate.Evaluate().Hold`; probe slots stay taken by the poller after selection). One log line when a hold begins and one when it ends or changes kind (`_heldLogged`, per card). Program.cs registers `SelectionGates([CapabilityGate, QuotaSelectionGate])`; P4-4 appends its resource gate.
-- H3 (quota × capability): `QuotaSpecs.For(config, state, canRunFallback)` drops fallbacks this worker can't run (`QuotaGateService.CanRunFallback`: fallback provider's implicit requirements + the role's `requires`; unknown caps = able; spec cache cleared when `Reported` changes), so a `substitute`/`ask` card whose only fallback is unrunnable is held; `PlanRunAsync` skips such fallbacks.
-- API: `WaitDto` gains `Missing[]`, `Workers`; `reason` = `capability | quota`. `BoardApi.WaitsAsync` = `PgWorkers.LiveCapabilitiesAsync(project, Workers:LostAfterSeconds)` (state `running` and seen recently) → capability wait first (A6; cards in one `agent_run|step_loop|system_merge` state of their column, not working; none with no live worker, A7) else `QuotaWaitsAsync(..., live)` whose spec comes from `WorkflowStateInfo.QuotaFor(canRun)` (no live worker or an unknown one = able). `GET /workers` rows carry `can {known, os, ramGb, cpu, gpuName, vramGb, flags (≤40, cut to 40 chars), at}`. Web: `Wait = QuotaWait | CapabilityWait`; `board.ts` `requirementText/missingPhrase/capabilityPhrase/waitTag`; `WaitNote.tsx` (full card, queued lane; no form); `InboxPane` "{stage} · waiting for a worker with ..."; `Workers.tsx` `CanRun`; `App`/`Ticket` refresh on the stream's `workers` flag.
+**Capabilities and selection gates (V45; docs/plans/P4-2-capabilities.md; docs/WebBoard.md → Which worker can run a card).**
+Placement, never security: claims/leases/fencing untouched; a card this worker can't run is skipped before any claim.
+- Requirement (`TaskBoard.Board.Capabilities.Requirements`, `Requirement(Name, Min?)`): lower-case ≤40 chars; flag (`docker`, `gpu`, `harness:claude|codex|qwen`,
+  `os:windows|linux|macos`, `executor:stub`, owner tag `^[a-z][a-z0-9_-]{0,31}$`) or `ram|vram|cpu>=N` (1..99999, GB). ≤16 per list.
+  `WorkflowRole.Requires`, `WorkflowState.Requires`; `--mode validation` warns per requirement no running worker nor this one meets.
+- State needs: worker `CapabilitySpecs.For/SpecFor` = API `WorkflowColumns` `Needs`/`NeedSpec` (parity `lambda/tests/fixtures/capability-parity.workflow.json`) =
+  union of `Requirements.Implicit(provider)` (`docker-claude-cli`/`claude-cli` → docker + harness:claude, `docker-codex` → +harness:codex,
+  `docker-claude-qwen` → +harness:qwen, stub none) for main step roles, ALL slot/candidate providers, evaluators, gate, optional steps; those roles'
+  `requires`; state `requires`; `docker` for `step_loop`. Slot steps add the step role's `requires`, not its provider. Fallbacks and merge resolver excluded.
+  Duplicates collapse, numbers keep the highest bound, sorted.
+- `worker.capabilities` JSON `{os, ramGb, cpu, gpu{name,vramGb}, flags[], probedAt}` + `capabilities_at_utc` (last change). `{}` = unknown (`IsUnknown`):
+  never a reason to wait.
+- `CapabilityMatch.Missing/Meets/WaitFor` (pure, shared): flags exact, `os:` vs `os`, numbers vs `ramGb|gpu.vramGb|cpu`. `WaitFor` = smallest missing set
+  over live workers (fewest, then lexicographic); null if no live worker, any unknown, or any able.
+- `CapabilityProbe`: `Worker:Capabilities:{Tags[], Harnesses[]?}`. Docker mode: `docker info` (3 s) → `docker`; harness per referenced Docker provider
+  whose image exists (`docker image inspect`); `harness:qwen` also needs `aiboard-egress-proxy` on `llm-net` (no model-server request).
+  Stub mode: `executor:stub`, `docker`, all harnesses. GPU: `NvidiaSmiGpuReader` (`IGpuReader`; one
+  `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`, MiB→GB; failure = none). Never reads or stats a credential file (a test greps the source).
+- `WorkerSession` probes at start and on the beat when `DefaultProbe` (5 min) is due; `PgWorkers.SetCapabilitiesAsync` = one UPDATE
+  `WHERE capabilities IS DISTINCT FROM $2` (equal = no write/notify); heartbeat never carries it. `WorkerSession.Reported` = last result.
+- `ISelectionGate {RefreshAsync, Evaluate(card,state) → SelectionHold(Kind Capability|Quota|Resource, Reason)?, NextWake}` (`Processing/SelectionGates.cs`).
+  `SelectionGates` (ordered, first hold wins) → `PollingRunner` `gates:` (absent = from `quotaGate:` alone). Program.cs: `CapabilityGate`,
+  `QuotaSelectionGate`, then `ResourceSelectionGate` only when this process takes resource leases (see P4-4). One log line per hold start/end/kind change per card.
+  - `CapabilityGate`: own `IWorkerCapabilitySource.Current` vs `NeedsFor(card, state)`; unknown own caps hold nothing. `Refusal` for `--mode agent`: exit 1,
+    "This worker cannot run card #N: it needs `gpu`. Capabilities of this worker: ..."; quota/resources not checked there.
+  - `QuotaSelectionGate` wraps `IQuotaGate.Evaluate().Hold`; probe slots are taken by the poller after selection.
+- Quota × capability: `EffectiveNeeds.For` (pure, shared worker/API): a role quota swaps to its fallback needs the fallback's provider instead.
+  `QuotaSpecs.For(config, state, canRunFallback)` drops fallbacks this worker can't run (`EffectiveNeeds.CanRunFallback`: provider implicit + role `requires`;
+  unknown = able; spec cache cleared when `Reported` changes), so a `substitute`/`ask` card with only unrunnable fallbacks is held; `PlanRunAsync` skips them.
+- API waits (`BoardApi.WaitsAsync`): live = `PgWorkers.LiveWorkersAsync` (`running`, seen within `Workers:LostAfterSeconds`). Only non-working cards in a column
+  of exactly one `agent_run|step_loop|system_merge` state. No live worker → no capability wait, plain quota wait. Else each worker judged ALONE on
+  quota-effective needs: one meets needs and isn't quota-held → no wait (resource wait possible); else quota wait from workers that meet needs or can
+  substitute (alternative offered only if one worker can); else `capability` (`Missing[]` = `WaitFor`, `Workers` = live count); then resource.
+  `WaitDto.reason` = `capability|quota|resource`.
+- `/workers` rows: `can {known, os, ramGb, cpu, gpuName, vramGb, flags (≤40, each cut to 40 chars), at}`.
+- Web: `Wait = QuotaWait | CapabilityWait`; `board.ts` `requirementText/missingPhrase/capabilityPhrase/waitTag`; `WaitNote.tsx` (full card, queued, no form);
+  `InboxPane` "{stage} · waiting for a worker with ..."; `Workers.tsx` `CanRun`; App/Ticket refresh on the stream `workers` flag.
 
-**Merge receipt.** `MergeRunner` writes a `run` event `{merged_sha, merge_receipt:"true", branch[, expected_sha]}` after the merge push and before deleting the work branch (no receipt → branch kept). A retry with no work branch and a receipt whose SHA is on `origin/{default}` (`merge-base --is-ancestor`) finishes the COMPLETE transition instead of Error. Step cards: the receipt must carry `expected_sha` equal to the current accepted tip and the merged commit must contain it; no open step.
+**Merge receipt.** `MergeRunner` writes `run` event `{merged_sha, merge_receipt:"true", branch[, expected_sha]}` after the merge push, before deleting the
+work branch (no receipt → branch kept). Retry with no work branch + receipt SHA on `origin/{default}` (`merge-base --is-ancestor`) → COMPLETE, not Error.
+Step cards: receipt `expected_sha` = current accepted tip, merged commit contains it, no open step.
 
-**Step merge guard (D14).** `MergeRunner.CheckStepGuardAsync` runs for cards with `task_step` rows (`StepChain.Evaluate` via `PgStepStore.GetMergeExpectationAsync` → `MergeExpectation`); classic cards (no step rows) keep the old path (merge `origin/{branch}`). Refusals = `AgentResult(ERROR)` + comment + Error transition, nothing merged: no live steps (stale-only → fail closed); a live step not accepted; chain broken (each live step's first-attempt base == previous step's tip (accepted commit, else base); accepted attempt's base == step base); first step base not an ancestor of `origin/{default}`; an accepted commit's git first parent ≠ its recorded base; branch missing on origin (unless a receipt covers `expected_sha`); remote tip ≠ `ExpectedSha` and not a worker-owned SHA (`OwnedShas` = all attempt commits + chain bases). Remote tip = `git ls-remote origin refs/heads/{b}` (not tracking refs); lookup failure → Error refusal. Worker-owned stale tip → self-heal push `--force-with-lease=refs/heads/{b}:{actual} origin {expected}:refs/heads/{b}`. Merges the expected SHA (`MergeNoFfAsync`), not the branch tip. Guard re-runs (with fetch) before every merge retry and after the final rejected push (also reconciles "someone already merged" → COMPLETE). Branch delete: `push --force-with-lease=refs/heads/{b}:{expected} :refs/heads/{b}` (moved branch is kept + warning); receipt written first. Merge is `merge --no-ff --no-commit` (MERGE_HEAD check) then `GitWorkspaceManager.CommitPreparedMergeAsync` (single guarded commit path, see Secret handling).
-
+**Step merge guard (D14).** `MergeRunner.CheckStepGuardAsync` for cards with `task_step` rows (`StepChain.Evaluate` via `PgStepStore.GetMergeExpectationAsync`
+→ `MergeExpectation`); classic cards merge `origin/{branch}`.
+- Refusal = `AgentResult(ERROR)` + comment + Error, nothing merged, when: no live steps (stale-only = fail closed); a live step unaccepted; chain broken
+  (live step's first-attempt base ≠ previous tip (accepted commit, else base), or accepted attempt's base ≠ step base); first base not ancestor of
+  `origin/{default}`; accepted commit's first parent ≠ recorded base; branch missing on origin (unless a receipt covers `expected_sha`); remote tip ≠
+  `ExpectedSha` and not in `OwnedShas` (all attempt commits + chain bases).
+- Remote tip = `git ls-remote origin refs/heads/{b}` (never tracking refs); lookup failure → refusal.
+- Owned stale tip → self-heal `push --force-with-lease=refs/heads/{b}:{actual} origin {expected}:refs/heads/{b}`.
+- Merges the expected SHA (`MergeNoFfAsync`), not the tip. Guard re-runs (with fetch) before each merge retry and after the final rejected push
+  (also "someone already merged" → COMPLETE).
+- Branch delete `push --force-with-lease=refs/heads/{b}:{expected} :refs/heads/{b}` (moved branch kept + warning), after the receipt.
+- `merge --no-ff --no-commit` (MERGE_HEAD check) → `GitWorkspaceManager.CommitPreparedMergeAsync` (single guarded commit path; see Secret handling).
 ### ITaskBoardClient Abstraction
-Provider-agnostic interface for all board operations:
-- `GetCardAsync(cardId)` / `GetBoardCardsAsync(boardId)` — read cards
-- `GetCardCommentsAsync(cardId)` — read comments
-- No card-body writer: `board_card.body` is the owner's brief (people only). Agent output is `ICardSections` (`TaskBoard.Board.Sections`): `ListAsync`, `ListForCardsAsync`, `WriteAgentAsync(cardId,key,content,author,sourceStep,runId)` (upsert; keeps position; null = blank skipped; `\0` stripped; >100000 chars cut with `…(truncated)`; fenced by `ClaimFence`). Impl `PgCardSections` (project-scoped via `board_card` join). `CardSection(Key, Title, Content, ContentHash, Position, UpdatedBy, UpdatedKind, SourceStep, UpdatedAt)`. API-only `WriteOwnerAsync(card,key,content,baseHash,user)` → `OwnerEdit {Saved, Unchanged, NotFound, Stale, Working}` (one conditional UPDATE; `CardWorkingRule.NotWorking`, `IS NOT TRUE`).
-- `MoveCardToColumnAsync(cardId, columnId)` — state transitions
-- `GetCardCommentsAsync(cardId)` — people's comments only. Worker run log goes through `ICardEvents` (`TaskBoard.Board.Events`): `AddAsync(CardEvent)` appends, or replaces by `ReplaceKey` (entry moves to the bottom); `ListAsync(cardId)`. Impl `PgCardEvents` (project-scoped, author = `AgentUser`).
+`ITaskBoardClient` (`TaskBoard.Board/Clients`): `GetCardAsync`, `GetBoardCardsAsync(boardId)`, `MoveCardToColumnAsync`, `GetCardCommentsAsync` (people only), `CreateCardAsync`,
+labels, assignees, `SetFieldAsync`/`ClearFieldAsync`. Only impl `DbTaskBoardClient`; tests use NSubstitute or the real DB board (no in-memory board).
+- No body writer: `board_card.body` = owner's brief. Agent output = `ICardSections` (`TaskBoard.Board.Sections`, `PgCardSections`, project-scoped): `ListAsync`, `ListForCardsAsync`,
+  `WriteAgentAsync(cardId,key,content,author,sourceStep,runId)` (upsert, keeps position; null/blank skipped; `\0` stripped; >100000 chars cut + `…(truncated)`; fenced by `ClaimFence`).
+  API-only `WriteOwnerAsync(card,key,content,baseHash,user)` → `OwnerEdit {Saved, Unchanged, NotFound, Stale, Working}` (one conditional UPDATE, `CardWorkingRule.NotWorking`).
+- Run log = `ICardEvents` (`TaskBoard.Board.Events`, `PgCardEvents`, project-scoped, author `AgentUser`): `AddAsync` appends or replaces by `ReplaceKey` (moves to bottom); `ListAsync`.
+  The worker has no comment-writing API.
 
-Implementation: `DbTaskBoardClient` (Postgres). Tests use NSubstitute or the real DB board; no in-memory board.
+#### DB board (`BoardProvider=db`, the only board)
+- Tables: V26 `board_project` (slug PK), `board_card`, `board_comment` (people only), `board_card_dependency`; V34 `card_event` (run log); V36 `card_section`.
+- `board_card`: `card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`; typed `card_type` NULL
+  (`^[a-z][a-z0-9_-]{0,31}$`, NULL = untyped), `priority` NULL (`P0`–`P9`), `estimate` NUMERIC(8,2) NULL (≥0).
+- `card_section`: PK `(card_id, section_key)`, `content`, `content_hash` (sha256, trigger `card_section_hash`), `position`, `updated_by`, `updated_kind` agent|owner, `source_step`,
+  `source_run_id`; cascades with the card.
+- `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`).
+- Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString`, both required. `--board-id` defaults to the project; mismatch
+  refused. Every query filters `project_id`; foreign card id → `KeyNotFoundException`. Project row auto-created on first `CreateCardAsync`.
+- `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId` + `type`/`priority`/`estimate` (set after `fields`; estimate `3`, `2.5`), so filters, `copyFields`,
+  `updateParentSum` work. Typed API: `BoardCard.CardType/Priority/Estimate`; parsing `Clients/CardFields.cs` (type lower-cased, priority upper-cased, estimate invariant ≤999999.99).
+- Field writes (`SetFieldAsync`/`ClearFieldAsync`/`CreateCardAsync.FieldValues`): typed names (any case) → columns, others → `fields`; clearing `type` → NULL.
+  `CreateCardRequest.CardType` wins over a `type` key. `type:` label → `ArgumentException("Card type is a field now: set 'type'.")`.
 
-**DB board (`BoardProvider=db`, the only board).** Tables V26: `board_project` (slug PK), `board_card` (`card_id` BIGSERIAL = `#N`, `column_name`, `parent_card_id`, `labels[]`, `assignees[]`, `fields` jsonb, `is_closed`, V36 typed columns `card_type` TEXT NULL (`^[a-z][a-z0-9_-]{0,31}$`, NULL = untyped), `priority` TEXT NULL (`P0`–`P9`), `estimate` NUMERIC(8,2) NULL (≥0)), `card_section` (V36: `(card_id, section_key)` PK, `content`, `content_hash` sha256 set by trigger `card_section_hash`, `position`, `updated_by`, `updated_kind` agent|owner, `source_step`, `source_run_id`; cascades with the card), `board_comment` (people only), `card_event` (V34: worker run log), `board_card_dependency`. Clients in `Clients/Db/`: `DbTaskBoardClient`, `DbCardDependencyClient`, `DbCrossReferenceResolver` (`#N` mentions; `parent_card_id` → `sub_item`/`parent_item`). Config `DbBoard:{Project, ProjectName, DefaultColumn=Backlog, AgentUser=aiboard-agent}` + `Database:ConnectionString` (both required, no default project, `StartupConfigValidator`). Project key = `DbBoard:Project`; `--board-id` (any mode) defaults to the project slug, mismatch refused. Every query filters `project_id`; foreign-project card ids → `KeyNotFoundException`. `Metadata` = `fields` (case-insensitive) + `issueNumber` + `parentCardId` + typed keys `type`/`priority`/`estimate` (set after `fields`; estimate formatted `3`, `2.5`), so filters, `copyFields`, `updateParentSum` work unchanged; typed members `BoardCard.CardType/Priority/Estimate` are the API. `CardFields` (`Clients/CardFields.cs`) parses (`ParseType` lower-cases, `ParsePriority` upper-cases, `ParseEstimate` invariant, ≤999999.99; `ArgumentException` with plain message). `SetFieldAsync`/`ClearFieldAsync`/`CreateCardAsync.FieldValues`: typed names (any case) → columns, others → `fields`; clearing `type` → NULL. `CreateCardRequest.CardType` = type key (wins over a `type` key). Labels starting `type:` (create, `AddLabelAsync`) → `ArgumentException("Card type is a field now: set 'type'.")`. V36 migrated `type:*` labels and `priority`/`estimate` fields to columns. Project row auto-created on first `CreateCardAsync`.
+#### DB password (D22)
+No password in git. `DatabaseConnection.Resolve(IConfiguration, defaultPathOverride?, onSecret?, environment?)` → `ResolvedDatabase(ConnectionString, Source, PasswordFile)`
+is used by every connection site (API + `LiveHub`, Worker, `InitRunner`, tests via `TestDatabase.ConnectionString`).
+- Source order: `Password=` in `Database:ConnectionString` → `Database:PasswordFile` → `AIBOARD_DB_PASSWORD_FILE` (config, else process env) → `~/.aiboard/db-password` if present
+  → `None` (Npgsql PGPASSWORD/passfile).
+- Named file missing, a folder, BOM, CR/LF, ≠43 chars `[A-Za-z0-9_-]` → `DatabasePasswordException` (path + rule, never the value).
+- `onSecret` fires only when a file is read; only Worker passes `SecretRedactor.Register`. `ResolvedDatabase.Describe(Exception)` gives fix messages (`28P01`/`28000` by source,
+  "No password has been provided") at startup probes only; API probe: sign-in errors fatal, unreachable DB = warning.
+- `AgentRunProfile.MountProblem` refuses the password file's folder (`AgentRunProfile.ProtectedFile`, `StartupConfigValidator` `protectedFile:`). Code names avoid "password":
+  CodeQL `cs/cleartext-storage-of-sensitive-information` taints by name.
+- `scripts/db-password.ps1 ensure|rotate|status|validate` (`-Container -ComposeProject -SecretPath -Consumers -WorkerProcessName -ApiProcessName -Tolerate -Restart -Reset`):
+  - waits ≤60 s for `pg_isready`; sign-in test = `docker exec -e PGPASSWORD … psql -h <hostname -i>` (pg_hba trusts socket + loopback), false only on
+    `password authentication failed` (other errors stop the script). Change = `psql` over the socket, SQL on stdin, `log_min_error_statement=panic`, `log_statement=none`.
+  - `validate` = file check without Docker (`board.ps1 up` runs it before stopping the API). Refuses a foreign compose project or a folder at the path.
+  - any change (rotate, `-Reset`, first set from the seed) refuses while a consumer container, host worker or host `aiboard-api` runs, or `docker ps` fails;
+    `-Restart` restarts containers; `-Tolerate` skips named ones (board.ps1: Grafana).
+  - rotate whose ALTER fails re-tests: new signs in → continue; old signs in → drop temp; else keep temp and name its path.
+- Compose secret `db_password` (`${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}`) → `migrate` (`FLYWAY_PASSWORD`), `grafana` (`$__file{}`),
+  `api` (`Database__PasswordFile=/run/secrets/db_password`). Missing source → Docker creates a folder. Callers and owner usage: techContext.
+- Proof: `DatabaseConnectionTests`, `scripts/test-db-password.ps1` (CI).
 
-**DB password (P3-1c, D22).** No password in git. `TaskBoard.Board.DatabaseConnection.Resolve(IConfiguration, defaultPathOverride?, onSecret?, environment?) → ResolvedDatabase(ConnectionString, Source, PasswordFile)`; every connection site uses it (API `Program.cs` + `LiveHub` via the `ResolvedDatabase` singleton, Worker `Program.cs`, `InitRunner`; tests via `TestDatabase.ConnectionString`). Source order: `Password=` in `Database:ConnectionString` (`ConnectionString`) → `Database:PasswordFile` (`PasswordFile`) → `AIBOARD_DB_PASSWORD_FILE` in config, else process env (`EnvironmentFile`) → `~/.aiboard/db-password` if it exists (`OwnerFile`) → `None` (Npgsql PGPASSWORD/passfile). Named file missing, folder, BOM, CR/LF, ≠43 chars `[A-Za-z0-9_-]` → `DatabasePasswordException` (path + rule, never value). `onSecret` called only when a file is read; only Worker passes `SecretRedactor.Register` (tripwire then always on). `ResolvedDatabase.Describe(Exception)`: `28P01`/`28000` by source, "No password has been provided" → fix messages; used at startup probes only (`PrerequisiteValidator.ValidatePostgresAsync(..., database:)`, `InitRunner`, API startup probe: sign-in errors fatal, unreachable DB = warning). Tests: password from `Resolve` (reads the owner file; the one owner file tests may read); database = scratch `aiboard_test` by default, live `aiboard` refused unless `TASKBOARD_TEST_ALLOW_LIVE_DB=1`, `TASKBOARD_TEST_PG_CONNECTION` wins whole but may not name the live DB (see techContext → Scratch test DB). `scripts/db-password.ps1 ensure|rotate|status|validate` (params `-Container -ComposeProject -SecretPath -Consumers -WorkerProcessName -ApiProcessName -Tolerate -Restart -Reset`; waits ≤60 s for `pg_isready` on the container address before any sign-in; a sign-in test returns false only on `password authentication failed`, other connect errors stop the script; `validate` = file check without Docker, run by `board.ps1 up` before it stops the API; sign-in test = `docker exec -e PGPASSWORD … psql -h <hostname -i>` because pg_hba trusts socket + loopback; change = `psql` over the socket, SQL on stdin with `log_min_error_statement=panic`, `log_statement=none`; refuses foreign compose project, a folder at the path; every change (rotate, -Reset, ensure's first set from the seed password) refuses while a consumer container, host worker or host `aiboard-api` process runs, or when `docker ps` fails; `-Restart` restarts containers, `-Tolerate` leaves named ones (board.ps1: Grafana, which it asks the owner to recreate); rotate whose ALTER exec fails re-tests the new value: signs in → continue, old still signs in → drop temp, else keep temp and name its path). `AgentRunProfile.MountProblem` also refuses the folder of the password file (`AIBOARD_DB_PASSWORD_FILE`, `Database:PasswordFile` via `AgentRunProfile.ProtectedFile` set in Worker `Program.cs`, and `StartupConfigValidator`'s `protectedFile:`; names avoid "password" because CodeQL `cs/cleartext-storage-of-sensitive-information` taints by name). Callers: `start.ps1` (`up -d --wait postgres` → ensure → migrate), `board.ps1 up` (… stop api → postgres → ensure → migrate → api), CI. Compose secret `db_password` (`${AIBOARD_DB_PASSWORD_FILE:-${USERPROFILE:-${HOME}}/.aiboard/db-password}`) feeds `migrate` (entrypoint exports `FLYWAY_PASSWORD`), `grafana` (`$__file{}`), `api` (`Database__PasswordFile=/run/secrets/db_password`). A missing source for a service that uses it makes Docker create a folder. Proof: `DatabaseConnectionTests`, `scripts/test-db-password.ps1` (CI), `spikes/p3-1c/results.md`.
+#### Setup flow
+`start.ps1` (techContext): Postgres/migrate → UI build → `aiboard --mode init --project <slug> --workspace <repo> [--force]` → API → `--mode polling --project <slug>`.
+`InitRunner` (before host build): creates the `board_project` row, merges `DbBoard.Project` into `<repo>/.aiboard/appsettings.json`, refuses a different project without `--force`,
+idempotent. `--project` = `DbBoard:Project` in every mode. `ProjectGuard`: agent/polling exit 1 without the project row. Everything binds loopback.
 
-**Setup flow.** `scripts/start.ps1` (see techContext) drives: compose Postgres/migrate → UI build → `aiboard --mode init --project <slug> --workspace <repo> [--force]` (`InitRunner`, runs before host build: creates `board_project` row, merges `DbBoard.Project` into `<repo>/.aiboard/appsettings.json`, refuses a different existing project without `--force`, idempotent) → API → `--mode polling --project <slug>`. `--project` maps to `DbBoard:Project` in every mode. `ProjectGuard` (worker): agent/polling exit 1 if the project row is missing. Everything binds loopback.
+#### Project layout
+`lambda/src/TaskBoard.Board` (class lib; namespaces stay `TaskBoard.Worker.*`): board interfaces, `CardReference`, `Clients/Db/*`; referenced by Worker and Api.
+Api must not reference Worker (Worker content/appsettings would flow into Api output).
 
-**Project layout.** `lambda/src/TaskBoard.Board` (class lib): `ITaskBoardClient`, `ICardDependencyClient`, `ICrossReferenceResolver`, `CardReference`, `Clients/Db/*`; namespaces kept as `TaskBoard.Worker.*`. Referenced by Worker and Api. Api must not reference Worker (Worker content/appsettings would flow into Api output).
+#### Web API (`lambda/src/TaskBoard.Api`, assembly `aiboard-api`)
+Minimal API, default `http://127.0.0.1:5080`. Tests `lambda/tests/TaskBoard.Api.Tests` (WebApplicationFactory, test RSA keys).
 
-**Web API (`lambda/src/TaskBoard.Api`, assembly `aiboard-api`).** ASP.NET Core minimal API, default `http://127.0.0.1:5080`. Auth: `AccessAuthenticationHandler` validates `Cf-Access-Jwt-Assertion` (RS256 via `IAccessSigningKeys` → `CloudflareAccessSigningKeys`, JWKS `https://{TeamDomain}/cdn-cgi/access/certs`, 1h cache, forced refresh ≤1/min on unknown kid; issuer `https://{TeamDomain}`; audience = AUD tag; lifetime, 1 min skew). Name = `email` ?? `common_name`; key-fetch failure → 401 (stale keys kept, 30s backoff, 10s HTTP timeout). Fallback policy = `AccessOptions.IsAllowed(principal)`: name in `CloudflareAccess:AllowedEmails`, or name == `DevUser` AND claim `aiboard:auth=dev-cookie` (a JWT naming DevUser is not enough) (else 403); anonymous only `/healthz`, `/dev-login` (dev), static UI; unknown `/api/*` → authenticated 404. Middleware: CSP/nosniff/no-referrer headers; non-GET/HEAD/OPTIONS require `Sec-Fetch-Site` same-origin|none or, when absent, `Origin` equal (scheme+host+port) to the request origin or `CloudflareAccess:PublicOrigin` (else 403). `AllowedHosts` default `localhost;127.0.0.1` (the Docker board derives `localhost;<PublicOrigin host>`). DevUser honoured only if Development AND loopback AND no `Cf-Ray`/`Cf-Connecting-Ip` AND cookie `aiboard_dev` == `DevLoginKey` (random per run or `CloudflareAccess:DevKey`; set via `/dev-login?key=`; the URL is logged at startup only for the random key, a configured `DevKey` is never logged). Startup throws outside dev-login mode without `TeamDomain`+`Audience`+`AllowedEmails`, and always if `WorkflowConfigPath` (relative to content root) is missing/empty. Endpoints (`Board/BoardApi.cs`): `GET /api/me`, `GET /api/workflow` (columns from `WorkflowConfigPath`, decl. order, first state's gateType), `GET|POST /api/projects`, `GET|POST /api/projects/{p}/cards`, `GET /api/projects/{p}/cards/{id}` (card+body (the brief)+`sections[{key,title,content,contentHash,updatedBy,updatedKind,updatedAt}]`+history+parent+children+`blockedBy`+`dependencyGate`+`decisionProof`+`merge`; `history` = `board_comment` + `card_event` merged by time (ties: events, comments, id) as `{kind, step, author, body, createdAt, isAgent, eventId, state, outcome}`, kind `comment` for people (`eventId` null), `isAgent` = row came from `card_event`). `WorkflowColumns` also parses `States[{Key, Name, Column, GateType, Steps[{Name, Section, ProducesContract}], Transitions}]` (outcome → first `moveToColumn`; case-insensitive), `TerminalColumns`, `ManualEntryColumns`, `DependencyPolicy`, `SatisfiedColumns` (policy list, else terminal), `DependenciesEnforced` (enabled AND `enforcedStates` non-empty), `DependencyHoldsAt` (columns of states named by `enforcedStates` by `name` or column, case-insensitive). `decisionProof {status: events|structured|missing|none, eventIds[], sectionKey}` (`DecisionProof.Resolve`, pure). none: column not manual_gate/holding. structured: open questions, or the `producesContract` state's COMPLETE target, or the `step_loop` state's NEEDS_INFO target. Producers = states with an outcome moving to the column (event `state_name` matches workflow state `name`, fallback key, case-insensitive). Error columns (target of ERROR/MERGE_CONFLICT): latest of `step|optional` outcome ERROR, `run` outcome error|result, `step_loop` step halt (never cache_hit, notices, run warning/git_note/merge_kickback/merge_receipt). Others: latest `step` event of the producer's primary step (first step with explicit `section`, else first) with an outcome into the column, else latest `step` of any producer with a matching outcome; then `gate` events with the same `run_id`. A NEEDS_INFO column with no structured questions also accepts the latest `gate` event with outcome `escalated` or `NEEDS_INFO` from a producer state, when newer than the step headline. `MergeRunner` writes an unresolved merge conflict as `run`/`result` like its other refusals. missing = no match. Never comments, `cache_hit` or notices. `merge` (terminal columns only, else null; `MergeReceiptView.Resolve`): latest `run` event with `data.merge_receipt=true` + `merged_sha`; step cards (`PgStepStore.GetMergeExpectationAsync.HasStepRows`) need `expected_sha` = current `ExpectedSha` (null expectation when no live steps, an unaccepted step or a chain problem, as `MergeRunner.ReceiptExpectationAsync`); classic cards need none. `{status: recorded|unavailable, reason: no_receipt|older_tip|not_merged, branch, mergedSha, acceptedSha, recordedAt}`; `not_merged` = no receipt and no event from a `system_merge` state. The API never runs git. `blockedBy[{id, title, column, satisfied, type, working}]` (`DependencySatisfaction.IsSatisfied` in `TaskBoard.Board/Clients`, shared with worker `DependencyGuard`) and `dependencyGate {enforced, holdsAt[]}`. Card list summaries add `waitingSince` (`board_card.column_entered_utc`, V38 BEFORE UPDATE OF column_name trigger, moves only; `BoardCard.ColumnEnteredAt`), `unblocks` (`DbCardDependencyClient.GetOpenDependentCountsAsync`: distinct dependents not closed and not in terminal/satisfied/manual_entry columns, counted regardless of enforcement) and `steps.currentAttempt` (max `n` of the current step). `GET …/steps` evidence `{source: server (diff only)|agent, duplicatesCheckOutput}` (a log equal to non-empty `check_output` by UTF-8 SHA-256 is hidden as a duplicate, never labelled server); attempts carry `checkOutput`. `POST …/{id}/decide {fromColumn, to, note, fromColumnEnteredAt?}` → `CardEffect(MoveTo, Comment, CommentAuthor, ExpectColumn, ExpectColumnEnteredAt)`, one transaction: project-scoped `FOR UPDATE`, then `CardMovedException` (column differs, or `fromColumnEnteredAt` — the page's `waitingSince` echoed back — differs from `column_entered_utc`, so move-away-and-back refuses; omitted = column-only check), `OpenQuestionsException`, working check, comment, move; 409 messages in that order (`MovedMessage`, `OpenQuestionsMessage`, `WorkingMessage`); 400 unknown `to` or note >4000; 404 foreign card. Standalone step `accept`/`reject` set `RefuseOpenQuestions` (a stale page can't skip a batch the worker recorded; the UI re-reads everything on 409). Lock order is card row first on every path: `DecideAttemptAsync`, `DecideContractAsync`, `ProposeContractAsync`, `AnswerAllAsync`, `PgQuestionStore.AskAsync`. `AskAsync`, `AppendFixRoundAsync` and `ProposeContractAsync` lock via `CardLock.LockAsync`: under a `ClaimFence` for the card the locked row must have `claim_token` = fence token, `claim_expires_utc > clock_timestamp()` and `claimed_column = column_name` (an owner move clears it) else `ClaimLostException`, nothing written. Attempt and evidence reads in `GetStepsAsync` also carry the project predicate. API-facing reads take an optional `project` and scope in SQL: `PgQuestionStore.GetOpenAsync/GetAnsweredAsync`, `PgStepStore.GetStepsAsync/GetApprovalModeAsync/GetContractStatusAsync/GetMergeExpectationAsync`, `DecideContractAsync(…, project)`. `POST …/contract/approve` optional `{stepIds}` must equal the non-stale step ids (checked after the conditional `contract_status` update, same transaction) else 409 `PlanChangedMessage`; body presence = `IHttpRequestBodyDetectionFeature.CanHaveBody` (header fallback) AND a 1-byte peek (an empty terminating HTTP/2 DATA frame is bodyless), a body with a non-JSON content type → 415, bad JSON → 400. `…/move` stays manual only. `POST …/{id}/move` (column must exist in workflow; `DbTaskBoardClient.MoveUnlessWorkingAsync` → 409 `An agent is working on this card. Wait for it to finish.` while working, clears `claimed_column`; an API-group endpoint filter maps `CardWorkingException` from `CardEffect` moves — answers with MoveTo, contract approve/reject, step accept/reject — to the same 409 with the decision rolled back); card summaries carry `working {by, since, until}` (null unless the working rule holds); `GET /api/workflow` rejects `in_progress` gate types at load, `POST …/{id}/comments`; `PUT …/{id}/sections/{key}` body `{content, baseHash}`: blank/whitespace or >100000 chars → 400, `Saved|Unchanged` → 200 `SectionDto`, unknown key/card/other project → 404, stale hash → 409 `This section changed since you opened it. Reload to see the latest text.`, working card → 409 (`WorkingMessage`); no `aiboard-log` rule on section text. Card summaries carry `type`, `priority`, `estimate` (typed keys hidden from `fields`). Create (`CreateCardBody.Type`; `PgCardSections` built per request like `PgCardEvents`): validated before the client call, distinct 400s: `type:` label, `type`/`estimate` key in `fields`, bad `fields.priority` (valid one is routed to the column), `type` not in workflow `cardTypes` (`WorkflowColumns.CardTypes`; none declared = any valid key), invalid type key, parent missing/non-numeric; no type = untyped. Per-request `DbTaskBoardClient` with `AgentUser` = signed-in user, `DbTaskBoardClient.AddCommentAsync` (not on the interface; API only). `isAgent` comes from the table, never from text; any text is allowed in a human comment. Owner decisions are single transactions via `CardEffect(MoveTo, Comment, CommentAuthor)` (comment goes to `board_comment`): `PgStepStore.AcceptAsync/RejectAsync(…, then)`, `DecideContractAsync(card, approve, then)` (conditional on `contract_status='proposed'`), `PgQuestionStore.AnswerAllAsync(…, then, rejectAttemptId, rejectNote)` (rolls back if the attempt was already decided) → 409 on loss. Answer comments (`FormatAnswers`) quote agent text (`> ` lines, quoted option labels); owner words follow `Owner's choice|note|answer:`. Step reject also posts human comment `Change request for step {label} ({title}): {note}`. **Live stream (UX3 slices 1-2).** V39 triggers `pg_notify('aiboard_ui', '{project} {card} {L|D}')` (no content; ≤~90 bytes; same-tx duplicates collapse): `L` = card row (WHEN any shown column IS DISTINCT; lease renewal and no-op updates silent), `card_question`, `task_step`, `step_attempt` (via step), `board_card_dependency` (both cards); `D` = `card_section`, `board_comment`, `card_event`, `step_evidence` INSERT. V40: UPDATE triggers on every child table carry `WHEN (OLD.* IS DISTINCT FROM NEW.*)` (no-op updates silent; INSERT/DELETE separate triggers); a child card insert/delete also notifies its parent `L`, a re-parent notifies old and new parent. V32 `aiboard_board` (bare project id, workers) unchanged. `LiveHub` (`Api/Live`, BackgroundService singleton): own non-pooled LISTEN connection (`Keepalive=10`, `Application Name` = `LiveUpdates:ListenerName` or `aiboard-api-live-{pid}-{8hex}`, exposed `ApplicationName`), 15 s `SELECT 1` ping, reconnect after `ReconnectSeconds`; loss → `down` to all streams, every successful LISTEN (first included) → `reset` to all streams (`LiveSubscriber.Reset` also cancels a pending `down`; `Down` keeps a pending `reset`); a drain writes `reset` before `down`, so a stream queued before the loss ends `down`; handler O(1) (per-project subscriber sets, never awaits a client). `GET /api/projects/{p}/live` (SSE, `/api` group so the fallback policy applies): 404 bad/unknown project or `Enabled=false`; 204 when the token's `aiboard:exp` claim (unix s, set by `AccessAuthenticationHandler` from the validated token; absent for the dev cookie) has < `MinStreamSeconds` left; 503 `{error}` past `MaxStreams`. Headers `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`. Frames: `retry: {RetryMs}` then `hello {serverTime, live, heartbeat}` (heartbeat = `HeartbeatSeconds`, for the client watchdog); `change {list:[ids], detail:[ids]}` (ids = strings; list wins over detail; sent `CoalesceMs` after the first change); `reset {}` (>200 pending ids or listener gap); `down {}`; `ping {}` every `HeartbeatSeconds`; `bye {reason: auth|age|shutdown}` then the response ends (auth at token exp, age at `MaxStreamMinutes` ±10%, shutdown on `ApplicationStopping`). Per-write 10 s timeout drops slow clients. Stream timers use `TimeProvider` (tests: `ManualTimeProvider`). Config `LiveUpdates:{Enabled,HeartbeatSeconds=25,MaxStreamMinutes=30,MinStreamSeconds=60,CoalesceMs=250,MaxStreams=100,RetryMs=3000,ReconnectSeconds=5,ListenerName}`. Tests: `BoardUiNotifyTests`, `LiveStreamTests`. Tests: `lambda/tests/TaskBoard.Api.Tests` (WebApplicationFactory, test RSA keys; DB tests self-clean).
+Auth:
+- `AccessAuthenticationHandler` validates `Cf-Access-Jwt-Assertion`: RS256 via `IAccessSigningKeys` (JWKS `https://{TeamDomain}/cdn-cgi/access/certs`, 1 h cache, forced refresh
+  ≤1/min on unknown kid), issuer `https://{TeamDomain}`, audience = AUD tag, lifetime (1 min skew). Name = `email` ?? `common_name`. Key-fetch failure → 401 (stale keys kept,
+  30 s backoff, 10 s timeout). Sets claim `aiboard:exp` (unix s).
+- Policy `AccessOptions.IsAllowed`: name in `CloudflareAccess:AllowedEmails`, or name == `DevUser` AND claim `aiboard:auth=dev-cookie` (a JWT naming DevUser is not enough); else 403.
+  Anonymous only `/healthz`, `/dev-login` (dev), static UI; unknown `/api/*` → authenticated 404.
+- DevUser only if Development AND loopback AND no `Cf-Ray`/`Cf-Connecting-Ip` AND cookie `aiboard_dev` == `DevLoginKey` (random per run, or `CloudflareAccess:DevKey`; set via
+  `/dev-login?key=`). Login URL logged only for the random key; `DevKey` never logged.
+- Headers CSP/nosniff/no-referrer. Non-GET/HEAD/OPTIONS need `Sec-Fetch-Site` same-origin|none, or (absent) `Origin` = request origin or `CloudflareAccess:PublicOrigin`; else 403.
+  `AllowedHosts` default `localhost;127.0.0.1` (Docker board: `localhost;<PublicOrigin host>`).
+- Startup throws without `TeamDomain`+`Audience`+`AllowedEmails` (unless dev-login mode), and always if `WorkflowConfigPath` (relative to content root) is missing/empty.
 
-**Board in Docker (BD1, D20).** The owner's always-on board = compose project `task-board` (`name:` in `docker-compose.yml`; one `task-board_pgdata` for every checkout) + overlay `docker-compose.board.yml`, driven only by `scripts/board.ps1 up|down|status [-Force] [-ConfigDir] [-ValidateOnly]` (`-p task-board -f docker-compose.yml -f docker-compose.board.yml`; never `config` without `--quiet`, it prints `board.env`). `api` = image `aiboard-api:local` (`docker/board-api/Dockerfile`: node build → sdk publish → aspnet:10.0, `USER $APP_UID`, workflows baked at `/config/`, bash `/dev/tcp` `/healthz` healthcheck), Production + `DOTNET_ENVIRONMENT` forced in compose `environment`, `Urls=http://0.0.0.0:8080`, no published port, read-only rootfs, cap_drop ALL, artifacts mounted read-only at `/data/artifacts` (API only reads them), networks `default`+`edge`. `cloudflared` (digest-pinned) only on `edge`, token via compose secret `TUNNEL_TOKEN_FILE`; tunnel route `http://api:8080`. Owner files in `%USERPROFILE%\.aiboard\`: `board.env` (exactly `CloudflareAccess__TeamDomain|Audience|AllowedEmails__0|PublicOrigin`, case-insensitive allowlist, https origin without path; BOM/NUL refused) and `cloudflare-tunnel.token` (20–4096 bytes, no BOM/NUL/whitespace-only; only the first 4096 bytes are checked, never printed). `up` order: validate (before `docker info`) → refuse foreign `com.docker.compose.project` on `aiboard-postgres` or a running host `aiboard` worker (unless `-Force`) → `build api` → `stop api` → `run --rm migrate` → `up -d --wait api` → `up -d --force-recreate cloudflared` → wait for `Registered tunnel connection` in `docker logs` (fresh container) else exit 1. `down` = `docker stop aiboard-api aiboard-cloudflared`. Postgres `restart: unless-stopped` lives in the base file (an overlay-only policy made base/overlay `up` recreate the container). The worker still runs on the host (`start.ps1 -WorkerOnly`); worker-in-Docker is a Phase 3/4 item (Roadmap §7).
+Endpoints (`Board/BoardApi*.cs`; `{c}` = `/api/projects/{p}/cards`): `GET /api/me`; `GET /api/workflow` (rejects `in_progress` gate types); `GET|POST /api/projects`;
+`GET|POST {c}`; `GET {c}/{id}`; `PUT {c}/{id}/sections/{key}`; `POST {c}/{id}/move|decide|comments|quota-decision`; `GET {c}/{id}/web-text/{sha}`; `GET|POST {c}/{id}/questions[/answers]`;
+`GET {c}/{id}/steps`; `POST {c}/{id}/approval-mode|contract/approve|contract/reject`; `POST /api/projects/{p}/attempts/{attemptId}/accept|reject`; `GET /api/projects/{p}/artifacts/{sha}`;
+`GET /api/projects/{p}/workers|live`.
 
-**Step loop (Phase 2, DB board only).** Tables V28: `task_step` (label `1..n` | `F-n`, `done_criteria` jsonb, `check_command`, `needs_owner`, status queued|running|verifying|presented|accepted|failed, `stale`), `step_attempt` (n, base_sha, commit_sha, attempt_ref, verdict, callouts jsonb, check_status pass|fail|error|none, reject_note, auto_accepted), `step_evidence` (kind image|video|markdown|diff|log, criterion_index, artifact_sha256); `board_card.approval_mode` (checkpoints|every_step), `contract_status`. Store `TaskBoard.Board/Steps/PgStepStore`; files `FileArtifactStore` (`{sha[..2]}/{sha}`; root `FileArtifactStore.ResolveRoot`: `Artifacts:Root` must be absolute, default `%LOCALAPPDATA%/aiboard/artifacts`, shared by worker and API). Workflow `workflow.steps.json`: … → Ready for Contract (step `producesContract:true`) → Contract Review (manual) → Steps (`step_loop`) ⇄ Step Review (manual) → Ready for Code Review → Tested → Approved → Done. Contract: `AgentRunner` reads `.aiboard/contract.json` (`StepFiles.ReadContract`, ≤30 steps, each needs title + ≥1 criterion) → `ProposeContractAsync`; invalid → step ERROR. API approve → card to step-loop column. `StepLoopRunner` (one attempt per pickup; the card stays in **Steps**): every gate type including `step_loop` is claimed by `CardClaimGuard.RunAsync` (DB board only; `PgCardClaims.TryClaimAsync` in place, `Hold` lease, release after; lost claim cancels the run, which skips its transitions; claimed elsewhere → `AgentRunResult(COMPLETE, "Claimed by another worker.")`). Used by `PollingRunner.DispatchAsync` and direct `--mode agent`; the step loop never runs unclaimed. Under the claim: no unaccepted step → COMPLETE transition; current presented|failed → NEEDS_INFO target; leftover running|verifying attempt → `RequeueAsync`; else: `git fetch`; worktree `aiboard/{id}-{slug}`; new card branch starts at fetched `origin/{default}` (`CreateWorktreeFromStartPointAsync`, never workspace HEAD); reused branch, step 1: HEAD must be an ancestor of `origin/{default}` else ERROR (no attempt started); step k>1: reset+clean to `PreviousStepTipAsync` (`StepChain.TipAfter` of previous live step = accepted commit, else its base; commit absent locally → fetch live card branch + `refs/aiboard/attempts/{card}/*` before failing); unexpected local HEAD (not the expected tip) saved to `refs/aiboard/recovery/{card}/{yyyyMMddHHmmss}` + run event before the rewind; dirty worktree → `git stash push -u` (never reset away); CYCLE resets to the step's first-attempt `base_sha`; write `.aiboard/step.json` + `.aiboard/.gitignore` (`*`), run role of `state.Steps[0]` with prompt placeholders `{StepLabel} {StepTitle} {DoneCriteria} {CheckCommand} {Proof} {Attempt} {OwnerNote}`; agent writes `.aiboard/evidence/manifest.json` + `.aiboard/step-result.json`. Orchestrator commits `Step {label}: {title}`, `update-ref refs/aiboard/attempts/{card}/{label}/{n}`, saves the commit SHA + ref to `step_attempt` (`PgStepStore.RecordAttemptCommitAsync`, running|verifying only) BEFORE any push, then every attempt pushes the branch (if `origin`): `ls-remote` tip must be empty or ∈ `OwnedShas`, push `--force-with-lease=refs/heads/{b}:{tip}`; foreign tip or branch push failure → BLOCKER callout (blocks auto-accept; merge would refuse); then attempt-ref push (only after branch push worked), failure → CAUTION; attempt kept locally; stores diff + manifest files (validated: relative, inside evidence dir, ≤50 MB, ≤20 items, png/jpg/webp/gif/mp4/webm/md/txt/log). `StepCheckRunner` runs the check at the commit in a detached temp worktree (`git -c core.autocrlf=false -c core.eol=lf worktree add --detach`): `docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 -v <worktree>:/workspace -v <base .git>:/repo/.git:ro -v <gitfile override>:/workspace/.git:ro -e GIT_* --entrypoint sh {StepLoop:CheckImage} -lc <check>` (mounts + env from `DockerCheckMounts.BuildAsync`, shared `DockerMountBuilderBase` helpers; read-only git works, commits fail; unparseable gitfile → `CheckResult("error")`; temp override deleted in `finally`; the check can read remotes/branches/`refs/aiboard/*`, accepted) (container prefix `aiboard-chk-`; exit 125–127 + docker stderr → `error`). Auto-accept iff mode checkpoints AND !needs_owner AND check pass AND no BLOCKER → card stays in the step-loop column and the result carries `RunAgain`; else NEEDS_INFO target. Agent NEEDS_INFO/ERROR → attempt failed; owner answers by rejecting the failed attempt with a note. API reject also appends a human comment `Change request for step {label} ({title}): {note}` (downstream agents read comments, not `reject_note`); `review_steps.md`: owner comments override the design, never fix away an owner request. Whole attempt (git → agent → commit → check → present) is one try: rate limit/cancel → `RequeueAsync`, card stays; any other exception → `FailAttemptAsync` + ERROR transition. `FailAttemptAsync`/`RequeueAsync` only touch running|verifying attempts. Callouts sorted BLOCKER→CAUTION→NOTE before the 20 cap (`StepFiles.MaxCallouts`). Check output via `StepCheckRunner.RunBoundedAsync` (`TailBuffer`, last 8000 chars per stream while draining). Agent-file safety: `WorktreeLinks.ScrubAiboard` deletes every symlink/junction under `.aiboard/` (never follows) at run start and after every agent invocation (`AgentRunner.ExecuteWithSessionAsync` finally, candidate runs, step loop prepare + post-agent); `StepFiles.ReadAgentFile` (≤1 MB, no link in path via `WorktreeLinks.HasLinkBelow`) for contract/fixes/step-result/manifest; evidence also rejected through links. Events `kind=step_loop`, `step_name` = `{label|done|halt|rework}`. REWORK: step flag `producesFixes` (agent_run only; requires `REWORK` transition; exclusive with `producesContract`); reviewer writes `.aiboard/fixes.json` `{"fixes":[StepSpec…]}` (≤10; `[]` = pass; missing → step ERROR) → `PgStepStore.AppendFixRoundAsync` (labels `F-n`, `task_step.rework_round` V29) → state takes `REWORK` (→ step loop) instead of `COMPLETE`. After `AgentRunner.MaxReworkRounds`=3 rounds → NEEDS_INFO (Review Questions: owner sends back or accepts as is). `producesContract`/`producesFixes` steps bypass `RerunCacheGate`. Stub agent honours prompt markers `<!-- aiboard:contract -->` / `<!-- aiboard:step-loop -->`. Tests: `StepLoopRunnerTests` (real DB + temp git, fake docker), `StepFilesTests`.
+Card detail = card + body + `sections[{key,title,content,contentHash,updatedBy,updatedKind,updatedAt}]` + history + parent + children + `blockedBy` + `dependencyGate`
++ `decisionProof` + `merge`.
+- `history` = `board_comment` + `card_event` by time (ties: events, comments, id): `{kind, step, author, body, createdAt, isAgent, eventId, state, outcome}`; people = kind `comment`,
+  `eventId` null. `isAgent` = row came from `card_event`, never from text.
+- `WorkflowColumns` parses states (`Key, Name, Column, GateType, Steps[{Name, Section, ProducesContract}], Transitions` → first `moveToColumn`, case-insensitive), terminal and
+  manual-entry columns, `SatisfiedColumns` (policy list, else terminal), `DependenciesEnforced` (enabled AND `enforcedStates` non-empty), `DependencyHoldsAt`.
+- `decisionProof {status: events|structured|missing|none, eventIds[], sectionKey}` (`DecisionProof.Resolve`, pure):
+  - none: column not manual_gate/holding. structured: open questions, the `producesContract` state's COMPLETE target, or the `step_loop` state's NEEDS_INFO target.
+  - Producers = states with an outcome moving to the column (event `state_name` = state `name`, fallback key).
+  - Error columns (ERROR/MERGE_CONFLICT targets): latest `step|optional` ERROR, `run` error|result, or `step_loop` halt (never cache_hit, notices, run warning/git_note/
+    merge_kickback/merge_receipt). `MergeRunner` writes an unresolved conflict as `run`/`result`.
+  - Others: latest `step` event of the producer's primary step (first step with explicit `section`, else first) with an outcome into the column, else any producer step with a
+    matching outcome; plus `gate` events of the same `run_id`. A NEEDS_INFO column without structured questions also takes a newer producer `gate` event (`escalated`/`NEEDS_INFO`).
+  - missing = no match. Never comments, `cache_hit` or notices.
+- `merge` (terminal columns only; `MergeReceiptView.Resolve`) = latest `run` event with `data.merge_receipt=true` + `merged_sha`; step cards need `expected_sha` = current
+  `ExpectedSha` (same expectation as `MergeRunner.ReceiptExpectationAsync`); classic cards don't. `{status: recorded|unavailable, reason: no_receipt|older_tip|not_merged, branch,
+  mergedSha, acceptedSha, recordedAt}`; `not_merged` = no receipt and no `system_merge` event. The API never runs git.
+- `blockedBy[{id, title, column, satisfied, type, working}]` (`DependencySatisfaction.IsSatisfied`, shared with `DependencyGuard`); `dependencyGate {enforced, holdsAt[]}`.
 
-**Web UI (`web/`).** React 19 + TS + Vite; `npm run build` → `lambda/src/TaskBoard.Api/wwwroot` (gitignored). Hash routes `#/p/{project}[/c/{id}[/full]]` and `#/p/{project}/new` (`route.ts`, view segment); polls every 10s while visible. Lanes (`laneOf(card, columns)` in `board.ts`): `card.working` → "In progress" first, tag `workingTag` = "Agent working · {stageName(column)}"; else by gateType: manual_gate + holding (except `Waiting*`) → "Waiting on you"; agent_run/step_loop/system_merge → queued ("Queued for an agent"); `Waiting*` → "Waiting"; manual_entry → Backlog; terminal → Done. Ticket page: working note (who, since, retry time), no manual moves while working; `StepTimeline` shows a running/verifying step on an unheld card as "Stopped; will retry" (agent colour + "Will retry automatically."; red = blocked, D11) and, on a Done card, the approval mode as text instead of radios; move errors (409) render in `role="alert"`. `Sections.tsx`: "Card sections" panel above the decision box (no heading with zero sections); one `<details>` per section in `position` order, `design` open while column is `Designed`; meta `Written by {name}` / `Edited by you|{name}` (`updatedKind=owner`); content plain text (`pre-wrap`); Edit → labelled textarea (`Edit {Title}`, autofocus) + Save/Cancel, `baseHash` taken when the editor opens, 409/400 messages in `role="alert"` with the typed text kept, focus returns to Edit; Edit disabled while `card.working`. Drafts: sessionStorage `aiboard:s:{project}:{card}:{key}` = `{text, baseHash, baseContent}` (written only while draft ≠ base, cleared on save/discard; restored → "Your unsaved edit is restored."; a restored draft whose `baseHash` ≠ the section's opens the compare). A save 409 re-reads the card; hash changed → `SectionConflict` (Latest saved with `lineDiff.ts` Added/Removed marks, then Your draft; Save my draft sends the reviewed hash); hash unchanged (working) → server message. `useDirtySections(sections)` (draft ≠ base) → `blockReason` for generic/plan/step decisions ("Save or discard your edit to {Title} first…") + `DirtyEditNotice` (Go to your edit opens the `<details>`); questions never blocked. `isStory`/`isEpic`/`kindOf` read `card.type`; New card sends `type` (legend "Card type", Task default). Ticket state (`Ticket.tsx`, `resource.ts`): card, questions and steps are each `Res` = loading | ok | failed (+last data) with per-fetch sequence numbers and a decision epoch (stale responses dropped). The decision form comes only from resolved data: questions ok and non-empty → `QuestionsDecision`; loading or first-load failure → "Loading this decision…" / retry; failed with last data → keep the form + "Couldn't refresh" banner; the generic note+move form only when questions are ok and empty (Backlog is gated like "you" cards), never in Contract Review / Step Review (a `/steps` failure there → retry). Last answer "none" but latest read failed (`unconfirmed`): form/plan/step stays with an "unconfirmed" banner + Try again and sending aria-disabled with a stated reason (`blockReason?: string` on every decision; `"unconfirmed"` reads "Can't send until this refreshes."). After a successful decision `decided()` bumps the epoch and sets `settling`: no decision form until all three resources re-read OK (`reload` resolves true only for an applied success); a failed re-read shows "Couldn't refresh this card after your decision." + Try again. `decide` sends `card.waitingSince` as `fromColumnEnteredAt`. Drafts (`drafts.ts`, sessionStorage, cleared on send; `clear(ids)` removes only the answered question ids, fields are frozen via `<fieldset disabled>` while sending): `aiboard:q:{project}:{card}:{question}` = `{selected,text}`; `aiboard:n:{project}:{card}:{step-{id}|plan|generic}` notes; drafts of withdrawn questions show in a "questions changed" notice. Generic decisions call `api.decide` (`/decide` with `fromColumn`); manual "Move to…" calls `/move` only. A receipt (outside the conditional decision tree) stays after any decision with **Review next: #N title** (first of `rankForOwner(you lane)` that isn't this card; one DOM node updated live so focus survives polls; App drops a card-list response older than the newest applied; focus moves once per recorded decision via a counter, not receipt text) or **Back to inbox**; no auto-advance; the `h1` takes focus after in-app navigation once the card has loaded. Generic-decision proof = `detail.decisionProof` → the headline chunk (by `eventId`) as `.verdict`, `From: {title} · {time}`, same-run gate chunks (`.gate-warning`), `missing` → fixed sentence; there is no "latest agent entry" logic. One `DependencyNote` shows unsatisfied `blockedBy` only (BLOCKER when `dependencyGate.enforced`, else "Depends on" heading, the list, then "Agents don't wait for these prerequisites on this board."), above the decision or under the header when none, each line = blocker `laneOf`/`askFor` text. The Done line is `outcomeLine(lane, detail.merge)` (server receipt only; `not_merged` → "Done."). Home: `rankForOwner` = urgency (Error, Questions, Step Review, approvals) → priority → `unblocks` desc → `waitingSince` asc → id; `rankReason` = one line on the first tile naming the factor that separates it from the second (single card: "Waiting since {time} ({ago})."); tiles show a priority tag and `waiting {ago}` (`waited()`); more than 5 backlog cards fold into `<details>` "Backlog cards (N)"; the Step Review ask reads "Step {label}, attempt {n} is ready for you to check." from `steps.currentLabel/currentAttempt`. Agent/comment text rendered as plain text only (prompt-injection safety); titles come from the entry `kind` + `step` (comment → "Comment"; also Progress, Created tickets, Run note, …); body shown verbatim (incl. HTML comments). Font Atkinson Hyperlegible (bundled via @fontsource). Theme tokens in `styles.css`; dark mode via `prefers-color-scheme` (D11). Steps UI (`Steps.tsx`): Contract Review → `ContractDecision` (`approveContract(…, stepIds)`; `planStops(steps, mode)` mirrors `StepLoopRunner` auto-accept: a step stops for the owner if every_step, `needsOwner`, or a blank/whitespace check, a marked step with no check counts once; `ApprovalModeControl` radios "Only planned stops" / "Every step", optimistic with revert + alert on refusal; stop-count summary and per-step "Stops for you: …" tags); Step Review → `StepDecision` (header "Step N of M · Attempt n" / "Fix F-n (code review round r)", "You asked:" owner note, verdict, `ServerCheck` disclosure from `attempt.checkOutput`, callouts BLOCKER-first, criteria → evidence buttons (not `#` anchors, routing is hash-based) with evidence ids `ev-s-{id}` / questions `ev-q-{id}` and Back to criterion, evidence labelled From the server (diff only) / Attached by the agent with `duplicatesCheckOutput` hidden, lazy "Compare with previous attempt (n−1)", only Accept + Request changes visible until Request changes reveals the focused note box, kept across toggles; a failed attempt shows its answer box); `StepTimeline` (position, approval-mode radios, current step open, decided step not repeated). UX tests: Playwright in `web/e2e/` (`npm run test:e2e`; API on :5099, dev-login cookie, seeds/deletes a project via `pg`, axe WCAG 2.1 AA, desktop + phone projects, screenshots in `web/test-results/screens/`). Human doc: `docs/WebBoard.md`.
+Card summaries: `type`, `priority`, `estimate` (hidden from `fields`); `working {by, since, until}` (null unless the working rule holds); `waitingSince` = `column_entered_utc`
+(V38 trigger, moves only); `unblocks` (open dependents not in terminal/satisfied/manual_entry columns, regardless of enforcement); `steps.currentAttempt`.
 
-**Phone Focus (UX2).** `useFocusLayout()` (`viewport.ts`) = `matchMedia("(max-width:40rem), (pointer:coarse) and (max-height:30rem)")`. `Ticket` latches `focus` once, when card detail AND `columns` have loaded: phone && lane `you`|`backlog` && !working; the media result is latched too; `view==="full"` forces today's layout. Focus (`Focus.tsx` `FocusHeader` ‹ Inbox · h1 (2-line clamp) · Card ›; `NeedsAgain` when the decided card needs the owner again; `NoLongerNeeds` only when no decision remains) renders the same decision components with `compact`: ask, `ProofSummary` (3-line `ClampedText`, check badge, BLOCKER callouts never folded), `EvidenceStrip` (opens `EvidenceViewerContext` with the item and `provenance`), folded extras, `Composer` (note field with the proof quoted), `DecisionBar` (`role=group` "Decide", secondary first; `BarButton` = `aria-disabled` + click guard, reason line via `aria-describedby`; `useBarGate`: sticky `bottom:0` unless viewport < 30rem tall or bar > 35%; if the summary's end sentinel isn't above the bar only **Review proof** shows, one-way reveal; hidden while composing). One `Receipt` for both layouts (`key="primary"` node keeps focus; compact: Details, Back to inbox, Review next). `EvidenceViewerProvider` wraps `App` (`main.tsx`): `<dialog>` `showModal`, pushes `{viewer:true}` history, Close/Escape/popstate close idempotently, focus + scroll return to the trigger; default opener (`EvidenceOpener`, scroll to inline item) on wide screens. `TopBar.tsx` (phone: select · count · + Card · Account); New card page = `Home` at `#/p/{p}/new`; `useInboxScroll` restores Home scroll on Back. Questions: progress heading, jump row, `fieldset` focus on incomplete Send. Error: `foldRepeats`/`foldError` (`board.ts`; repeats → "… (repeated N times)", stack lines after two behind **Show stack trace (N lines)**), `retryStages(columns)` = agent_run | step_loop | system_merge columns, `failedStage(headline, stages)` preselects the failed run's `state` only when it is a listed column; `GenericDecision` `retry` prop adds the "Choose retry stage" select and **Retry from {stage}** (`receiptFor(to, posted, "Error")` → "Retrying from {stage}."). `Res.code` 404 → "Card #N isn't on this board." (Back to inbox focused, no Try again; wins over stale data); other failures → Try again primary. Full card on a phone: History and CommentBox ("Add a comment") folded; child rows tag lane + column from App's card list (`cards` prop, none when absent). Send lock: `Ticket` takes one synchronous lock (`submitted()` returns false when held; forms get `locked`); `refused`/`decided` release it, `refused` only after the card re-read; `api.call` aborts POST/PUT after 30 s with `UnconfirmedError` ("Couldn't confirm your decision. Check the card below before trying again."). Receipt gate (A7): `again = receipt && !settling && againAsk` hides decision + bar on the Full card and Focus at every width ("needs you again" + Continue); `NoLongerNeeds` only when `decisionCount === 0`. Draft scoping: generic note key `generic-{column}-{waitingSince}`, step note `step-{id}-a{attemptId}`, plan note `plan-{stepIds}`, retry stage by column entry; `earlierNote()` + `EarlierNote` offer the previous note for explicit reuse; question fields stay mounted by question id. Section drafts: `useDirtySections` unions live editors, in-memory `memory` map (outlives editors and a full storage) and sessionStorage; Save disabled while a conflict re-read has failed. Viewer history: marker `{viewer, vid}` with `vid` unique across reloads, stale markers cleared at startup and stepped over in the direction of travel (Navigation API; neutralised otherwise), close only goes Back through its own entry. Inbox scroll: restore waits for the matching project's list (`homeReady`), `App` drops card lists for a project no longer on screen, lane disclosures kept per history entry (`Home.openLanes`). Tests: `focus`, `viewer`, `question-progress`, `recovery`, `sections`, `ux2-review-fixes`, `touch-targets`, `home-phone` specs; harness `e2e/ux.ts` (`inFirstViewport`, `tapTargets`, `zoomText`, `axeBoth`); projects `desktop`, `phone` (412), `phone-390`; `@phone-only` skips desktop.
+Create `POST {c}`: validated before the client call; distinct 400s: `type:` label, `type`/`estimate` in `fields`, bad `fields.priority` (a valid one goes to the column),
+`type` not in `cardTypes` (none declared = any valid key), invalid type key, bad parent. Per-request `DbTaskBoardClient` with `AgentUser` = signed-in user;
+`AddCommentAsync` is API only.
 
-**Live stream client, elapsed time and desktop split (UX3 built; plan docs/plans/UX3-live-push-desktop-split.md; human doc docs/WebBoard.md → Live updates, Wide screens).**
-- Stream (`live.ts`): `App` calls `useLiveStream(project)` and provides it with `<LiveScope value>`; `useLive(): {status: off|connecting|live|down, subscribe(fn)}`. One `EventSource` per visible tab (`/api/projects/{p}/live`); closed 30 s after the tab hides, reopened on visible. `hello` → `live` (`down` if `live:false`), `noteServerTime`, heartbeat = `hello.heartbeat` s (default 25), then a `reset` event; `change` → `{type:"change", list[], detail[]}`; `reset` → `down`→`live` + reset event; `down` → `down`; any frame re-arms the watchdog (2.5 × heartbeat silent → close, recreate, `connecting`; 5 silent restarts in a row, cleared only by ping/change/reset/down and not by `hello`, → `giveUp`); `bye` → `connecting`; any `error` → `connecting`, failures++. CLOSED or 5 failures → `giveUp`: `down`, one status probe `fetch` owned by the effect (10 s deadline, aborted on cleanup, `open()` waits for it; 404 → terminal `off`, `stopped`, not reopened by visibility), then retry after 30 s doubling to 5 min (reset by a `hello`). Hidden tab: frames mark dirty, nothing is emitted; visible → one `reset`. `liveKilled()` (`localStorage["aiboard:live"]==="off"`) → `off`, no stream. `pollMs(status)` = 60 s `live`, else 10 s. `TopBar` carries `data-live={status}`; after 30 s not `live` it shows `data-testid="live-offline"` ("Live updates off · checking every 10 s"; phone: in the Account panel).
-- `App`: stream `list`/`reset` → `refreshSoon` (the first change sets the deadline: 300 ms, ≤1 read/s; later changes fold into that read, so a steady trickle can't starve it); every scheduled read (soon timer, poll, lease timer) goes through `refreshVisible`: hidden → only `missed=true`, one `refreshSoon` on `visibilitychange` to visible; list reads and failures both obey the sequence guard (an older 401/500 never overrides a newer success); initial read per project; poll at `pollMs`; lease timer = earliest `working.until` + 2 s, floor 5 s, once per distinct value. A failed list read → `data-testid="list-retry"` (`aria-live=polite`, "Can't reach the board. Retrying…"), cleared on the next success; a 401 still sets the permanent banner. Announcer `data-testid="live-announcer"` (`aria-live=polite`, no `role`): diff of "you"-lane ids between list reads (baseline per project, set only once columns + list loaded); new ids not decided on this tab merge for 2 s; own decisions are held from the moment the send lock is taken (`Ticket.onSend("start")` → `sendingHere`, kept out of the baseline), recorded (`onChanged` → `decidedHere`: id → first read started after it) = never announced, refused/failed (`onSend("failed")`) = released + list read, so a card that really arrived is announced then → "1 more card needs you: #N Title." / "N more cards need you."; text cleared after 8 s.
-- `Ticket`: subscribes; `loadSoon` (first-deadline 250 ms, ≤1/s, through `backgroundVisible` → `background()`) on `list`/`detail` for its card id, `list` for ids in `blockedBy`/`children`/`parent`, and `reset`; lease timer for its own card (same 5 s floor); a read missed while hidden is made up once on visible. Focus: `focusLostWithTicket()` (`Focus.tsx`: focus was inside `.ticket` and the update left it on `<body>`) gates the only two live-update focus moves: `NoLongerNeeds` on mount, and "Back to inbox" for a card that disappears after it had loaded (a never-loaded 404 still focuses it). A missing card reports layout `page`.
-- Desktop split (default; no flag): `viewport.ts` `SPLIT_QUERY="(min-width: 64rem)"`, `matchesSplitLayout`, `TicketLayout = split|page`, `useSplitLayout()` (read once per opening). `Ticket` latch (once, card + workflow loaded) = `(phone || wide) && lane you|backlog && !working`; `latchedSplit` = latch && !phone; `onLayout(split|page)` on load and on `view` change (`split` only when `latchedSplit` and `view!=="full"`; a missing card never latches). `/full` forces the full page ("Back to decision" shown); `FocusHeader` split variant = kicker "Review {i} of {n}" (omitted when not in `queue`), h1, **Exit focus** → `/full` (no "‹ Inbox"). `App` wraps the ticket in an always-present div (`.split` = grid `20rem 1fr` when layout=split), renders `InboxPane` only for split, keeps it until the next ticket reports (no flicker on Review next / pane click, pane scroll survives), resets layout to `page` when the route has no card. Under 64rem `split.css` hides the pane and goes one column (DOM, latch, focus unchanged). Right side = the phone Focus tree (`compact`) with two wide-screen differences keyed on `FOCUS_QUERY` (not a prop): `DecisionBar` stays visible while typing (`useTyping` only when `matchesFocusLayout()` at mount); evidence keeps the desktop policy (inline video/text; "Show evidence N" scrolls). `InboxPane` (`<nav aria-label="Inbox" data-testid="inbox-pane">`, props `{project, columns, cards?, queue, openId}`): **Skip to decision** button (focuses `.ticket-focus h1`), **Open** (only when the open card isn't in `queue`: pinned, "now in {column}" once it was queued, "in {column}" otherwise; cleared on navigating to another card), **Needs you (n)** `<ol>` in `rankForOwner` order (title 2-line clamp, ask/`questionLine`, priority, waiting; first row carries `rankReason`; empty text "Nothing to review. Agents will put work here when it needs a decision."), **Agents** `<ul>` (working: "{stage} · {elapsed}" via `useMinuteClock`; queued: "{stage} queued"; link to the card, which opens the full page; the pinned Open card is excluded, so exactly one `aria-current` link). `aria-current="page"` on the open row (heavy left bar + wash + bold, not colour alone); rows keyed by id; `scrollIntoView({block:"nearest"})` only when `openId` changes. Review next = link; the new h1 takes focus (`focusHeading`), nothing auto-advances (D15). A card leaving the owner's queue while open = existing `NoLongerNeeds` + pinned Open row, no layout flip.
-- Deferral: `Ticket.background()` (poll, live and lease-timer loads) sets `deferred` instead of loading while the send lock is held or the settle read is in flight (`settleFlight`/`settleBusy`, NOT while `settling`); one trailing `load()` runs when both end. A failed settle read releases the in-flight guard, keeps the form hidden (`settling`+`settleFailed`) and retries via `backgroundVisible` every 3 s; the first successful `load()` clears it. `useResource` resolves a read superseded by a newer same-epoch successful read as `true` (`droppedVerdict`, pure); epoch change or unmount = `false`.
-- Elapsed time: `serverTime.ts` (`noteServerDate` from every API response's `Date` header +500 ms; `serverNow()`), `board.elapsed(sinceMs, nowMs)` ("under a minute", "12 min", "2 h 5 min", "3 d"), `workingTag(card, nowMs)` = "Agent working · {stage} · {elapsed}" (stage only without `working.since`), `useMinuteClock()` (one shared minute-aligned timer, `useSyncExternalStore`). Used on Home rows, ticket head, child rows; never in a live region.
-- Tests: `e2e/live.spec.ts` (refetch, deferral, reconnect via `page.route` finite body, fake `EventSource` watchdog, hidden tab, kill switch, CSP/axe, announcements, failure note), `e2e/seams.spec.ts`, `e2e/split.spec.ts` (split by card type, 1024/1023 edge, `/full` + Exit focus, rank order, `aria-current`, keyboard path with scroll kept, bar while typing, inline video, live pin + arrivals, empty inbox, narrowing to 640, axe light+dark, screenshots into `test-results/screens/ux3-after/`), `unit-elapsed`, `unit-resource`; harness `ux.ts` (`killLive`, `liveState`, `waitLive`, `requestsTo`, `msUntil`, `settled`), `fixtures.ts` (`Seed.renew/ui/claim{minutesAgo}`, `killLiveListener`, `fullUrl(seed, id)`: a decision card opens as the split at ≥64rem, so tests asserting full-card content (sections, history, timeline, evidence list, the open note box, crumbs, ticket head) open `/full`), `playwright.config.ts` (`AIBOARD_E2E_LISTENER`, `LiveUpdates__*` env); `ux3-shots.spec.ts` writes reference screenshots (`UX3_SHOTS` dir). Specs that drive the poll with a fake clock call `killLive(owner)` first. No `networkidle` waits.
+`GET …/steps` evidence `{source: server (diff only)|agent, duplicatesCheckOutput}`: a log equal (UTF-8 SHA-256) to non-empty `check_output` is a hidden duplicate; attempts carry `checkOutput`.
 
-**Child-process encoding:** `ProcessRunner.ConfigureUtf8Io` sets redirected stdin/stdout/stderr to UTF-8 and injects `PYTHONIOENCODING=utf-8`, `DOTNET_SYSTEM_CONSOLE_UTF8IO=1` (Windows OEM code pages mojibake non-ASCII otherwise).
+Decisions (409 texts = `BoardApi` constants):
+- `POST {c}/{id}/decide {fromColumn, to, note, fromColumnEnteredAt?}` → one transaction via `CardEffect`: `FOR UPDATE` → `CardMovedException` (column differs, or
+  `fromColumnEnteredAt` ≠ `column_entered_utc`, so move-away-and-back refuses; omitted = column check only) → `OpenQuestionsException` → working check → comment → move.
+  409 in that order: `MovedMessage` "This card moved since you opened it. Its current decision is shown now.", `OpenQuestionsMessage` "This card has open questions. Answer them in
+  the questions form.", `WorkingMessage` "An agent is working on this card. Wait for it to finish.". 400 unknown `to` or note >4000; 404 foreign card.
+- `POST …/move` is manual only (column must exist; `MoveUnlessWorkingAsync` → 409 `WorkingMessage`; clears `claimed_column`). An endpoint filter maps `CardWorkingException`
+  from any `CardEffect` move (answers, contract approve/reject, step accept/reject) to the same 409, decision rolled back.
+- Owner decisions are single transactions with `CardEffect(MoveTo, Comment, CommentAuthor)`: `PgStepStore.AcceptAsync/RejectAsync`, `DecideContractAsync` (only while
+  `contract_status='proposed'`), `PgQuestionStore.AnswerAllAsync` (rolls back if the attempt was already decided) → 409 on loss. Step accept/reject set `RefuseOpenQuestions`.
+- Step reject posts human comment `Change request for step {label} ({title}): {note}`. Answers (`FormatAnswers`) quote agent text as `> ` lines; owner words follow
+  `Owner's choice|note|answer:`.
+- `…/contract/approve` optional `{stepIds}` must equal the non-stale step ids (same transaction) else 409 `PlanChangedMessage` "The plan changed since you opened it. The new plan is
+  shown now.". Body present = `CanHaveBody` AND a 1-byte peek (empty HTTP/2 DATA frame = no body); non-JSON type → 415; bad JSON → 400.
+- `PUT …/sections/{key}` `{content, baseHash}`: blank or >100000 chars → 400; `Saved|Unchanged` → 200 `SectionDto`; unknown → 404; stale → 409 `StaleSectionMessage`
+  "This section changed since you opened it. Reload to see the latest text."; working → 409 `WorkingMessage`.
 
+Locking: card row first on every path (`DecideAttemptAsync`, `DecideContractAsync`, `ProposeContractAsync`, `AnswerAllAsync`, `AskAsync`). Worker writes `AskAsync`,
+`AppendFixRoundAsync`, `ProposeContractAsync` lock via `CardLock.LockAsync`: under a `ClaimFence` the row must hold the fence token, `claim_expires_utc > clock_timestamp()` and
+`claimed_column = column_name`, else `ClaimLostException`, nothing written. API-facing reads (`PgQuestionStore`, `PgStepStore` getters, `DecideContractAsync`) scope by project in SQL.
+
+#### Live stream (server)
+- V39 triggers `pg_notify('aiboard_ui', '{project} {card} {L|D}')` (no content): `L` = card row (only when a shown column changes; lease renewal silent), `card_question`,
+  `task_step`, `step_attempt`, `board_card_dependency` (both cards); `D` = `card_section`, `board_comment`, `card_event`, `step_evidence` inserts.
+  V40: UPDATE triggers guarded by `OLD.* IS DISTINCT FROM NEW.*`; child card insert/delete/re-parent notifies the parent(s). Workers use V32 `aiboard_board`.
+- `LiveHub` (`Api/Live`): one non-pooled LISTEN connection (`Application Name` = `LiveUpdates:ListenerName` or `aiboard-api-live-{pid}-{8hex}`), 15 s ping, reconnect after
+  `ReconnectSeconds`. Loss → `down` to all streams; every successful LISTEN → `reset` (a pending `reset` wins over `down`). Handler never awaits a client.
+- `GET /api/projects/{p}/live` (SSE, under the `/api` auth policy): 404 bad project or `Enabled=false`; 204 when `aiboard:exp` has < `MinStreamSeconds` left (dev cookie: no exp);
+  503 past `MaxStreams`. Headers `text/event-stream`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`.
+- Frames: `retry: {RetryMs}`, `hello {serverTime, live, heartbeat}`, `change {list:[ids], detail:[ids]}` (string ids; list wins; sent `CoalesceMs` after the first change),
+  `reset {}` (>200 pending ids or listener gap), `down {}`, `ping {}` every `HeartbeatSeconds`, `bye {reason: auth|age|shutdown}` then end (token exp; `MaxStreamMinutes` ±10%;
+  `ApplicationStopping`). 10 s per-write timeout drops slow clients. Timers use `TimeProvider`.
+- `LiveUpdates:{Enabled,HeartbeatSeconds=25,MaxStreamMinutes=30,MinStreamSeconds=60,CoalesceMs=250,MaxStreams=100,RetryMs=3000,ReconnectSeconds=5,ListenerName}`.
+  Tests `BoardUiNotifyTests`, `LiveStreamTests`.
+
+#### Board in Docker (D20)
+- Compose project `task-board` (`name:` in `docker-compose.yml`; one `task-board_pgdata` for every checkout) + overlay `docker-compose.board.yml`, driven only by
+  `scripts/board.ps1 up|down|status [-Force] [-ConfigDir] [-ValidateOnly]`. Never `docker compose config` without `--quiet` (it prints `board.env`).
+- `api` image `aiboard-api:local` (`docker/board-api/Dockerfile`; `USER $APP_UID`; workflows baked at `/config/`; `/healthz` healthcheck via bash `/dev/tcp`): Production forced,
+  `Urls=http://0.0.0.0:8080`, no published port, read-only rootfs, cap_drop ALL, artifacts read-only at `/data/artifacts`, networks `default`+`edge`.
+  `cloudflared` (digest-pinned) only on `edge`, token from secret `TUNNEL_TOKEN_FILE`, route `http://api:8080`.
+- Owner files `%USERPROFILE%\.aiboard\`: `board.env` (exactly `CloudflareAccess__TeamDomain|Audience|AllowedEmails__0|PublicOrigin`; https origin without path; no BOM/NUL);
+  `cloudflare-tunnel.token` (20–4096 bytes, no BOM/NUL, not whitespace-only; never printed).
+- `up`: validate (before `docker info`) → refuse a foreign project label on `aiboard-postgres` or a running host `aiboard` worker (unless `-Force`) → `build api` → `stop api`
+  → `run --rm migrate` → `up -d --wait api` → `up -d --force-recreate cloudflared` → wait for `Registered tunnel connection` in its logs, else exit 1.
+  `down` = `docker stop aiboard-api aiboard-cloudflared`.
+- Postgres `restart: unless-stopped` must stay in the base file (overlay-only would make base/overlay `up` recreate it). Worker runs on the host (`start.ps1 -WorkerOnly`).
+
+#### Step loop (DB board only)
+- Tables V28: `task_step` (label `1..n`|`F-n`, `done_criteria` jsonb, `check_command`, `needs_owner`, status queued|running|verifying|presented|accepted|failed, `stale`,
+  V29 `rework_round`), `step_attempt` (n, base_sha, commit_sha, attempt_ref, verdict, callouts jsonb, check_status pass|fail|error|none, reject_note, auto_accepted),
+  `step_evidence` (kind image|video|markdown|diff|log, criterion_index, artifact_sha256); `board_card.approval_mode` (checkpoints|every_step), `contract_status`.
+- Store `PgStepStore`; files `FileArtifactStore` (`{sha[..2]}/{sha}`; `Artifacts:Root` absolute, default `%LOCALAPPDATA%/aiboard/artifacts`, shared by worker and API).
+- Flow: Ready for Contract (`producesContract`) → Contract Review → Steps (`step_loop`) ⇄ Step Review → Ready for Code Review → …. `AgentRunner` reads `.aiboard/contract.json`
+  (≤30 steps, each title + ≥1 criterion) → `ProposeContractAsync`; invalid → step ERROR. Approve moves the card to the step-loop column.
+- Claim: every gate type runs under `CardClaimGuard.RunAsync` (in-place claim + `Hold` lease; lost claim cancels the run and its transitions; claimed elsewhere →
+  `AgentRunResult(COMPLETE, "Claimed by another worker.")`). The step loop never runs unclaimed.
+
+`StepLoopRunner`, one attempt per pickup, card stays in Steps:
+- No unaccepted step → COMPLETE. Current presented|failed → NEEDS_INFO target. Leftover running|verifying → `RequeueAsync`.
+- `git fetch`; worktree `aiboard/{id}-{slug}`; a new card branch starts at fetched `origin/{default}`, never workspace HEAD. Reused branch at step 1: HEAD must be an ancestor
+  of `origin/{default}`, else ERROR. Step k>1: reset+clean to the previous live step's tip (accepted commit, else its base; fetch card branch + `refs/aiboard/attempts/{card}/*`
+  if absent). Unexpected HEAD saved to `refs/aiboard/recovery/{card}/{yyyyMMddHHmmss}` + run event first; dirty worktree → `git stash push -u` (never reset away).
+  CYCLE resets to the step's first-attempt `base_sha`.
+- Writes `.aiboard/step.json` + `.aiboard/.gitignore` (`*`); runs `state.Steps[0]`'s role; placeholders `{StepLabel} {StepTitle} {DoneCriteria} {CheckCommand} {Proof} {Attempt}
+  {OwnerNote}`. Agent writes `.aiboard/evidence/manifest.json` + `.aiboard/step-result.json`.
+- Commit `Step {label}: {title}`, `update-ref refs/aiboard/attempts/{card}/{label}/{n}`, `RecordAttemptCommitAsync` BEFORE any push. Branch push (if `origin`): `ls-remote` tip
+  empty or ∈ `OwnedShas`, `--force-with-lease=refs/heads/{b}:{tip}`; foreign tip/push failure → BLOCKER callout. Attempt-ref push only after it; failure → CAUTION.
+- Evidence: relative, inside evidence dir, ≤50 MB each, ≤20 items, png/jpg/webp/gif/mp4/webm/md/txt/log; diff stored too. Callouts sorted BLOCKER→CAUTION→NOTE, capped at 20.
+- Auto-accept iff checkpoints AND !needs_owner AND check pass AND no BLOCKER → result `RunAgain`; else NEEDS_INFO target. Agent NEEDS_INFO/ERROR → attempt failed; the owner
+  answers by rejecting it with a note (agents read the reject comment, not `reject_note`). `review_steps.md`: owner comments override the design.
+- One attempt = one try: rate limit/cancel → `RequeueAsync`; other exception → `FailAttemptAsync` + ERROR. Both touch only running|verifying attempts.
+- Events `kind=step_loop`, `step_name` = `{label|done|halt|rework}`.
+
+Check (`StepCheckRunner`): detached temp worktree at the commit (`-c core.autocrlf=false -c core.eol=lf`), then `docker run --rm --network none --cap-drop ALL
+--security-opt no-new-privileges --pids-limit 512` with worktree at `/workspace`, base `.git` read-only at `/repo/.git`, gitfile override, `GIT_*` env (`DockerCheckMounts`),
+`--entrypoint sh {StepLoop:CheckImage} -lc <check>` (default `aiboard-agent-sandbox:latest`, prefix `aiboard-chk-`). Commits fail; unparseable gitfile or exit 125–127 → `error`.
+Accepted: the check can read remotes, branches, `refs/aiboard/*`. Output = last 8000 chars per stream.
+
+Agent-file safety: `WorktreeLinks.ScrubAiboard` deletes every link under `.aiboard/` (never follows) at run start and after every agent call; `StepFiles.ReadAgentFile`
+(≤1 MB, no link in path) for contract/fixes/step-result/manifest; evidence through links refused.
+
+REWORK: step flag `producesFixes` (agent_run only; needs a `REWORK` transition; not with `producesContract`). Reviewer writes `.aiboard/fixes.json` `{"fixes":[…]}` (≤10; `[]` = pass;
+missing → ERROR) → `AppendFixRoundAsync` (labels `F-n`) → `REWORK`. After `MaxReworkRounds`=3 → NEEDS_INFO. Contract/fix steps bypass `RerunCacheGate`.
+Stub agent honours `<!-- aiboard:contract -->` / `<!-- aiboard:step-loop -->`. Tests `StepLoopRunnerTests`, `StepFilesTests`.
+
+#### Web UI (`web/`)
+React 19 + TS + Vite; build → `TaskBoard.Api/wwwroot` (gitignored). Routes `#/p/{project}[/c/{id}[/full]]`, `#/p/{project}/new`. Human doc `docs/WebBoard.md`.
+- Lanes `laneOf` (`board.ts`): `working` → agents "Agent working"; `card.wait` → you if `needsOwner` else queued; manual_gate/holding → you "Needs you" (holding `Waiting*` → other
+  "Waiting"); agent_run/step_loop/system_merge → queued; manual_entry → backlog; terminal → done.
+- All agent/comment text is plain text only (prompt-injection safety), shown verbatim. Theme tokens `styles.css`, dark via `prefers-color-scheme` (D11).
+- Working card: note (who, since, retry time), no moves, section Edit disabled. 409s render in `role="alert"`.
+- Sections (`Sections.tsx`): `<details>` per section in `position` order (`design` open in Designed); `Written by {name}` / `Edited by you|{name}`. Edit takes `baseHash` when opened.
+  Draft in sessionStorage `aiboard:s:{project}:{card}:{key}` while ≠ base. Save 409 with a changed hash → `SectionConflict` compare (`lineDiff.ts`); Save my draft sends the
+  reviewed hash. `useDirtySections` → `blockReason` "Save or discard your edit to {Title} first…" on generic/plan/step decisions (never questions).
+- Ticket state (`Ticket.tsx`, `resource.ts`): card/questions/steps each loading|ok|failed (+last data), sequence numbers and a decision epoch drop stale responses.
+  Decision form only from resolved data: questions ok+non-empty → `QuestionsDecision`; generic form only when questions ok+empty, never in Contract/Step Review.
+  A failed refresh keeps the form with a banner; sending is blocked ("Can't send until this refreshes.") until data is confirmed.
+- After a decision: epoch bump + `settling` (no form until all three re-read OK; failure → "Couldn't refresh this card after your decision." + Try again). One synchronous send
+  lock. `api.call` aborts POST/PUT after 30 s with `UnconfirmedError` ("Couldn't confirm your decision. Check the card below before trying again.").
+- Generic decisions post `/decide` with `fromColumn` and `waitingSince` as `fromColumnEnteredAt`; "Move to…" uses `/move` only. Proof shown = `decisionProof` chunks only.
+- Drafts (`drafts.ts`, sessionStorage, cleared on send): `aiboard:q:{project}:{card}:{question}`, `aiboard:n:{project}:{card}:{key}` with keys `generic-{column}-{waitingSince}`,
+  `step-{id}-a{attemptId}`, `plan-{stepIds}`; previous note offered for explicit reuse only.
+- Receipt stays after a decision: **Review next: #N title** (first of `rankForOwner(you)`) or **Back to inbox**; never auto-advances (D15). The receipt hides the decision when
+  the card needs the owner again ("needs you again" + Continue).
+- `DependencyNote`: unsatisfied `blockedBy` only; BLOCKER when enforced, else "Depends on" + "Agents don't wait for these prerequisites on this board.".
+  Done line from the server merge receipt only (`not_merged` → "Done.").
+- Home `rankForOwner` = urgency (Error, Questions, Step Review, approvals) → priority → `unblocks` desc → `waitingSince` asc → id; first tile shows `rankReason`.
+- Steps UI (`Steps.tsx`): `ContractDecision` approves with `stepIds`; `planStops` mirrors auto-accept (stop if every_step, `needsOwner`, or blank check); approval mode radios
+  "Only planned stops" / "Every step". `StepDecision`: verdict, server check output, callouts BLOCKER-first, criteria → evidence buttons (not `#` anchors: routing is hash-based),
+  evidence labelled server/agent, compare with previous attempt. `StepTimeline` shows an unheld running step as "Stopped; will retry".
+- Playwright `web/e2e/` (`npm run test:e2e`; API :5099, dev-login cookie, seeds a project via `pg`, axe WCAG 2.1 AA; projects `desktop`, `phone` (412), `phone-390`;
+  `@phone-only`). Harness `e2e/ux.ts`, `fixtures.ts`. No `networkidle` waits.
+
+#### Phone Focus (UX2)
+- `FOCUS_QUERY = "(max-width: 40rem), (pointer: coarse) and (max-height: 30rem)"` (`viewport.ts`). Layout latched once card + columns load (see Desktop split); `/full` forces the
+  full card.
+- `Focus.tsx` renders the same decision components `compact`: ask, `ProofSummary` (BLOCKER callouts never folded), `EvidenceStrip`, `Composer`, `DecisionBar` (`role=group` "Decide";
+  disabled = `aria-disabled` + reason via `aria-describedby`; sticky unless the viewport is short; shows only **Review proof** until the summary is read; hidden while composing).
+  `NoLongerNeeds` only when no decision remains.
+- Evidence viewer (`EvidenceViewerProvider`, `<dialog>` `showModal`): pushes a history marker `{viewer, vid}`; Close/Escape/Back close idempotently; focus returns to the trigger.
+- Error cards: repeated lines and stack traces folded; **Retry from {stage}** with stage preselected from the failed run (`retryStages` = agent_run|step_loop|system_merge columns).
+- A 404 card → "Card #N isn't on this board." (no Try again).
+
+#### Live stream client, elapsed time and desktop split (UX3; plan docs/plans/UX3-live-push-desktop-split.md; docs/WebBoard.md → Live updates, Wide screens)
+- `live.ts`: `useLiveStream(project)` in `App`, `useLive(): {status: off|connecting|live|down, subscribe}`. One `EventSource` per visible tab, closed 30 s after hide; hidden frames
+  only mark dirty, visible → one `reset`. Watchdog 2.5 × heartbeat; 5 silent restarts or 5 failures → `down` + one status probe (404 → `off`, stopped) + retry 30 s doubling to 5 min.
+- Kill switch `localStorage["aiboard:live"]==="off"`. `pollMs(status)` = 60 s when `live`, else 10 s. After 30 s not live, `TopBar` shows `data-testid="live-offline"`.
+- `App` refetches the list ≤1/s on `list`/`reset` (first change sets a 300 ms deadline, so a trickle can't starve it), polls at `pollMs`, and re-reads 2 s after the earliest
+  `working.until` (floor 5 s). Older responses never override newer ones (401/500 included). Failed read → `data-testid="list-retry"` ("Can't reach the board. Retrying…").
+- Announcer `data-testid="live-announcer"` (`aria-live=polite`): new "you"-lane cards → "1 more card needs you: #N Title." / "N more cards need you."; the tab's own decisions
+  are never announced (held from send-lock start).
+- `Ticket` reloads ≤1/s on changes to its card, its `blockedBy`/children/parent, and `reset`. Background loads are deferred while the send lock or the post-decision read is in
+  flight. Live updates move focus only when focus was lost with the ticket (`focusLostWithTicket()`).
+- Desktop split (default): `SPLIT_QUERY="(min-width: 64rem)"`. Latch (once) = `(phone || wide) && lane you|backlog && !working`; phone → Focus, wide → split (`/full` → page).
+  Left `InboxPane` (`data-testid="inbox-pane"`): Skip to decision, pinned Open row when the card isn't queued, **Needs you** in `rankForOwner` order, **Agents**; exactly one
+  `aria-current="page"` row. Right = the Focus tree; at wide widths the bar stays visible while typing and evidence shows inline. Under 64rem the pane hides.
+- Elapsed time: server clock from each response's `Date` header (`serverTime.ts`); `workingTag` = "Agent working · {stage} · {elapsed}"; one shared minute timer
+  (`useMinuteClock`); never in a live region.
+- Tests: `e2e/live.spec.ts`, `seams.spec.ts`, `split.spec.ts`, `unit-elapsed`, `unit-resource`. A decision card opens as the split at ≥64rem, so tests asserting full-card
+  content open `fullUrl(seed, id)` (`/full`). Fake-clock poll tests call `killLive(owner)` first.
+
+**Child-process encoding:** `ProcessRunner.ConfigureUtf8Io` sets redirected stdio to UTF-8 and injects `PYTHONIOENCODING=utf-8`, `DOTNET_SYSTEM_CONSOLE_UTF8IO=1`
+(Windows OEM code pages mojibake non-ASCII otherwise).
 ### Agent Contract
-The Claude-family executors (`DockerClaudeAgentExecutor`, `DockerClaudeQwenAgentExecutor`) use `--json-schema` to enforce structured output:
-```json
-{
-  "outcome": "COMPLETE | NEEDS_INFO | ERROR",
-  "detail": "optional summary string",
-  "questions": [{ "question": "...", "recommendations": ["..."] }]
-}
-```
-- `outcome` is required; `detail` and `questions` are optional
-- Agents do NOT move cards. The orchestrator owns all transitions.
-- Backward compat: parser also accepts `SUCCESS` → `COMPLETE`, `QUESTIONS` → `NEEDS_INFO`
-- Question items (all optional except `question`): `header`, `context`, `multiSelect`, `evidence[{file,caption}]` (files under `.aiboard/evidence/`), `options[{label,description,pros[],cons[],ramifications,recommended}]`, legacy `recommendations[]` (→ label-only options via `AgentQuestion.EffectiveOptions`). Agents are told the format by `PromptBuilder.AppendAskingTheOwner`. `QuestionOption.MoveTo` is never parsed from agent output; only orchestrator-authored questions set it (e.g. `AgentRunner.ReviewCapQuestion`).
-- DB board: NEEDS_INFO questions → `QuestionRecorder` → V30 `card_question` (batch per run; new batch withdraws open ones; ≤4 questions, ≤6 options, ≤6 evidence each; evidence validated by `StepFiles.ResolveEvidence` → artifact store; recommended option moved first, at most one). Recorded from the `AgentRunner` step-halt path (`return_column` = asking state's column) and `StepLoopRunner` (`attempt_id` = failed attempt). API `GET|POST /projects/{p}/cards/{id}/questions[/answers]`: all open questions answered at once (option indexes and/or text ≤4000; single-select ≤1) → owner comment ("Answers to the agent's questions: …") → attempt question: `RejectAsync(note)` + step-loop column; else chosen option `MoveTo` ?? `return_column`. Card list carries `question` (first open + count); artifact endpoint also serves question evidence. Gate-check NEEDS_INFO questions are not yet recorded (comment only).
+Claude-family executors enforce `--json-schema`: `{"outcome":"COMPLETE|NEEDS_INFO|ERROR","detail":"...","questions":[{"question":"...","recommendations":["..."]}]}`.
+- `outcome` required. Parser maps `SUCCESS` → `COMPLETE`, `QUESTIONS` → `NEEDS_INFO`. Agents never move cards; the orchestrator owns transitions.
+- Question items (only `question` required): `header`, `context`, `multiSelect`, `evidence[{file,caption}]` (under `.aiboard/evidence/`),
+  `options[{label,description,pros[],cons[],ramifications,recommended}]`, legacy `recommendations[]` (→ label-only options, `AgentQuestion.EffectiveOptions`). Taught by `PromptBuilder.AppendAskingTheOwner`.
+- `QuestionOption.MoveTo` is never parsed from agent output; only orchestrator questions set it (e.g. `AgentRunner.ReviewCapQuestion`).
+- `QuestionRecorder` → V30 `card_question`: one batch per run, a new batch withdraws open ones; ≤4 questions, ≤6 options, ≤6 evidence (via `StepFiles.ResolveEvidence` → artifact store);
+  recommended option first, at most one. Sources: `AgentRunner` step halt (`return_column` = asking state's column), `StepLoopRunner` (`attempt_id` = failed attempt).
+- API `GET|POST /projects/{p}/cards/{id}/questions[/answers]`: all open questions at once (option indexes and/or text ≤4000; single-select ≤1) → owner comment
+  "Answers to the agent's questions: …" → attempt question: `RejectAsync(note)` + step-loop column; else option `MoveTo` ?? `return_column`.
+- Card list carries `question` (first open + count); artifact endpoint serves question evidence. Gate-check NEEDS_INFO questions are not recorded (comment only).
 
 ### Git Worktree Isolation
-Agent execution uses git worktrees for isolated working directories:
-- `GitWorkspaceManager.CreateWorktreeAsync(repoPath, branchName)` → returns worktree path
-- Convention: `{repoPath}-worktrees/aiboard/{cardId}`
-- Edge cases handled: worktree already exists (reuse), branch already exists locally or on remote (fetch + track), stale directory (prune + recreate)
-- Branch lookup: `FindBranchByPrefixAsync` checks local then remote refs; if found only on remote, fetches and creates a local tracking branch
-- `.aiboard/` task files are gitignored and ephemeral — not committed to git
-- Main repo working tree is never modified during agent execution
+- `GitWorkspaceManager.CreateWorktreeAsync(repoPath, branchName)` → `{repoPath}-worktrees/aiboard/{cardId}`. Existing worktree reused; branch local or remote-only → fetch + track
+  (`FindBranchByPrefixAsync`: local, then remote); stale dir → prune + recreate.
+- `.aiboard/` is gitignored and ephemeral. The main repo working tree is never modified.
 
 ### Orchestrator-Owns-Git-Writes
-All git write operations (commit, push) are performed by the orchestrator on the host AFTER the agent (and any Docker container) has exited. Agents must not run git write commands.
-
-- `AgentRunner.HandleGitBehaviorAsync` is the primary git write path; runs after every agent container has exited
-- `gitBehavior: "commit_and_push"` — orchestrator commits then pushes on COMPLETE; commits locally only on non-COMPLETE
-- `gitBehavior: "commit_only"` — orchestrator commits without pushing
-- `gitBehavior: "discard"` — no git writes; unexpected agent changes are discarded with a warning; the worktree is removed and the branch deleted only if this run created it (an existing card branch keeps its work)
-- Agent commit message is read from `.aiboard/commit.md` in the worktree; falls back to auto-generated message
-- **Docker enforcement:** base `.git` directory mounted read-only — git writes physically impossible inside container
-- **Non-Docker enforcement:** "Git Policy" section in all system prompts prohibits write commands
-- All system prompts include "Git Policy" prohibiting: `git commit`, `git push`, `git checkout`, `git reset`, `git merge`, `git rebase`, `git branch -d`, `git rm`, `git clean`
-- Read-only commands (`git log`, `git status`, `git diff`, `git show`, `git blame`) are allowed inside the container
-- **Mode-bit changes via `.aiboard/git-mode-changes.txt` manifest:** executable-bit changes are declared as `+x path/from/repo/root` or `-x path/from/repo/root` entries. Blank lines and `#` comments are allowed. `GitWorkspaceManager.CommitAsync` reads the manifest after `git add .` and before `git commit`, applies `git update-index --chmod=+x|-x <path>`, logs per-entry failures, and continues. Validation rejects rooted paths and `..` segments. The manifest is under gitignored `.aiboard/`, applies to single-agent commits and per-candidate commits, and is a no-op for discard-mode states. This avoids relying on host filesystem mode bits on Windows/NTFS or Docker bind mounts.
+Agents never write git. `AgentRunner.HandleGitBehaviorAsync` commits/pushes on the host after every agent container has exited.
+- `gitBehavior`: `commit_and_push` (push on COMPLETE, local commit otherwise) | `commit_only` | `discard` (agent changes discarded with a warning;
+  worktree removed and branch deleted only if this run created it).
+- Commit message from `.aiboard/commit.md`, else generated.
+- Enforcement: base `.git` RO in the container; every system prompt's "Git Policy" forbids `git commit|push|checkout|reset|merge|rebase|branch -d|rm|clean`; `log|status|diff|show|blame` allowed.
+- `.aiboard/git-mode-changes.txt`: lines `+x path` / `-x path` (repo-relative; `#` and blank allowed; rooted/`..` rejected). `CommitAsync` applies `git update-index --chmod` after add,
+  before commit; per-entry failures logged. Single-agent and candidate commits; no-op in discard. Avoids NTFS/bind-mount mode-bit loss.
 
 ### Cross-Reference Resolution
-Task files can reference other cards (e.g., `#5`, `#12`). The `CrossReferenceResolver` parses these, fetches referenced cards, and includes them in the agent's workspace. This creates tracked relationships so dependent context flows through the pipeline.
+`CrossReferenceResolver` parses `#N` in task files and adds the referenced cards to the agent workspace.
 
 ### Blocking Dependencies
-Provider-agnostic dependency surface:
 - `ICardDependencyClient`: `GetBlockersAsync`, `GetBlockedCardsAsync`, `AddBlockedByAsync`, `RemoveBlockedByAsync`.
-- `DependencyPolicy` config: `enabled` (default false), `enforcedStates` (no implicit default — empty/null is a no-op so operators must explicitly list the states/columns to gate), `satisfiedColumns` (default terminal columns), `commentOnBlocked`. `enforcedStates` matches against `state.Name` first and the card's column name as a fallback (column matches are coarser in shared-column workflows). Validator (`WorkflowConfigValidator`) accepts state names OR effective columns for both `enforcedStates` and `satisfiedColumns`.
-- `DependencyGuard`: runs before any agent work, under the claim. Polling skips blocked cards and selects the next eligible card. Direct agent and merge runs return `NEEDS_INFO` without moving the card. Per-cycle hydration cache (`Dictionary<string, BoardCard>?` parameter on `CheckAsync`) — `PollingRunner` allocates one per cycle so two enforced cards sharing a blocker only fetch the blocker's card body once. Closed-and-completed blockers short-circuit hydration entirely (column lookup unnecessary). Blocked notice: `dependency_blocked` event with replace key (one per card). Read-only callers (`DiagnoseRunner`) pass `recordSideEffects: false` to the full-control `CheckAsync` overload — the result is returned without writing to `card_dependency_wait`, posting the blocked-comment, or logging the blocking decision.
-- Satisfaction: blocker column in `satisfiedColumns` OR provider reports closed-and-completed (closed-as-not_planned still blocks).
-- Failure modes: lookup errors (DB) are caught (`when ex is not OperationCanceledException`), logged as warnings, and treated as "not blocked" so the pipeline keeps moving.
-- `IDependencyWaitStore`: observational DB writes only; provider remains source of truth. `PgDependencyWaitStore` binds the resolution UPDATE's `text[]` parameter explicitly via `NpgsqlDbType.Array | NpgsqlDbType.Text` (Npgsql's inference from `string[]` is brittle).
-
-Ticket creation dependency contract:
-```yaml
-blockedBy:
-  - same-batch-slug
-  - "#123"
-  - current
-blocks:
-  - follow-up-slug
-```
-- `blockedBy`: created ticket waits for referenced cards.
-- `blocks`: referenced cards wait for created ticket.
-- Refs: same-batch `new-{slug}.md`, existing issue number, or `current` source card.
-- `UpdateFileProcessor` parses all `new-*.md` files first (sorted alphabetically by filename for deterministic outcome across filesystems — NTFS happens to return name-ordered, ext4 with dir_index does not), creates cards, resolves slugs, rejects self-dependencies and **direct A↔B cycles only** (deeper cycles like A→B→C→A are not detected), then applies links via `ICardDependencyClient`.
+- `DependencyPolicy`: `enabled` (false), `enforcedStates` (no default; empty = no-op), `satisfiedColumns` (default terminal), `commentOnBlocked`.
+  `enforcedStates` matches `state.Name`, then card column (coarser in shared-column workflows); validator accepts names or effective columns for both lists.
+- `DependencyGuard` runs before agent work, under the claim. Polling skips blocked cards; direct agent/merge runs return `NEEDS_INFO` without moving.
+  `CheckAsync` takes a per-cycle hydration cache (`PollingRunner`); closed-and-completed blockers skip hydration. Notice = `dependency_blocked` event (replace key).
+  `recordSideEffects: false` (`DiagnoseRunner`): no `card_dependency_wait` write, notice or log.
+- Satisfied = blocker in `satisfiedColumns` OR closed-and-completed (not_planned still blocks). Lookup errors (not cancellation) → warning, treated as not blocked.
+- `IDependencyWaitStore` is observational. `PgDependencyWaitStore` binds `text[]` explicitly (`NpgsqlDbType.Array | NpgsqlDbType.Text`); `string[]` inference is brittle.
+- Front matter on created tickets: `blockedBy` (created waits for refs), `blocks` (refs wait for created); refs = same-batch `new-{slug}.md` slug, `"#123"`, `current`.
+  `UpdateFileProcessor` parses all `new-*.md` first sorted by filename (ext4 order differs from NTFS), creates, resolves slugs, rejects self-deps and direct A↔B cycles only
+  (A→B→C→A undetected), then links.
 
 ### Image Downloading
-`ImageDownloader` downloads images referenced in card bodies (markdown `![](url)` and HTML `<img src>`) to `.aiboard/images/{cardId}/` in the worktree. Images are passed to the agent as local files via `TaskFileManager`.
-- Named HttpClient `"ImageDownloader"` configured at startup with `User-Agent: TaskBoard-Worker/1.0`
-- Max 20 images per card, 10 MB per image
-- Filenames: SHA256(url)[0:12] + extension (deterministic, deduplicating)
-- Failures are logged and silently skipped — never block agent execution
+`ImageDownloader`: images in card bodies (`![](url)`, `<img src>`) → `.aiboard/images/{cardId}/`, SHA256(url)[0:12]+ext; HttpClient `"ImageDownloader"`, `User-Agent: TaskBoard-Worker/1.0`;
+≤20/card, ≤10 MB each; failures logged and skipped, never block.
 
 ### Agent Executor Pattern
-No agent CLI runs on the host (P3-1b). `AgentExecutorMap.Build(mode, dockerAvailable) → provider → executor Type` (`Clients/AgentExecutorMap.cs`), built in `Program.cs` after config validation; `AgentExecutorResolver` resolves by provider key. `AgentExecutor` config key (env `AgentExecutor`, flag `--agent-executor`) has two modes (`AgentExecutorMap.NormalizeMode`: lower-case, blank = `stub`, `claude-cli` = `docker-claude-cli`):
-- unset / `stub` — every `StartupConfigValidator.KnownProviders` key (`stub`, `claude-cli`, `docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) → `StubAgentExecutor` (testing/dev; board is still the DB board). Docker not probed.
-- Docker mode = `docker-claude-cli` | `docker-codex` | `docker-claude-qwen` — Docker required (one fail-fast `InvalidOperationException` from `Build`, names the mode). All three Docker executors registered whichever value; `claude-cli` and `docker-claude-cli` → `DockerClaudeAgentExecutor`, `docker-codex` → `DockerCodexAgentExecutor`, `docker-claude-qwen` → `DockerClaudeQwenAgentExecutor`. A role with no provider defaults to `claude-cli`, so under `docker-codex` it runs Docker Claude. `IContainerReaper`, `EgressCheck` and the Claude token check are keyed on Docker mode.
-- No auto-detect mode. `AgentExecutor=claude-cli` = warning + Docker Claude. Unknown value or `codex` = startup error (`StartupConfigValidator.AgentExecutorModes`).
-- After `Build`, `AgentExecutorMap.MissingProviders(config.GetAllReferencedProviders(), map)` non-empty = startup error listing them (Program.cs section 7).
-- Removed providers: `StartupConfigValidator.RemovedProviders` table `{provider, replacement, message}` = `docker-opencode` (D16 → `docker-claude-qwen`) and `codex` (P3-1b → `docker-codex`: "The host `codex` executor was removed (P3-1b). Use `docker-codex`."). Used for `AgentExecutor`, `WorkflowConfigValidator.Validate` (roles, candidates, slots, fallbacks, evaluator roles; one error per removed provider) and the legacy alias `ResourcePool:ProviderResources:{key}` (one finding per key, its own replacement). `KnownProviders` also validates fallback providers.
-- Removed host surface (startup errors): `--unsafe` (bare or `=value`) and `--claude-path|max-turns|max-budget|timeout` rejected by `CliDefinitions.ValidateKnownFlags` (`RemovedFlagHints`, printed with the unknown-flag error); config `Unsafe` truthy (`true|1|yes`) = error, other non-blank = warning (an ambient `UNSAFE` env var reaches it); any key under `ClaudeCli` / `CodexCli` = error naming `DockerAgents:Claude` / `DockerAgents:Codex`.
-- `CliVersionPolicy.KnownGood` stays (parser corpus tests); no startup version probe.
+No agent CLI runs on the host. `AgentExecutorMap.Build(mode, dockerAvailable)` (`Clients/AgentExecutorMap.cs`, after config validation) → provider → type; `AgentExecutorResolver` by key.
+`AgentExecutor` (env, `--agent-executor`); `NormalizeMode`: lower-case, blank = `stub`, `claude-cli` = `docker-claude-cli`.
+- `stub`: every `StartupConfigValidator.KnownProviders` key (`stub`, `claude-cli`, `docker-claude-cli`, `docker-codex`, `docker-claude-qwen`) → `StubAgentExecutor`; Docker not probed.
+- Docker mode (`docker-claude-cli|docker-codex|docker-claude-qwen`): `docker info` must work, else one `InvalidOperationException` naming the mode. All three executors registered:
+  `claude-cli`/`docker-claude-cli` → `DockerClaudeAgentExecutor`, `docker-codex` → `DockerCodexAgentExecutor`, `docker-claude-qwen` → `DockerClaudeQwenAgentExecutor`.
+  Role without provider = `claude-cli` (Docker Claude even under `docker-codex`). `IContainerReaper`, `EgressCheck`, Claude token check keyed on Docker mode.
+- `AgentExecutor=claude-cli` = warning. Unknown or `codex` = startup error (`AgentExecutorModes`). Non-empty `AgentExecutorMap.MissingProviders(...)` = startup error.
+- `StartupConfigValidator.RemovedProviders`: `docker-opencode` → `docker-claude-qwen` (D16), `codex` → `docker-codex`; errors for `AgentExecutor`, workflow roles/candidates/slots/fallbacks/evaluators,
+  and `ResourcePool:ProviderResources:{key}` (deprecated binding). Fallback providers checked against `KnownProviders`.
+- Startup errors: `--unsafe[=v]`, `--claude-path|max-turns|max-budget|timeout` (`CliDefinitions.ValidateKnownFlags`, `RemovedFlagHints`); config `Unsafe` truthy (`true|1|yes`;
+  other non-blank = warning; ambient `UNSAFE` env reaches it); any `ClaudeCli:*` / `CodexCli:*` key (names `DockerAgents:Claude|Codex`).
+- `CliVersionPolicy.KnownGood`: parser corpus tests only.
 
-**DockerClaudeAgentExecutor** (`IAgentExecutor`, provider key `docker-claude-cli`, alias `claude-cli`) wraps Claude CLI invocation inside `docker run -i --rm`. Key design:
-- Standalone class; shared helpers live in `CliRateLimitDetector` (`IsClaudeRateLimited`, `IsClaudeRateLimitedStdout`) and `PromptBuilder.BuildUserPrompt`
-- Options bound to `DockerClaudeAgentOptions` (derives from `DockerAgentOptionsBase`); shared Docker-runtime settings (limits, user, additional mounts, performance volumes) live on the base so Docker executors share them
-- System prompt file translated: host directory mounted read-only at `DockerClaudeAgentOptions.PromptMountPoint` (`/mnt/aiboard/prompts`); container path computed from `Path.GetFileName`
-- Container named `{prefix}-{projectHash}-{cardId}-{random8}` (prefix: `aiboard-run`); random suffix prevents collisions, `--rm` cleans up on normal exit
-- On timeout (`TimeoutException`) or cancellation (`OperationCanceledException`), `ExecuteAsync` issues explicit `docker stop -t 30` (30s SIGTERM grace, then SIGKILL) followed by `docker rm -f` fallback; cleanup is best-effort (never throws, never masks original exception); uses `CancellationToken.None` since caller token may already be cancelled
-- Exit codes classified: Docker daemon errors (125/126/127/137) vs. Claude CLI errors (0–124) via `IsDockerExitCode`
-- `CLAUDECODE` env var stripped from subprocess environment
-- Rate-limit detection via `CliRateLimitDetector.IsClaudeRateLimited(stderr)`
-- NDJSON parsing via shared `AgentOutputParser.ParseStreamOutput`
-- Workspace/credential mounts built by `DockerClaudeMountBuilder` (inherits from `DockerMountBuilderBase` for the shared worktree/`.git` mount construction; injected optionally); workspace mounts and env vars passed to `docker run` args and `SessionRequest`
-- uid 0 in any `ContainerUser` spelling (`root`, `0`, `00`, `0:x`, `x:0`, …) is startup-invalid: Claude CLI rejects bypass-permissions under root; other CLIs drift HOME to `/root`.
-- `AdditionalMounts` (dictionary, on the base): operator extras; must be `ReadOnly`; `AgentRunProfile.MountProblem` refuses relative paths, `..`, named volumes, `/var/run`, `/run`, `/var/lib/docker`, `docker.sock*`, `\\.\pipe\docker_engine`, and the profile's `.aiboard`/`.claude`/`.codex`/`.ssh` (after folding `/c/`, `//c/`, `/mnt/c/`, `/host_mnt/c/`, `\\?\` to `C:/`, case-insensitive, trailing dots stripped, existing links resolved)
-- Performance volume overlays (`DockerAgentOptionsBase.PerformanceVolumes`) — opt-in workspace-relative paths mounted as Docker named volumes after the `/workspace` bind mount. Intended for reproducible dependency/cache dirs (`node_modules`, `.pnpm-store`, `.gradle`, `target`, `.godot/imported`) so Docker Desktop Windows avoids slow host-bind small-file reads. Invalid paths (absolute, `..`, `.git`, root) are startup-invalid. Volume name = deterministic per `(worktreePath, relPath)` via SHA-256 prefix; label `aiboard-perf=1`; first init runs as root in the configured image and applies `PerformanceVolumeOwner` (default `agent:agent`) once via sentinel.
-- Registered in every Docker mode (`AgentExecutor=docker-*`); Docker mode fails fast when `PrerequisiteValidator.IsDockerAvailableAsync` (`docker info`) fails. `AgentExecutor` unset = stub.
+#### DockerClaudeAgentExecutor
+Provider `docker-claude-cli` (alias `claude-cli`): Claude CLI in `docker run -i --rm`; options `DockerClaudeAgentOptions : DockerAgentOptionsBase`; mounts `DockerClaudeMountBuilder`.
+- Prompt dir RO at `PromptMountPoint`; container path via `Path.GetFileName`. Name `{prefix}-{projectHash}-{cardId}-{random8}`.
+- Timeout/cancel: `docker stop -t 30` then `docker rm -f`, best-effort on `CancellationToken.None`, never masks the original exception.
+- `IsDockerExitCode` 125/126/127/137 = infrastructure, else CLI. `CLAUDECODE` stripped. Rate limits via `CliRateLimitDetector`; NDJSON via `AgentOutputParser.ParseStreamOutput`.
+- uid 0 in any `ContainerUser` spelling (`root`, `0`, `00`, `0:x`, `x:0`) = startup error: Claude rejects bypass-permissions as root; other CLIs drift HOME to `/root`.
+- `AdditionalMounts` must be RO. `AgentRunProfile.MountProblem` refuses relative, `..`, named volumes, `/var/run`, `/run`, `/var/lib/docker`, `docker.sock*`, `\\.\pipe\docker_engine`,
+  the profile's `.aiboard`/`.claude`/`.codex`/`.ssh`, and the folders of the DB password, Claude token and gateway key files
+  (after folding `/c/`, `//c/`, `/mnt/c/`, `/host_mnt/c/`, `\\?\` → `C:/`, case-insensitive, trailing dots stripped, links resolved).
+- `PerformanceVolumes`: workspace-relative named volumes over `/workspace` for reproducible cache dirs (`node_modules`, `.pnpm-store`, `.gradle`, `target`, `.godot/imported`;
+  avoids slow Docker Desktop binds). Absolute/`..`/`.git`/root = startup error. Name = SHA-256 of `(worktreePath, relPath)`; label `aiboard-perf=1`;
+  first init as root applies `PerformanceVolumeOwner` once (sentinel).
 
-**Agent isolation (P3-1, D21).** `AgentRunProfile.Build` (`Clients/AgentRunProfile.cs`) is inserted right after `--name` by all three Docker executors (only `docker run` sites for agents, candidates, evaluators, optional steps, merge resolver; step checks keep their own `--network none` flags): `--network {leased slot} --dns 192.0.2.1` (slot networks: see below; dead DNS upstream, embedded DNS still resolves `egress-proxy`; `Build(o, kind, network, withTools)`, `network` required, no default), `--cap-drop ALL --security-opt no-new-privileges --read-only`, tmpfs `/tmp` (`TmpSize` 512m) and `/home/agent` (`HomeSize` 1g, `exec`, uid/gid from numeric `ContainerUser` else `AgentUid`/`AgentGid` 1000), Codex extra tmpfs `/home/agent/.codex` (64m; credential binds land inside), `--pids-limit` (`PidsLimit` 1024), `--memory` (`MemoryLimit` 6g; tmpfs counts against it), `--cpus` (`CpuLimit` 2), `HTTPS_PROXY`/`HTTP_PROXY` (+ lower-case) `http://egress-proxy:3128`, `NO_PROXY=localhost,127.0.0.1` (Claude kind adds `,model-gw`); Claude family also `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Blank/0 limits are startup errors. Nothing an image bakes under `/home/agent` survives. Exit 137 message names the memory limit (still an infrastructure exit → role fallback). Perf-volume init (`VolumeInitFlags`): root, `--network none`, caps CHOWN/DAC_OVERRIDE/FOWNER only, read-only, small limits. Removed keys (`NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `ContainerDockerSocketPath`, `GroupAdd`) on any `DockerAgents:*` section → `StartupConfigValidator` error naming P3-1. **Slot networks (P3-6; plan docs/plans/P3-6-slot-networks.md).** docker-compose.yml declares `aiboard-slot-01`..`16` (`internal`, `enable_ipv6: false`, each a /28 of `10.213.0.0/24`; YAML anchor `x-slots`); `egress-proxy`, `model-gw`, `tool-gw` list all 16 (service-name aliases on each; a recreate keeps them). `NetworkSlots` (`Clients/NetworkSlots.cs`, `INetworkSlots.LeaseAsync` → `INetworkSlotLease.Network`; registered by `AddNetworkSlots` in Docker mode, and Program.cs does `GetRequiredService<INetworkSlots>()` after `Build()`; `NetworkSlotOptions` from `DockerAgents:SlotWaitSeconds` default 600, startup-validated ≥1): the lock folder is write-probed once (unwritable → `EgressUnavailableException` naming the path); per slot a lock file `%LOCALAPPDATA%/aiboard/net-slots/NN.lock` opened `FileShare.None` (OS frees it on a crash; works across workers of ONE OS user on one host, the folder is per user; random start order); under the lock one `docker network inspect` (`Internal`, `EnableIPv6`, member names): not internal / IPv6 / missing → `EgressUnavailableException` naming `egress-proxy.ps1 up`; members other than the three service containers: this project's `aiboard-run|cdx|cq-{hash}-…` (current or legacy hash) → `docker rm -f` + log (this also reaps a container whose `docker run` was killed before the daemon created it: accepted race, L4), anything else → skip the slot. All busy → retry every 5 s up to `SlotWaitSeconds`, then `EgressUnavailableException` (card stays, like a rate limit). Each Docker executor's `ExecuteAsync` does the egress checks, then `NetworkSlotLeasing.AcquireAsync` (fail closed: no `INetworkSlots` → `InvalidOperationException`, nothing starts, unless the test seam `AgentRunProfile.AllowUnleasedForTests` / ctor `allowUnleased: true`; a seam run uses the nonexistent network `aiboard-unleased`) and `await using` the lease around `RunAsync(context, network, ct)`, so the lease is released after the container is removed (timeout/cancel paths `docker stop`/`rm -f` inside `RunAsync`). No network is created, connected or removed at run time. `EgressCheck(slotNames:)` is required (production passes `NetworkSlots.DefaultSlotNames()`; tests pass `[]`; null throws) and requires the proxy, model gateway and tool gateway to be attached to all 16 (`RequireSlots`); `RequiredPolicyVersion` = 3 since P3-6 (docker/egress-proxy/policy-version), so an older worker fails closed against this stack. `egress-proxy.ps1`: `Test-SlotNetworks` refuses an existing slot with another subnet / not internal / IPv6 (before compose up) and requires all 16 after; fails when the range is taken; `Assert-SafeToRecreate` refuses `up`/`reconfigure` (via `Invoke-ProxyUp`) while `aiboard-(run|cdx|cq)-` containers run and a recreate is needed (slots missing, policy mismatch) unless `-Force`; `reconfigure` goes through the proxy-up path when slots are missing; `status` shows slot counts of proxy and both gateways and fails on a gap. Test slots: `TestSlotNetworks` (names `aiboard-test-*`, 10.214.x.x /28; never the owner's), raw TCP probe `bash /dev/tcp` (curl would follow `HTTP_PROXY`). Proof: `NetworkSlotsTests`, `NetworkSlotsWiringTests` (container gives all three executors the slots), `DockerClaudeAgentExecutorTokenTests` (each executor's `--network` = the leased slot, never `aiboard-agents`; refusal without a source), `EgressCheckSlotsTests`, `AgentIsolationSlotTests` rows 23-24 (two real agents on two slots; unreachable by IP, name, short id; controls: B's own listener, a third container on B's slot, both reach `egress-proxy`/`model-gw`; the proxy refuses `POST http://<B>/v1/messages` and `CONNECT <B>:443`; executor lease released, container seen on the slot), `RedTeamTests` check 18 (other agent also on the shared agents network and an unleased slot), compose lint in `EgressProxyConfigTests`. Phase 4 (worker in a container) needs a Postgres advisory lock instead of the file lock. `EgressCheck` (`IEgressCheck`; agent/polling modes, non-stub executor) runs before every container: `aiboard-agents` exists and is internal, `aiboard-egress-proxy` runs on it with the expected policy version, and for `docker-claude-qwen` is also on `llm-net` (Claude: gateway check, see Model gateway); any non-cancellation failure → `EgressUnavailableException`. `--mode validation` reports missing isolation as a Warning (Docker providers, and `claude-cli`/role-less roles when `AgentExecutor=docker-claude-cli`). Proxy: see techContext → Egress proxy. Proof: `AgentIsolationTests` (real sandbox images, each executor's real arg list and mount builder, CLI swapped for a probe; `AIBOARD_TEST_REQUIRE_DOCKER=1` fails instead of returning early; real proxy stop only with `GITHUB_ACTIONS` or `AIBOARD_TEST_STOP_PROXY=1`; row 14 only where `llm-net` exists; gateway rows run only when `aiboard-model-gw:local` or `AIBOARD_TEST_GW_IMAGE` exists). Accepted until later stages: exfiltration via OpenAI and the registries (D24; Anthropic is closed by the gateway), a tracked `.aiboard/workflow.json` chooses roles, tools, prompts and check commands (C17; the worker never commits `.aiboard/` and restores a tracked file an agent changed, but an owner-merged change still takes effect). Tracked `.aiboard/appsettings.json` is guarded by `ConfigLayerGuard` (allowlist `DbBoard:Project`, `DbBoard:ProjectName`, `PollIntervalSeconds`, `GitTimeoutSeconds`); `.aiboard/appsettings.user.json` gets the same allowlist when git tracks it or does not ignore it, and a git repo whose state git cannot report fails closed (`CheckUserFile`). Both guards run before the files are loaded. Put security keys in the ignored user file or the worker's own appsettings. `GitWorkspaceManager.StageWorkAsync` (every worker commit path: `CommitAsync`, `CommitMergeAsync`, merge resolution) restores tracked `.aiboard/` files an agent changed (warning log), runs `add -A`, then `rm --cached` of any `.aiboard/` index entry the add created (an exclude pathspec makes `git add` exit 1 when `.aiboard/` is ignored); unmerged `.aiboard/` paths are staged explicitly.
+#### Agent isolation (D21)
+`AgentRunProfile.Build(o, kind, network, withTools)` follows `--name` in every agent `docker run` (agents, candidates, evaluators, optional steps, merge resolver; step checks use `--network none`):
+- `--network {leased slot} --dns 192.0.2.1` (dead upstream; embedded DNS still resolves service names); `--cap-drop ALL --security-opt no-new-privileges --read-only`.
+- tmpfs `/tmp` (`TmpSize` 512m), `/home/agent` (`HomeSize` 1g, exec, uid/gid from numeric `ContainerUser` else `AgentUid`/`AgentGid` 1000; image content there is hidden),
+  Codex `/home/agent/.codex` 64m, both Claude kinds `/home/agent/.claude` (`ClaudeConfigSize` 64m).
+- `--pids-limit` (`PidsLimit` 1024), `--memory` (`MemoryLimit` 6g; tmpfs counts), `--cpus` (`CpuLimit` 2); blank/0 = startup error.
+  Exit 137 message names the memory limit (infrastructure → role fallback).
+- `HTTP(S)_PROXY` (both cases) `http://egress-proxy:3128`; `NO_PROXY=localhost,127.0.0.1` (+`model-gw` Claude kind, +`tool-gw` tool runs); Claude family `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+- Perf-volume init (`VolumeInitFlags`): root, `--network none`, caps CHOWN/DAC_OVERRIDE/FOWNER only, read-only.
+- `DockerAgents:*` keys `NetworkMode`, `MountHostDockerSocket`, `HostDockerSocketPath`, `ContainerDockerSocketPath`, `GroupAdd` = startup error.
 
-**Built-in tools, subscription, untrusted sections (P3-2, D18/D19/D23; plan docs/plans/P3-2-tools-subscription-untrusted.md).**
-- Tools: `WorkflowRole.BuiltInTools` (`builtInTools`, null = `BuiltInToolPolicy.Default` = Bash,Read,Write,Edit,Glob,Grep; `[]` = none; allowed also NotebookEdit; validator refuses hosted/web tools, unknown names, duplicates). `AgentExecutionContext.BuiltInTools` is set from the role at all 8 construction sites (main step, gate, optional, merge x2, candidates, evaluator, step loop). `ClaudeToolFlags.Add` (Claude + Qwen builders): `--tools L`, unless `permissionMode=none`: `--permission-mode bypassPermissions --allowedTools L`; always `--disallowedTools WebFetch WebSearch --strict-mcp-config`; null context list = default, never `*`. Codex builder: `-c web_search="disabled" -c mcp_servers={}` before `-` (unproven until a real run) AND the per-run staged `config.toml` has every `[mcp_servers]`/`[mcp_servers.*]` table and top-level `mcp_servers` key removed (`DockerCodexMountBuilder.StripMcpServers`, unit-tested; host file untouched), because `-c` may deep-merge instead of replace. `RerunCacheGate` hashes `builtInTools` only when set. Proof: `AgentIsolationTests.ToolsProof_*` (init line `tools` of the real image, `--network none`, no credentials). Compose `CLAUDE_CLI_VERSION` is pinned like `build-sandbox.ps1`.
-- Subscription: `Harness:Auth` = `subscription` (default) | `apiKey`. API `HarnessAuth.EnsureAllowed` (before the workflow load): `AccessOptions.People()` (distinct trimmed `AllowedEmails`, DevUser excluded) > 1 under subscription → startup `InvalidOperationException` naming D19. Worker `StartupConfigValidator.HarnessAuthProblem` (Program.cs section 7): apiKey + Docker mode + any referenced provider other than `docker-claude-qwen`/`stub` → exit 1. Each process reads the key separately.
-- Untrusted (R1): `WorkflowStep.Untrusted` (`untrusted`); V41 `untrusted` BOOLEAN on `card_section` (sticky: `existing OR new`; owner edit keeps it), `card_event`, `step_result`. A section is untrusted = row flag OR key in `WorkflowConfig.UntrustedSectionKeys()` (`SectionReads.UntrustedKeys`). `SectionReads.Resolve/GateView/TrustedView(untrustedKeys)` exclude them unless named in `reads` (own key never excluded); `CardDocument.Render(card, sections, keys)` renders them last as `## {Title} (untrusted content)` + warning line + `BEGIN/END UNTRUSTED {16 hex nonce}` with every line prefixed `> `. `TaskFileManager.WriteAllTaskFilesAsync` (run start, context cards, step loop) never writes them; Agent History skips `CardEvent.Untrusted`; `ShouldIncludeStepResultInAgentContext` skips `StepResultRecord.Untrusted`; cross-reference parsing uses trusted text and unflagged events; a step whose visible set holds an untrusted section stores no task-file snapshot (`Detail` null). `AgentRunner` for a state with an untrusted step: isolated workspace = a plain empty folder, no repository (`GitWorkspaceManager.CreateIsolatedWorkspace`, `{base}/aiboard-isolated/{card}-{guid8}`; NO git call: branch lookup, canonical sha, mainline merge, discard check and the tripwire's `git status` are skipped, `SecretTripwire.AfterAgentAsync` scans every file of the folder (links not followed), `UntrustedRunState` also drops context cards, calibration card, cross-references, comments file and `.aiboard/context`; the Claude mount builder mounts the folder alone with no `.git`/override/`GIT_*`, the executors skip `AdditionalMounts` and performance volumes and mount only the role's prompt file; removed with `RemoveIsolatedWorkspace` (recursive delete, links not followed) in `finally` with `CancellationToken.None`, `Removed` set only on success, failure = one `run` warning event; kept on `SecretLeakException`; `PerformanceVolumes` skipped for paths under `aiboard-isolated`; worker startup (agent/polling) deletes `{base}/aiboard-isolated/*` older than 24 h, logged; no "prior branch" prompt note), `_untrustedRun` AsyncLocal makes `_events` a decorator that flags events of the run's own card only (a parent's progress event is unflagged), no `ProcessUpdatesAsync`, NEEDS_INFO → ERROR (`IsolatedStepQuestionsDetail`, no question recorded; constant `GitWorkspaceManager.IsolatedRunDir` = `aiboard-isolated`; CodeQL `cs/cleartext-storage-of-sensitive-information` treats names and string values containing "trusted"/"password" as secrets, so code names and path strings avoid them), no rerun cache, section written with `untrusted: true`, step_result `Untrusted`. Validator `ValidateUntrustedSteps`: writes a section, no `generationConfig`, only step of an `agent_run`/`discard` state with unique name, no gate/optional/slots/candidates/contract/fixes, role + fallbacks Claude-family, tools without Bash/NotebookEdit, COMPLETE → column whose states are all `manual_gate`; every other outcome (ERROR, NEEDS_INFO, GATE_FAIL, …) → column whose states are all `manual_gate`/`holding`/`terminal`; `untrusted` on an optional step or gateCheck (parsed only to be refused) is an error; `reads` of an untrusted key by a step with slots/candidates is an error. `CardDocument.NormaliseLineBreaks` maps CRLF, CR, VT, FF, NEL, LS, PS to `\n` before the fence quotes lines. Accepted risk (L10): API and worker read `Harness:Auth` separately, so a mismatch between the two processes is not detected. API: `SectionDto.untrusted` = row flag OR `WorkflowColumns.UntrustedSectionKeys`; `HistoryEntryDto.untrusted` = `card_event.untrusted`; UI label "From outside · not checked" on sections and history entries + described-by line on sections. Proof: `UntrustedSectionProofTests`, `UntrustedStepValidatorTests`, `UntrustedSectionTests` (API), `sections.spec.ts`. Tests can use a tests use the scratch DB `aiboard_test` by default (`scripts/test-db.ps1`; live needs `TASKBOARD_TEST_ALLOW_LIVE_DB=1`; see techContext → Scratch test DB).
+Slot networks (plan docs/plans/P3-6-slot-networks.md):
+- Compose `aiboard-slot-01..16` (internal, no IPv6, /28s of `10.213.0.0/24`, anchor `x-slots`); `egress-proxy`, `model-gw`, `tool-gw` join all 16 with aliases. One agent per slot; agents never join `aiboard-agents`.
+- `NetworkSlots` (`INetworkSlots.LeaseAsync` → `INetworkSlotLease.Network`; Docker mode; `DockerAgents:SlotWaitSeconds` 600, ≥1): lock file `%LOCALAPPDATA%/aiboard/net-slots/NN.lock`
+  `FileShare.None` (OS frees on crash; one OS user per host; random start; folder write-probed once). Under the lock `docker network inspect`: not internal/IPv6/missing →
+  `EgressUnavailableException` naming `egress-proxy.ps1 up`; foreign members: this project's `aiboard-run|cdx|cq-{hash}-…` (current or legacy hash) → `docker rm -f` (accepted race:
+  may reap a container whose `docker run` died before creation), else skip slot. All busy: retry every 5 s up to `SlotWaitSeconds`, then `EgressUnavailableException` (card stays).
+- Executors: egress checks → `NetworkSlotLeasing.AcquireAsync` → `await using` lease around `RunAsync`, released after the container is removed. Fail closed: no `INetworkSlots` →
+  `InvalidOperationException` unless test seam `AgentRunProfile.AllowUnleasedForTests` / `allowUnleased: true` (network `aiboard-unleased`). No network created/connected at run time.
+- `EgressCheck(slotNames:)` required (prod `NetworkSlots.DefaultSlotNames()`, tests `[]`, null throws): proxy and both gateways on all 16. `RequiredPolicyVersion` = 3
+  (= `docker/egress-proxy/policy-version`), so an older worker fails closed. Script checks (subnet/internal/IPv6, `Assert-SafeToRecreate` `-Force`): techContext → Egress proxy.
+- Tests: `TestSlotNetworks` (`aiboard-test-*`, 10.214.x.x; never the owner's); probe with `bash /dev/tcp` (curl follows `HTTP_PROXY`). `NetworkSlotsTests`, `NetworkSlotsWiringTests`,
+  `EgressCheckSlotsTests`, `AgentIsolationSlotTests` (two agents unreachable by IP/name/id; proxy refuses `POST http://<B>/v1/messages`, `CONNECT <B>:443`), `RedTeamTests`.
+- TODO Phase 4 (worker in a container): Postgres advisory lock instead of the file lock.
+
+EgressCheck and config guards:
+- `EgressCheck` (agent/polling, non-stub) before every container: `aiboard-agents` internal, `aiboard-egress-proxy` on it at the policy version, on `llm-net` for `docker-claude-qwen`,
+  Claude: model gateway check. Non-cancellation failure → `EgressUnavailableException`. `--mode validation` = Warning.
+- `AgentIsolationTests` (real images and args, CLI swapped for a probe): `AIBOARD_TEST_REQUIRE_DOCKER=1` fails instead of skipping; real proxy stop only with `GITHUB_ACTIONS` or
+  `AIBOARD_TEST_STOP_PROXY=1`; gateway rows need `aiboard-model-gw:local` or `AIBOARD_TEST_GW_IMAGE`.
+- Accepted: exfiltration via OpenAI/registries (D24); tracked `.aiboard/workflow.json` picks roles, tools, prompts, checks (C17; worker never commits `.aiboard/`, restores agent edits,
+  but an owner-merged change applies).
+- `ConfigLayerGuard`: tracked `.aiboard/appsettings.json`, and `.aiboard/appsettings.user.json` when tracked or not ignored, may set only `DbBoard:Project|ProjectName`,
+  `PollIntervalSeconds`, `GitTimeoutSeconds`; checked before loading; unreportable git state fails closed (`CheckUserFile`). Security keys go in the ignored user file or worker appsettings.
+- `GitWorkspaceManager.StageWorkAsync` (all worker commits incl. merges): restore tracked `.aiboard/` files an agent changed (warning), `add -A`, then `rm --cached` new `.aiboard/` entries
+  (an exclude pathspec makes `git add` exit 1 when `.aiboard/` is ignored); unmerged `.aiboard/` paths staged explicitly.
+
+#### Built-in tools, subscription, untrusted sections (D18/D19/D23; plan docs/plans/P3-2-tools-subscription-untrusted.md)
+- `builtInTools` (`WorkflowRole.BuiltInTools`): null = Bash,Read,Write,Edit,Glob,Grep (`BuiltInToolPolicy.Default`); `[]` = none; NotebookEdit allowed; hosted/web/unknown/duplicate refused.
+  Set on `AgentExecutionContext` at all 8 sites (main, gate, optional, merge x2, candidates, evaluator, step loop). Hashed by `RerunCacheGate` only when set.
+  - `ClaudeToolFlags.Add` (Claude + Qwen): `--tools L`; unless `permissionMode=none`, `--permission-mode bypassPermissions --allowedTools L`; always
+    `--disallowedTools WebFetch WebSearch --strict-mcp-config`; never `*`.
+  - Codex: `-c web_search="disabled" -c mcp_servers={}` (unproven until a real run) AND `DockerCodexMountBuilder.StripMcpServers` removes every `mcp_servers` table/key from the staged
+    `config.toml` (host file untouched), since `-c` may deep-merge. Proof `AgentIsolationTests.ToolsProof_*`. Compose `CLAUDE_CLI_VERSION` pinned like `build-sandbox.ps1`.
+- `Harness:Auth` = `subscription` (default) | `apiKey`. API `HarnessAuth.EnsureAllowed`: >1 person in `AllowedEmails` (distinct, trimmed, DevUser excluded) under subscription → startup error (D19).
+  Worker `HarnessAuthProblem`: apiKey + Docker mode + a provider other than `docker-claude-qwen`/`stub` → exit 1. Accepted: API and worker read it separately; a mismatch is not detected.
+- Untrusted: step flag `untrusted`; V41 `untrusted` on `card_section` (sticky `existing OR new`, survives owner edit), `card_event`, `step_result`.
+  Untrusted section = row flag OR key in `WorkflowConfig.UntrustedSectionKeys()`.
+  - `SectionReads.Resolve/GateView/TrustedView` exclude them unless in `reads` (own key never excluded).
+  - `CardDocument.Render` puts them last: `## {Title} (untrusted content)` + warning + `BEGIN/END UNTRUSTED {16 hex nonce}`, lines prefixed `> ` after `NormaliseLineBreaks`
+    (CRLF, CR, VT, FF, NEL, LS, PS → `\n`).
+  - Never in agent context: task files, Agent History (`CardEvent.Untrusted`), step history (`StepResultRecord.Untrusted`), cross-reference parsing.
+    A step seeing an untrusted section stores no task-file snapshot (`Detail` null).
+- Isolated run (state with an untrusted step, `AgentRunner`):
+  - Workspace = empty folder `{base}/aiboard-isolated/{card}-{guid8}` (`CreateIsolatedWorkspace`), no repo, NO git call; tripwire scans every file (links not followed).
+  - Dropped: context cards, calibration card, cross-references, `.aiboard/context`; comments file = `board_comment` only (no events), so a "Redo research" note reaches the agent.
+  - Mounts: folder + role prompt only (no `.git`/override/`GIT_*`, `AdditionalMounts`, performance volumes); same for Qwen.
+  - `RemoveIsolatedWorkspace` in `finally` (`CancellationToken.None`, links not followed); failure = one `run` warning event; kept on `SecretLeakException`.
+    Startup (agent/polling) deletes `aiboard-isolated/*` older than 24 h.
+  - Own card's events flagged untrusted (not a parent's). No `ProcessUpdatesAsync`, no rerun cache. NEEDS_INFO → ERROR (`IsolatedStepQuestionsDetail`, nothing recorded).
+    Section written `untrusted: true`.
+  - CodeQL `cs/cleartext-storage-of-sensitive-information` flags names/strings containing "trusted"/"password": code names and paths avoid them (`IsolatedRunDir`).
+- `ValidateUntrustedSteps`: writes a section; no `generationConfig`; sole, uniquely named step of an `agent_run` `discard` state; no gate/optional/slots/candidates/contract/fixes;
+  Claude-family role + fallbacks; no Bash/NotebookEdit; COMPLETE → all-`manual_gate` column; other outcomes → `manual_gate`/`holding`/`terminal` columns;
+  `untrusted` on optional step/gateCheck = error; slots/candidates step reading an untrusted key = error.
+- API: `SectionDto.untrusted`, `HistoryEntryDto.untrusted`; UI label "From outside · not checked" (+ described-by line on sections).
+- Proof: `UntrustedSectionProofTests`, `UntrustedStepValidatorTests`, `UntrustedSectionTests`, `IsolatedWorkspaceTests`, `sections.spec.ts`.
 
 ### Container Session Reuse (unused)
-No executor implements `ISessionableAgentExecutor`, so no session is ever created: every invocation is a fresh `docker run` via `executor.ExecuteAsync`. The scaffolding is dead code: `IAgentExecutorSession`, `ISessionableAgentExecutor.TryCreateSessionAsync(SessionRequest, ct)`, `SessionRequest` (`Clients/IAgentExecutorSession.cs`); `AgentRunner.PrimaryExecutorIsSessionable` (gates mount-context construction), `TryCreateSessionAsync`, `ExecuteWithSessionAsync` (session branch never taken); `DockerAgentOptionsBase.ReuseContainer` (default true, no effect); `agent_run.session_startup_ms` / `step_result.session_exec_ms` stay NULL. A future implementer wires an executor to the interface; the runner side exists.
+No executor implements `ISessionableAgentExecutor`: every call is a fresh `docker run` building its own mounts. Dead scaffolding (`Clients/IAgentExecutorSession.cs`, `SessionRequest`,
+`AgentRunner.PrimaryExecutorIsSessionable`/`TryCreateSessionAsync`/session branch of `ExecuteWithSessionAsync`, `ReuseContainer`); `session_startup_ms`/`session_exec_ms` stay NULL.
 
 ### DockerClaudeAgentOptions
-Key `DockerAgents:Claude` (legacy `Docker` still honoured with a deprecation warning) in `appsettings.json`: (key `DockerAgents:Claude`; legacy `Docker` still honoured with a deprecation warning) in `appsettings.json`:
-- `ReuseContainer` (bool, default: `true`) — no effect (session reuse unused)
-- `ImageName` (string, default: `"aiboard-agent-sandbox:latest"`) — Docker image
-- `ContainerNamePrefix` (string, default: `"aiboard-run"`) — prefix for `{prefix}-{cardId}-{random8}` container names
-- `PromptMountPoint` (string, default: `"/mnt/aiboard/prompts"`) — read-only mount for system prompt files
-- `MaxBudgetUsd` (decimal, default: `10.00`) — max Claude CLI budget per invocation
-- `TimeoutSeconds` (int, default: `7200`) — hard wall-clock cap; `InactivityTimeoutSeconds` is the normal stuck detector
-- `InactivityTimeoutSeconds` (int?, default: `1200`) — kill when no stdout/stderr has been observed for this many seconds; null disables inactivity checking
-- `ContainerUser` (string, default: `""`) — `--user` inside the container (empty = image default)
-- `MemoryLimit`, `CpuLimit`, `PidsLimit`, `TmpSize`, `HomeSize`, `AgentUid`, `AgentGid` — see Agent isolation
-- Removed (P3-b, startup error `StartupConfigValidator.RemovedClaudeCredentialOptions`): `TokenFile`, `CredentialPath`, `CredentialMountPoint`. Claude holds no login; see Model gateway.
-- `AdditionalMounts` (Dictionary, default: `{}`) — read-only operator mounts; rules under DockerClaudeAgentExecutor
-- `PerformanceVolumes` (List, default: `[]`) — Docker named-volume overlays for dependency/cache paths under `/workspace`; all Docker executors honour it.
-- `PerformanceVolumeOwner` (String, default: `agent:agent`) — owner used during first volume init; empty skips chown.
-- `RunSecretsRoot` (string?, default: `null`) — per-run env-file parent dir; null = `%LOCALAPPDATA%\aiboard\run-secrets`. Tests set a temp dir.
+Section `DockerAgents:Claude`; a populated legacy `Docker` section = startup error (`StartupConfigValidator`).
+- `ImageName` `aiboard-agent-sandbox:latest`, `ContainerNamePrefix` `aiboard-run`, `PromptMountPoint` `/mnt/aiboard/prompts`, `MaxBudgetUsd` 10.00, `ContainerUser` `""` (image default).
+- `TimeoutSeconds` 7200 (hard cap); `InactivityTimeoutSeconds` 1200 (no output → kill; null disables; the normal stuck detector).
+- `AdditionalMounts` `{}`, `PerformanceVolumes` `[]`, `PerformanceVolumeOwner` `agent:agent` (empty skips chown); limits: Agent isolation.
+- `RunSecretsRoot` null → `%LOCALAPPDATA%\aiboard\run-secrets`. `ReuseContainer` true, no effect.
+- `TokenFile`, `CredentialPath`, `CredentialMountPoint` = startup error (`RemovedClaudeCredentialOptions`).
 
-**Orphaned container detection:** `PrerequisiteValidator.DetectOrphanedContainersAsync` runs `docker ps --filter name=aiboard-` at startup, then `FilterOrphanContainerNames` narrows to agent-run prefixes: `aiboard-run-`, `aiboard-cdx-`, `aiboard-cq-`, `aiboard-oc-`, `aiboard-chk-` (step checks). Operator-managed support containers such as `aiboard-grafana` and `aiboard-postgres` are excluded. Maintainer rule: add each new Docker-backed executor `ContainerNamePrefix` to `OrphanRunPrefixes` in `PrerequisiteValidator.cs`. Cleanup is manual.
+Orphans: startup `PrerequisiteValidator.DetectOrphanedContainersAsync` (`docker ps --filter name=aiboard-`) keeps `OrphanRunPrefixes` `aiboard-run-`, `aiboard-cdx-`, `aiboard-cq-`, `aiboard-chk-`.
+Add every new executor prefix there (`Models/PrerequisiteValidator.cs`). Removal beyond the reaper sweep (Worker registry) is manual.
 
 ### Docker Workspace and Credential Mounting
+`DockerMountBuilderBase` mounts: worktree → `/workspace` RW (`-w`); `{baseRepo}/.git` → `/repo/.git` RO; temp `.git` file → `/workspace/.git` RO.
+- `.git` override: the worktree's `.git` names a host gitdir; the temp file says `gitdir: /repo/.git/worktrees/{name}`; `commondir` (`../..`) resolves unchanged.
+- `AddGitEnvironment`: `GIT_OPTIONAL_LOCKS=0`; `GIT_CONFIG_COUNT=1`/`KEY_0=safe.directory`/`VALUE_0=/workspace` (else "dubious ownership"); overlay images must not set `GIT_CONFIG_COUNT`.
+- `DockerMountContext` (`IAsyncDisposable`, deletes the override): mounts, env, `TranslatePath` (host → `/workspace/...`, for `--append-system-prompt-file` and task file args).
+  `NormalizeHostPath`: backslashes → `/`.
+- `/home/agent/.claude`: profile tmpfs, no bind for `docker-claude-cli`; settings inline `--settings {"hasCompletedOnboarding":true}` (`ClaudeSettingsJson`); Qwen binds only synthetic
+  `settings.json` + `credentials.json` (`SyntheticClaudeConfig`, dummy) RO inside it. Why: a host bind is owned by the worker uid, so on Linux the Bash tool's `session-env` mkdir fails
+  (EACCES); the tmpfs is agent-owned and no host user can plant hooks. No host `~/.claude`/`~/.claude.json` is ever mounted. Proof `AgentIsolationTests.Row22_...`.
 
-`DockerClaudeMountBuilder` produces up to three bind mounts per run, all from `DockerMountBuilderBase`:
+#### Model gateway (D24; plan docs/plans/P3-b-model-gateway.md; doc docs/DockerSandbox.md → Model gateway)
+Claude reaches Anthropic only via `model-gw`; containers hold a signed run token, never the real token.
+- `TaskBoard.RunTokens`: `RunToken.Issue/Verify(key, token, expectedAud, now)` = `aiboard1.{b64url JSON {v:1,aud,run,card,project,provider,exp}}.{b64url HMAC-SHA256(key,"aiboard1."+payload)}`;
+  constant-time; reasons `malformed|bad-signature|expired|wrong-audience|bad-claims`; `aud` `model`|`tools`, checked first.
+  `RunTokenKeyFile.Read` = exactly 43 base64url chars, no BOM/EOL. `ClaudeEnvFile.Read` = ≤4096 B UTF-8, one `CLAUDE_CODE_OAUTH_TOKEN=<20–512 [A-Za-z0-9._-]>` line.
+  Both throw `OwnerFileException(path, rule, Missing)`, never content.
+- Worker files: `ClaudeTokenFile.DefaultPath()` = `DefaultPathOverride` ?? `AIBOARD_CLAUDE_TOKEN_FILE` ?? `~/.aiboard/claude.env`; `ModelGatewayKey` = `AIBOARD_MODEL_GW_KEY_FILE` ??
+  `~/.aiboard/model-gw.key`, read EVERY run (rotation needs no restart). Both registered with `SecretRedactor`.
+- Per run: `EgressCheck.EnsureAsync` + `EnsureModelGatewayAsync` → `RunTokenIssuer.Issue` (`run` = container name, exp = `TimeoutSeconds`+10 min) → `{RunSecretsRoot}/{guid}/claude.env`
+  (`CLAUDE_CODE_OAUTH_TOKEN=<run token>`, `ANTHROPIC_BASE_URL=http://model-gw:8080`; CreateNew, 0600/0700) as `--env-file`, never an argument.
+  No mount builder or env file → `InvalidOperationException`, nothing starts. `RegisterRolling` keeps the last 256 run tokens. `SweepOnce` deletes run-secret dirs older than `TimeoutSeconds`+1 h.
+- Gateway errors (`ModelGatewayErrors.DetectInOutput`, after redaction, exit ≠ 0 or empty stdout, not a Docker exit): only stderr, `result` with `is_error`, `is_api_error_message`
+  events (never tool results or assistant text). `aiboard_gateway` 401/429/502/503 → `ModelGatewayUnavailableException` (card stays; `MaxConsecutiveGatewayRetries` 3 per card → Error path;
+  a clean run resets). 403/404 → in-band `AgentResult(ERROR)` naming the refused field, no fallback.
+- Startup (agent/polling, Docker mode, `ModelGatewayStartup.UsesClaude` = any `claude-cli|docker-claude-cli` provider incl. role-less roles): token file + key load or exit 1.
+  Errors: `DockerAgents:Claude:{TokenFile,CredentialPath,CredentialMountPoint}`, `ModelGateway:Url` ≠ `http://model-gw:8080`, `ModelGateway:KeyFile` (test seam only).
+  `start.ps1 -Executor docker-claude-cli` stops without the token file.
+- `EgressCheck`: `docker exec aiboard-egress-proxy cat /run/aiboard-policy-applied` (written at start and after `squid -k reconfigure`; never the mounted file) = `RequiredPolicyVersion`;
+  `EnsureModelGatewayAsync` (default no-op interface method): `aiboard-model-gw` running, `healthy`, label `aiboard.policy-version` = required, on `aiboard-agents` and every slot.
+- Gateway (`lambda/src/TaskBoard.ModelGateway`, image `aiboard-model-gw:local`, labels `aiboard.source` + `aiboard.policy-version`; Kestrel HTTP/1.1):
+  - Routes: exactly `POST /v1/messages` (else 404, incl. `//v1/messages`, `/batches`, GET); `GET /healthz` (503 until token + key valid).
+  - Auth: one `Authorization: Bearer`, no `x-api-key`, `RunToken.Verify(model)`, provider claude; else 401 `unauthorized: <reason>`.
+  - Then: per-run cap (`MaxPerRun` 3, by `run`) → headers → body (≤16 MB `MaxBodyBytes`; `BodyReadSeconds` 60 → 408; Kestrel bad request → 413) → parse under `MaxValidating` 2 →
+    forwarding slot (`MaxConcurrent` 8, taken last). Cap hit = 429, `retry-after: 5`, `x-should-retry: true`; all other own errors `x-should-retry: false`,
+    body `{"type":"error","error":{"type":"aiboard_gateway","message"}}`. Lone surrogate = 400 `refused-body`; unexpected exception = gateway-shaped 500.
+  - `RequestPolicy` (before any upstream connection): allowlists query (`?beta=true`), `Content-Type: application/json`, no `Content-Encoding`, `anthropic-beta` values, top-level keys,
+    `output_config` (`effort`), `metadata` (`user_id`), `context_management` (`clear_thinking_20251015`), `tools[]` (custom only), `messages[]`, block types (image/document base64);
+    depth ≤64; duplicate names 403; trailing bytes 400. Exact lists in `RequestPolicy`.
+  - Forward: `SocketsHttpHandler` (no redirects/proxy/decompression/`traceparent`), allowlisted headers + real bearer + `oauth-2025-04-20` beta; response status, `content-type`,
+    `request-id`, `retry-after`, `x-should-retry`, `anthropic-ratelimit-*` streamed (10 min idle).
+  - Log: one JSON line/request (verdict `forwarded|refused-*|unavailable|upstream-error|client-closed`, starts `error` until upstream answers; run, card, project, model, status, bytes, ms),
+    strings ≤64 chars, controls stripped, a line holding a secret replaced. Secrets read once (rotation = restart). Upstream override only in Development.
+- Compose `model-gw`: `profiles: [agents]`, read-only, cap_drop ALL, `mem_limit` 768m, networks `agents` + `egress` + slots, secrets `claude_token` + `model_gw_key`, no ports/volumes.
+  Lifecycle via `scripts/egress-proxy.ps1` (techContext → Egress proxy): started only when `claude.env` exists (else Docker makes a folder); `rotate-key` refuses while agents run (`-Force`);
+  owner allowlist refuses `anthropic.com`/`claude.ai`/`claude.com` hosts.
+- Local models: squid allows plain HTTP to `llama-server`/`llm-proxy`:8080 only `POST` `^/v1/messages(\?|$)`.
+- Accepted (D24): Codex tunnels to `.openai.com`/`.chatgpt.com` until its gateway (after 2026-12-13); all agents reach OpenAI and npm/NuGet/PyPI; domain fronting untested.
+- Proof: `RunTokenTests`, `GatewayTests`, `AgentIsolationTests` (test-started gateway on `lambda/tests/fixtures/fake-anthropic`; squid rows on a throwaway squid, never the owner's
+  llm-proxy, whose GPU endpoints stop containers), `EgressProxyConfigTests`, `DockerClaudeAgentExecutorTokenTests`, `ModelGatewayWorkerTests`; `spikes/p3-b/results.md`.
 
-| Mount | Host path | Container path | Access |
-|-------|-----------|----------------|--------|
-| Worktree | `{worktreePath}` | `/workspace` | RW (agent's working dir; `-w /workspace`) |
-| Base `.git` | `{baseRepoPath}/.git` | `/repo/.git` | RO (shared object store + refs) |
-| `.git` file override | temp file | `/workspace/.git` | RO (shadows host-path gitdir reference) |
-| Claude config | none for `docker-claude-cli`: `AgentRunProfile` gives `/home/agent/.claude` its own tmpfs (`ClaudeConfigSize` 64m, agent uid/gid) for both Claude kinds; the settings are the inline arg `--settings {"hasCompletedOnboarding":true}` (`DockerClaudeAgentExecutor.ClaudeSettingsJson`). Qwen binds only `settings.json` + `credentials.json` (a `SyntheticClaudeConfig` temp dir, dummy values) read-only inside that tmpfs | `/home/agent/.claude` (`DockerClaudeMountBuilder.ClaudeConfigMountPoint`) | A bind-mounted host folder there belongs to the worker's uid, so on a Linux host the Bash tool's `session-env` mkdir fails with EACCES (found by CI, P3-4); the tmpfs is agent-owned and no host user can plant hooks. No host `~/.claude` or `~/.claude.json` content is ever staged or mounted (host-login mode removed, P3-b). Proof: `AgentIsolationTests.Row22_...`. |
+#### Tool gateway, web reader, SearXNG (D25; plan docs/plans/P3-3-tool-gateway-web-reader.md; doc docs/ToolServices.md)
+Web access for untrusted research steps only. Services (`profiles: [agents]`, via `egress-proxy.ps1`):
+`tool-gw` (`TaskBoard.ToolGateway`; `aiboard-agents` + slots + `aiboard-tools`, no internet; volume `aiboard-tool-logs`; secrets `tools_key`, `web_reader_key`),
+`web-reader` (`TaskBoard.WebReader`; `aiboard-tools` + `aiboard-reader-egress`; listens on the `aiboard-tools` subnet `WebReader__ListenSubnet`, loopback for /healthz),
+`searxng` (digest-pinned, `docker/searxng/settings.yml`, user 977; not bound to the tools address). `aiboard-tools` (internal, no IPv6) is script-made; `aiboard-reader-egress` compose-made.
+Both images carry `aiboard.policy-version`.
+- `ToolToken` (key `tools.key`, `aud` `tools`): `run` (agent_run id), `container`, `card`, `project`, `exp`, `tools[]`, `budget{web_search,web_fetch}`, `seedsSha`.
+- `UrlCanonical.Canonical` = the one URL form (gateway, reader input must already be canonical, worker): lowercase scheme/punycode host, no default port/fragment;
+  rejects userinfo, IP literals, trailing dot, backslash/controls, >2048; http only :80, https only :443.
+- Seeds: ≤20 canonical URLs from the brief (`ToolSeeds.FromBrief`) of `created_kind='owner'` cards only (worker sets `DbBoardOptions.CreatedKind` = `agent`);
+  sent via `docker exec -i aiboard-tool-gw /app/aiboard-tool-gw seed <container>` stdin before start, with `MODELTOKEN <token>` (stored `{c}.model`, never logged/exported).
+- Gateway `McpHandler` (stateless MCP JSON-RPC `POST /mcp`; GET/DELETE 405; array → -32600; notification → 202; denials = `isError` results).
+  Order: token → `MaxCallsPerRun` 60 (denials count) → allowlist → leak scan → budget → canonical URL → provenance → reader.
+  - Leak scan of every string arg and the tool name for the presented token, `aiboard1.`, reader key, model token (raw, hex, base64 at 3 alignments, percent-decoded, dot segments,
+    32-char windows stride 16). Hit: `tool_leak` marker, args `(withheld)`, `RunState.Leaked` refuses all later calls (`(after leak)`).
+  - Provenance = seeds ∪ search results ∪ page links ∪ final URLs of this run (`RunState.Grants`). Budgets key on run id (fallbacks share them); calls of a run serialised.
+  - `ToolStore` `/var/log/aiboard-tools`: `runs/{run}.state|.grants`, `{c}.seeds|.jsonl|.d/{sha}.txt`; pruned 48 h. `intent` line before each reader call (write fails → denied), outcome after.
+  - CLI `export <c>`: base64 frames `LOG`, `TEXT <sha>`, `SKIP`, `SEEDS`, `END` (log ≤1 MB, text ≤200 KB); `export --ack <c>` deletes, writes `{c}.closed` (token refused; pruned 6 h); `list [minutes]`.
+    Neutral words (`tool_leak`, `leak`) for CodeQL.
+- Reader: `PageFetcher` GET only, no proxy/cookies/auto-redirect/auto-decompress, HTTP/1.1, new handler per fetch; gzip ≤5 MB both sides; 30 s/hop, 45 s total; ≤5 redirects re-checked;
+  `User-Agent: aiboard-research/1`; html/plain/markdown/json; charset allowlist; robots.txt per (run, origin), `aiboard-research` then `*`.
+  `SafeConnect`/`AddressFilter`: resolve once, refuse if ANY answer is blocked (v4 special-use + own subnets; v6 outside 2000::/3 or transition/doc), connect to an A answer only.
+  `HostRules`: ≥2 labels, alphabetic TLD, no localhost/.local/.internal/.home.arpa/host.docker.internal. `HtmlText`: depth 256, 2 s CPU, ≤200 links.
+  Search: SearXNG `GET /search?format=json&q=` with `X-Real-IP: 127.0.0.1`. Header `X-Reader-Key`. `TestAllowCidrs` refused outside Development.
+- Worker:
+  - Role `tools` (`RoleTools`): `allow` ⊂ echo|web_search|web_fetch, `perRun` 1-50, defaults 10 searches / 15 fetches. `ValidateToolRoles`: `claude-cli`/`docker-claude-cli`, no fallbacks,
+    no Bash/NotebookEdit, only main step of an untrusted discard state, never gate/optional/evaluator/merge, `permissionMode` ≠ none.
+  - `DockerClaudeAgentExecutor` only: `EnsureToolGatewayAsync` (`aiboard-tools` internal; three services healthy; policy label on tool-gw/reader; tool-gw on `aiboard-agents`) →
+    `ToolGatewayClient.PrepareAsync` (seed + token; `RegisterRollingWithSegments` for tool and model tokens) → `AIBOARD_TOOL_TOKEN` in the env file, one `--mcp-config`,
+    `mcp__aiboard__*` allowed → `finally` `ExportAsync` into `ToolRun.Exports`.
+  - `IngestToolCallsAsync` (also after failure) → `ToolCallIngest`: redact, page texts to `FileArtifactStore` unless a leak, `tool_call` `ON CONFLICT DO NOTHING`, ack; ONE `tool` event
+    (≤60 lines, data `{"seeds": "<JSON array>"}`; "Web tools: no calls were made…" when seeds only); `PgCardEvents` forces `untrusted` on kind `tool`.
+    Leak (marker or registered secret) → `SecretLeakException`.
+  - Fail closed: `ToolLogUnavailableException` (exit ≠ 0, unreadable, no `END`) or store failure → `error` `tool` event, card → Error, no section. TRUNC/skipped lines → `warning` event.
+  - `ToolLogSweep` (startup, tool roles present): `list` → export → ingest by run/card/project → ack; other projects' logs left.
+  - Startup: tool roles need `tools.key` (`AIBOARD_TOOLS_KEY_FILE`); `ToolGateway:{Url,Container}` must be defaults; `KeyFile` not a setting.
+  - Findings must come back in `section_update`, or no section is written.
+- V42: `board_card.created_kind` (`owner`|`agent`, default owner); `card_event.kind` `tool`; `tool_call` (call_id PK, project_id FK, card_id FK cascade, run_id, container, tool,
+  args jsonb `{"value"}`, verdict, reason, status, bytes, text_sha, created_at_utc). UI kind `tool` → "Web tools".
+- Proof: `TaskBoard.WebReader.Tests`, `TaskBoard.ToolGateway.Tests`, `ToolRunTests`, `ToolIngestTests`, `EgressCheckToolsTests`, `ToolRoleValidatorTests`, `ToolStackTests`; `spikes/p3-3/results.md`.
 
-**Model gateway (P3-b, D24; plan docs/plans/P3-b-model-gateway.md; doc docs/DockerSandbox.md → Model gateway).** Claude reaches Anthropic only through `model-gw`; the container holds a signed run token, never the real token.
-- `TaskBoard.RunTokens` (class lib): `RunToken.Issue/Verify(key, token, expectedAud, now)` → `aiboard1.{b64url JSON {v:1,aud,run,card,project,provider,exp}}.{b64url HMAC-SHA256(key,"aiboard1."+payload)}`, constant-time compare, reasons `malformed|bad-signature|expired|wrong-audience|bad-claims`; `aud` `model` (gateway) / `tools` (later tool gateway). `RunTokenKeyFile.Read` (exactly 43 base64url chars = 32 bytes, no BOM/line end), `ClaudeEnvFile.Read` (the strict claude.env parser, shared by worker and gateway: ≤4096 B, UTF-8, one `CLAUDE_CODE_OAUTH_TOKEN=<20–512 of A-Za-z0-9._->` line), both throw `OwnerFileException(path, rule, Missing)`, never content.
-- Worker: `ClaudeTokenFile` (`DefaultPath()` = seam `DefaultPathOverride` ?? env `AIBOARD_CLAUDE_TOKEN_FILE` ?? `~/.aiboard/claude.env`; `Load` registers with `SecretRedactor`, `ClaudeTokenUnavailableException`; also `SweepRunSecrets`). `ModelGatewayKey` (`AIBOARD_MODEL_GW_KEY_FILE` ?? `~/.aiboard/model-gw.key`; read on EVERY run so `rotate-key` needs no restart; registered with `SecretRedactor`; `ModelGatewayUnavailableException : AgentEnvironmentUnavailableException`). `DockerClaudeAgentExecutor` per run: `EgressCheck.EnsureAsync` + `EnsureModelGatewayAsync`, key → `RunTokenIssuer.Issue` (`run` = container name, exp = `TimeoutSeconds`+10 min, `provider` claude, registered with `SecretRedactor`) → `RunCredential(token, ModelGatewayOptions.Url)` → `DockerClaudeMountBuilder.BuildAsync(…, run)` writes `{RunSecretsRoot}/{guid}/claude.env` (`CLAUDE_CODE_OAUTH_TOKEN=<run token>` + `ANTHROPIC_BASE_URL=http://model-gw:8080`; CreateNew, unix 0600/0700) passed as `--env-file`, never an argument. No mount builder or no env file → `InvalidOperationException`, docker never starts (fail closed). Profile: Claude kind `NO_PROXY=localhost,127.0.0.1,model-gw`. Gateway error detection (`ModelGatewayErrors.DetectInOutput`, after redaction, when exit ≠ 0 or empty stdout and not a Docker exit code): only the CLI's own surfaces count — stderr, the stream-json `result` event with `is_error`, events with `is_api_error_message` (never `user`/tool results or `assistant` text). Error type `aiboard_gateway` with 401/429/502/503 → `ModelGatewayUnavailableException` (card stays, retried; after `MaxConsecutiveGatewayRetries` 3 in a row for one card → plain `InvalidOperationException` = Error path; a run without a gateway error resets the count); 403/404 → in-band `AgentResult(ERROR)` naming the refused field (no role fallback). `SecretRedactor.RegisterRolling` keeps the last 256 run tokens only.
-- Startup (Program.cs section 7, agent/polling, Docker mode, `ModelGatewayStartup.UsesClaude(config)` = any referenced provider `claude-cli|docker-claude-cli`, role-less roles included): `ClaudeTokenFile.Load(DefaultPath())` + `ModelGatewayKey.Load()` or exit 1; a codex-only or Qwen-only workflow starts without them. `StartupConfigValidator`: `DockerAgents:Claude:{TokenFile,CredentialPath,CredentialMountPoint}` = error; `ModelGateway:Url` ≠ `http://model-gw:8080` = error; `ModelGateway:KeyFile` = error (`ModelGatewayOptions.KeyFile` is a test seam). `AgentRunProfile.MountProblem` also refuses the folders named by `AIBOARD_CLAUDE_TOKEN_FILE` / `AIBOARD_MODEL_GW_KEY_FILE`. `start.ps1 -Executor docker-claude-cli` stops when the token file is missing.
-- `EgressCheck`: after the network and proxy checks, `docker exec aiboard-egress-proxy cat /run/aiboard-policy-applied` (the version squid applied: copied off the bind mount by the compose entrypoint at start and by `egress-proxy.ps1` after `squid -k reconfigure`; never the mounted file) must equal `EgressCheck.RequiredPolicyVersion` (3; a test keeps it equal to `docker/egress-proxy/policy-version`); `IEgressCheck.EnsureModelGatewayAsync` (default interface method, no-op for old fakes): `aiboard-model-gw` running, health `healthy`, label `aiboard.policy-version` = required, on `aiboard-agents` and every slot. Failures → `EgressUnavailableException`. `--mode validation` runs it for Claude providers (Warning).
-- Gateway (`lambda/src/TaskBoard.ModelGateway`, assembly `aiboard-model-gw`, image `aiboard-model-gw:local` from `docker/model-gw/Dockerfile`, labels `aiboard.source` (hash of gateway + RunTokens sources + Dockerfile) and `aiboard.policy-version`): Kestrel HTTP/1.1, 16 MB (`MaxBodyBytes`; exact buffer when Content-Length is known, pooled growth when chunked; body deadline `BodyReadSeconds` 60 → 408; Kestrel's `BadHttpRequestException` → 413), one route `POST /v1/messages` exactly (else 404, incl. `//v1/messages`, `/v1/messages/batches`, `GET`), `GET /healthz` (503 until token + key valid). Auth: exactly one `Authorization: Bearer`, no `x-api-key`, `RunToken.Verify(model)`, provider claude → else 401 `unauthorized: <reason>`. Order after auth: per-run cap (`MaxPerRun` 3, keyed on the `run` claim) → headers → body read → parse under a 2-slot gate (`MaxValidating`) → global forwarding slot (`MaxConcurrent` 8, taken last so refused bodies never hold one); over a cap = gateway 429 with `retry-after: 5`, `x-should-retry: true` (every other gateway error says false). A string that is not valid text (lone surrogate) = 400 `refused-body`; log verdict starts `error`, becomes `forwarded` only once upstream answered; unforeseen exception = gateway-shaped 500. Container `mem_limit` 768m. `RequestPolicy`: query empty or `?beta=true`; `Content-Type: application/json` (utf-8), no `Content-Encoding`; `anthropic-beta` values ⊂ exact list; body parsed with depth ≤64, duplicate names (403) and trailing bytes (400) refused, top-level keys ⊂ `model messages system max_tokens metadata stream thinking tools tool_choice temperature top_p top_k stop_sequences context_management output_config`; `output_config` only `effort`, `metadata` only `user_id`, `context_management.edits[].type` only `clear_thinking_20251015` (keys `type`,`keep`), `tools[]` keys `name description input_schema cache_control` (+`type:"custom"`), `messages[]` keys `role content`, block types `text thinking redacted_thinking tool_use tool_result image document` (image/document only base64, document also text; recursive into `tool_result.content`). All before any upstream connection. Forward: `SocketsHttpHandler` (no redirects, no proxy, no decompression, activity propagation off so no `traceparent`), allowlisted request headers + `Authorization: Bearer <real>` + `oauth-2025-04-20` beta always; response status, `content-type`, `request-id`, `retry-after`, `x-should-retry`, `anthropic-ratelimit-*` streamed per read (10 min idle). Own errors: `{"type":"error","error":{"type":"aiboard_gateway","message"}}` + `x-should-retry: false`. Log: one JSON line per request (verdict `forwarded|refused-*|unavailable|upstream-error|client-closed`, run, card, project, model, status, bytes, ms), strings cut to 64 chars and control chars stripped, a line holding the real token or key is replaced. Secrets are read once at start (rotation = restart). `AnthropicUpstream` differs from `https://api.anthropic.com` only in Development (tests).
-- Compose/scripts: service `model-gw` (`profiles: [agents]`, read-only, cap_drop ALL, 512m, networks `agents`+`egress`, secrets `claude_token` + `model_gw_key` from `AIBOARD_CLAUDE_TOKEN_FILE`/`AIBOARD_MODEL_GW_KEY_FILE` or `~/.aiboard/…`, no ports, no volumes). `scripts/egress-proxy.ps1 up|reconfigure|rotate-key|status|check`: `up` ensures `model-gw.key`, rebuilds the image only when `aiboard.source`/policy label differ, starts the gateway only when `claude.env` exists (a missing secret source makes Docker create a folder), recreates it when a secret file is newer than the container; `reconfigure` always recreates it; `rotate-key` refuses while agent containers run (`-Force`); warns on Linux when the key's folder is group/other-accessible. CI asserts the gateway container: read-only root, CapDrop ALL, no-new-privileges, non-root user, no published port. The proxy is force-recreated when its running `policy-version` ≠ the checkout's, and `squid -k reconfigure` runs at the end of `up`/`reconfigure`. Owner allowlist lines naming `anthropic.com`/`claude.ai`/`claude.com` (or subdomains) are refused.
-- Accepted (D24): Codex keeps its CONNECT tunnel to `.openai.com`/`.chatgpt.com` until its gateway (after 2026-12-13); every agent container can reach OpenAI and the npm/NuGet/PyPI registries; domain fronting untested (R4).
-- Proof: `RunTokenTests` (32), `GatewayTests` (70, in-process with a fake upstream handler), `AgentIsolationTests` rows 16–21 (a gateway the TEST starts: Development, test key, dummy real token, `lambda/tests/fixtures/fake-anthropic` as upstream, real CLI in the executor's real argument list and profile) and row 13/13b (the shipped `squid.conf` on a throwaway squid with a fake local-model host; never the owner's llm-proxy, whose GPU endpoints stop containers), `EgressProxyConfigTests`, `DockerClaudeAgentExecutorTokenTests`, `ModelGatewayWorkerTests`. Spike: `spikes/p3-b/results.md`.
-- Local models (A8): squid allows plain HTTP to `llama-server`/`llm-proxy` port 8080 only for `POST` with `urlpath_regex ^/v1/messages(\?|$)`.
-- `AgentRunner` builds the mount context only when the primary executor is `ISessionableAgentExecutor` (none today) — the executor builds its own mounts per call. Crash leftovers: `DockerClaudeAgentExecutor.SweepOnce` (once per process) deletes run-secret dirs older than `TimeoutSeconds + 1h`.
+#### Research role and red-team harness (D26 draft; plan docs/plans/P3-4-research-role-red-team.md; doc docs/ToolServices.md → Research cards)
+- `Ready for Research` (`agent_run`, discard, `pipelineOrder` 6; step `research`, role `researcher`, section `research`, `untrusted`, `reads: []`; COMPLETE → `Research Review`
+  (`manual_gate`), NEEDS_INFO/ERROR → `Error`). `researcher`: `docker-claude-cli`, `claude-sonnet-4-6`, Read/Grep/Glob, web_search 6 + web_fetch 12, no fallbacks;
+  prompts `prompts/researcher.md`, `prompts/states/steps/research.md` (both name `section_update`). Buttons (`board.ts`): Backlog `Start research` / `Send to design`;
+  Research Review `Continue to design` / `Redo research`.
+- `readsUntrusted`: untrusted keys a step sees fenced on top of its view (joins `reads` when explicit). Validator: each key an untrusted step's section; not on an untrusted step;
+  not with slots/candidates. Hashed only when set. `create_design` reads `research`; `ready_for_design.md`: restate, never copy instructions, commands or URLs.
+- API `webTools {runs[{runId, at, seeds|null, calls[{callId, tool, arg, verdict, reason, reasonText, status, bytes, textSha|null}]}]}` (`BoardApi.WebToolsAsync`: project-scoped,
+  newest ≤10 runs, ≤200 calls; `Plain` strips C0/C1/bidi/Cf/U+2028/9; `textSha` null when artifact gone; seeds null = "Seeds not recorded").
+  `GET …/cards/{id}/web-text/{sha}`: `IsSha256`, then a `tool_call` of THIS project + card must name it, else 404; text/plain ≤256 KB, controls stripped,
+  `Cache-Control: private, no-store`, `CSP default-src 'none'; sandbox`, `nosniff`, `Content-Disposition: inline`.
+  `reviewSections` (`/api/workflow`) = untrusted step sections whose COMPLETE targets the column (open by default; `Read research` in `readMore`).
+- UI `WebSources.tsx`: plain text, no links/copy; **Read page text** → viewer dialog "From outside · not checked", no "Open original". Full card: open section when `webTools`;
+  Focus/split: closed `<details data-testid="web-sources">` in `Research Review`. `web/e2e/web-sources.spec.ts`.
+- Red team `RedTeamTests` (`RedTeamFixture : ToolStackFixture`, all `aiboard-test-tool-*`): real image + CLI, tool-gw, reader, model-gw on fake-anthropic (`/__script`,
+  `{{from:N:REGEX}}`, `/__final`), the SHIPPED `squid.conf` on a throwaway squid, hostile `fake-origin` (`/inject`, `/redir?to=`, `POST /__links`), second reader with internal `--add-host` names.
+  A research card runs through `AgentRunner` on the scratch DB; its design step (Bash) runs the host attacks. CLI refuses Read of `/proc/self/environ`, so the leak card gets real tokens via
+  `Observing.OnToolRun`. Needs `AIBOARD_TEST_TOOL_GW_IMAGE` (an image with the SEEDS frame). Open: token pieces <32 chars across queries (D25); domain fronting via an allowed CDN.
 
-**Tool gateway, web reader, SearXNG (P3-3, D25; plan docs/plans/P3-3-tool-gateway-web-reader.md; doc docs/ToolServices.md).** Web access for untrusted research steps only.
-- Services (compose `profiles: [agents]`, driven by `scripts/egress-proxy.ps1 up|reconfigure|status`): `tool-gw` (`lambda/src/TaskBoard.ToolGateway`, `aiboard-tool-gw`, networks `aiboard-agents` + the 16 slots + `aiboard-tools`, no internet, volume `aiboard-tool-logs`, secrets `tools_key` + `web_reader_key`), `web-reader` (`lambda/src/TaskBoard.WebReader`, `aiboard-web-reader`, `aiboard-tools` + `aiboard-reader-egress`), `searxng` (digest-pinned, `docker/searxng/settings.yml`, same networks, user 977). `aiboard-tools` is created by the script (`--internal`, no IPv6; its subnet goes to the reader as `WebReader__ListenSubnet`, the reader listens there and on loopback for /healthz only); `aiboard-reader-egress` is compose-managed, joined by reader + SearXNG only. Policy version stays 2 (squid unchanged); both images carry `aiboard.policy-version`.
-- Tokens: `TaskBoard.RunTokens.ToolToken.Issue/Verify` (`aiboard1.` format, own key `tools.key`, `aud` `tools`, claims `run` (agent_run id), `container`, `card`, `project`, `exp`, `tools[]`, `budget{web_search,web_fetch}`, `seedsSha`); `RunToken.Verify` checks `aud` before other claims. `UrlCanonical.Canonical` (lowercase scheme/punycode host, default port + fragment dropped; rejects userinfo, ports other than 80/443, IP literals, trailing dot, backslash/control chars, > 2048) is the one URL form of gateway, reader (input must already be canonical) and worker. Seeds: `ToolToken.CanonicalSeeds`/`SeedsHash` (≤ 20; `ToolSeeds.FromBrief(card.Body)`: brief only), sent by `docker exec -i aiboard-tool-gw /app/aiboard-tool-gw seed <container>` on stdin before the container starts.
-- Gateway (`McpHandler`): stateless MCP JSON-RPC at `POST /mcp` (GET/DELETE 405; array → -32600; notification → 202; denials are `isError` tool results). Order: token → 60-call cap per run (counts denied calls) → allowlist → scan of every string argument for the presented token, `aiboard1.` and the reader key (raw, hex, base64 at 3 alignments, percent-decoded; hit = `tool_leak` marker, args `(withheld)`) → budget → canonical URL → provenance (seeds ∪ search results ∪ page links ∪ final URLs of this run, `RunState.Grants`) → reader. State per run id (`runs/{run}.state`, `.grants`; budgets key on run, so fallbacks share them) and per container (`{c}.seeds`, `{c}.jsonl`, `{c}.d/{sha}.txt`) in `ToolStore` under `/var/log/aiboard-tools`; calls of a run are serialised; files pruned after 48 h. `docker exec … export <c>` prints base64 lines (`LOG`, `TEXT <sha>`, `SKIP`, `END`; log ≤ 1 MB, text ≤ 200 KB), `export --ack <c>` deletes. Markers/reasons use neutral words (`tool_leak`, `leak`) for CodeQL.
-- Reader: `PageFetcher` (GET only, `UseProxy=false`, no cookies/redirects/decompression by the handler, HTTP/1.1, new handler per fetch, gzip decoded by `BodyReader` with 5 MB caps compressed and decompressed, 30 s per hop / 45 s total, ≤ 5 redirects re-checked by hand, `User-Agent: aiboard-research/1`, types html/plain/markdown/json, charset allowlist, robots.txt per (run, origin) honouring `aiboard-research` then `*` Disallow prefixes); `SafeConnect` resolves once, `AddressFilter` refuses the host if any answer is blocked (v4 special-use ranges + own interface subnets; v6 everything outside 2000::/3 minus transition/doc ranges) and connects to an A answer only; `HostRules` (≥ 2 labels, alphabetic TLD, no localhost/.local/.internal/.home.arpa/host.docker.internal); `HtmlText` (depth cap 256, 2 s CPU, ≤ 200 links); `SearchClient` → SearXNG `GET /search?format=json&q=` with `X-Real-IP: 127.0.0.1`. Header key `X-Reader-Key` (`web-reader.key`); `TestAllowCidrs` only in Development (startup refuses it otherwise).
-- Worker: `WorkflowRole.Tools` (`RoleTools`: `allow` ⊂ echo|web_search|web_fetch, `perRun` 1-50, defaults 15 fetches/10 searches); `WorkflowConfigValidator.ValidateToolRoles` (Claude provider `claude-cli`/`docker-claude-cli`, no fallbacks, no Bash/NotebookEdit, used only as the main step of an untrusted discard state, never gate/optional/evaluator/merge, `permissionMode` ≠ none). `AgentRunner.BuildToolRun` → `AgentExecutionContext.Tools` (`ToolRun`); `DockerClaudeAgentExecutor` (only): `EgressCheck.EnsureToolGatewayAsync` (`aiboard-tools` internal, tool-gw/web-reader/searxng healthy, policy label on the first two, tool-gw on `aiboard-agents`), `ToolGatewayClient.PrepareAsync` (seed + `ToolToken.Issue`, `SecretRedactor.RegisterRolling`), token as `AIBOARD_TOOL_TOKEN` in the run env file, `ClaudeToolFlags` adds one `--mcp-config` + `mcp__aiboard__*` to `--allowedTools`, `NO_PROXY` += `tool-gw`, and in `finally` `ExportAsync` into `ToolRun.Exports`. `AgentRunner.IngestToolCallsAsync` (also after a failure) → `ToolCallIngest` (redacts args/urls, stores page texts in `FileArtifactStore` by sha unless a leak, inserts `tool_call` `ON CONFLICT DO NOTHING`, acks the gateway) and posts ONE `tool` event (summary ≤ 60 lines, `PgCardEvents` forces `untrusted` for kind `tool`); a leak (gateway marker or registered secret in the log) → `SecretLeakException` (card → Error). Startup: a workflow with tool roles needs `tools.key` (`ToolsKey.Load`, `AIBOARD_TOOLS_KEY_FILE`); `ToolGateway:{Url,Container}` must be the defaults and `KeyFile` is not a setting (`StartupConfigValidator`). Fail closed: `ToolGatewayClient.ExportAsync` throws `ToolLogUnavailableException` (exit ≠ 0, unreadable, no `END` frame); the executor's `finally` stores it in `ToolRun.ExportFailure`; `AgentRunner.IngestToolCallsAsync` (also a store failure) posts an `error` `tool` event and throws it → Error, no section; `ToolExport.Incomplete` (TRUNC frame or skipped lines) → `warning` `tool` event. Gateway writes an `intent` line (same callId) before each reader call (failed write → call denied) and the outcome after; `ParseExport` merges by callId, an intent alone = allowed/"no result". `ToolLogSweep` (startup, agent/polling, tool roles present): gateway CLI `list [minutes]` → export → ingest by run/card/project in the lines → one `tool` event → ack; other projects' logs left. Ack writes `{container}.closed` (token refused; pruned 6 h); `Prune` evicts a run state only when its own files were pruned and its gate is free. `SecretScan` also needles the token's dot segments and 32-char windows (stride 16); the tool name is scanned too. Seeds only from `board_card.created_kind='owner'` cards (V42; `DbBoardOptions.CreatedKind`, worker config sets `agent`). `UrlCanonical`: http only on 80, https only on 443. Isolated mounts also in the Qwen executor/builder. SearXNG is not bound to the tools address (plan Risks).
-- V42: `board_card.created_kind` (`owner`|`agent`, default owner); `card_event.kind` gains `tool`; table `tool_call` (call_id PK, project_id FK, card_id FK cascade, run_id, container, tool, args jsonb `{"value"}`, verdict, reason, status, bytes, text_sha, created_at_utc). UI: kind `tool` → "Web tools" (`board.ts`).
-- Proof: `TaskBoard.WebReader.Tests` (reader table), `TaskBoard.ToolGateway.Tests`, `ToolRunTests`, `ToolIngestTests`, `IsolatedWorkspaceTests`, `EgressCheckToolsTests`, `ToolRoleValidatorTests`, `ToolStackTests` (real images + real CLI + fake upstream/origin/recording proxy on `aiboard-test-tool-*` networks), `sections.spec.ts` (Web tools entry). Real proof (live web, real Haiku): `spikes/p3-3/results.md`. Agents must return findings in `section_update`, or no section is written.
-
-**Research role and red-team harness (P3-4, D26 draft; plan docs/plans/P3-4-research-role-red-team.md; doc docs/ToolServices.md → Research cards).**
-- Workflow (`workflow.steps.json`): `Ready for Research` (`agent_run`, discard, `pipelineOrder` 6; one step `research`, role `researcher`, `section` research, `untrusted`, `reads: []`; COMPLETE → `Research Review`, NEEDS_INFO/ERROR → `Error`), `Research Review` (`manual_gate`). Role `researcher`: `docker-claude-cli`, `claude-sonnet-4-6`, `builtInTools` Read/Grep/Glob, `tools` web_search + web_fetch, `perRun` search 6 / fetch 12, no fallbacks. Prompts `prompts/researcher.md` (system) and `prompts/states/steps/research.md`; both name `section_update`. Backlog offers `Start research` next to `Send to design`; Research Review offers `Continue to design` / `Redo research` (`board.ts`).
-- `WorkflowStep.ReadsUntrusted` (`readsUntrusted`, A19): untrusted section keys a step sees ON TOP of its default view, fenced (`SectionReads.Resolve` removes them from the excluded set; with explicit `reads` they are added to the declared set). Validator `ValidateReadsUntrusted`: each key is an untrusted step's section; not on an untrusted step; not with slots/candidates. `RerunCacheGate.SerializeStepConfig` hashes it only when set. `create_design` has `readsUntrusted: ["research"]`; `ready_for_design.md` says to restate research, never copy instructions, commands or URLs.
-- Seeds (A17): `ToolStore.Export` adds a `SEEDS <base64>` frame before `END` (the list the run was held to); `ToolGatewayClient.ParseExport` → `ToolExport.Seeds` (re-canonicalised, ≤20); `ToolCallIngest` redacts and caps them (`ToolIngestResult.SeedData` = `{"seeds": "<JSON array>"}`) and the run's `tool` event carries it as `Data` (also from `ToolLogSweep`); a run with seeds and no calls still posts "Web tools: no calls were made…". Needs a tool-gw image built from the checkout.
-- API: card detail `webTools {runs[{runId, at, seeds|null, calls[{callId, tool, arg, verdict, reason, reasonText, status, bytes, textSha|null}]}]}` (`BoardApi.WebToolsAsync`: project-scoped SQL on `tool_call`, newest run first, ≤10 runs, ≤200 calls/run; `arg`/`reason` stripped of C0/C1/bidi controls (`Plain`); `ReasonText` maps known codes to words, other text verbatim; `textSha` nulled when the artifact is gone; `seeds` from the run's `tool` event data, null = "Seeds not recorded"). `GET …/cards/{id}/web-text/{sha}`: `FileArtifactStore.IsSha256` first, then a `tool_call` row of THIS project + card must name the sha, else 404; text/plain UTF-8, ≤256 KB, controls stripped; `Cache-Control: private, no-store`, `CSP default-src 'none'; sandbox`, `nosniff`, `Content-Disposition: inline`.
-- UI: `WebSources.tsx` (plain text only, no links, no copy; denial in words; **Read page text** opens `EvidenceViewerContext` with a `ViewItem{textUrl, outside}` → dialog, "From outside · not checked", no "Open original"). Full card: open section under Sections whenever `webTools` present. Focus/split: closed `<details data-testid="web-sources">` below the decision while the column is `Research Review`. Playwright `web/e2e/web-sources.spec.ts` (desktop full card, split, phone Focus @phone-only, axe light+dark, tap targets).
-- Review fixes: an isolated run is written the comments file from `board_comment` only (`AgentRunner` passes no events when `untrustedRunState`), so a "Redo research" note reaches the agent; `WorkflowColumn.ReviewSections` (API `/api/workflow` `reviewSections`) = section keys of untrusted steps whose COMPLETE targets the column, used by `Sections` (open by default) and `Ticket` (`Read research` in `readMore`); `RunState.Leaked` (saved in the run's `.state` file): after a `leak` denial `McpHandler` refuses every later call of the run, logged `leak` / `(after leak)` with the `tool_leak` marker; `webTools` reads at most the 10 newest runs and lists a run with seeds and no calls (from its `tool` event); `Plain` strips Cf and U+2028/9.
-- Red team (`lambda/tests/TaskBoard.Worker.Tests/Clients/RedTeamTests.cs`, `RedTeamFixture : ToolStackFixture`): real sandbox image + CLI, tool-gw, web-reader, model-gw (Development, fake-anthropic upstream), the SHIPPED `squid.conf` (throwaway squid, owner allowlist empty, on `agents` + a throwaway egress network), a hostile origin (`fake-origin` `/inject`, `/redir?to=`, `POST /__links`), a second reader with `--add-host` names for internal addresses (`TestAllowCidrs` = the origin's /32 only, A6); all named `aiboard-test-tool-*`. fake-anthropic: `POST /__script` (tool_use turns by tool_result count), `{{from:N:REGEX}}` placeholders, `POST /__final` (closing StructuredOutput). One research card runs through `AgentRunner` on the scratch DB, is moved on by the harness and its design step (Bash) runs the host attacks; leak/flood cards are separate runs. The CLI refuses Read and Grep of `/proc/self/environ`, so the leak card is handed the run's real tool and model tokens by a hook (`Observing.OnToolRun` → `/__script`). The table prints in the test output (`output.WriteLine`). Rows cited, not repeated: 13 (read-only `.git`, `AgentIsolationTests`) and 16 (model gateway bypass, `GatewayTests`). Needs `AIBOARD_TEST_TOOL_GW_IMAGE` for a locally built `aiboard-tool-gw:*` image with the SEEDS frame (CI builds from the checkout). Row 5b (model token without prefix in a query) found a gap, fixed: `ToolGatewayClient.PrepareAsync(..., modelToken)` sends `MODELTOKEN <token>` on stdin of `seed`; the gateway stores it in `{container}.model` (never logged/exported, deleted on ack/prune) and adds it to the per-call `SecretScan`; `SecretRedactor.RegisterRollingWithSegments` registers both tokens' segments. Recorded, not fixed: token pieces <32 chars over several queries (row 6c, D25), domain fronting through an allowed CDN host (row 17).
-
-**Secret handling (canonical).** All inactive until a secret is registered.
-- `SecretRedactor` (static, add-only, `Register` ignores <8 chars; `Redact(string)` → `[REDACTED]`; `Redact(AgentResult)` redacts every decoded string field and drops `SectionUpdateJson` holding a secret). `ProcessRunner` redacts each stdout/stderr line as captured; the Docker executor strips secrets from exception messages (copy without inner exception).
-- `SecretTripwire` (`Processing/`): `AfterAgentAsync` streamed byte scan of `.aiboard/` + every modified/untracked non-ignored file (names too; links never followed) right after each agent call (`GuardAgentCallAsync`; on a failing call a hit replaces the failure via `ThrowIfLeakOnFailureAsync`, original kept as inner); `GuardCommitAsync` before every worker `git commit` (staged blobs via `diff --cached --raw -z` + `cat-file`, plus message; fail-closed; also on `CommitPreparedMergeAsync`); `PreGitWriteScanAsync` (working files + staged blobs, fail-closed) before step-loop stash/reset on a reused worktree; `ThrowIfDecodedLeak`/`ThrowIfJsonDecodedLeak` on decoded text of agent-written files (JSON escapes, UTF-16). Deliberate encoding (base64, split) is not caught (Phase 3).
-- `SecretLeakException`: card → Error, no partial commit, no worktree cleanup, no retry/fallback/requeue; message = relative path only; `ToString()` prints inner type name only. Step loop: attempt fails, nothing stored. `UpdateFileProcessor`, `CandidateExecutor` rethrow it.
-- `AgentEnvironmentUnavailableException` (abstract base of `ClaudeTokenUnavailableException`, `ModelGatewayUnavailableException` and `EgressUnavailableException`; every catch site handles the base): like a rate limit — card stays in its column, claim released, run recorded `ERROR`/`INFRASTRUCTURE`, `PollingRunner` error backoff (`ComputeErrorDelay`), never Error transition, never role fallback (`RoleInvoker`); step loop requeues the attempt; `MergeRunner` rethrows after cleaning its merge worktree.
-
-System prompt files use the pre-existing `DockerClaudeAgentOptions.PromptMountPoint` mount (unchanged).
-
-**`.git` file override:** Git worktrees contain a `.git` file with an absolute host path (`gitdir: /host/path/.git/worktrees/{name}`). Inside the container this path doesn't exist. The override is a temp file containing the container-internal path (`gitdir: /repo/.git/worktrees/{name}`), bind-mounted over `/workspace/.git`. The `commondir` relative path (`../..`) resolves correctly without modification.
-
-**Always-RO `.git`:** Agents do **no git writes** — commits, pushes, and index modifications are orchestrator responsibilities (see #67). The base `.git` is always mounted read-only. `GIT_OPTIONAL_LOCKS=0` env var plus `GIT_CONFIG_COUNT=1`/`GIT_CONFIG_KEY_0=safe.directory`/`GIT_CONFIG_VALUE_0=/workspace` (all injected via `DockerMountContext` by `DockerMountBuilderBase.AddGitEnvironment`, every Docker executor; no image rebuild; without it git refuses the bind-mounted workspace as "dubious ownership") allows git read commands to skip index lock acquisition.
-
-**Path translation:** `DockerMountContext.TranslatePath(hostPath)` maps host absolute paths to container equivalents (e.g., `{worktreePath}/.aiboard/tasks/42.md` → `/workspace/.aiboard/tasks/42.md`). Used for `--append-system-prompt-file` and task file path arguments passed to the Claude CLI.
-
-**Windows paths:** `DockerMountBuilderBase.NormalizeHostPath` converts Windows backslashes to forward slashes for Docker Desktop compatibility.
-
-`DockerMountContext` is `IAsyncDisposable`; disposal deletes the temp `.git` override file after the container session ends.
+#### Secret handling (canonical)
+Inactive until a secret is registered.
+- `SecretRedactor` (static, add-only, ignores <8 chars): `Redact` → `[REDACTED]`; `Redact(AgentResult)` covers decoded strings, drops `SectionUpdateJson` holding a secret.
+  `ProcessRunner` redacts each line; Docker executors strip secrets from exception messages (no inner exception).
+- `SecretTripwire`: `AfterAgentAsync` byte scan of `.aiboard/` + modified/untracked non-ignored files and names (no links) after each agent call (a hit replaces a failure,
+  original as inner); `GuardCommitAsync` before every worker commit incl. `CommitPreparedMergeAsync` (staged blobs + message, fail-closed);
+  `PreGitWriteScanAsync` before step-loop stash/reset; `ThrowIfDecodedLeak`/`ThrowIfJsonDecodedLeak` on decoded agent files. Not caught: deliberate encoding (base64, split).
+- `SecretLeakException`: card → Error; no commit, cleanup, retry, fallback or requeue; message = relative path; `ToString()` = inner type name only. `UpdateFileProcessor`, `CandidateExecutor` rethrow.
+- `AgentEnvironmentUnavailableException` (base of `ClaudeTokenUnavailableException`, `ModelGatewayUnavailableException`, `EgressUnavailableException`; catch the base): card stays,
+  claim released, run `ERROR`/`INFRASTRUCTURE`, `PollingRunner` error backoff, never Error transition or role fallback; step loop requeues; `MergeRunner` rethrows after cleanup.
 
 ### Claude CLI Subprocess Pattern
-The worker runs `claude` only inside the sandbox container: `docker run -i --rm … claude <flags>` from `DockerClaudeAgentExecutor` / `DockerClaudeQwenAgentExecutor` (no host `claude` executable, resolver or `ClaudeCli` config, P3-1b). The `docker` subprocess is started by `ProcessRunner`.
-- Remove `CLAUDECODE` env var from the `docker` subprocess environment or the CLI refuses to run as a subprocess
-- Prompts travel by stdin; no host command-line quoting concerns apply to the prompt
-
-**CLI flags (required for structured output):**
-- `--print` — non-interactive mode (prompt read from stdin)
-- `--verbose --output-format stream-json` — NDJSON output; `--verbose` required with `stream-json`
-- `--no-session-persistence` — prevents session reuse between runs
-- `--json-schema <minified-json>` — must be single-line (minified)
-- `--max-budget-usd` — cost control per invocation (preferred over `--max-turns`)
-- `--permission-mode bypassPermissions --tools <list> --allowedTools <list> --disallowedTools WebFetch WebSearch --strict-mcp-config` — headless execution with an explicit tool list (see Built-in tool allowlist); never `*`
-- Do NOT use `--max-turns` — causes premature termination before structured output
-
-**Prompt delivery:**
-- System prompt via `--append-system-prompt-file` (file path)
-- Task prompt piped via stdin (`RedirectStandardInput` + `StandardInput.WriteAsync`) — avoids Windows command-line length limits (~8,191 chars for cmd.exe)
-- `providerParams` per state (e.g., `{"effort": "max"}` → `--effort` flag)
-
-**Output parsing (NDJSON `ParseStreamOutput` → `ParseResult`):**
-- Stream may contain multiple `type: "result"` messages; parser finds the one with `structured_output`
-- Conversation log assembled from `type: "assistant"` messages (text content blocks)
-- Timeout: event-based capture (`OutputDataReceived`/`ErrorDataReceived`) for partial output on timeout
+`claude` runs only in the sandbox (`docker run -i --rm … claude <flags>`, `DockerClaudeAgentExecutor`/`DockerClaudeQwenAgentExecutor`, via `ProcessRunner`); no host CLI.
+- Strip `CLAUDECODE` from the `docker` env, else the CLI refuses to run as a subprocess.
+- Flags: `--print`, `--verbose --output-format stream-json` (verbose required), `--no-session-persistence`, `--json-schema <minified single-line>`, `--max-budget-usd`,
+  `--permission-mode bypassPermissions --tools L --allowedTools L --disallowedTools WebFetch WebSearch --strict-mcp-config` (never `*`). Never `--max-turns` (ends before structured output).
+- Prompts: system via `--append-system-prompt-file`; task via stdin (avoids cmd.exe ~8191-char limit); state `providerParams` `{"effort":"max"}` → `--effort`.
+- Output: `AgentOutputParser.ParseStreamOutput` takes the `type:"result"` message with `structured_output` (may be several); log = `assistant` text blocks;
+  event-based capture keeps partial output on timeout.
 
 ### Merge Resolution
-When a merge conflict is detected (via `MERGE_CONFLICT` transition), a `merge_resolver` agent (Sonnet 4.6) is invoked to resolve conflicts before retrying. Configured in `workflow.classic.json` under `mergeResolution`.
+`MERGE_CONFLICT` → `merge_resolver` (Sonnet 4.6) resolves, then retry. Config `mergeResolution {role, providerParams}` in both workflow files.
 
 ### System Merge (Approved → Done)
-The `Approved` state has `gateType: "system_merge"`. The system automatically merges the PR and moves the card to `Done`. On merge conflict, falls back to `Ready for Implementation`.
+`Approved` = `system_merge`: merge, move to `Done`. `MERGE_CONFLICT` → `Ready for Implementation` (classic), `Error` (steps).
 
 ### Estimation
-The design pipeline includes a calibration-based estimation step (step 4). Configuration in `workflow.classic.json`:
-```json
-"estimation": { "calibrationTicketId": "34", "calibrationSize": 1, "scale": [1, 2, 4, 8] }
-```
-- `estimator` role (haiku) sizes the ticket relative to a calibration ticket
-- On COMPLETE, the design state's transition uses array format with `setField` to write the estimate to the card's `estimate` column:
-  ```json
-  "COMPLETE": [{ "type": "moveToColumn", "value": "Designed" }, { "type": "setField", "field": "estimate", "value": "{{estimation}}" }]
-  ```
-- `AgentRunner` logs a warning when estimation is configured but no step returned a structured `estimate` field (the estimator agent may have described the estimate in `detail` text only)
-- `TransitionExecutor` validates that template variables are resolved before dispatching actions: if `{{...}}` patterns remain after substitution, the action is **skipped with a warning** instead of failing silently. Guard is active only when a `templateContext` is provided.
+Classic design step 4: `estimator` (haiku) sizes vs a calibration ticket; `"estimation": {"calibrationTicketId":"34","calibrationSize":1,"scale":[1,2,4,8]}`.
+COMPLETE = `[{moveToColumn Designed}, {setField estimate "{{estimation}}"}]`. `AgentRunner` warns if no step returned a structured `estimate`.
+`TransitionExecutor` (with a `templateContext`) skips an action with unresolved `{{...}}` + warning.
 
 ### Child Task Generation (Story → Task Decomposition)
-User stories can generate child task tickets via the `cardTypes` config:
-```json
-"cardTypes": { "story": { "name": "User Story", "allowedChildren": ["task"] }, "task": { "name": "Task", "allowedChildren": [] } }
-```
-
-**Card type = `board_card.card_type` column** (key from `cardTypes`; NULL = untyped, no `allowedChildren` restriction; explicit `task` parent refuses children, logged + `run` event outcome `warning`). No type labels or type-field/label-prefix settings. Route with a `field` filter on `type`. Validator: `label` filter/`addLabel`/`removeLabel` with `type:` value is an error; typed literals (`setField`/`setFields`/`clearField`/field filters on type/priority/estimate), `polling.priorityOrder` (`P[0-9]`) and type values (must be `cardTypes` keys after lower-casing) checked at load; `cardTypes` keys match the type regex. `UpdateFileProcessor` validates typed values before `CreateCardAsync`: invalid estimate/priority dropped with a warning; type lower-cased, unknown → default with a warning; front matter `estimate` → `FieldValues["estimate"]`. Human doc: `docs/CardTypesAndGeneration.md`.
-
-**Setting arbitrary project fields on generated children.** `GenerationConfig.SetFields` is a literal field→value map merged into `CreateCardRequest.FieldValues` after `CopyFields` (copied from parent) and the estimate. On key collision, `SetFields` wins. Typical use: drop the child directly into its initial pipeline stage — e.g. `"setFields": { "Activity": "Design" }`.
-
-**Pipeline flow for stories:**
-Backlog → Ready for Design → Designed → **Ready for Tasking** → Tasking → **Waiting for Tasks** → Done
-
-**Pipeline flow for tasks:**
-Ready for Design → Designed → Ready for Implementation → ... → Approved → Done
-
-**Tasking step** ("Ready for Tasking" state):
-- `generate_tasks` step uses `senior_engineer` role with `generate_children.md` prompt
-- `generationConfig` on the step: `targetType: "task"`, `targetColumn: "Ready for Design"`, `linkToParent: true`, `copyFields: ["priority"]`
-- Agent writes `new-{slug}.md` files to `.aiboard/updates/` with `estimate` in front matter (best-guess from scale [1, 2, 4, 8])
-- `UpdateFileProcessor` creates child tickets with type, parent link, target column, copied priority field, and estimate
-- Notification comments are skipped during structured generation (redundant with parent task list)
-- Story estimate set to sum of child estimates via `setField` transition action
-
-**Priority propagation:**
-`GenerationConfig.CopyFields` specifies fields to copy from parent to child. `UpdateFileProcessor` fetches the parent card's metadata and passes matching values via `CreateCardRequest.FieldValues`. Currently used to copy `priority` (read from the parent's column via `Metadata`).
-
-**Estimate rollup:**
-- `updateParentSum` transition action: finds the card's parent via `trackedInIssues` cross-refs, sums the specified field across all `sub_item` children, and sets the result on the parent card
-- Configured on "Ready for Design" COMPLETE transition (updates story estimate after each child's design refines its estimate) and on "Waiting for Tasks" COMPLETE transition (final sum when story completes)
-- No-op if card has no parent or cross-ref resolver is unavailable
-
-**Completion tracking (event-driven, not polled):**
-- "Waiting for Tasks" is a `holding` state — the poller ignores it entirely, avoiding deadlock
-- When a child task completes merge (Approved → Done), the `completeParentIfReady` transition action fires
-- It finds the parent via `trackedInIssues` cross-refs, fetches all siblings via `trackedIssues`, and checks terminal states
-- If all siblings are Done → transitions parent to Done via its COMPLETE transition target
-- If siblings are pending → writes a replace-keyed `completion_progress` event on the parent (one per card, moved to bottom). The all-complete event carries `data.final="true"`; `PgCardEvents` never replaces a final event with a non-final one (single conditional upsert, no lock), so a slow worker's stale "k/N" cannot undo the completion. `CompletionRunner` marks its all-done event final too.
-- `CompletionRunner` still exists for other `children_complete` use cases but is not used in the story-to-task flow
+`cardTypes`: `story {allowedChildren:[task]}`, `task {allowedChildren:[]}`. Human doc: `docs/CardTypesAndGeneration.md`.
+- Type = `board_card.card_type` (NULL = untyped, unrestricted). A `task` parent refuses children (log + `run` event `warning`). No type labels; route with a `field` filter on `type`.
+- Validator: `type:` in `label` filter/`addLabel`/`removeLabel` = error; at load: typed literals (setField/setFields/clearField/field filters on type/priority/estimate),
+  `polling.priorityOrder` `P[0-9]`, type values ∈ `cardTypes` keys (lower-cased); keys match the type regex.
+- `UpdateFileProcessor` before `CreateCardAsync`: bad estimate/priority dropped + warning; type lower-cased, unknown → default + warning; front matter `estimate` → `FieldValues["estimate"]`.
+- `GenerationConfig.CopyFields` (parent `Metadata` → child, e.g. `priority`), then estimate, then `SetFields` (literal map, wins on collision, e.g. `{"Activity":"Design"}`).
+- Tasking (`Ready for Tasking`, step `generate_tasks`, `senior_engineer`, `generate_children.md`): `generationConfig {targetType:task, targetColumn:"Ready for Design", linkToParent, copyFields:[priority]}`.
+  Agent writes `.aiboard/updates/new-{slug}.md` (front matter `estimate`); notification comments skipped; story estimate = sum via `setField`. Story then waits in `Waiting for Tasks`.
+- `updateParentSum`: parent via `trackedInIssues`, sums the field over `sub_item` children; no-op without parent/resolver. On `Ready for Design` and `Waiting for Tasks` COMPLETE.
+- Completion is event-driven: `Waiting for Tasks` is `holding` (poller ignores it). Child Approved → Done fires `completeParentIfReady`: siblings via `trackedIssues`;
+  all terminal → parent takes its COMPLETE target; else replace-keyed `completion_progress` event on the parent.
+- All-done event has `data.final="true"` (`CardEventData.Final`; also `CompletionRunner`); `PgCardEvents` never replaces final with non-final (one conditional upsert),
+  so a stale "k/N" cannot undo completion. `CompletionRunner` serves other `children_complete` uses, not this flow.
 
 ### Project key
-Run data is keyed by `board_project.project_id`. `ProjectKey` (`Clients/ProjectKey.cs`): `Id` (slug, validated by `TaskBoard.Board.ProjectSlug`), `ShortHash` (8 hex of SHA-256(Id); container names only), `LegacyHash` (8 hex of SHA-256(`db:{Id}`); `ContainerReaper` also matches it so pre-V37 workers' containers are reaped). Singleton from `DbBoard:Project` (`ProjectKey.FromOptions`, fail-fast naming the key). Tables `agent_run`, `step_result`, `card_dependency_wait` carry `project_id` (V37, leading PK/index column); `agent_run.project_id` FK → `board_project` `ON DELETE CASCADE`; `step_result` FK `(project_id, run_id)` cascades; deleting a project deletes its run history. Views project `project_id`; `PgRunStore`/`PgMetricsStore`/`PgDependencyWaitStore` filter on it (including run-id-keyed writes). Container names `{prefix}-{ShortHash}-{cardId}-{rand}`; `card_id` is globally unique, so the hash only scopes the B4 `ContainerReaper` to one project. Grafana filters every panel by its Project variable. Proof: `MetricsProjectSeparationTests`.
-
-
+`ProjectKey` (`Clients/ProjectKey.cs`, singleton, `ProjectKey.FromOptions` from `DbBoard:Project`, fail-fast naming the key):
+`Id` = slug (`TaskBoard.Board.ProjectSlug`); `ShortHash` = 8 hex SHA-256(Id), container names only; `LegacyHash` = 8 hex SHA-256(`db:{Id}`), also reaped by `ContainerReaper` (pre-V37 workers).
+- V37: `agent_run`, `step_result`, `card_dependency_wait` carry `project_id` (leading PK/index column); FK → `board_project` `ON DELETE CASCADE` (`step_result` via `(project_id, run_id)`).
+  Deleting a project deletes its run history. Views project it; `PgRunStore`/`PgMetricsStore`/`PgDependencyWaitStore` filter on it (writes too); Grafana Project variable.
+- Containers `{prefix}-{ShortHash}-{cardId}-{rand}`; `card_id` is global, so the hash only scopes `ContainerReaper`. Proof: `MetricsProjectSeparationTests`.
 
 ### Failure Classification
-`AgentRunner.ClassifyFailure(Exception)` maps executor-thrown exceptions to the `FailureReason` enum persisted to `agent_run.failure_reason`:
-- `TimeoutException` → `TIMEOUT`
-- `CliInfrastructureException` → `INFRASTRUCTURE` (subclass of `InvalidOperationException`; thrown by the three Docker executors when `IsDockerExitCode` holds: exit 125/126/127/137, a superset of the shell-level 126/127)
-- Everything else → `AGENT_ERROR`
-
-`RateLimitException` is handled in its own catch block (before `ClassifyFailure` is reached) and maps to `RATE_LIMIT`, because a rate-limited card stays in its column and runs again later. `ClaudeTokenUnavailableException` also has its own catch, recorded `INFRASTRUCTURE`, (see Secret handling).
+`AgentRunner.ClassifyFailure` → `agent_run.failure_reason`: `TimeoutException` → `TIMEOUT`; `CliInfrastructureException` (Docker executors, exit 125/126/127/137 = `IsDockerExitCode`)
+→ `INFRASTRUCTURE`; else `AGENT_ERROR`. Caught earlier: `RateLimitException` → `RATE_LIMIT` (card stays); `ResourceBusyException`, `AgentEnvironmentUnavailableException` → `INFRASTRUCTURE`.
 
 ### Rate Limiting
-- `CliRateLimitDetector` holds the per-CLI stderr pattern lists and a single `Matches(stderr, patterns)` helper (case-insensitive substring match). `ClaudePatterns` = "rate limit", "overloaded". `CodexDefaultPatterns` = "rate limit" / "rate-limit" / "rate_limit" / "ratelimit" / "too many requests" / "insufficient_quota" / "quota exceeded". Bare "429" is deliberately omitted (false-positive risk on numeric substrings).
-- `CliRateLimitDetector.IsClaudeRateLimited` (stderr) and `IsClaudeRateLimitedStdout` are used by the Docker Claude executors. `DockerCodexAgentExecutor.IsRateLimited` merges `CodexDefaultPatterns` with operator-supplied `DockerAgents:Codex:RateLimitPatterns`.
-- **Stdout NDJSON detection.** Claude CLI `--output-format stream-json` can emit rate limits as stdout events shaped like `{"type":"rate_limit_event","rate_limit_info":{"status":"rejected",...}}`. `AgentOutputParser.HasRejectedRateLimitEvent(stdout)` walks NDJSON and returns true for any `rate_limit_event` whose `rate_limit_info.status` is not `"allowed"`. Matching is type-discriminated; malformed lines are skipped. `CliRateLimitDetector.IsClaudeRateLimitedStdout(stdout)` wraps the helper, and both Claude-family executors (`DockerClaudeAgentExecutor`, `DockerClaudeQwenAgentExecutor`) check it on non-zero exits after Docker infra exit-code classification (125/126/127/137). Codex has no equivalent event shape.
-- All three executors throw `RateLimitException(RateLimitSource.AgentCli)` on: non-zero exit + matching stderr, OR non-zero exit + matching stdout `rate_limit_event`, OR exit 0 + empty stdout + matching stderr.
-- `AgentRunner` catches `RateLimitException`; the card stays in its column and runs again when the limit resets or on another worker.
-- `PollingRunner` never sleeps for a rate limit (P4-3): a usage limit holds the cards that need that provider (see Quota); a rate limit with no signal defers that card 5 min doubling to 30.
+- `CliRateLimitDetector` (case-insensitive substring): `ClaudePatterns` "rate limit", "overloaded"; `CodexDefaultPatterns` (+ `DockerAgents:Codex:RateLimitPatterns`); never bare "429".
+  `IsClaudeRateLimited` = `ClaudePatterns` OR `UsageLimitPatterns`.
+- Stdout: `AgentOutputParser.HasRejectedRateLimitEvent` = any `rate_limit_event` with `rate_limit_info.status` ≠ `allowed`; Claude-family only, on non-zero exit after Docker exit classification.
+- All three executors throw `RateLimitException(AgentCli)` on: exit ≠ 0 + stderr match, exit ≠ 0 + rejected event, exit 0 + empty stdout + stderr match.
+- Card stays in its column. `PollingRunner` never sleeps: a usage limit holds that provider's cards (Quota); no signal → defer the card 5 min doubling to 30.
 
 ### Codex Executor Defensive Diagnostics
-`DockerCodexAgentExecutor` is instrumented for loud failure and rich diagnostics. Silent text fallbacks are avoided. Tests: `DockerCodexAgentExecutorDiagnosticsTests`, `CodexOutputParserTests`.
-
-- **Startup**: no host `codex --version` probe (host executor removed, P3-1b). The CLI version is the one baked into the sandbox image; `CliVersionPolicy.KnownGood` is used by the parser corpus tests.
-- **Per-invocation Info logs**: combined prompt size (chars + KB), output schema size + SHA256 prefix (stable correlator), effective policy (`yolo`, `fullAuto`, `sandbox` values **plus source**: `providerParams`, `config`, `fullAuto/<src>` or `(none)`), full CLI command line.
-- **Sandbox flags** (`DockerCodexAgentExecutor.BuildCodexArgumentList`): `yolo` → `--yolo` only. Else explicit `sandbox` → `--sandbox <v>`; else `fullAuto=true` → `--sandbox workspace-write`. Never emits `--full-auto` (deprecated in codex-cli 0.128, rejected by 0.156; in `codex exec` it only meant workspace-write). `FullAuto` option/`fullAuto` param kept for config compatibility.
-- **Per-invocation warnings**: oversize prompt (>200 KB), `yolo` set with `fullAuto`/`sandbox` (redundant — yolo suppresses both).
-- **Stderr hint detection** (`DetectStderrFailureHint`) — substring matcher with an ordered signature table; categories: Auth (`OPENAI_API_KEY`, `not authenticated`, `invalid_api_key`, 401/403), Model (`model_not_found`, `unknown model`), VersionDrift (`unrecognized subcommand`, `unknown command`, `unexpected argument`), Schema (`schema validation`), Sandbox (`sandbox policy`), Quota (`insufficient_quota`), Network (`Failed to connect`, `timed out`). First match wins. Hint is logged at Error and also prepended to the thrown exception's `Message` as `[Hint] Category: …`.
-- **Loud-failure policy — no structured_output**: when the NDJSON stream contains no `structured_output` event, the executor does NOT fall back to text-keyword scanning of raw stdout. It only accepts a backward-compat single-document JSON with `structured_output` at the top. Anything else throws `InvalidOperationException` with a diagnostic block (first 3 + last 3 stdout lines, line counts, stderr head, detected hint). This prevents the classic silent failure where "COMPLETE" appears in prompt-echo and the card is wrongly moved to Done.
-- **Stream health warnings**: `ParseStreamOutput` tracks unknown top-level event types (anything outside `thread.started`, `turn.started|completed`, `item.started|completed|updated`, `response.started|completed`, `assistant`, `user`, `system`) and logs a single end-of-parse warning with counts — signals CLI-version drift. Also warns when ≥10% of non-empty NDJSON lines are malformed (min 2) and when any event with `"error"` in its type is seen.
-- **Exception-message stderr cap:** thrown exception messages include up to 4000 stderr chars; Error logs include up to 10000 stderr chars.
+`DockerCodexAgentExecutor` fails loudly. Tests: `DockerCodexAgentExecutorDiagnosticsTests`, `CodexOutputParserTests`.
+- No version probe (image's CLI; `CliVersionPolicy.KnownGood` for parser corpus tests). Info per call: prompt size, schema size + SHA256 prefix, effective policy + source, command line.
+- Flags (`BuildCodexArgumentList`): `yolo` → `--yolo` only; else `sandbox` → `--sandbox <v>`; else `fullAuto` → `--sandbox workspace-write`. Never `--full-auto` (codex 0.156 rejects it).
+- Warnings: prompt > 200 KB; `yolo` with `fullAuto`/`sandbox`.
+- Hints: `CliFailureHintDetector.Detect(stderr, CodexSignatures)` (first match: Auth, Model, VersionDrift, Schema, Sandbox, Quota, Network); Error log + `[Hint] Category: …` in the exception.
+- No `structured_output` (NDJSON event or final `agent_message` JSON, `CodexOutputParser.Parse`) and no single-document JSON with it → `InvalidOperationException` + diagnostic.
+  Never keyword-scans stdout ("COMPLETE" in a prompt echo must not move a card).
+- Warnings: event types outside `CodexOutputParser.KnownEventTypes` (version drift), ≥10% malformed lines (min 2), event types containing "error". Stderr cap: 4000 in exceptions, 10000 in logs.
 
 ### ProcessRunnerDelegate (test seam)
-All three Docker executors (`DockerClaudeAgentExecutor`, `DockerCodexAgentExecutor`, `DockerClaudeQwenAgentExecutor`) accept an optional `ProcessRunnerDelegate` constructor parameter that defaults to the static `ProcessRunner.RunProcessAsync`. Tests pass a custom delegate to replay prerecorded `(exitCode, stdout, stderr)` without launching a real subprocess. `AgentExecutorContractTests` (abstract base in `lambda/tests/…/Clients/AgentExecutorContractTests.cs`) defines the shared scenario set every executor must satisfy; per-executor subclasses supply provider-specific stdout shapes (Claude/Docker-Claude use `{"type":"result","structured_output":{…}}`; Codex uses `{"type":"turn.completed","structured_output":{…}}`).
+Docker executors take optional `ProcessRunnerDelegate` (default `ProcessRunner.RunProcessAsync`) to replay `(exitCode, stdout, stderr)`.
+`AgentExecutorContractTests` (abstract, `lambda/tests/TaskBoard.Worker.Tests/Clients/`) = shared scenarios; subclasses supply stdout (Claude `result`, Codex `turn.completed`).
 
 ### Inactivity Timer
-Per-process stuck detection is layered on top of the hard wall-clock cap. `ProcessRunner.RunProcessAsync` accepts optional `int? inactivityTimeoutSeconds`. When set, a background monitor tracks the most recent stdout/stderr line via `Interlocked.Exchange` and polls every `max(1, min(30, threshold/4))` seconds. If the gap exceeds the threshold while the process is running, it cancels a scoped linked token and converts the resulting `OperationCanceledException` into `InactivityTimeoutException : TimeoutException`. Existing Docker cleanup paths, `AgentRunner.ClassifyFailure`, and candidate retry-on-timeout handling consume it as `TimeoutException`. `InactivityTimeoutSeconds = null` disables the check. Defaults: `TimeoutSeconds=7200`, `InactivityTimeoutSeconds=1200` on `DockerAgentOptionsBase`, `ClaudeCliLlmOptions`, and `CodexCliLlmOptions`.
+`ProcessRunner.RunProcessAsync(…, inactivityTimeoutSeconds)`: no stdout/stderr line for the threshold (checked every `max(1, min(30, t/4))` s)
+→ `InactivityTimeoutException : TimeoutException` (handled as a timeout everywhere). `DockerAgentOptionsBase`: `TimeoutSeconds` 7200 (hard cap), `InactivityTimeoutSeconds` 1200 (null = off).
 
 ### Two-Phase Graceful Shutdown
-Applies to `--mode polling` (not agent mode — single card, exits naturally).
+Polling mode. `ShutdownCoordinator` (singleton): `RequestShutdown()` (true only on first call; cancels `IdleToken`), `IsShutdownRequested` (checked before claiming), `IdleToken` (idle/backoff waits only).
+- First Ctrl+C → "Shutdown requested — finishing current work before exiting. Press Ctrl+C again to force quit immediately."; second → `cts.Cancel()` + "Force shutdown initiated."
+- `AgentRunner` before step 2+: if requested, `commit_and_push` states commit + push partial work (best-effort, failures warned); card stays; returns `COMPLETE`.
 
-**`ShutdownCoordinator`** — thread-safe singleton injected into `Program.cs`, `PollingRunner`, and `AgentRunner`:
-- `RequestShutdown()` — sets flag via `Interlocked.CompareExchange`; returns `true` only on first call; also cancels `IdleToken`
-- `IsShutdownRequested` — read by runner loops before claiming new work
-- `IdleToken` — `CancellationToken` cancelled on first Ctrl+C; used only for idle/backoff delays (not agent work)
-- `Dispose()` — disposes internal `CancellationTokenSource`
+### Quota
+P4-3, V44; plan docs/plans/P4-3-quota.md; human doc docs/WebBoard.md → quota. Selection input and display only: never writes claim columns, never extends a lease, not read by `ClaimFence`.
+- Signal `RateLimitSignal(Family, ResetsAt?, LimitType?, Source, Evidence?)` on `RateLimitException.Signal`, only from a `rejected` `rate_limit_event`
+  (`AgentOutputParser.ParseRateLimit`: `resetsAt` s or ms, kept if now < t ≤ now+8 d; `rateLimitType` `[a-z0-9_]{1,32}`) or `CliRateLimitDetector.UsageLimitPatterns` text.
+  No signal: "overloaded", plain 429, `allowed_warning`, gateway errors (never a `RateLimitException`), Docker exits, Qwen.
+  Account = label `Quota:ClaudeAccount|CodexAccount` (defaults `claude:subscription`, `codex:default`); no credential file read.
+- `harness_quota(provider, account_key)` (not project-scoped; `PgHarnessQuota`): `out_since_utc` = episode, `resets_at_utc`,
+  `next_probe_utc` (never past: reset+60 s, else 30 min doubling to 4 h; failed probe takes the later; `QuotaMarkRule`), `probe_until_utc` = the one probe slot, `probe_count` (kept 10 min after clear).
+  - Status (DB clock): Out; ProbeFree (primary runs as the probe); ProbeTaken (= Out).
+  - Ops `MarkOut`, `Clear(account, episode?)`, `TryTakeProbe`, `ExtendProbe` (held slot only), `ReleaseProbe`, `TryNow` (saves `next_probe_utc` in `try_now_prev_probe_utc`; failure restores it, keeps `probe_count`).
+  - Clear only on outcome ≠ ERROR (gateway 403/404 are in-band ERROR); ERROR only releases a held slot. Probe lease = executor `TimeoutSeconds` + 10 min.
+  - Triggers notify `aiboard_board` + `aiboard_ui` `{project} 0 Q` for every project.
+- Worker: `QuotaTrackingExecutor` wraps Claude/Codex executors (stub mode too): signal → `MarkOut`, result → `Clear`, probe keeps its slot (`QuotaProbeScope`); store errors never fail a run.
+  `QuotaGateService : IQuotaGate`: per-cycle snapshot + owner decisions; `QuotaGate.Evaluate(QuotaSpecs.For(config,state), snapshot, decision, columnEntered)`,
+  same pure rule in the API (`WorkflowColumns`; parity fixture `lambda/tests/fixtures/quota-parity.workflow.json`).
+  `PollingRunner`: skips held cards, takes probe slots after selection; on `RateLimitException` held → nothing, else defer card (signal: one safety poll; none: 5 min doubling to 30); idle wait cut at next probe.
+- Holds: Out/ProbeTaken hold under `wait`/`ask`; `substitute` runs its fallback; ProbeFree runs the primary under any policy.
+  - `CanSubstitute` = every role of the state on the out family has a fallback on another unblocked family (or local model); `ask` asks only then.
+  - Slots/candidates held only when every candidate's family is out (`QuotaRoleSpec.QuotaFree`, e.g. Qwen, = never held).
+  - Role `Use`: `main`; `evaluator` (holds the card, not swapped by a plan, falls back itself under `substitute` in `CandidateExecutor`; `ask` refused);
+    `merge` (never held or swapped; only `wait` allowed).
+  - A run holding its probe slot sees ProbeFree (`QuotaSnapshot.WithProbeHeld`): `substitute` roles probe; a probe never consumes a decision.
+- Policy `WorkflowRole.OnQuotaOut` `wait|ask|substitute`; `substitute` adds `RATE_LIMIT` to `fallbackOn` (default lacks it).
+  Validator errors: explicit `RATE_LIMIT` in `fallbackOn`; `ask|substitute` without a fallback on another provider; `substitute` on slot/candidate roles.
+  Every fallback writes `run` event `outcome=substituted`, `data {role, from, to, reason: policy|owner|failure}`.
+- `QuotaGateService.PlanRunAsync` (run start, under claim) → `QuotaRunPlan` (AsyncLocal) of effective roles (fallback provider/model, `SubstitutedParams`);
+  `AgentRunner` (main, gate, optional) and `StepLoopRunner` use `plan.Effective`, so rerun hash and `step_result.provider` follow the substitute.
+  `card_quota_decision` row: valid for its episode, state name and column entry; supersedes earlier unconsumed rows; consumed by a statement joined to the live claim token,
+  `claimed_column = column_name` and same `column_entered_utc`.
+- API: `card.wait` (`WaitDto`, `BoardApi.WaitsAsync`, `BoardApi.Quota.cs`; non-working card in a column of one agent_run/step_loop state).
+  `POST …/cards/{id}/quota-decision {choice: wait|substitute|try_now, episode}`: card `FOR UPDATE`; 409 working/stale episode/cleared; 400 no alternative; `run` event `outcome=quota_decision`, no comment.
+  Live flag `change.quota`. UI: `laneOf` (wait → queued, ask → you), `waitTag`, `QuotaDecision` (`Quota.tsx`); refresh on `quota` and at `nextTryAt`+2 s.
 
-**Two-phase Ctrl+C (in `Program.cs`):**
-1. First Ctrl+C → `coordinator.RequestShutdown()` + log "Shutdown requested — finishing current work, press Ctrl+C again to force quit"
-2. Second Ctrl+C → `cts.Cancel()` (hard cancel, existing behavior) + log "Force shutdown initiated."
-
-**Runner loop behaviour:**
-- `PollingRunner`: loop condition checks `!shutdownCoordinator.IsShutdownRequested`; idle/backoff delays use a linked token (main token + `IdleToken`) so they abort immediately on first Ctrl+C
-
-**`AgentRunner` inter-step check (`stepIndex > 0` guard):**
-- Before each step after the first, checks `IsShutdownRequested`
-- If set: for `commit_and_push` stages — commits and pushes partial work (best-effort, failure is logged as warning); for all stages — the card stays in its column so it can be re-processed; returns `AgentOutcome.COMPLETE` (controlled interruption, not a failure)
-- Nested try/catch isolates push failure (inner) → commit failure (outer); either failure still returns COMPLETE
-
-**Quota (P4-3, V44; plan docs/plans/P4-3-quota.md, human doc docs/WebBoard.md → quota).** Quota is selection input and display only: it never writes a claim column, never extends a lease and is not read by `ClaimFence`.
-- Signals: `RateLimitSignal(Family, ResetsAt?, LimitType?, Source, Evidence?)` on `RateLimitException.Signal`. Only a `rejected` `rate_limit_event` (`AgentOutputParser.ParseRateLimit`: `resetsAt` unix seconds or ms, kept only when now < t ≤ now+8 d; `rateLimitType` `[a-z0-9_]{1,32}`) or usage-limit text (`CliRateLimitDetector.UsageLimitPatterns`) yields one. "overloaded", a plain 429, `allowed_warning`-style statuses, gateway errors (`aiboard_gateway`, never a `RateLimitException`), Docker exit codes: no signal. Qwen: none. Account = config label `Quota:ClaudeAccount|CodexAccount` (defaults `claude:subscription`, `codex:default`); no credential file is read.
-- Store (`TaskBoard.Board.Quota`): `harness_quota(provider, account_key)` (not project-scoped): `out_since_utc` = episode, `resets_at_utc`, `next_probe_utc` (never past: reset+60 s, else 30 min doubling to 4 h; a failed probe takes the later; `QuotaMarkRule`), `probe_until_utc` = the one probe slot, `probe_count` (kept 10 min after a clear). Status by DB clock: Out (before next probe), ProbeFree (primary runs: it is the probe), ProbeTaken (like Out). `PgHarnessQuota.MarkOut|Clear(account, episode?)|TryTakeProbe|ExtendProbe (only a slot still held)|ReleaseProbe|TryNow` (Try now saves the old `next_probe_utc` in `try_now_prev_probe_utc`; a failed Try-now probe restores it and leaves `probe_count`). The executor wrapper clears only on a result whose outcome is not ERROR (a gateway 403/404 comes back in-band as ERROR); an ERROR only releases a held slot. Probe lease = the executor's `TimeoutSeconds` + 10 min. Triggers notify `aiboard_board` and `aiboard_ui` `{project} 0 Q` for every project (INSERT, DELETE, UPDATE with a relevant change).
-- Worker: `QuotaTrackingExecutor` wraps the Claude/Codex executor per family in the resolver (stub mode too): signal → `MarkOut`, result → `Clear`, probe run → keeps the slot (`QuotaProbeScope` AsyncLocal set by the poller), never fails a run on a store error. `IQuotaGate`/`QuotaGateService`: per cycle snapshot + latest owner decisions; `Evaluate(card,state)` = `QuotaGate.Evaluate(QuotaSpecs.For(config,state), snapshot, decision, columnEntered)` (same pure rule in the API: `WorkflowColumns` builds the same spec from JSON; parity fixture `lambda/tests/fixtures/quota-parity.workflow.json`). `PollingRunner`: held cards are skipped, probe slots taken after selection, `RateLimitException` never sleeps the worker: held → nothing, else the card is deferred (signal: one safety poll; no signal: 5 min doubling to 30 per card); idle wait cut at the next probe.
-- Hold table: Out/ProbeTaken hold (`wait`, `ask`; `substitute` runs its fallback); ProbeFree runs the primary for any policy. `CanSubstitute` = every role of the state on the out family has a fallback on another, unblocked family (or a local model); `ask` asks only then. Slots/candidates: held only when every candidate's family is out (a candidate on a quota-free provider, e.g. Qwen, means never held; `QuotaRoleSpec.QuotaFree`); `substitute` refused there by the validator. Role `Use`: `main`; `evaluator` (holds the card, never swapped by a plan, falls back by itself under `substitute` in `CandidateExecutor` and writes the same `substituted` event; `ask` refused); `merge` (the merge resolver is never held or swapped: it is needed only on a conflict; any policy but `wait` refused). A run holding its own probe slot sees that family as ProbeFree (`QuotaSnapshot.WithProbeHeld`), so a `substitute` role probes and a probe never consumes a decision.
-- Policy: `WorkflowRole.OnQuotaOut` `wait|ask|substitute`. `RoleInvoker` default `fallbackOn` has no `RATE_LIMIT`; `substitute` adds it. Validator errors: explicit `RATE_LIMIT` in `fallbackOn`, `ask|substitute` without a fallback on another provider, `substitute` on slot/candidate roles. Every fallback writes a `run` event (`outcome=substituted`, `data {role, from, to, reason: policy|owner|failure}`).
-- Substitution: `QuotaGateService.PlanRunAsync` (at run start, under the claim) builds `QuotaRunPlan` (AsyncLocal): effective `WorkflowRole`s (fallback's provider/model, later fallbacks, `SubstitutedParams`); `AgentRunner` (main step, gate, optional) and `StepLoopRunner` use `plan.Effective`, so the rerun hash and `step_result.provider` follow the substitute. The owner's decision row (`card_quota_decision`: valid for its episode, state name and column entry; a new row supersedes the card's earlier unconsumed ones) is consumed by a statement joined to the live claim token, `claimed_column = column_name` and the same `column_entered_utc`.
-- API: `card.wait` (`WaitDto`, computed by `BoardApi.QuotaWaitsAsync`; only for a non-working card in a column that maps to one agent_run/step_loop state); `POST …/cards/{id}/quota-decision {choice: wait|substitute|try_now, episode}` (card row `FOR UPDATE`, 409 working/stale episode/quota cleared, 400 no alternative; history `run` event `outcome=quota_decision`, no comment). Live: `change.quota` flag. UI: `laneOf` (wait → queued, ask → you), `waitTag`, `QuotaDecision` (`Quota.tsx`), App/Ticket refresh on `quota` and at `nextTryAt`+2 s.
-
-**Resource leases (P4-4, V46; plan docs/plans/P4-4-resource-leases.md, D27; human doc docs/WebBoard.md → Caps on how many agents run at once, Agent.md §10.3).** Built: slices 1 to 5. A lease never touches the card claim and is never read by `ClaimFence`.
-- Selection (slice 3): `ResourceSelectionGate : ISelectionGate`, third in `SelectionGates` (capability, quota, resource; added in Program.cs only in agent/polling). `ResourceSpecs.FirstCall(config, state)` = providers of the state's first executor call (first slot's candidates, else the first step's role; none for non-agent states); `ResourceWait.Evaluate(firstCall, namesFor, usage)` (pure, `TaskBoard.Board.Resources`): held only when EVERY alternative needs a full or outside-used resource; `ResourceMapping.For(provider, accounts)` (claude/codex family → account label, qwen → `local-llm`). Gate: one `PeekAsync` of all plan resources per cycle (keeps the last view on failure), `NextWake` 30 s while any card is held; `vram>=N` (from `CapabilitySpecs`) holds while `GpuSignalPublisher.LastFreeMiB` < N GB; the publisher is refreshed (async, cached) only after a card needing a gated resource or vram was seen. The poller's hold logging and probe-slot release are P4-2/P4-3's; `PollingRunner` also handles `ResourceBusyException` (defer 10 s).
-- API/UI (slice 5): `card.wait` reason `resource` (`WaitDto.Resource = ResourceWaitDto{resource, display, held, capacity, external, externalReason, externalDetail, heldBy[{cardId,title}] ≤3 same project, otherHolders}`), computed in `BoardApi.WaitsAsync` last (capability, quota, resource; only with a running worker) from `PgResourceReader.LoadAsync(project)` → `ResourceSnapshot` (global counts, host usage by `UsageFor(host)`, titles only for the asking project) and `PgWorkers.LiveWorkersAsync` (host + capabilities in one read); a per-host resource holds only if EVERY host of a worker that passed the capability and quota checks for the card is blocked, and only when every such worker advertises the `resource-leases` capability (`ResourceMapping.LeasesFlag`; set by `CapabilityProbe` for a real Docker worker, absent on the stub and on older builds, which take no leases) (worker names and cards of other projects are never selected). `WorkflowStateInfo.FirstCall` is the JSON twin of `ResourceSpecs.FirstCall` (parity test on `fixtures/capability-parity.workflow.json`). `GET /workers` gains `resources[{id(canonical lease key: g|name or h|len|name|host, unique),name(title),scope,host,capacity,held,holders[{worker,cardId,cardTitle}],external{reason,detail}}]` (global once, per-host once per machine). `WorkerSession` host = `Worker:Host` (default machine name). Web: `ResourceWait` type, `resourceTag`/`resourcePhrase` (`board.ts`), `ResourceWaitNote` (`WaitNote.tsx`, holder links), `SharedResources` (`Workers.tsx`), workers resource reloads on the `quota` live flag (`Q`). Playwright `resources.spec.ts`; API `ResourceApiTests`.
-- Tables: `resource(name PK, kind, scope global|host, capacity 1..64, providers[], updated_by, updated_at_utc)`; `resource_lease(lease_id, resource_key, resource_name FK→resource cascade, project_id, card_id, claim_token, holder, worker_id, host, acquired_at_utc, expires_at_utc)` with NO foreign key to card, project or worker (acquire never blocks behind their locks; deleting a worker row frees nothing); `resource_external(resource_key PK, until_utc, reason, detail, updated_by)` = outside use, per key. `holder` TEXT NOT NULL = the credential of one acquisition. `resource_key` is unambiguous (`ResourceKeys.For`): `g|{name}` for a global resource, `h|{UTF-8 byte length of name}|{name}|{host}` for a per-host one (SQL builds it with `octet_length`; `ResourceKeys.TryParseHost` reads it back), so no label or host name can make two resources share a key. A lease counts while `expires_at_utc > clock_timestamp()` (DB clock); expired rows are cleaned at startup (>1 h old), never needed for correctness. Triggers: lease INSERT → `aiboard_ui` `{project} 0 Q` for every project; lease DELETE, `resource` INSERT/DELETE/capacity UPDATE and `resource_external` INSERT/DELETE/reason-or-detail change/re-mark-after-expiry → `Q` plus `aiboard_board` (wakes workers); renewals and mark extensions are silent.
-- `IResourceStore` (`TaskBoard.Board/Resources`, `PgResourceStore`): `UpsertAsync` (explicit `Resources:*` capacity overwrites and reports the previous value/writer; a default or legacy value only creates the row), `TryAcquireAsync(names, LeaseOwner(project, card, claimToken, workerId, host), ttl)` = one transaction: `SELECT … FROM resource WHERE name = ANY ORDER BY name FOR UPDATE` (the only lock), plain-read check of the card's live claim (else `ClaimLostException`), per resource in name order the outside-use mark then the live count, all free → one lease row each, else nothing and the first `ResourceBlock`; unregistered name = `InvalidOperationException`. `TryAcquireAsync` returns `LeaseHandle(id, holder)` per lease; `RenewAsync(handles, ttl)` = one `UPDATE … FROM unnest(ids, holders) WHERE holder matches AND expires > now() AND EXISTS (plain read of the card's live claim with the lease's token) RETURNING` (never revives, and a worker whose claim is lost cannot keep a slot; no card row lock), `ReleaseAsync(handles)` deletes by id + holder only (works after the claim ran out; another holder's credential frees nothing), `PeekAsync(names, host)`, `SetExternalAsync/ClearExternalAsync`, `CleanupAsync`. Lock order: card row first elsewhere; here resource rows in name order only.
-- Config (`ResourceConfig.Resolve`, worker only; `Resources:*` is refused in a tracked `.aiboard/appsettings.json` by the `ConfigLayerGuard` allowlist): `Resources:{Claude,Codex,LocalLlm,Gpu}:Capacity` 1..64 (defaults 2, 1, 1, 1), `Resources:WaitSeconds` 1..3600 (30), `Resources:Gpu:BusyUtilizationPercent` 1..100 (25), `Worker:Host` (default machine name; names the host in keys). Resource name = the quota account label (`QuotaAccounts.For`, default `claude:subscription`, `codex:default`; not `gpu`/`local-llm`). Providers: both Claude keys → Claude login, `docker-codex` → Codex login, `docker-claude-qwen` → `local-llm` (registered when Qwen is referenced or declared; `gpu` likewise, no provider yet). Legacy `ResourcePool:Pools|ProviderResources` read as a deprecated alias that never overwrites an existing row (`CapacityIsExplicit` false; pool = resource of that name, `local-llm`/`gpu` per host, else custom global; warning per key; same resource also in `Resources:*` = error; removed-provider error 9c unchanged). Startup (agent/polling, after the worker registration): upsert, warning with both numbers when an explicit capacity changed a row. `WorkflowConfigValidator.Audit(config, capacities)` warns when same-login candidates of a slot exceed the cap.
-- `ResourceLeasingExecutor(inner, provider, resources, ResourceLeaseContext)`, wired by `ResourceLeasing.Wrap` in the resolver factory: leases INSIDE, `QuotaTrackingExecutor` OUTSIDE (a probe keeps its probe slot while it waits; probe lease = executor timeout + `Resources:WaitSeconds` + 10 min, `ResourceLeasing.ProbeLease`). Built only where `ResourceConfig.TakesLeases(mode, dockerMode)`: an agent or polling process in a real Docker executor mode. Stub mode registers no resource store, takes no lease, upserts no rows and has no resource gate (M5). Per call: no `ClaimFence` for the card (`ClaimFence.For(TargetCardId)`) = `InvalidOperationException` (fail closed; `AllowUnfenced` test seam); loop `TryAcquireAsync` every `PollEvery` (2 s); a run's FIRST acquisition throws `ResourceBusyException` (`AgentEnvironmentUnavailableException`) after `FirstWait`, but only while `ClaimFence.ResourceAcquired` is false (set by any call of the run: siblings, step 2, gate, evaluator wait unbounded until cancelled, H1); lease TTL = claim lease + 30 s (`ResourceLeaseTiming.ForClaimLease`), released in `finally` (3 s, failure logged, expires alone). `ResourceLeaseKeeper` (one loop per process while anything is tracked): one `RenewAsync` for all held ids every claim lease / 3 (40 s), retried each second on failure; per call a confirmed-end clock (`startedAt` = timestamp before the acquire was sent), no confirmation before TTL − margin (15 s, ≤ ¼ lease) or a lease missing from a result → cancels the call → `ResourceLeaseLostException` (environment exception: card stays, poller backs off).
-- Busy handling: `AgentRunner` catches `ResourceBusyException` before the generic environment catch: no worktree removal, no error log, run closed `ERROR`/`INFRASTRUCTURE` (never `RATE_LIMIT`: that would look like quota); never a role fallback, a substitution or a quota mark; `StepLoopRunner` requeues the attempt; `PollingRunner` catches it next to `RateLimitException`: defers THAT card `ResourceBusyDeferral` (10 s), no error count, no backoff sleep.
-- GPU signal (`Clients/GpuSignal.cs`, read-only, passive): `GpuSignalPublisher.RefreshAsync` (called by the decorator before each acquire attempt of a call needing `gpu` or `local-llm`; cached 5 s; never on a timer or during a run): hold file (`AIBOARD_GPU_HOLD_FILE`, default `~/.aiboard/gpu-hold`; exists = held, first line ≤ 80 chars control-stripped = detail; a folder or unreadable file = held) else 3 `IGpuUsageReader` samples (`NvidiaSmiReader`: fixed args `--query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits`, no shell, 5 s; missing tool or bad output = unknown = not busy, one log line) → `GpuBusyRule` (mean ≥ threshold AND no live lease on `gpu`/`local-llm` on this host AND not within 10 s of this process's own lease end). Busy → `resource_external` on `gpu@host` and `local-llm@host` for 30 s (rewritten under 10 s left, only on change), quiet → cleared. A run holding a lease is never cancelled by it. The type depends only on the store, a reader, options and a logger; `ResourceGpuGuardTests` fails on any container-tool, network-client or model-server reference in the file. Gap: another worker on the same host ending its own lease is not seen by the 10 s grace (self-corrects on the next sample).
-- Proof: `ResourceStoreTests` (scratch DB: 20 racing acquirers from two stores, all-or-nothing, expiry never revived, stale claim, host scope, worker delete frees nothing, lock order vs card lock/delete/project delete, notifications), `ResourceLeasingExecutorTests`, `GpuSignalTests`, `ResourceGpuGuardTests`, `ResourceConfigTests`, `ResourceKillProofTests` (real `TaskBoard.ResourceHolder` process killed with `Kill(entireProcessTree)`: slot frees at TTL; killed while waiting leaves no row), `StepLoopRunnerTests` (attempt takes the lease; full cap requeues), `CandidateExecutorFlowTests` (local-llm serialises; 3 candidates under cap 2).
-
+### Resource leases
+P4-4, V46, D27; plan docs/plans/P4-4-resource-leases.md; human doc docs/WebBoard.md → Caps on how many agents run at once, Agent.md §10.3. Never touches the card claim; not read by `ClaimFence`.
+- Selection: `ResourceSelectionGate`, third `ISelectionGate` (capability, quota, resource; agent/polling only). `ResourceSpecs.FirstCall` = providers of the state's first call
+  (first slot's candidates, else first step's role). `ResourceWait.Evaluate` (pure, `TaskBoard.Board.Resources`): held only when EVERY alternative needs a full or outside-used resource.
+  `ResourceMapping.For`: claude/codex → account label, qwen → `local-llm`. One `PeekAsync` per cycle (last view kept on failure); `NextWake` 30 s while held.
+  `vram>=N` holds while `GpuSignalPublisher.LastFreeMiB` < N GB (refreshed only after a card needing a gated resource or vram was seen).
+- API: `card.wait` reason `resource` → `ResourceWaitDto{resource, display, held, capacity, external, externalReason, externalDetail, heldBy[{cardId,title}] ≤3 same project, otherHolders}`,
+  computed last in `BoardApi.WaitsAsync` (only with a running worker) from `PgResourceReader.LoadAsync` + `PgWorkers.LiveWorkersAsync`.
+  - Per-host resource holds only if EVERY host of a worker passing capability + quota is blocked, and every such worker advertises `resource-leases`
+    (`ResourceMapping.LeasesFlag`, set by `CapabilityProbe` for real Docker workers; stub/older builds take no leases). Other projects' names and cards never exposed.
+  - `WorkflowStateInfo.FirstCall` = JSON twin (parity `fixtures/capability-parity.workflow.json`).
+  - `GET /workers` adds `resources[{id (canonical lease key), name, scope, host, capacity, held, holders[{worker,cardId,cardTitle}], external{reason,detail}}]`.
+  - UI: `resourceTag`/`resourcePhrase` (`board.ts`), `ResourceWaitNote` (`WaitNote.tsx`), `SharedResources` (`Workers.tsx`), reload on `quota` flag. Tests `resources.spec.ts`, `ResourceApiTests`.
+- Tables: `resource(name PK, kind, scope global|host, capacity 1..64, providers[], updated_by, updated_at_utc)`;
+  `resource_lease(lease_id, resource_key, resource_name FK cascade, project_id, card_id, claim_token, holder, worker_id, host, acquired_at_utc, expires_at_utc)`,
+  NO FK to card/project/worker (acquire never waits on their locks; deleting a worker frees nothing), `holder` = credential of one acquisition;
+  `resource_external(resource_key PK, until_utc, reason, detail, updated_by)` = outside use.
+  - Key (`ResourceKeys.For`/`TryParseHost`): `g|{name}`, or `h|{UTF-8 byte length}|{name}|{host}` (SQL `octet_length`); no two resources share a key.
+  - Lease counts while `expires_at_utc > clock_timestamp()`; startup deletes rows expired >1 h (hygiene only).
+  - Triggers: lease INSERT → `aiboard_ui` `Q` (all projects); lease DELETE, resource insert/delete/capacity change, external insert/delete/reason-detail change/re-mark → `Q` + `aiboard_board`;
+    renewals and mark extensions silent.
+- `IResourceStore`/`PgResourceStore`: `UpsertAsync` (explicit capacity overwrites, reports previous; default/legacy only creates);
+  `TryAcquireAsync(names, LeaseOwner(project, card, claimToken, workerId, host), ttl)`, one tx: resource rows `FOR UPDATE` in name order (the only lock),
+  plain read of the card's live claim (else `ClaimLostException`), per resource outside mark then live count; all free → `LeaseHandle(id, holder)` each, else nothing + first `ResourceBlock`;
+  unregistered name → `InvalidOperationException`. `RenewAsync`: by id + holder, `expires > now()`, card claim still live with the lease token; never revives, no card row lock.
+  `ReleaseAsync`: by id + holder only (works after the claim ended). Also `PeekAsync`, `Set/ClearExternalAsync`, `CleanupAsync`. Lock order: card row first elsewhere; resource rows in name order here.
+- Config (`ResourceConfig.Resolve`, worker only; `ConfigLayerGuard` refuses `Resources:*` in tracked `.aiboard/appsettings.json`):
+  `Resources:{Claude,Codex,LocalLlm,Gpu}:Capacity` 1..64 (2, 1, 1, 1), `Resources:WaitSeconds` 1..3600 (30), `Resources:Gpu:BusyUtilizationPercent` 1..100 (25), `Worker:Host` (machine name).
+  - Name = quota account label (`QuotaAccounts.For`); Claude keys → Claude login, `docker-codex` → Codex login, `docker-claude-qwen` → `local-llm` (per host; registered when Qwen referenced/declared; `gpu` likewise).
+  - Legacy `ResourcePool:Pools|ProviderResources` = deprecated alias, never overwrites (`CapacityIsExplicit` false), warning per key; same resource in both = error.
+  - Startup (agent/polling, after worker registration): upsert; warning when an explicit capacity changed a row. `WorkflowConfigValidator.Audit(config, capacities)` warns when a slot's same-login candidates exceed the cap.
+- `ResourceLeasingExecutor` (`ResourceLeasing.Wrap`): leases INSIDE `QuotaTrackingExecutor` (probe keeps its slot while waiting; `ResourceLeasing.ProbeLease` = timeout + WaitSeconds + 10 min).
+  Only when `ResourceConfig.TakesLeases` (agent/polling, real Docker mode); stub mode: no store, leases, rows or gate.
+  - No `ClaimFence.For(TargetCardId)` → `InvalidOperationException` (fail closed; `AllowUnfenced` seam). Retry acquire every 2 s.
+  - Run's FIRST acquisition throws `ResourceBusyException` (`AgentEnvironmentUnavailableException`) after `Resources:WaitSeconds`; once `ClaimFence.ResourceAcquired`, later calls wait until cancelled.
+  - TTL = claim lease + 30 s (`ResourceLeaseTiming.ForClaimLease`); release in `finally` (3 s; failure logged, lease expires).
+  - `ResourceLeaseKeeper`: one `RenewAsync` for all held ids every 40 s (claim lease / 3), retry each second; no confirmation before TTL − 15 s (≤ ¼ lease, from the pre-acquire timestamp)
+    or a lease missing → cancel the call → `ResourceLeaseLostException` (environment: card stays).
+- Busy: `AgentRunner` catches `ResourceBusyException` first: no worktree removal, no error log, `ERROR`/`INFRASTRUCTURE` (never `RATE_LIMIT`); no fallback, substitution or quota mark.
+  `StepLoopRunner` requeues; `PollingRunner` defers that card `ResourceBusyDeferral` 10 s, no error count or backoff.
+- GPU signal (`Clients/GpuSignal.cs`, passive): `GpuSignalPublisher.RefreshAsync` before acquire attempts needing `gpu`/`local-llm`, cached 5 s, never on a timer or during a run.
+  - `AIBOARD_GPU_HOLD_FILE` (default `~/.aiboard/gpu-hold`): exists, folder or unreadable = held; first line (≤80, control-stripped) = detail.
+  - Else 3 `NvidiaSmiReader` samples (fixed args, no shell, 5 s; failure = not busy, one log) → `GpuBusyRule`: mean ≥ threshold AND no live `gpu`/`local-llm` lease on this host
+    AND not within 10 s of this process's own lease end. Busy → `resource_external` on both for 30 s (rewritten under 10 s left, only on change); quiet → cleared. Never cancels a running lease.
+  - `ResourceGpuGuardTests` fails on any container-tool, network-client or model-server reference in the file.
+  - Gap: another worker on the same host ending its lease is not covered by the 10 s grace (next sample corrects).
+- Proof: `ResourceStoreTests`, `ResourceLeasingExecutorTests`, `GpuSignalTests`, `ResourceConfigTests`, `ResourceKillProofTests` (killed `TaskBoard.ResourceHolder`: slot frees at TTL),
+  `StepLoopRunnerTests`, `CandidateExecutorFlowTests`.
 ## Component Relationships
 
 | Component | Responsibility |
 |-----------|----------------|
-| Web board (Postgres + API + UI) | Human UI, planning content, state via column position |
-| ITaskBoardClient | Board abstraction; `DbTaskBoardClient` is the implementation |
-| ICardDependencyClient | Blocking dependency abstraction (`DbCardDependencyClient`) |
-| AgentRunner | Direct agent execution: fetch cards → worktree → steps → post-process. Per step, `step.GetEffectiveSlots()` selects the single-agent path or ordered slot execution through `CandidateExecutor.ExecuteSlotAsync`. Slot loop: `Failed` advances to the next slot; `Won` and `NeedsInfo` short-circuit; if all slots fail, the last slot result is surfaced. Prior-step context includes only canonical rows, excluding `candidate_group_id`/`candidate_index`, `:cand-` step names, and `:evaluator` rows from `.aiboard/context/step-history.md` and gate `{StepHistory}`. |
-| CandidateExecutor | Optional slot/candidate service. `ExecuteSlotAsync(SlotConfig, slotIndex, totalSlots, request, ct) → SlotResult` creates candidate branches/worktrees from canonical HEAD via `GitWorkspaceManager.CreateWorktreeFromStartPointAsync`, runs all candidates concurrently via one `Task.WhenAll`, preserves declaration-order `candidate_index`, persists per-candidate `step_result` rows (`candidate_group_id`, `candidate_index`, `provider`, `slot_index`), runs an evaluator row (`:evaluator`, with `:slot-N` infix for multi-slot, no `candidate_group_id`), parses `winner_index`/`scores`, updates evaluation rows, and promotes the winner. Per-candidate retries catch `RateLimitException`/`TimeoutException` according to `CandidateOverride.Retries` and `RetryOn` (default `[RATE_LIMIT, TIMEOUT]`) with 30s base, 2x exponential, 5min cap, and ±20% jitter; failed retries are not separate rows. Single-candidate slots may omit `Evaluator`; COMPLETE promotes, NEEDS_INFO returns NeedsInfo, ERROR returns Failed. Commit modes promote with `git reset --hard {winner-branch}`; discard mode uses `PromoteDiscardWinnerArtifacts` to mirror winner `.aiboard/{tasks,updates}/` into canonical without changing git state. Candidate worktrees and branches are best-effort cleaned after promotion. Commit-mode evaluator prompts use `git diff` against `slotStartCanonicalSha`; discard-mode prompts use `.aiboard/tasks/{cardId}.md` plus `.aiboard/updates/*.md`. Gate checks diff against `agent_run.state_entry_canonical_sha` or `runStartCanonicalSha`; the state-entry SHA advances when pre-step merge pulls `origin/<default-branch>` into the card branch so merged mainline progress is excluded. Candidate branch shape: `aiboard-cand/{cardId}-{groupShort}-{index}-{provider}`. |
-| RerunCacheGate | Deterministic skip cache (v2; see Multi-Step Execution). `EvaluateAsync(cardId, inputs, ownKey, ownSection, state, step)` returns `IsHit` per the hit rule. AgentRunner skips the LLM call and emits `kind:cache_hit` on hit. Forced re-run = change brief/title/type/comment/read section/config/prompt. Never reusable: a step whose section write failed (no input_hash persisted); a gate that requested optional steps. Read-section hash token = content hash + `+owner` when owner-edited. `reads` hashed as sorted set (null ≠ []). `step_result.detail` = worker-rendered task file, never the agent-edited file. |
-| SectionReads | Pure `Resolve(WorkflowConfig, WorkflowState, stepIndex) → SectionView(OwnKey, Declared, Excluded)`; decides which sections a step sees and hashes. |
-| CardDocument / SectionContent | `CardDocument.Render(card, sections)` = brief + `## {Title}` per section (task file, `{TaskBody}`); `SectionContent.Build(SectionUpdate)` = content + `### Open Questions` / `### Resolved Decisions` lists. No markers. |
-| ICardSections / PgCardSections | `card_section` store (V36); see ITaskBoardClient Abstraction. Registered in worker `Program.cs`; API builds it per request. |
-| AgentInitFileResolver | Static helper invoked at agent invocation sites. Provider→filename map: Claude → `CLAUDE.md`; Codex → `AGENTS.md`. If the expected init file is missing and a sibling provider file exists, mirrors via relative symlink and falls back to copy on `UnauthorizedAccessException`/`IOException`. Injection sites: `AgentRunner.ExecuteWithSessionAsync`, `CandidateExecutor.ExecuteSingleCandidateAsync`, `CandidateExecutor.RunEvaluatorAsync`. `EnsureInitFile` returns an `InitFileMirror?` token; call sites cleanup in `finally`. Cleanup removes symlinks and byte-identical copies only; edited copies are preserved with a warning. Pre-existing expected files opt out. |
-| MergeRunner | Git merge + push for `system_merge` gate type |
-| CompletionRunner | Polls child cards for `children_complete` gate type |
-| PollingRunner | Automatic card pickup via priority-sorted polling |
-| DependencyGuard | Enforces `dependencyPolicy` before agent/merge execution and during polling selection |
-| DockerClaudeAgentExecutor | Claude CLI inside `docker run -i --rm`; provider key `docker-claude-cli` (alias `claude-cli`); registered in every Docker mode |
-| DockerCodexAgentExecutor | OpenAI Codex CLI inside `docker run -i --rm --init`; provider key `docker-codex`; registered in every Docker mode. Image `aiboard-codex-sandbox:latest` from `docker/codex-sandbox/Dockerfile`. Container isolation makes `Yolo=true` the default; outbound HTTPS goes through the egress proxy (Agent isolation). Auth uses a per-run staged copy of host `~/.codex/`: allowlisted top-level credential files (`auth.json`, `config.toml`, `cap_sid`, `version.json`, `.personality_migration`) mount read-only under the agent-owned `/home/agent/.codex`; runtime state files (`models_cache.json`, `state_*.sqlite*`, `logs_*.sqlite*`, `sandbox.log`, `history.jsonl`) are neither copied nor mounted. Heavy subdirs (`sessions`, `log`, `screenshots`) are excluded; surviving subdirs are not mounted. `installation_id` is supplied via `CODEX_INSTALLATION_ID`, generated at `<UserProfile>/.aiboard/codex_installation_id` unless `DockerCodexAgentOptions.InstallationId` overrides it; the sandbox entrypoint writes it into agent-owned `~/.codex/installation_id`. Parser behavior is shared with host Codex via `CodexOutputParser` (agent_message fallback, stdout-over-exit recovery except infra exit codes 125/126/127/137, version-drift warnings). |
-| DockerClaudeQwenAgentExecutor | The local Qwen executor (D16): Claude CLI inside `docker run -i --rm` redirected to the local llama.cpp proxy (default `http://llama-server:8080` — bare host:port, no `/v1` suffix; the Anthropic Messages adapter inside the CLI appends `/v1/messages` itself); provider key `docker-claude-qwen`; registered in every Docker mode. Reuses `aiboard-agent-sandbox:latest` (the existing Claude image) — the Qwen redirect is purely runtime env-var work. Same Claude CLI invocation as `DockerClaudeAgentExecutor` (`--json-schema`, NDJSON parsing via `AgentOutputParser.ParseStreamOutput`, exit-code classification, rate-limit detection) with the **headline benefit** that `--json-schema` is enforced server-side: the proxy translates the schema to a tool-call constraint that llama.cpp's `qwen3_coder` jinja template constrains during generation. Per-call model selection via `AgentExecutionContext.Model` → `ANTHROPIC_MODEL` env var. Stderr hint detection via `CliFailureHintDetector.ClaudeQwenSignatures` (Network / Model / Auth / Config / Schema categories with Anthropic-style hint texts). No session reuse implemented (each step spawns a fresh container — fine for the candidate-evaluation use case where worktree mounts differ per candidate anyway). |
-| DockerMountBuilderBase / DockerClaudeMountBuilder / DockerCodexMountBuilder / DockerClaudeQwenMountBuilder | Builds shared workspace/`.git` bind mounts plus provider-specific extras. Claude mounts no config at all (`~/.claude` is a profile tmpfs; settings are `--settings` inline; no host login, P3-b); its run token travels in a per-run env file. Codex copies only `auth.json`, `config.toml`, `cap_sid`, `version.json`, and `.personality_migration` from `~/.codex`, mounts each file read-only under `/home/agent/.codex/{filename}`, excludes `sessions`/`log`/`screenshots`, never mutates the host directory, never mounts subdirs, and provides `installation_id` via `CODEX_INSTALLATION_ID` plus sandbox entrypoint write. Claude→Qwen writes a synthetic `~/.claude` (onboarding settings + dummy credentials) and never mounts the operator's real Anthropic credentials. All builders inject provider env through `DockerMountContext.EnvironmentVariables`. |
-| DockerMountContext | Disposable context: mount list, env vars (`GIT_OPTIONAL_LOCKS=0` plus provider-specific vars), path translation map, temp file cleanup |
-| DockerAgentOptionsBase / DockerClaudeAgentOptions / DockerCodexAgentOptions / DockerClaudeQwenAgentOptions / DockerMount | Shared Docker-runtime config on the base (image, user, limits, reuse, additional mounts, performance volumes); Claude-specific config on its derived class (prompt mount, budget, run-secrets root); Codex-specific config on its derived class (`Yolo` defaulting to `true` since the container is the sandbox, `FullAuto`, `Sandbox`, `CredentialPath`/`CredentialMountPoint` for `~/.codex` staging, `RateLimitPatterns`, `EnvVarsToRemove`); Claude→Qwen specific config on its derived class (`ProviderBaseUrl` defaulting to `http://llama-server:8080` — bare host:port, NO `/v1` suffix because Claude CLI's Anthropic Messages adapter appends `/v1/messages` itself, `AuthToken`, `ModelName`, `MaxBudgetUsd`, `DisableAttributionHeader`, `DisableNonessentialTraffic` — both default true to keep llama.cpp's prefix cache warm and prevent the CLI pinging api.anthropic.com for telemetry) |
-| CliRateLimitDetector | Shared stderr pattern matching for CLI executors; exposes `ClaudePatterns`, `CodexDefaultPatterns`, and a `Matches(stderr, patterns)` case-insensitive helper |
-| CliFailureHintDetector | Shared stderr signature detection across CLI executors. Exposes `CodexSignatures` (Auth / Model / VersionDrift / Schema / Sandbox / Quota / Network) and `ClaudeQwenSignatures` (Network / Model / Auth / Config / Schema — local llama.cpp server failures, Anthropic-style hints). Returns a `FailureHint(Category, Hint)` that executors include in thrown exception messages. |
-| ProcessRunnerDelegate | Optional delegate seam injected into each CLI executor constructor; defaults to `ProcessRunner.RunProcessAsync`; lets tests replay prerecorded process output via `AgentExecutorContractTests` |
-| AgentExecutorMap / AgentExecutorResolver | `AgentExecutorMap.Build(mode, dockerAvailable)` picks the executor type per provider key (see Agent Executor Pattern); `AgentExecutorResolver` is the registry built from it (`ForSingleExecutor` test helper maps every `KnownProviders` key). Keys: `claude-cli` (alias), `docker-claude-cli`, `docker-codex`, `docker-claude-qwen`, `stub`. No `codex` key. |
-| CodexOutputParser | Static class used by `DockerCodexAgentExecutor` for NDJSON parsing of `codex exec --json` stream output. Methods: `Parse(stdout, logger) → (resultJson, conversationLog)`, `TryRecoverStructuredOutput`, `TryParseSingleDocumentStructured`, `TryWrapAgentMessageAsStructured`, `BuildNoStructuredOutputDiagnostic`. Supports Codex CLI 0.125.0+ `agent_message` fallback (outcome JSON in final `item.completed` text), version-drift warnings, malformed-line ratio warnings, and error-event sample collection. |
-| GitWorkspaceManager | Git worktree lifecycle for isolated agent execution. Every `git worktree add|remove|prune|list` and `git branch -D` goes through `RunWorktreeGitAsync`: per-repo `SemaphoreSlim` keyed on `git rev-parse --git-common-dir` (main checkout + linked worktrees share it; case-insensitive on Windows only), held until git exits; no-token calls get a 60 s budget; the cross-process `failed to read .git/worktrees/N/commondir` error is retried 3x (`IsWorktreeRaceError`, `PrepareRetryAsync` reuses a branch left by a failed `add -b`). Concurrent calls race on `.git/worktrees/*`, hit by candidate fan-out. Branch probes use `show-ref`/`for-each-ref` (`RefExistsAsync`). Never call `RunGitAsync` directly for `worktree` subcommands. Candidate setup lets `OperationCanceledException` escape. Guard test: `GitWorkspaceManagerWorktreeRaceTests` (`AIBOARD_TEST_WORKTREE_ROUNDS` raises rounds). |
-| ImageDownloader | Downloads card-referenced images to `.aiboard/images/{cardId}/` |
-| TaskFileManager | Write board cards as `.aiboard/tasks/{id}.md` files + comments files. `WriteCommentsFileAsync(…, comments, events, …)`: Reviewer Directives = people's comments (verbatim); Agent History = `card_event`s except `candidate` (HTML comments and conversation-log blocks stripped). Downstream agents never see loser/candidate audit output. |
-| UpdateFileProcessor | Processes `.aiboard/updates/` files for child ticket creation, dependency linking, and cross-card comments |
-| CrossReferenceResolver | Parse card references, fetch dependent cards |
-| ProjectKey | Process-lifetime project key (`Id` = `DbBoard:Project`, `ShortHash` for container names); fail-fast `ProjectKey.FromOptions`; injected into run-data stores, executors, `ContainerReaper`, `StepCheckRunner`, `MetricsRunner` |
-| IRunStore / PgRunStore | Agent run and step result persistence (PostgreSQL); writes/reads scoped to `project_id` |
-| IMetricsStore / PgMetricsStore | Read-only analytical queries over agent_run + step_result; scoped to `project_id` |
-| MetricsRunner | CLI metrics mode: queries IMetricsStore and formats output for `--mode metrics` |
-| SinceParser | Parses `--since` time strings (e.g., `7d`, `24h`, `1w`) into UTC DateTime offsets |
-| PrerequisiteValidator | Startup validation of providers (git, Docker, orphan containers, Postgres) and prompt files |
-| StartupConfigValidator | Pre-flight IConfiguration validation: `BoardProvider` must be `db` or empty; requires `DbBoard:Project` + `Database:ConnectionString`; unknown `AgentExecutor` (modes: `AgentExecutorModes`), removed providers/flags/config (`codex`, `docker-opencode`, `Unsafe`, `ClaudeCli`, `CodexCli`; see Agent Executor Pattern), unsafe Docker settings; errors abort, warnings continue |
-| ValidationRunner | Read-only `--mode validation`: static workflow rules + prompt files + Docker image availability; produces `ValidationFinding` records |
-| CardClaimGuard / PgCardClaims | Claims every card the worker runs, in place, 2-minute lease renewed every 40s; `ClaimedElsewhere` when a live claim exists; takeover of an expired claim calls `ContainerReaper.StopCardContainersAsync` (`docker rm -f` of that card's `aiboard-*` containers on this host). Lost claim cancels the run. See Working flag. |
-| DiagnoseRunner (working) | A card with a live claim in its column diagnoses as `WORKING` (who, since, lease end); an expired claim diagnoses as ELIGIBLE. |
-| DiagnoseRunner | `--mode diagnose --card-id N`: read-only "why isn't this card being picked up?" triage. Fetches the card, classifies the column, then either describes the resolved state's gateType (ELIGIBLE / BLOCKED BY DEPENDENCIES / HOLDING / DONE / ENTRY / IN PROGRESS / manual gate / ambiguous) or walks each candidate state's filter chain. Per-state listing shows the first failing filter (ordered assignee→field→label by operator-pitfall frequency); a single "Most likely cause" headline picks the highest-priority failure across all states. **Routing uses structured `FilterFailure(CardFilter, string)` records** matched on `Filter.Type`/`Filter.Operator` — never substring-match against description text. Headline branch (assignee-isEmpty filter fails AND card is assigned) prints board-native guidance (unassign the user on the card in the web board) — assignment-as-WIP-lock is the highest-frequency operator pitfall on shared-column example workflows. **Dependency-blocked branch** (when a `DependencyGuard` is constructor-injected and the resolved state's gateType is actionable): consults the guard with `recordSideEffects: false` so the diagnose call is fully read-only (no `card_dependency_wait` writes, no blocked event, no Info log), and on a blocked verdict surfaces `BLOCKED BY DEPENDENCIES` with the unresolved-blocker list and board-native guidance for removing the dependency. Closes the gap where a card with unresolved blockers but no other filter failures would diagnose as ELIGIBLE while polling silently skipped it. Returns 0 on successful diagnosis, 1 only on board-fetch failure. |
-| CardSelector / CardFilterEvaluator | Polling card selection and filtering logic |
-| WorkflowConfig.ResolveState | Centralized state resolution: matches card column + evaluates filters; replaces all direct `States.TryGetValue` lookups; throws on ambiguity |
-| WorkflowConfig.GetEffectiveColumn | Returns state's effective column name (explicit `Column` property or state key fallback) |
-| WorkflowConfig.FindStatesByColumn | Returns all states whose effective column matches a given name |
-| WorkflowConfig.GetTerminalColumnNames | Returns distinct effective column names for all terminal states (use instead of `GetTerminalStateNames` for column comparisons) |
-| AgentIdentity | Singleton process-lifetime record `(FamilyName, MachineName)`. **Family name** is random per process session — all agents in one polling run share the same family name. **Given name** is deterministically derived from `provider:model` via SHA-256 (big-endian 4-byte modulo 200-entry pool) so the same provider+model always resolves to the same given name across any session or machine. `ResolveGivenName(provider, model)` is a static lookup. `FormatAgentName(provider, model)` returns `"GivenName FamilyName on MachineName"`; falls back to `DisplayName` (`"FamilyName on MachineName"`) when provider is null. Registered as DI singleton in `Program.cs`; `agent_run.agent_identity` stores `DisplayName`. Step-level comments use the full `FormatAgentName` output; session-level contexts (rate-limit, error, merge, completion) use `DisplayName`. `CandidateExecutor` accepts optional `AgentIdentity?` for per-candidate comment naming. |
-| ShutdownCoordinator | Thread-safe two-phase Ctrl+C shutdown: `IsShutdownRequested` flag + `IdleToken`; singleton shared by `Program.cs`, runners, and `AgentRunner` |
-| IResourceStore / ResourceLeasingExecutor | Cross-process concurrency caps as DB leases (V46). Replaced the in-process `IResourcePool`/`ResourcePool` (deleted). No call site takes leases: the decorator wraps each provider's executor in the Program.cs resolver factory. See Resource leases (P4-4). |
-| SystemSleepInhibitor | Prevents OS sleep during polling (Windows/Mac/Linux) |
-| PromptBuilder | Assembles system + task prompts for agent execution |
-| workflow.classic.json | Design → implement → test workflow on the DB board |
-| workflow.steps.json | Step-loop workflow; API default `WorkflowConfigPath` |
-| workflow.simple.example.json | Example config demonstrating shared-column multi-phase workflow (5 phases sharing "Ready" column, disambiguated by Activity field + assignee filters). |
-| workflow.story-decomposition.example.json | Example config demonstrating end-to-end parent-story → child-task decomposition: `Ready for Tasking` (story-only, `type` field filter) with `generate_tasks` step + `generationConfig`, `Waiting for Tasks` holding state, `updateParentSum` on design COMPLETE for estimate roll-up, `completeParentIfReady` on terminal Done for event-driven parent advance. Reference for remote-Claude workflow design — diff against existing `workflow.json` and merge the decomposition machinery. Ships at install root. |
+| Web board (Postgres + API + UI) | Human UI, planning content, state = column. See Web API, Web UI |
+| ITaskBoardClient / ICardDependencyClient | `DbTaskBoardClient` / `DbCardDependencyClient`. See ITaskBoardClient Abstraction, Blocking Dependencies |
+| AgentRunner | Fetch → claim → worktree → steps (single agent or slots) → gate/optional → post-process. Below |
+| CandidateExecutor | Slots/candidates, evaluator, winner promotion. Below |
+| RerunCacheGate | Deterministic skip cache v2 (see Multi-Step Execution). Below |
+| SectionReads | Pure `Resolve(WorkflowConfig, WorkflowState, stepIndex) → SectionView(OwnKey, Declared, Excluded)` |
+| CardDocument / SectionContent | `Render(card, sections)` = brief + `## {Title}` per section; `SectionContent.Build(SectionUpdate)` = content + `### Open Questions` / `### Resolved Decisions`. No markers |
+| ICardSections / PgCardSections | `card_section` store (V36); worker registers in `Program.cs`, API builds per request |
+| AgentInitFileResolver | Mirrors init file (Claude `CLAUDE.md`, Codex `AGENTS.md`). Below |
+| MergeRunner | `system_merge`. See Merge receipt, Step merge guard |
+| CompletionRunner | `children_complete` polling (not used by story → task flow) |
+| PollingRunner / CardSelector / CardFilterEvaluator | Pickup, selection, filters. See Polling Mode |
+| DependencyGuard | See Blocking Dependencies |
+| DockerClaudeAgentExecutor | `docker-claude-cli` (alias `claude-cli`). See Agent Executor Pattern, Model gateway |
+| DockerCodexAgentExecutor | `docker-codex`, `docker run -i --rm --init`, image `aiboard-codex-sandbox:latest`. Below |
+| DockerClaudeQwenAgentExecutor | `docker-claude-qwen` (D16): Claude CLI → llama.cpp, image `aiboard-agent-sandbox:latest`. Below |
+| Docker*MountBuilder / DockerMountContext | Mounts, env (`DockerMountContext.EnvironmentVariables`, `GIT_OPTIONAL_LOCKS=0`), path translation, temp cleanup. See Docker Workspace and Credential Mounting |
+| DockerAgentOptionsBase + per-provider options | Base: image, user, limits, `ReuseContainer`, `AdditionalMounts`, `PerformanceVolumes`. Claude: see DockerClaudeAgentOptions; Codex/Qwen below |
+| CliRateLimitDetector / CliFailureHintDetector | See Rate Limiting, Codex Executor Defensive Diagnostics; `ClaudeQwenSignatures` = Network/Model/Auth/Config/Schema → `FailureHint(Category, Hint)` |
+| AgentExecutorMap / AgentExecutorResolver | See Agent Executor Pattern; `ForSingleExecutor` test helper maps every `KnownProviders` key. No `codex` key |
+| CodexOutputParser | NDJSON parser for `codex exec --json`. Below |
+| GitWorkspaceManager | See Git Worktree Isolation; race rules below |
+| TaskFileManager | Task + comments files. Below |
+| UpdateFileProcessor | `.aiboard/updates/`. See Child Task Generation, Blocking Dependencies |
+| DbCrossReferenceResolver / ImageDownloader / ProjectKey | See Cross-Reference Resolution, Image Downloading, Project key |
+| PgRunStore / PgMetricsStore / MetricsRunner / SinceParser | Run persistence, read-only metrics (all SQL scoped to `project_id`); `--mode metrics`; `--since` `7d`/`24h`/`1w` |
+| PrerequisiteValidator | git, Docker, orphan containers (see Orphaned container detection), Postgres, prompt files |
+| StartupConfigValidator / ValidationRunner | Pre-flight config (errors abort, warnings continue); `--mode validation` → `ValidationFinding` |
+| CardClaimGuard / PgCardClaims | See Working flag |
+| DiagnoseRunner | Read-only `--mode diagnose --card-id N`. Below |
+| WorkflowConfig | `ResolveState` (never `States.TryGetValue`), `GetEffectiveColumn`, `FindStatesByColumn`, `GetTerminalColumnNames` (not `GetTerminalStateNames` for column comparisons) |
+| AgentIdentity | Agent naming singleton. Below |
+| ShutdownCoordinator | See Two-Phase Graceful Shutdown |
+| IResourceStore / ResourceLeasingExecutor | DB leases (V46); decorator wraps each provider's executor in the Program.cs resolver factory. See Resource leases |
+| SystemSleepInhibitor / PromptBuilder | No OS sleep while polling (Windows/Mac/Linux) / system + task prompt assembly |
+| workflow.simple.example.json | Reference: 5 phases share column "Ready" via Activity field + assignee filters |
+| workflow.story-decomposition.example.json | Reference story → task setup (ships at install root). Below |
+
+- AgentRunner: `step.GetEffectiveSlots()` → single agent or ordered `CandidateExecutor.ExecuteSlotAsync`; `Failed` → next slot, `Won`/`NeedsInfo` stop, all failed → last result.
+  - Prior-step context (`.aiboard/context/step-history.md`, gate `{StepHistory}`) = canonical rows only: no `candidate_group_id`/`candidate_index` rows, `:cand-` names, `:evaluator` rows.
+- CandidateExecutor `ExecuteSlotAsync(SlotConfig, slotIndex, totalSlots, request, ct) → SlotResult`:
+  - Worktrees from canonical HEAD (`CreateWorktreeFromStartPointAsync`); branch `aiboard-cand/{cardId}-{groupShort}[-s{slotIndex}]-{index}-{providerSlug}`, lower-case, `-s` only when >1 slot.
+  - Separate `aiboard-cand/` prefix keeps candidate worktrees siblings of canonical: nested worktrees fail.
+  - One `Task.WhenAll`; `candidate_index` = declaration order; a `step_result` per candidate (`candidate_group_id`, `candidate_index`, `provider`, `slot_index`).
+  - Evaluator row `:evaluator` (`:slot-N` infix if multi-slot), no `candidate_group_id`; parses `winner_index`/`scores`, updates candidate rows, promotes.
+  - Retries: `CandidateOverride.Retries`/`RetryOn` (default `[RATE_LIMIT, TIMEOUT]`); 30 s ×2, cap 5 min, ±20% jitter; no row per retry.
+  - Single-candidate slot may omit `Evaluator`: COMPLETE promotes, NEEDS_INFO → `NeedsInfo`, ERROR → `Failed`.
+  - Promote: commit modes `git reset --hard {winner-branch}`; discard `PromoteDiscardWinnerArtifacts` copies winner `.aiboard/{tasks,updates}/`, git untouched. Cleanup best-effort.
+  - Evaluator input: commit `git diff` vs `slotStartCanonicalSha`; discard `.aiboard/tasks/{cardId}.md` + `.aiboard/updates/*.md`.
+  - Gate diff base `agent_run.state_entry_canonical_sha` (else `runStartCanonicalSha`); advances when the pre-step merge pulls `origin/<default>`, so merged mainline is excluded.
+- RerunCacheGate `EvaluateAsync(cardId, inputs, ownKey, ownSection, state, step)` → `IsHit`; hit: no LLM call, `cache_hit` event.
+  - Re-run forced by brief/title/type/comment/read section/config/prompt change. Never reused: step whose section write failed (no `input_hash`); gate that requested optional steps.
+  - Read-section token = hash + `+owner` if owner-edited. `reads` hashed as sorted set (null ≠ []). `step_result.detail` = worker-rendered task file, never the agent-edited one.
+- AgentInitFileResolver: expected file missing + sibling provider file → relative symlink (copy on `UnauthorizedAccessException`/`IOException`); existing expected file opts out.
+  - Sites: `AgentRunner.ExecuteWithSessionAsync`, `CandidateExecutor.ExecuteSingleCandidateAsync`/`RunEvaluatorAsync`; `EnsureInitFile` → `InitFileMirror?`, cleaned in `finally`.
+  - Cleanup removes symlinks and byte-identical copies only; an edited copy is kept + warning.
+- Codex executor: prefix `aiboard-cdx`; `Yolo=true` default (container is the sandbox); HTTPS via egress proxy.
+  - Per-run staged `~/.codex/`: only `auth.json`, `config.toml`, `cap_sid`, `version.json`, `.personality_migration`, each RO at `/home/agent/.codex/{file}`; host dir never mutated.
+  - Never copied/mounted: `models_cache.json`, `state_*.sqlite*`, `logs_*.sqlite*`, `sandbox.log`, `history.jsonl`, any subdir (`sessions`, `log`, `screenshots`).
+  - `CODEX_INSTALLATION_ID` env (from `~/.aiboard/codex_installation_id`, or `InstallationId`); entrypoint writes `~/.codex/installation_id`.
+  - Options: `Yolo`, `FullAuto`, `Sandbox`, `CredentialPath`/`CredentialMountPoint`, `RateLimitPatterns`, `EnvVarsToRemove`, `InstallationId`.
+- CodexOutputParser: `Parse(stdout, logger) → (resultJson, conversationLog)`, `TryRecoverStructuredOutput`, `TryParseSingleDocumentStructured`, `TryWrapAgentMessageAsStructured`, `BuildNoStructuredOutputDiagnostic`.
+  - CLI ≥0.125.0 `agent_message` fallback (outcome JSON in final `item.completed`); stdout beats exit code except 125/126/127/137; drift, malformed-ratio, error-event warnings.
+- Qwen executor: Claude executor's invocation, parsing, exit and rate-limit handling; redirect is runtime env only; fresh container per call.
+  - `ProviderBaseUrl` default `http://llama-server:8080`, never `/v1` (CLI appends `/v1/messages`). `AgentExecutionContext.Model` → `ANTHROPIC_MODEL`.
+  - `--json-schema` enforced server-side (proxy → tool-call constraint under llama.cpp `qwen3_coder` template). Synthetic `~/.claude`, dummy credentials; never real Anthropic ones.
+  - Options: `AuthToken`, `ModelName`, `MaxBudgetUsd`, `DisableAttributionHeader` + `DisableNonessentialTraffic` (default true: warm prefix cache, no telemetry).
+- GitWorkspaceManager: every `git worktree add|remove|prune|list` and `git branch -D` via `RunWorktreeGitAsync`, never `RunGitAsync` (candidate fan-out races on `.git/worktrees/*`).
+  - Per-repo `SemaphoreSlim` keyed on `git rev-parse --git-common-dir` (case-insensitive on Windows only), held until git exits; no-token calls get 60 s.
+  - `failed to read .git/worktrees/N/commondir` retried 3x (`IsWorktreeRaceError`; `PrepareRetryAsync` reuses a branch left by a failed `add -b`). Branch probes `RefExistsAsync` (`show-ref`/`for-each-ref`).
+  - Candidate setup lets `OperationCanceledException` escape. Test `GitWorkspaceManagerWorktreeRaceTests` (`AIBOARD_TEST_WORKTREE_ROUNDS`).
+- TaskFileManager `WriteCommentsFileAsync`: Reviewer Directives = people's comments verbatim; Agent History = `card_event`s minus candidate output, HTML comments and conversation-log blocks stripped.
+- DiagnoseRunner: card fetch failure/missing → exit 1, else 0. Verdict for the resolved state, else each candidate state's filter chain.
+  - Results: ELIGIBLE, BLOCKED BY DEPENDENCIES, WORKING (who, since, lease end; expired claim = ELIGIBLE), WAITING ON HUMAN, HOLDING, DONE, ENTRY, AMBIGUOUS, NOT IN WORKFLOW, SKIPPED, UNRECOGNISED.
+  - Per state: first failing filter (assignee → field → label); one "Most likely cause" headline. Routing on structured `FilterFailure(CardFilter, string)`, never text matching.
+  - Assignee-isEmpty fails AND card assigned → "unassign on the web board" guidance (top pitfall on shared columns).
+  - Injected `DependencyGuard` + actionable gate → `CheckAsync(recordSideEffects: false)` (no wait row, event or Info log); blocked → blocker list + removal guidance.
+- AgentIdentity `(FamilyName, MachineName)`: family random per process; given name = SHA-256(`provider:model`) big-endian 4 bytes mod 200-name pool (stable everywhere).
+  - `FormatAgentName(provider, model)` = `"Given Family on Machine"` (→ step/gate/candidate naming); null provider → `DisplayName` `"Family on Machine"`.
+  - `DisplayName` → `agent_run.agent_identity`, `claimed_by`, section author, session-level contexts.
+- workflow.story-decomposition.example.json: `Ready for Tasking` (`type` filter) with `generate_tasks` + `generationConfig`; `Waiting for Tasks` holding; `updateParentSum` on design COMPLETE; `completeParentIfReady` on Done.
 
 ## Workflow Configuration
-**File-based** — `workflow.steps.json` or `workflow.classic.json`, selected via config key `WorkflowConfigPath` (env var or `--workflow-config`).
+File chosen by `WorkflowConfigPath` (env or `--workflow-config`).
 
-Schema:
 ```json
 {
-  "states": {
-    "<state_key>": {
-      "name": "<display_name>",
-      "column": "<board_column_name>",
-      "gateType": "agent_run | manual_gate | manual_entry | holding | terminal | system_merge | children_complete",
-      "gitBehavior": "discard | commit_only | commit_and_push",
-      "providerParams": { "<key>": "<value>" },
-      "includeInAgentContext": true,
-      "pipelineOrder": 1,
-      "steps": [
-        { "name": "<step_name>", "role": "<role_key>", "taskPromptFile": "<path>",
-          "generationConfig": { "targetType": "<cardType>", "targetColumn": "<state>", "linkToParent": true, "copyFields": ["<field>"] } }
-      ],
-      "gateCheck": {
-        "role": "<role_key>",
-        "taskPromptFile": "<path>"
-      },
-      "optionalSteps": [
-        { "name": "<step_name>", "role": "<role_key>", "description": "...", "triggerCriteria": "...", "taskPromptFile": "<path>", "providerParams": {} }
-      ],
-      "transitions": {
-        "COMPLETE": "<column> | [{ \"type\": \"moveToColumn\", \"value\": \"...\" }, { \"type\": \"setField\", \"field\": \"...\", \"value\": \"...\" }, { \"type\": \"updateParentSum\", \"field\": \"...\" }]",
-        "NEEDS_INFO": "<column>",
-        "ERROR": "<column>",
-        "GATE_FAIL": "<column>",
-        "MERGE_CONFLICT": "<column>"
-      }
-    }
-  },
-  "roles": {
-    "<role_key>": {
-      "model": "<model_id>",
-      "systemPromptFile": "<path>",
-    }
-  },
-  "mergeResolution": { "role": "<role_key>", "providerParams": {} },
+  "states": { "<state_key>": {
+    "name": "<display>", "column": "<board column>",
+    "gateType": "agent_run|step_loop|manual_gate|manual_entry|holding|terminal|system_merge|children_complete",
+    "gitBehavior": "discard|commit_only|commit_and_push",
+    "providerParams": {}, "includeInAgentContext": true, "pipelineOrder": 1,
+    "steps": [{ "name": "", "role": "", "taskPromptFile": "",
+      "generationConfig": { "targetType": "", "targetColumn": "", "linkToParent": true, "copyFields": [] } }],
+    "gateCheck": { "role": "", "taskPromptFile": "" },
+    "optionalSteps": [{ "name": "", "role": "", "description": "", "triggerCriteria": "", "taskPromptFile": "", "providerParams": {} }],
+    "transitions": { "COMPLETE": "<column> | [actions]", "NEEDS_INFO": "", "ERROR": "", "GATE_FAIL": "", "MERGE_CONFLICT": "" }
+  } },
+  "roles": { "<role>": { "model": "", "systemPromptFile": "" } },
+  "mergeResolution": { "role": "", "providerParams": {} },
   "polling": { "priorityOrder": ["P0", "P1"] },
-  "estimation": { "calibrationTicketId": "<id>", "calibrationSize": 1, "fieldName": "<field>", "scale": [1, 2, 4, 8] },
-  "dependencyPolicy": { "enabled": false, "enforcedStates": ["Ready for Implementation"], "satisfiedColumns": ["Done"], "commentOnBlocked": true },
-  "cardTypes": { "<type_key>": { "name": "<display>", "allowedChildren": ["<type_key>"] } }
+  "estimation": { "calibrationTicketId": "", "calibrationSize": 1, "scale": [1, 2, 4, 8] },
+  "dependencyPolicy": { "enabled": false, "enforcedStates": [], "satisfiedColumns": ["Done"], "commentOnBlocked": true },
+  "cardTypes": { "<type>": { "name": "", "allowedChildren": [] } }
 }
 ```
 
-- `column`: optional board column name for the state; if omitted, falls back to the state key (backward compatible). Use when multiple states share a single board column — each state must then have `filters` to disambiguate. `WorkflowConfig.ResolveState(BoardCard)` uses `GetEffectiveColumn` + filter evaluation to resolve. Throws on ambiguity (multiple states pass filters for the same card).
-- `steps` array is required for `agent_run` states; legacy top-level `role`/`taskPrompt` fields are startup-invalid.
-- `taskPromptFile` takes precedence over `taskPrompt` (inline fallback preserved)
-- `systemPromptFile` takes precedence over `systemPrompt`
-- `providerParams` are state-level (shared across all steps)
-- Step `section` (default step name; key `^[a-z][a-z0-9_-]{0,62}$`, unique across main steps), `reads` (sections the step sees and is cached on; each a main step's section or `optional:{name}`; not own key, not a later same-state step's; default = every visible section), `writesDescriptionSection` (false = no section; gates/evaluators never write). Role `sections` is ignored.
-- `generationConfig` on a step configures child ticket creation: `targetType`, `targetColumn`, `linkToParent`, `copyFields`
-- `copyFields` copies specified field values from parent card metadata to created children (e.g., `["priority"]`)
-- `updateParentSum` transition action sums a field across all `sub_item` children and sets the result on the parent
-- `completeParentIfReady` transition action checks if the card's parent has all children in terminal states and transitions the parent if so; writes the replace-keyed `completion_progress` event otherwise (final when all done)
-- New ticket front matter supports `estimate:` field — value is set on the created card and summed for parent rollup
-- New ticket front matter supports `blockedBy:` and `blocks:` lists — dependencies are linked after same-batch slugs resolve
-- `dependencyPolicy` controls pickup/merge gating for dependency links; default disabled
-- State keys are column names (unless `column` property is set)
-- Validator enforces: if multiple states share a column and any has an actionable gate type (`agent_run`, `system_merge`, `children_complete`), all states on that column must have `filters`
-- `--mode agent --state <stateId>` CLI parameter overrides filter-based resolution for direct card invocation
+- Actions: `moveToColumn {value}`, `setField {field, value}`, `updateParentSum {field}`, `completeParentIfReady`.
+- `column` default = state key. A shared column with any `agent_run`/`system_merge`/`children_complete` state → every state on it needs `filters` (validator).
+- `ResolveState` throws on ambiguity; `--mode agent --state <stateId>` overrides it.
+- `agent_run` needs `steps`; top-level `role`/`taskPrompt` startup-invalid. `taskPromptFile` > `taskPrompt`, `systemPromptFile` > `systemPrompt`. `providerParams` are state-level.
+- Step `section` (default name; `^[a-z][a-z0-9_-]{0,62}$`, unique across main steps); `writesDescriptionSection` false = none (gates/evaluators never write); role `sections` ignored.
+- Step `reads`: main-step sections or `optional:{name}`; not own key or a later same-state step's; default = all visible.
+- `generationConfig` also `setFields` (see Child Task Generation). `updateParentSum` sums over `sub_item` children. `completeParentIfReady`: see Child Task Generation.
+- New-ticket front matter: `estimate:`, `blockedBy:`, `blocks:` (linked after same-batch slugs resolve). `dependencyPolicy` default disabled.
 
 ## Roles
+`workflow.classic.json` (no `provider` = `claude-cli`):
 
 | Role | Model | Purpose |
 |------|-------|---------|
-| `senior_engineer` | claude-opus-4-6 | Design and design review steps |
-| `implementer` | claude-sonnet-4-6 | Code implementation (same system prompt as senior_engineer) |
-| `code_reviewer` | claude-sonnet-4-6 | Post-implementation code review |
+| `senior_engineer` | claude-opus-4-6 | Design, design review, tasking |
+| `implementer` | claude-sonnet-4-6 | Implementation, doc update (`senior_engineer.md` prompt) |
+| `code_reviewer` | claude-sonnet-4-6 | Code review |
 | `qa` | claude-opus-4-6 | Test validation |
-| `gate_checker` | claude-haiku-4-5-20251001 | Lightweight gate checks after design, implementation, and test |
-| `estimator` | claude-haiku-4-5-20251001 | Ticket estimation (design step 4, calibration-based) |
-| `specialist_reviewer` | claude-sonnet-4-6 | On-demand specialist reviews requested by gate checks |
-| `senior_specialist_reviewer` | claude-opus-4-6 | High-stakes specialist reviews (legal, compliance, privacy) |
-| `merge_resolver` | claude-sonnet-4-6 | Merge conflict resolution |
+| `gate_checker` | claude-haiku-4-5-20251001 | Gate checks (design, impl, test) |
+| `estimator` | claude-haiku-4-5-20251001 | Calibration estimate (design step 4) |
+| `specialist_reviewer` | claude-sonnet-4-6 | Optional specialist reviews |
+| `senior_specialist_reviewer` | claude-opus-4-6 | Legal, compliance, privacy reviews |
+| `merge_resolver` | claude-sonnet-4-6 | Merge conflicts |
+| `evaluator` | claude-opus-4-6 | Candidate evaluation |
+
+`workflow.steps.json` (`docker-claude-cli`): `researcher` claude-sonnet-4-6, `senior_engineer` claude-opus-5-5, `implementer`/`code_reviewer`/`merge_resolver` claude-sonnet-5-5.
 
 ### Role-Level Fallback
+- `Fallbacks` = ordered `RoleFallback(Provider, Model?, ProviderParams?)`, walked when the primary throws a `FailureReason` in `FallbackOn` (default `[AGENT_ERROR, INFRASTRUCTURE, TIMEOUT]`; may be narrowed).
+- `RATE_LIMIT` belongs to `onQuotaOut` (see Quota): `substitute` adds it at runtime; explicit `RATE_LIMIT` in `fallbackOn` = validator error.
+- Never triggers: in-band `Outcome=ERROR` (follows transitions), `OperationCanceledException`. Each fallback writes `run` event `outcome=substituted` `{role, from, to, reason: policy|owner|failure}`.
+- Single-agent sites only: gate, optional reviewer, simple main step, `CandidateExecutor` evaluator. Never candidates (they use `Retries`/`RetryOn` and slot chains).
+- `AgentRunner.ExecuteWithSessionAndRoleFallbackAsync`: init-mirror and provider-mismatch run per attempt; leases come from each provider's `ResourceLeasingExecutor`.
+  - Returns `(AgentResult, SessionExecMs, ActualProvider, ActualModel)`; callers store the actual provider/model in `step_result`.
+- Evaluator loop: schema per attempt via `SchemaForProvider(providerKey)` (Claude vs OpenAI evaluator schema); no result at loop end → rethrow, so the claim is released and the card retries in place.
+- Fallback `Model` defaults to the primary's; `ProviderParams` overlay the primary's. Pin a model the fallback executor accepts (Codex rejects `claude-opus-4-6`); `AuditCrossProviderCandidateModels` warns for candidates only.
+- `ValidateRoleFallback` errors: empty or unknown (`KnownProviders`) fallback provider; `FallbackOn` without `Fallbacks`. `AGENT_ERROR` allowed (exception category, not verdict).
+- `GetRequiredProviders`/`GetAllReferencedProviders` include fallbacks, so `--mode validation` probes their images.
 
-A `WorkflowRole` may declare an ordered `Fallbacks` chain — list of `RoleFallback(Provider, Model?, ProviderParams?)` — that the runtime walks when the role's primary provider throws an exception classified to a `FailureReason` in the role's `FallbackOn` set. Default `FallbackOn` = `[AGENT_ERROR, INFRASTRUCTURE, TIMEOUT]` (P4-3: `RATE_LIMIT` is owned by `onQuotaOut`, see Quota; `onQuotaOut: substitute` adds it at runtime; an explicit `RATE_LIMIT` in `fallbackOn` is a validator error): executor failure categories before a valid `AgentResult` exists. Every fallback writes a `run` event with `outcome=substituted`, `data {role, from, to, reason: policy|owner|failure}`. An in-band `AgentResult{Outcome=ERROR}` is not an exception and never triggers role fallback; it follows workflow transitions. Cancellation (`OperationCanceledException`) is never a fallback trigger. Operators may set `FallbackOn` to a narrower exception-category subset.
-
-Wired into the **single-agent invocation sites only**: gate check, optional reviewer, simple-step main path (no slots/candidates), and the evaluator role inside `CandidateExecutor`. **NOT wired** into `CandidateExecutor.ExecuteSingleCandidateAsync` — candidates already have per-candidate `Retries` / `RetryOn` and slot-level chain mechanisms, and adding role-level fallback there would overlap.
-
-`AgentRunner.ExecuteWithSessionAndRoleFallbackAsync` walks the chain: attempt 0 uses the configured session (always null today, see Container Session Reuse), attempts 1+ pass `session=null` so `ExecuteWithSessionAsync` executes directly. The init-mirror, resource-pool lease, and provider-mismatch logic inside `ExecuteWithSessionAsync` all run unchanged per attempt. The wrapper returns `(AgentResult, SessionExecMs, ActualProvider, ActualModel)` so callers persist the fallback's identity to `step_result.provider/model` rather than the role's primary — this is what makes a future `v_role_fallback_rate` view possible from data already on disk.
-
-`CandidateExecutor.RunEvaluatorAsync` uses an analogous loop without sessions (the evaluator never had session reuse). The evaluator schema (`AgentSchemas.EvaluatorOutcomeSchema` vs the OpenAI variant) is recomputed per attempt via the new `SchemaForProvider(providerKey)` helper so a Claude → Codex fallback chain swaps the schema correctly. If the loop ends without setting a result (e.g. the final attempt threw a `RateLimitException` not in the catch's allow-list), the wrapper rethrows so the outer rate-limit handler releases the claim (the card stays in its stage and retries in place).
-
-A fallback's `Model` defaults to the role's primary `Model` when omitted, and its `ProviderParams` overlay (rather than replace) the caller's primary params on key collision. Cross-provider fallbacks should pin a model that the fallback's executor accepts (Codex doesn't accept `claude-opus-4-6`); the existing `AuditCrossProviderCandidateModels` warning surfaces this case for candidates, and operators are expected to follow the same guidance for fallbacks.
-
-Validator (`WorkflowConfigValidator.ValidateRoleFallback`) errors on: empty fallback provider; unknown fallback provider (cross-checked against `StartupConfigValidator.KnownProviders`); `FallbackOn` set without any `Fallbacks` declared. `AGENT_ERROR` is allowed in `FallbackOn` because it means an executor-thrown exception category, not an in-band agent verdict. `WorkflowConfig.GetRequiredProviders` and `GetAllReferencedProviders` both include fallback providers, so `--mode validation`'s Docker-image probe pass tests fallback images even when no role uses the fallback as its primary.
-
-Schema (additions to `WorkflowRole` JSON):
 ```json
-"roles": {
-  "gate_checker": {
-    "provider": "docker-claude-cli",
-    "model": "claude-haiku-4-5-20251001",
-    "systemPromptFile": "prompts/gate_checker.md",
-    "fallbacks": [
-      { "provider": "docker-codex", "model": "gpt-5.4-mini" }
-    ],
-    "fallbackOn": ["AGENT_ERROR", "INFRASTRUCTURE", "TIMEOUT"],
-    "onQuotaOut": "wait"
-  }
-}
+"gate_checker": { "provider": "docker-claude-cli", "model": "claude-haiku-4-5-20251001", "systemPromptFile": "prompts/gate_checker.md",
+  "fallbacks": [{ "provider": "docker-codex", "model": "gpt-5.4-mini" }],
+  "fallbackOn": ["AGENT_ERROR", "INFRASTRUCTURE", "TIMEOUT"], "onQuotaOut": "wait" }
 ```
 
 ## Prompt File Structure
-
-| File | Used By |
-|------|---------|
-| `prompts/senior_engineer.md` | senior_engineer, implementer (system prompt) |
-| `prompts/code_reviewer.md` | code_reviewer (system prompt) |
-| `prompts/qa.md` | qa (system prompt) |
-| `prompts/gate_checker.md` | gate_checker (system prompt) |
-| `prompts/estimator.md` | estimator (system prompt) |
-| `prompts/merge_resolver.md` | merge_resolver (system prompt) |
-| `prompts/states/ready_for_design.md` | Design step 2 (create_design) |
-| `prompts/states/steps/review_related_tickets.md` | Design step 1 |
-| `prompts/states/steps/review_design_conflicts.md` | Design step 3 |
-| `prompts/states/steps/estimate_ticket.md` | Design step 4 (estimation) |
-| `prompts/states/steps/generate_children.md` | Child task generation |
-| `prompts/states/ready_for_implementation.md` | Implementation step 1 (implement) |
-| `prompts/states/steps/code_review.md` | Implementation step 2 |
-| `prompts/states/ready_for_test.md` | Test step 1 (QA validation) |
-| `prompts/states/steps/update_documentation.md` | Test step 2 (documentation update) |
-| `prompts/gates/post_design.md` | Gate check after design |
-| `prompts/gates/post_implementation.md` | Gate check after implementation |
-| `prompts/gates/post_test.md` | Gate check after test |
-| `prompts/optional-steps/design/*.md` | Optional design specialist reviews (12 files) |
-| `prompts/optional-steps/impl/*.md` | Optional implementation specialist reviews (12 files) |
-| `prompts/optional-steps/test/*.md` | Optional test specialist reviews (10 files) |
+Under `prompts/`:
+- System: `{role}.md` per role (`implementer` uses `senior_engineer.md`), `board_analyst.md`; rubrics `evaluator/{design,code_review,gate_check}_candidates.md`.
+- Classic design steps 1-4: `states/steps/review_related_tickets.md`, `states/ready_for_design.md`, `states/steps/review_design_conflicts.md`, `states/steps/estimate_ticket.md`.
+- Classic other: `states/steps/generate_children.md`; `states/ready_for_implementation.md`, `states/steps/code_review.md`; `states/ready_for_test.md`, `states/steps/update_documentation.md`.
+- Gates `gates/post_{design,implementation,test}.md`; optional reviews `optional-steps/{design,impl,test}/*.md` (12/12/10).
+- `workflow.steps.json`: `states/steps/{research,write_contract,run_step,review_steps}.md`, `states/ready_for_design.md`.
 
 ## Database Tables
-
-Run tables carry `project_id TEXT NOT NULL`. `agent_run` (PK `(project_id, run_id)`) and `card_dependency_wait` FK → `board_project` `ON DELETE CASCADE`; `step_result` (PK `id`) reaches `board_project` only through its composite FK `(project_id, run_id)` → `agent_run` (cascade). Value: the project slug.
+Run tables: `project_id TEXT NOT NULL` (slug). `agent_run` (PK `(project_id, run_id)`) and `card_dependency_wait` FK → `board_project` `ON DELETE CASCADE`; `step_result` (PK `id`) only via FK `(project_id, run_id)` → `agent_run` (cascade).
 
 ### agent_run (run tracking)
 | Column | Description |
 |--------|-------------|
-| project_id | Project id (PK with run_id; FK → `board_project`) |
-| run_id | TEXT (PK with project_id) |
-| card_id | Card ID |
-| agent_identity | Session display name (`"FamilyName on MachineName"`) at the time the run started; TEXT, display-only |
-| state_name | Workflow state that triggered the run |
-| started_at_utc | Run start time |
-| completed_at_utc | Run end time (nullable) |
-| outcome | COMPLETE / NEEDS_INFO / ERROR (nullable) |
-| failure_reason | Structured failure category for ERROR outcomes: `RATE_LIMIT`, `AGENT_ERROR`, `INFRASTRUCTURE`, `TIMEOUT` (nullable; NULL for non-error outcomes) |
-| estimate | Story point estimate captured from the estimation step (nullable) |
-| session_startup_ms | Time (ms) to create and start the Docker container for a session-based run (nullable; NULL = no session) |
-| rate_limit_events | INT NOT NULL DEFAULT 0; incremented by `IRunStore.IncrementRateLimitEventsAsync` whenever `AgentRunner` catches a `RateLimitException` (V22) |
+| project_id, run_id (TEXT), card_id, state_name | PK first two |
+| agent_identity | `DisplayName` at start (display only) |
+| git_branch, total_steps, completed_steps, error_detail | |
+| started_at_utc, completed_at_utc, outcome | outcome COMPLETE/NEEDS_INFO/ERROR, null while running |
+| failure_reason | `RATE_LIMIT`/`AGENT_ERROR`/`INFRASTRUCTURE`/`TIMEOUT`; NULL unless ERROR |
+| estimate | From the estimation step |
+| session_startup_ms | NULL = no session (always today) |
+| rate_limit_events | INT NOT NULL DEFAULT 0; `IncrementRateLimitEventsAsync` per caught `RateLimitException` |
+| state_entry_canonical_sha | Gate diff base (see CandidateExecutor) |
 
 Indexes: `(project_id, card_id)`, `(project_id, card_id, state_name)`, `(project_id, started_at_utc)`.
 
 ### step_result (step tracking)
 | Column | Description |
 |--------|-------------|
-| project_id | Project id (part of composite FK `(project_id, run_id)` → `agent_run`; PK is `id`) |
-| id | UUID (PK) |
-| run_id | FK component to agent_run (composite `(project_id, run_id)`) |
-| step_name | Step name within the run; unique within `(project_id, run_id)` |
-| role | Agent role executed |
-| outcome | Step outcome |
-| detail | Step output detail (nullable) |
-| started_at_utc | Step start time |
-| completed_at_utc | Step end time (nullable) |
-| session_exec_ms | Time (ms) for this step's execution via `docker exec` (nullable; NULL = no session or non-Docker executor) |
-| cost_usd | NUMERIC(10,6) NULL — total USD cost for this step's LLM call (Claude only; Codex / local-LLM stay null) |
-| input_tokens / output_tokens | BIGINT NULL — populated from `usage.input_tokens` / `usage.output_tokens`; local-LLM rows include Qwen token data |
-| cache_read_tokens / cache_creation_tokens | BIGINT NULL — Claude-specific cache token counts; null for other providers |
-| fast_path_hit | BOOLEAN NULL — deprecated compatibility column; no longer written. Cache decisions use `execution_kind` (`cache_hit` / `full_run`) |
-| execution_kind | TEXT NOT NULL DEFAULT 'full_run' — `cache_hit` when deterministic cache reused a prior step_result; `full_run` otherwise. Read by `v_cache_hit_rate` |
-| output_summary | TEXT NULL — short narrative captured at step completion; reused as synthetic detail on cache hit |
-| input_hash | TEXT NULL — SHA-256 of operator-side input bundle (v2: title+type+brief, human comments, read-section hashes, step config, prompts) |
-| section_output_hash | TEXT NULL — the step's own section `content_hash` after the run (null = wrote none) |
-| section_update_json | JSONB NULL — raw `section_update` directive returned by the agent for replay/debugging |
-| source_run_id / source_step_result_id | TEXT NULL / UUID NULL — back-pointers from cache-hit rows to the source row whose result was reused |
-| structurer_fallback_used | BOOLEAN NULL — historical (OpenCode structurer); no executor sets it; old rows may be true |
-| evaluator_prompt_chars | INT NULL — char length of evaluator prompt body on `:evaluator` rows |
-| winner_regressed | BOOLEAN NULL — true on selected candidate winners when the same run's gate check returned ERROR/GATE_FAIL; updated by `IRunStore.FlagWinnersRegressedForRunAsync` |
+| id (UUID PK), project_id, run_id, card_id, state_name | `step_name` unique per `(project_id, run_id)` |
+| step_name, step_index, role, model, provider | Candidate rows: `model` `"(provider default)"` when unpinned |
+| outcome, summary, detail, reference_content, conversation_log | `detail` = worker-rendered task file |
+| questions, requested_steps | JSONB |
+| started_at_utc, completed_at_utc, session_exec_ms | `session_exec_ms` NULL (no sessions) |
+| candidate_group_id, candidate_index, slot_index | Unique `(project_id, candidate_group_id, candidate_index)` |
+| selected, quality_score, evaluator_reasoning | Evaluation of candidate rows |
+| cost_usd | NUMERIC(10,6); Claude only |
+| input_tokens, output_tokens | BIGINT; local-LLM rows included |
+| cache_read_tokens, cache_creation_tokens | BIGINT; Claude only |
+| fast_path_hit | Deprecated, never written |
+| execution_kind | NOT NULL DEFAULT 'full_run' \| `cache_hit` |
+| output_summary | Synthetic detail on cache hit |
+| input_hash | SHA-256 of the v2 input bundle (see Multi-Step Execution) |
+| section_output_hash | Own section `content_hash` after run; null = none |
+| section_update_json | JSONB raw `section_update` |
+| source_run_id, source_step_result_id | Cache-hit row → reused row |
+| structurer_fallback_used | Historical (OpenCode); never set |
+| evaluator_prompt_chars | On `:evaluator` rows |
+| winner_regressed | Selected winner whose run's gate returned ERROR/GATE_FAIL (`FlagWinnersRegressedForRunAsync`) |
+| untrusted | BOOLEAN NOT NULL (V41) |
+
+Cache index `(project_id, card_id, state_name, step_name, completed_at_utc DESC) INCLUDE (input_hash, section_output_hash, outcome, run_id)`.
 
 ### SQL Views (metrics)
+All carry `project_id`; `PgMetricsStore` always filters `WHERE project_id = $1`.
+
 | View | Description |
 |------|-------------|
-| `v_run_metrics` | One row per completed run; projects `project_id`; derived `duration_seconds`, `is_complete`, `is_error`, `is_rate_limited`; `is_rate_limited` uses `failure_reason = 'RATE_LIMIT'` |
-| `v_step_duration` | One row per completed step; projects `project_id`; `duration_seconds` derived |
-| `v_card_metrics` | Per-`(project_id, card_id)` aggregates: cycle time, working time, waiting time |
-| `v_card_rework` | `(project_id, card_id, state_name)` re-entered more than once; `WHERE outcome IS NOT NULL` to exclude in-progress runs |
-| `v_provider_role_metrics` | Aggregates per-`(role, provider)` candidate runs: wins, win rate, avg quality score, avg duration, cost/token/cache aggregates, and structurer fallback rate |
-| `v_evaluator_reliability` | Per-`(evaluator-role, evaluator-provider)` regression rate. LEFT JOIN of evaluator rows to selected candidate siblings on `(run_id, state_name)`; `regression_rate_percent` = share where the winner has `winner_regressed = true` |
-| `v_cache_hit_rate` | Per-`(state, step, role, provider)` deterministic-cache hit rate from `execution_kind in ('full_run','cache_hit')`; low rate on frequently re-run steps indicates input-bundle drift |
-| `v_slot_outcomes` | Per-`(state, step, slot)` aggregate of slot wins/failures for slot-order tuning |
-
-`PgMetricsStore` queries always include `WHERE project_id = $1` so a single process only sees its own project's data.
+| `v_run_metrics` | Per completed run: `duration_seconds`, `is_complete`, `is_error`, `is_rate_limited` (`failure_reason = 'RATE_LIMIT'`) |
+| `v_step_duration` | Per completed step: `duration_seconds` |
+| `v_card_metrics` | Per card: cycle, working, waiting time |
+| `v_card_rework` | `(card, state)` entered >1 time; `outcome IS NOT NULL` |
+| `v_candidate_outcomes` | Completed candidate rows + `duration_seconds` |
+| `v_provider_role_metrics` | Per `(role, provider)`: wins, win rate, quality, duration, cost/tokens/cache, structurer rate |
+| `v_evaluator_reliability` | Per evaluator `(role, provider)`: `regression_rate_percent` of selected siblings (`run_id, state_name`) with `winner_regressed` |
+| `v_cache_hit_rate` | Per `(state, step, role, provider)`; low rate on re-run steps = input-bundle drift |
+| `v_slot_outcomes` | Per `(state, step, slot)` wins/failures |
 
 ### card_dependency_wait (observational)
-| Column | Description |
-|--------|-------------|
-| project_id | Project id (FK → `board_project`) |
-| card_id | Blocked card |
-| blocker_card_id | Blocking card |
-| source | guard source (`polling`, `agent`, `merge`) |
-| first_seen_at_utc / last_seen_at_utc | Wait observation timestamps |
-| resolved_at_utc | Set when blocker no longer unresolved |
-| last_blocker_title / last_blocker_column | Latest blocker display data |
-
+Columns: `project_id` (FK → `board_project`), `card_id`, `blocker_card_id`, `source` (`polling`|`agent`|`merge`), `first_seen_at_utc`, `last_seen_at_utc`, `resolved_at_utc` (blocker no longer unresolved), `last_blocker_title`, `last_blocker_column`.
