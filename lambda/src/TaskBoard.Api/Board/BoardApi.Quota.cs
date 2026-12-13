@@ -124,7 +124,7 @@ public static partial class BoardApi
             // comes a resource wait (P4-4): the slot its first call needs, on the provider quota would swap in, is full.
             if (judged.Any(j => j.Missing.Count == 0 && j.Quota is null))
             {
-                if (resourceCtx is not null && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0 && j.Quota is null).Select(j => j.Host).Distinct().ToList()) is { } byResource)
+                if (resourceCtx is not null && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0 && j.Quota is null).Select(j => (j.Host, TakesLeases(j.Caps))).ToList()) is { } byResource)
                     result[card.Id] = byResource;
                 continue;
             }
@@ -152,7 +152,7 @@ public static partial class BoardApi
             }
 
             if (!result.ContainsKey(card.Id) && resourceCtx is not null
-                && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0).Select(j => j.Host).Distinct().ToList()) is { } byResource2)
+                && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0).Select(j => (j.Host, TakesLeases(j.Caps))).ToList()) is { } byResource2)
                 result[card.Id] = byResource2;
         }
         return result;
@@ -160,13 +160,16 @@ public static partial class BoardApi
 
     private sealed record ResourceContext(TaskBoard.Board.Resources.ResourceSnapshot Snapshot);
 
+    /// <summary>Whether a worker advertises that it takes resource leases (P4-4). Unknown capabilities (an older build) do not.</summary>
+    private static bool TakesLeases(WorkerCapabilities caps) => caps.FlagList.Contains(TaskBoard.Board.Resources.ResourceMapping.LeasesFlag);
+
     /// <summary>
     /// The resource wait of one card (P4-4), by the rule the worker's gate uses: only the first executor call of the card's state
     /// counts, on the provider quota would put there (the fallback of a role that is swapped this pickup), and the card waits only
-    /// when it could not start on ANY host of a worker that can run it (it passed the capability and quota checks for this card). Holders are named only within this project.
+    /// when it could not start on ANY host of a worker that can run it (it passed the capability and quota checks for this card), and only when every such worker takes leases. Holders are named only within this project.
     /// </summary>
     private static WaitDto? ResourceWaitFor(ResourceContext ctx, WorkflowStateInfo state, BoardCard card, QuotaSnapshot quota,
-        QuotaDecisionView? decision, DateTime entered, QuotaAccounts accounts, IReadOnlyList<string> hosts)
+        QuotaDecisionView? decision, DateTime entered, QuotaAccounts accounts, IReadOnlyList<(string Host, bool Leases)> candidates)
     {
         if (state.GateType is not ("agent_run" or "step_loop") || state.FirstCall is not { Count: > 0 } first) return null;
         if (state.FirstRole is { } role && state.Quota is not null && !quota.IsEmpty
@@ -175,7 +178,9 @@ public static partial class BoardApi
 
         TaskBoard.Board.Resources.ResourceBlock? shown = null;
         string? shownHost = null;
-        foreach (var host in hosts.Count == 0 ? [""] : hosts)
+        // A worker that takes no leases (the stub, an older build) starts the card whatever the slots hold: then nothing is waiting.
+        if (candidates.Any(c => !c.Leases)) return null;
+        foreach (var host in candidates.Count == 0 ? [""] : candidates.Select(c => c.Host).Distinct().ToList())
         {
             var block = TaskBoard.Board.Resources.ResourceWait.Evaluate(first, p => TaskBoard.Board.Resources.ResourceMapping.For(p, accounts), ctx.Snapshot.UsageFor(host));
             if (block is null) return null; // some worker could start it

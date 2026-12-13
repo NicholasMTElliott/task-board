@@ -50,6 +50,9 @@ public class ResourceApiTests
         Assert.Equal(ParityExpected, lines);
     }
 
+    /// <summary>A real Docker worker: it can run every state of the fixture workflow that needs no GPU or tag, and it takes resource leases.</summary>
+    private const string Leasing = """{"os":"linux","ramGb":64,"cpu":16,"flags":["docker","harness:claude","harness:codex","harness:qwen","resource-leases"]}""";
+
     private sealed class Fx : IAsyncDisposable
     {
         public required ApiFactory Factory { get; init; }
@@ -66,11 +69,11 @@ public class ResourceApiTests
             return long.Parse((await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!);
         }
 
-        public async Task WorkerAsync(string host = "HOST", string name = "W", string state = "running", string caps = "{}", string? project = null)
+        public async Task WorkerAsync(string host = "HOST", string name = "W", string state = "running", string? caps = null, string? project = null)
         {
             await ExecAsync(
                 "INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, last_seen_utc, capabilities) " +
-                "VALUES (gen_random_uuid(), $1, $2, $3, 'TestOS', 'polling', '1', $4, now(), $5::jsonb)", project ?? Project, name, host, state, caps);
+                "VALUES (gen_random_uuid(), $1, $2, $3, 'TestOS', 'polling', '1', $4, now(), $5::jsonb)", project ?? Project, name, host, state, caps ?? Leasing);
         }
 
         public async Task ResourceAsync(string name, int capacity, string scope = "global")
@@ -174,7 +177,7 @@ public class ResourceApiTests
         var holder = await f.CardAsync("Steps", "Holder one");
         await f.LeaseAsync(f.Claude, holder);
         await f.LeaseAsync(f.Claude, 999_999, project: "other-" + f.Project);
-        var design = await f.CardAsync("Ready for Design");
+        var design = await f.CardAsync("Ready for Swap");
         var designed = await f.CardAsync("Designed");
         var swap = await f.CardAsync("Ready for Swap");
 
@@ -204,7 +207,7 @@ public class ResourceApiTests
         await f.ResourceAsync(f.Claude, 1);
         var holder = await f.CardAsync("Steps");
         await f.LeaseAsync(f.Claude, holder);
-        var design = await f.CardAsync("Ready for Design");
+        var design = await f.CardAsync("Ready for Swap");
         Assert.Null(await f.WaitAsync(design)); // no running worker: nothing can say it waits
 
         await f.WorkerAsync(state: "stopped");
@@ -244,7 +247,7 @@ public class ResourceApiTests
         await f.WorkerAsync("HOST-B", "B");
         await f.ResourceAsync(f.Claude, 1, "host");
         var holder = await f.CardAsync("Steps");
-        var local = await f.CardAsync("Ready for Design");
+        var local = await f.CardAsync("Ready for Swap");
         await f.LeaseAsync(f.Claude, holder, host: "HOST-A");
         Assert.Null(await f.WaitAsync(local)); // HOST-B can start it
 
@@ -260,7 +263,7 @@ public class ResourceApiTests
         await using var _ = f;
         await f.WorkerAsync("HOST-A");
         await f.ResourceAsync(f.Claude, 2, "host");
-        var local = await f.CardAsync("Ready for Design");
+        var local = await f.CardAsync("Ready for Swap");
         Assert.Null(await f.WaitAsync(local));
 
         await f.OutsideAsync(ResourceKeys.For(f.Claude, "host", "HOST-A"), "hold-file", "<b>rendering</b>\u0007");
@@ -278,7 +281,7 @@ public class ResourceApiTests
         await using var _ = f;
         await f.WorkerAsync();
         await f.ExecAsync("UPDATE worker SET capabilities = $2::jsonb WHERE project_id = $1",
-            f.Project, """{"os":"linux","ramGb":32,"cpu":8,"flags":["docker","harness:claude"]}""");
+            f.Project, """{"os":"linux","ramGb":32,"cpu":8,"flags":["docker","harness:claude","resource-leases"]}""");
         await f.ResourceAsync(f.Claude, 1);
         var holder = await f.CardAsync("Steps");
         await f.LeaseAsync(f.Claude, holder);
@@ -311,7 +314,7 @@ public class ResourceApiTests
         var info = await f.Http.GetFromJsonAsync<JsonElement>($"/api/projects/{f.Project}/workers");
         var rows = info.GetProperty("resources").EnumerateArray().ToList();
 
-        var claude = rows.Single(r => r.GetProperty("id").GetString() == f.Claude);
+        var claude = rows.Single(r => r.GetProperty("id").GetString() == ResourceKeys.For(f.Claude, "global", ""));
         Assert.Equal((2, 2, "global"), (claude.GetProperty("held").GetInt32(), claude.GetProperty("capacity").GetInt32(), claude.GetProperty("scope").GetString()));
         Assert.Equal(JsonValueKind.Null, claude.GetProperty("host").ValueKind);
         var holders = claude.GetProperty("holders").EnumerateArray().ToList();
@@ -320,7 +323,7 @@ public class ResourceApiTests
         Assert.Contains(holders, h => h.GetProperty("cardId").ValueKind == JsonValueKind.Null); // the other project's lease names no card
         Assert.DoesNotContain("424242", claude.GetRawText());
 
-        var local = rows.Single(r => r.GetProperty("id").GetString() == f.Codex + "@HOST-A");
+        var local = rows.Single(r => r.GetProperty("id").GetString() == ResourceKeys.For(f.Codex, "host", "HOST-A"));
         Assert.Equal("HOST-A", local.GetProperty("host").GetString());
         Assert.Equal("gpu-utilization", local.GetProperty("external").GetProperty("reason").GetString());
     }
@@ -344,12 +347,12 @@ public class ResourceApiTests
             f.Claude, other);
 
         var raw = await f.Http.GetStringAsync($"/api/projects/{f.Project}/workers");
-        var wait = f.CardAsync("Ready for Design");
+        var wait = f.CardAsync("Ready for Swap");
 
         Assert.DoesNotContain("Alice", raw);
         Assert.DoesNotContain("secret", raw);
         Assert.DoesNotContain("777777", raw);
-        var row = JsonDocument.Parse(raw).RootElement.GetProperty("resources").EnumerateArray().Single(r => r.GetProperty("id").GetString() == f.Claude);
+        var row = JsonDocument.Parse(raw).RootElement.GetProperty("resources").EnumerateArray().Single(r => r.GetProperty("id").GetString() == ResourceKeys.For(f.Claude, "global", ""));
         Assert.Equal(2, row.GetProperty("held").GetInt32());
         Assert.Contains(row.GetProperty("holders").EnumerateArray(), h => h.GetProperty("worker").GetString() == "Mine");
         Assert.Contains(row.GetProperty("holders").EnumerateArray(), h => h.GetProperty("worker").ValueKind == JsonValueKind.Null);
@@ -365,8 +368,8 @@ public class ResourceApiTests
         if (await StartAsync() is not { } f) return;
         await using var _ = f;
         // Worker A can run "Ready for Build" (Claude and Codex candidates, cpu>=4); worker B has no Codex harness and too few CPUs.
-        await f.WorkerAsync("HOST-A", "A", caps: """{"os":"linux","ramGb":32,"cpu":8,"flags":["docker","harness:claude","harness:codex"]}""");
-        await f.WorkerAsync("HOST-B", "B", caps: """{"os":"linux","ramGb":32,"cpu":2,"flags":["docker","harness:claude"]}""");
+        await f.WorkerAsync("HOST-A", "A", caps: """{"os":"linux","ramGb":32,"cpu":8,"flags":["docker","harness:claude","harness:codex","resource-leases"]}""");
+        await f.WorkerAsync("HOST-B", "B", caps: """{"os":"linux","ramGb":32,"cpu":2,"flags":["docker","harness:claude","resource-leases"]}""");
         await f.ResourceAsync(f.Claude, 1, "host");
         await f.ResourceAsync(f.Codex, 1, "host");
         var holder = await f.CardAsync("Steps");
@@ -381,12 +384,67 @@ public class ResourceApiTests
     }
 
     [Fact]
+    public async Task AnEligibleWorkerThatTakesNoLeases_MeansTheCardIsNotWaiting()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        await f.ResourceAsync(f.Claude, 1);
+        var holder = await f.CardAsync("Steps");
+        await f.LeaseAsync(f.Claude, holder);
+        var design = await f.CardAsync("Ready for Swap");
+        await f.WorkerAsync("HOST-A", "Leasing");
+        Assert.Equal("resource", (await f.WaitAsync(design))!.Value.GetProperty("reason").GetString()); // only a leasing worker: held
+
+        // A stub worker (known capabilities, no resource-leases) would run the card without a lease: nothing is waiting.
+        await f.WorkerAsync("HOST-S", "Stub", caps: """{"os":"stub","ramGb":0,"cpu":0,"flags":["docker","executor:stub","harness:claude","harness:codex","harness:qwen"]}""");
+        Assert.Null(await f.WaitAsync(design));
+        Assert.Null(await f.DetailWaitAsync(design));
+    }
+
+    [Fact]
+    public async Task AnOlderBuildWithUnknownCapabilities_TakesNoLeases_SoItNeverMakesACardWaitForASlot()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        await f.ResourceAsync(f.Claude, 1);
+        await f.LeaseAsync(f.Claude, await f.CardAsync("Steps"));
+        var design = await f.CardAsync("Ready for Swap");
+        await f.WorkerAsync("HOST-OLD", "Old build", caps: "{}");
+
+        Assert.Null(await f.WaitAsync(design));
+    }
+
+    [Fact]
+    public async Task Workers_ALoginLabelThatLooksLikeAHostKey_GetsItsOwnRow_WithUniqueIds()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        await f.WorkerAsync("HOST-A", "Alpha");
+        var tricky = f.Codex + "@HOST-A";              // a GLOBAL resource whose name reads like the per-host row of f.Codex on HOST-A
+        await f.ResourceAsync(f.Codex, 1, "host");
+        await f.ResourceAsync(tricky, 1);
+        var card = await f.CardAsync("Steps");
+        await f.LeaseAsync(f.Codex, card, host: "HOST-A");
+        await f.LeaseAsync(tricky, card, host: "HOST-A");
+
+        var info = await f.Http.GetFromJsonAsync<JsonElement>($"/api/projects/{f.Project}/workers");
+        var mine = info.GetProperty("resources").EnumerateArray()
+            .Where(r => r.GetProperty("id").GetString()!.Contains(f.Codex)).ToList();
+
+        Assert.Equal(2, mine.Count);
+        Assert.Equal(2, mine.Select(r => r.GetProperty("id").GetString()).Distinct().Count()); // the page keys rows by id
+        Assert.Contains(mine, r => r.GetProperty("scope").GetString() == "host" && r.GetProperty("host").GetString() == "HOST-A");
+        Assert.Contains(mine, r => r.GetProperty("scope").GetString() == "global");
+        Assert.All(mine, r => Assert.Equal(1, r.GetProperty("held").GetInt32())); // neither counts the other's lease
+    }
+
+    [Fact]
     public async Task Workers_NoResourcesRegistered_IsAnEmptyList()
     {
         if (await StartAsync() is not { } f) return;
         await using var _ = f;
         var info = await f.Http.GetFromJsonAsync<JsonElement>($"/api/projects/{f.Project}/workers");
         // The database is shared: other tests' rows may exist, but none of ours do.
-        Assert.DoesNotContain(info.GetProperty("resources").EnumerateArray(), r => r.GetProperty("id").GetString()!.StartsWith(f.Claude));
+        Assert.DoesNotContain(info.GetProperty("resources").EnumerateArray(), r => r.GetProperty("id").GetString()!.Contains(f.Claude));
     }
 }

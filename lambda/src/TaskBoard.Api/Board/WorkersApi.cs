@@ -26,7 +26,7 @@ public sealed record WorkerDto(string Id, string Name, string Host, string Os, s
 /// <summary>What a worker can run (P4-2). <c>Known</c> false = an older worker that has not reported it. Tag and GPU names are owner/host data: plain text.</summary>
 public sealed record WorkerCanDto(bool Known, string? Os, int RamGb, int Cpu, string? GpuName, int VramGb, IReadOnlyList<string> Flags, DateTimeOffset? At);
 
-/// <summary>One shared resource (P4-4) as the Workers screen shows it: a global one once, a per-host one once per machine. Names and titles are data: plain text.</summary>
+/// <summary>One shared resource (P4-4) as the Workers screen shows it: a global one once, a per-host one once per machine. <c>Id</c> is its canonical lease key (unique). Names and titles are data: plain text.</summary>
 public sealed record ResourceHolderRowDto(string? Worker, string? CardId, string? CardTitle);
 public sealed record ResourceExternalDto(string Reason, string? Detail);
 public sealed record ResourceRowDto(string Id, string Name, string Scope, string? Host, int Capacity, int Held,
@@ -117,7 +117,7 @@ public static class WorkersApi
                         l.CardTitle is null ? null : l.CardId.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         l.CardTitle is null ? null : Cut(l.CardTitle, 200))).ToList();
                 var ext = snapshot.Externals.FirstOrDefault(e => e.ResourceKey == key);
-                rows.Add(new ResourceRowDto(host is null ? r.Name : r.Name + "@" + host, Cut(TaskBoard.Board.Resources.ResourceMapping.Title(r.Name, accounts), 100), r.Scope, host is null ? null : Cut(host, 100),
+                rows.Add(new ResourceRowDto(key, Cut(TaskBoard.Board.Resources.ResourceMapping.Title(r.Name, accounts), 100), r.Scope, host is null ? null : Cut(host, 100),
                     r.Capacity, snapshot.Leases.Count(l => l.ResourceKey == key), holders,
                     ext is null ? null : new ResourceExternalDto(Cut(ext.Reason, 40), ext.Detail is null ? null : Cut(ext.Detail, 100))));
             }

@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { test, expect, projectUrl, QUOTA_ACCOUNT } from "./fixtures";
+import { test, expect, projectUrl, QUOTA_ACCOUNT, hostKey } from "./fixtures";
 import { axeBoth, tapTargets, waitLive, zoomText } from "./ux";
 
 // P4-4: a card whose first agent call needs a Claude slot that is full, and the Workers screen's "Shared slots". The server decides
@@ -7,6 +7,8 @@ import { axeBoth, tapTargets, waitLive, zoomText } from "./ux";
 // The e2e API names its Claude login "e2e-quota" (Quota__ClaudeAccount), so that is the resource the shipped workflow's agent stages need.
 
 const CLAUDE = QUOTA_ACCOUNT;
+// A real Docker worker: it can run the shipped workflow's agent stages and takes resource leases, so a full slot holds a card from it.
+const LEASING = { os: "windows", ramGb: 16, cpu: 8, flags: ["docker", "harness:claude", "resource-leases"] };
 
 async function noSideScroll(page: Page) {
   const w = await page.evaluate(() => ({ scroll: document.documentElement.scrollWidth, inner: innerWidth }));
@@ -15,7 +17,7 @@ async function noSideScroll(page: Page) {
 
 test.describe("A card waiting for a free Claude slot", () => {
   test("says so on Home, the Agents pane and its own page, and names who holds the slots @phone", async ({ owner, seed }) => {
-    await seed.worker("Laptop");
+    await seed.worker("Laptop", { capabilities: LEASING });
     await seed.resource(CLAUDE, 2);
     const holder = await seed.card("Holder of the first slot", "Steps");
     await seed.lease(CLAUDE, holder);
@@ -55,7 +57,7 @@ test.describe("A card waiting for a free Claude slot", () => {
   });
 
   test("the holder link works by keyboard and opens that card", async ({ owner, seed }) => {
-    await seed.worker("Laptop");
+    await seed.worker("Laptop", { capabilities: LEASING });
     await seed.resource(CLAUDE, 1);
     const holder = await seed.card("Holder card", "Steps");
     await seed.lease(CLAUDE, holder);
@@ -70,7 +72,7 @@ test.describe("A card waiting for a free Claude slot", () => {
   });
 
   test("clears without a reload when a slot frees, and comes back when it is taken again @phone", async ({ owner, seed }) => {
-    await seed.worker("Laptop");
+    await seed.worker("Laptop", { capabilities: LEASING });
     await seed.resource(CLAUDE, 1);
     const holder = await seed.card("Holder card", "Steps");
     const lease = await seed.lease(CLAUDE, holder);
@@ -96,7 +98,7 @@ test.describe("A card waiting for a free Claude slot", () => {
     const tag = owner.locator("a.row", { hasText: "Design the greeter" }).locator(".tag");
     await expect(tag).toHaveText("Queued for an agent"); // no running worker: nothing can say it waits
 
-    await seed.worker("Laptop");
+    await seed.worker("Laptop", { capabilities: LEASING });
     await owner.reload();
     await expect(tag).toHaveText("Waiting for a free Claude slot (1 of 1 in use)");
     await seed.resource(CLAUDE, 2); // a larger cap: one slot is free
@@ -120,7 +122,7 @@ test.describe("Workers screen: shared slots", () => {
 
     await owner.goto(`/#/p/${seed.project}/workers`);
     const rows = owner.getByTestId("resource");
-    const claude = owner.locator(`[data-resource="${CLAUDE}"]`);
+    const claude = owner.locator(`[data-resource="g|${CLAUDE}"]`);
     await expect(claude.getByRole("heading", { name: "Claude" })).toBeVisible();
     await expect(claude.getByTestId("resource-count")).toHaveText("2 of 2 in use");
     await expect(claude.getByRole("link")).toHaveText(`#${card} Design the greeter`);
@@ -130,7 +132,7 @@ test.describe("Workers screen: shared slots", () => {
     await expect(claude).toContainText("w".repeat(100)); // the long worker name is cut, not overflowing
     await expect(claude).not.toContainText("w".repeat(101));
 
-    const gpu = owner.locator('[data-resource="gpu@BUILD-PC"]');
+    const gpu = owner.locator(`[data-resource="${hostKey("gpu", "BUILD-PC")}"]`);
     await expect(gpu.getByRole("heading", { name: /GPU/ })).toContainText("BUILD-PC");
     await expect(gpu.getByTestId("resource-count")).toHaveText("1 of 1 in use");
     await expect(gpu.getByTestId("resource-outside")).toContainText("Held outside the board: hold file. rendering the trailer");
@@ -151,7 +153,7 @@ test.describe("Workers screen: shared slots", () => {
     const card = await seed.card("Holder card", "Steps");
     await owner.goto(`/#/p/${seed.project}/workers`);
     await waitLive(owner);
-    const claude = owner.locator(`[data-resource="${CLAUDE}"]`);
+    const claude = owner.locator(`[data-resource="g|${CLAUDE}"]`);
     await expect(claude.getByTestId("resource-count")).toHaveText("0 of 2 in use");
 
     const lease = await seed.lease(CLAUDE, card);
@@ -159,7 +161,7 @@ test.describe("Workers screen: shared slots", () => {
     await seed.releaseLease(lease);
     await expect(claude.getByTestId("resource-count")).toHaveText("0 of 2 in use", { timeout: 6_000 });
 
-    const gpu = owner.locator('[data-resource="gpu@BUILD-PC"]');
+    const gpu = owner.locator(`[data-resource="${hostKey("gpu", "BUILD-PC")}"]`);
     await expect(gpu).toHaveCount(1);
     await expect(gpu.getByTestId("resource-outside")).toHaveCount(0);
     await seed.outside("gpu", "BUILD-PC", "gpu-utilization");

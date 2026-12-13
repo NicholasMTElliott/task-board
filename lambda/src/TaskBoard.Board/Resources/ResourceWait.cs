@@ -13,6 +13,10 @@ public static class ResourceMapping
     public const string Gpu = "gpu";
     public const string QwenProvider = "docker-claude-qwen";
 
+    /// <summary>The capability a worker advertises when it takes resource leases (P4-4): only such a worker is held by a full slot, so the
+    /// board judges a card's resource wait by it. A stub worker, and an older build, do not advertise it.</summary>
+    public const string LeasesFlag = "resource-leases";
+
     public static IReadOnlyList<string> For(string? provider, QuotaAccounts accounts)
     {
         if (string.Equals(provider?.Trim(), QwenProvider, StringComparison.OrdinalIgnoreCase)) return [LocalLlm];
