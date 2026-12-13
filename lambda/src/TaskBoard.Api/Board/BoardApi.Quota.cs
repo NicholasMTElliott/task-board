@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using TaskBoard.Board.Quota;
 using TaskBoard.Worker.Clients;
@@ -10,7 +11,9 @@ namespace TaskBoard.Api.Board;
 /// <c>NextTryAt</c> is the reset when the CLI said, else the next probe. <c>Episode</c> goes back with a decision so a stale page is refused.
 /// </summary>
 public sealed record WaitDto(string Reason, string Family, string Provider, DateTimeOffset? ResetsAt, DateTimeOffset? NextTryAt,
-    string? LimitType, string Policy, bool NeedsOwner, bool CanSubstitute, string? SubstituteProvider, string? Decided, string Episode);
+    string? LimitType, string Policy, bool NeedsOwner, bool CanSubstitute, string? SubstituteProvider, string? Decided, string Episode,
+    // P4-2 (reason "capability"): what the closest live worker still lacks, as the requirement texts, and how many workers run.
+    IReadOnlyList<string>? Missing = null, int Workers = 0);
 
 /// <summary><c>Choice</c>: wait | substitute | try_now. <c>Episode</c>: the <c>wait.episode</c> the owner was looking at.</summary>
 public sealed record QuotaDecisionBody(string Choice, string Episode);
@@ -22,7 +25,7 @@ public static partial class BoardApi
     /// <summary>The quota waits among <paramref name="cards"/>, by card id. A card gets one only when it sits in a column that maps to one actionable state (M7).</summary>
     internal static async Task<IReadOnlyDictionary<string, WaitDto>> QuotaWaitsAsync(
         PgHarnessQuota store, PgQuotaDecisions decisions, QuotaAccounts accounts, WorkflowColumns wf, string project,
-        IEnumerable<BoardCard> cards, CancellationToken ct)
+        IEnumerable<BoardCard> cards, CancellationToken ct, IReadOnlyList<TaskBoard.Board.Capabilities.WorkerCapabilities>? liveWorkers = null)
     {
         var result = new Dictionary<string, WaitDto>(StringComparer.Ordinal);
         var families = wf.States.Where(s => s.Quota is not null).SelectMany(s => s.Quota!.Roles).SelectMany(r => r.Families)
@@ -38,6 +41,9 @@ public static partial class BoardApi
             var states = wf.States.Where(s => string.Equals(s.Column, card.ColumnId, StringComparison.Ordinal)
                 && s.GateType is "agent_run" or "step_loop").ToList();
             if (states.Count != 1 || states[0].Quota is not { } spec) continue;
+            // H3: a fallback no live worker can run is no way out. No live worker, or an old one with unknown capabilities, counts as able.
+            if (liveWorkers is { Count: > 0 } && states[0].QuotaFor is { } quotaFor)
+                spec = quotaFor((provider, requires) => CanAnyRun(liveWorkers, provider, requires));
             var verdict = QuotaGate.Evaluate(spec, snapshot, latest.GetValueOrDefault(card.Id),
                 (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
             if (verdict.Hold is { } hold) result[card.Id] = ToDto(hold);
@@ -54,6 +60,41 @@ public static partial class BoardApi
         return result;
     }
 
+    private static bool CanAnyRun(IReadOnlyList<TaskBoard.Board.Capabilities.WorkerCapabilities> live, string? provider, IReadOnlyList<string> requires)
+    {
+        var needs = TaskBoard.Board.Capabilities.Requirements.Compose([provider], [requires], stepLoop: false);
+        return live.Any(w => w.IsUnknown || TaskBoard.Board.Capabilities.CapabilityMatch.Missing(needs, w).Count == 0);
+    }
+
+    /// <summary>
+    /// The waits among <paramref name="cards"/>: a capability wait (no live worker can run the card, P4-2) first, else a quota wait
+    /// (A6). With no live worker there is no capability wait (A7); a live worker with unknown capabilities (an old build) counts as able.
+    /// </summary>
+    internal static async Task<IReadOnlyDictionary<string, WaitDto>> WaitsAsync(
+        TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions,
+        PgHarnessQuota store, PgQuotaDecisions decisions, QuotaAccounts accounts, WorkflowColumns wf, string project,
+        IEnumerable<BoardCard> cards, CancellationToken ct)
+    {
+        var list = cards.ToList();
+        var live = await workers.LiveCapabilitiesAsync(project, workerOptions.Value.LostAfterSeconds, ct);
+        var quota = await QuotaWaitsAsync(store, decisions, accounts, wf, project, list, ct, live);
+        if (live.Count == 0) return quota;
+
+        var result = new Dictionary<string, WaitDto>(quota, StringComparer.Ordinal);
+        foreach (var card in list)
+        {
+            if (card.Working is not null) continue;
+            var states = wf.States.Where(s => string.Equals(s.Column, card.ColumnId, StringComparison.Ordinal)
+                && s.GateType is "agent_run" or "step_loop" or "system_merge").ToList();
+            if (states.Count != 1 || states[0].Needs is not { Count: > 0 } needs) continue;
+            if (TaskBoard.Board.Capabilities.CapabilityMatch.WaitFor(needs, live) is not { } missing) continue;
+            result[card.Id] = new WaitDto("capability", "", "", null, null, null, QuotaPolicy.Wait, NeedsOwner: false,
+                CanSubstitute: false, SubstituteProvider: null, Decided: null, Episode: "", Missing: missing.Select(m => m.ToString()).ToList(),
+                Workers: live.Count);
+        }
+        return result;
+    }
+
     internal static WaitDto ToDto(QuotaHold h) => new(
         "quota", h.Family, QuotaFamily.Display(h.Family),
         Utc(h.ResetsAtUtc), Utc(h.ResetsAtUtc ?? h.NextProbeUtc), h.LimitType, h.Policy, h.NeedsOwner, h.CanSubstitute,
@@ -66,7 +107,7 @@ public static partial class BoardApi
     {
         cards.MapPost("/{id}/quota-decision", async (string project, string id, QuotaDecisionBody req, NpgsqlDataSource db,
             WorkflowColumns wf, PgHarnessQuota store, PgQuotaDecisions decisions, QuotaAccounts accounts,
-            ClaimsPrincipal user, CancellationToken ct) =>
+            ClaimsPrincipal user, TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions, CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
             if (req is null || req.Choice is not ("wait" or "substitute" or "try_now"))
@@ -93,7 +134,8 @@ public static partial class BoardApi
             if (working) return Results.Conflict(new { error = WorkingMessage });
 
             var card = new BoardCard(id, "", "", column, ColumnEnteredAt: new DateTimeOffset(entered));
-            var waits = await QuotaWaitsAsync(store, decisions, accounts, wf, project, [card], ct);
+            var live = await workers.LiveCapabilitiesAsync(project, workerOptions.Value.LostAfterSeconds, ct);
+            var waits = await QuotaWaitsAsync(store, decisions, accounts, wf, project, [card], ct, live);
             if (!waits.TryGetValue(id, out var wait)
                 || !DateTime.TryParse(req.Episode, null, System.Globalization.DateTimeStyles.RoundtripKind, out var episode)
                 || Math.Abs((episode.ToUniversalTime() - EpisodeOf(wait)).Ticks) >= 10)

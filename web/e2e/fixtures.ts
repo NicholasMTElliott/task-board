@@ -76,6 +76,9 @@ function ensureReady(): Promise<void> {
   return readiness;
 }
 
+/** The stored capability set of a worker row (P4-2); `{}` = an older build that reports nothing. */
+export type Capabilities = { os?: string; ramGb?: number; cpu?: number; gpu?: { name: string; vramGb: number }; flags?: string[] };
+
 export type StepSeed = {
   title: string;
   criteria?: string[];
@@ -280,13 +283,20 @@ export class Seed {
    * A worker process row (V43), as the worker registers and beats it. `seenSecondsAgo` is on the database clock; the API derives the
    * status from it (running or stopping and silent for 45 s = lost). Deleted with the project.
    */
-  async worker(name: string, o: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; host?: string; os?: string; version?: string; startedMinutesAgo?: number } = {}): Promise<string> {
+  async worker(name: string, o: { state?: "running" | "stopping" | "stopped"; seenSecondsAgo?: number; host?: string; os?: string; version?: string; startedMinutesAgo?: number; capabilities?: Capabilities } = {}): Promise<string> {
     const r = await this.db.query(
-      `INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, started_at_utc, last_seen_utc)
-       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'polling', $5, $6, NOW() - make_interval(mins => $7), NOW() - make_interval(secs => $8)) RETURNING worker_id`,
-      [this.project, name, o.host ?? "BUILD-PC", o.os ?? "Windows 11", o.version ?? "1.0.0+abc1234", o.state ?? "running", o.startedMinutesAgo ?? 30, o.seenSecondsAgo ?? 2],
+      `INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, started_at_utc, last_seen_utc, capabilities, capabilities_at_utc)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, 'polling', $5, $6, NOW() - make_interval(mins => $7), NOW() - make_interval(secs => $8), $9::jsonb,
+               CASE WHEN $9::text = '{}' THEN NULL ELSE NOW() - interval '3 minutes' END) RETURNING worker_id`,
+      [this.project, name, o.host ?? "BUILD-PC", o.os ?? "Windows 11", o.version ?? "1.0.0+abc1234", o.state ?? "running", o.startedMinutesAgo ?? 30, o.seenSecondsAgo ?? 2,
+        JSON.stringify(o.capabilities ?? {})],
     );
     return r.rows[0].worker_id as string;
+  }
+
+  /** What a worker reports it can run (P4-2). The default row, `{}`, is an older build: unknown, never a reason for a card to wait. */
+  async setCapabilities(workerId: string, caps: Capabilities) {
+    await this.db.query("UPDATE worker SET capabilities = $2::jsonb, capabilities_at_utc = NOW() WHERE worker_id = $1", [workerId, JSON.stringify(caps)]);
   }
 
   /** Changes a worker row behind the page's back (a heartbeat, a state change, the sweeper's lost mark). */

@@ -5,6 +5,7 @@ import { earlierNote, useNoteDraft, useQuestionDrafts } from "./drafts";
 import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { QuotaDecision } from "./Quota";
+import { WaitNote } from "./WaitNote";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { WebSources } from "./WebSources";
@@ -205,7 +206,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
   const columnsRef = useRef(columns);
   columnsRef.current = columns;
   // The next time a waiting card's quota may be tried: read again just after (never sooner than 5 s from now).
-  const nextTry = detail?.card.wait?.nextTryAt;
+  const nextTry = detail?.card.wait?.reason === "quota" ? detail.card.wait.nextTryAt : null;
   useEffect(() => {
     if (!nextTry) return;
     const t = setTimeout(backgroundVisible, Math.max(5_000, Date.parse(nextTry) + 2_000 - serverNow()));
@@ -218,7 +219,9 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       const d = detailRef.current;
       if (!d) return;
       // A quota change (P4-3) matters to a card that waits for one, or sits in a column where an agent picks cards up.
-      if (e.quota && (d.card.wait || columnsRef.current.some((c) => c.name === d.card.column && (c.gateType === "agent_run" || c.gateType === "step_loop")))) return loadSoon();
+      // A worker change (P4-2) matters the same way: a card may start or stop waiting for a worker.
+      if ((e.quota || e.workers) && (d.card.wait || columnsRef.current.some((c) => c.name === d.card.column
+        && (c.gateType === "agent_run" || c.gateType === "step_loop" || c.gateType === "system_merge")))) return loadSoon();
       const shown = new Set<string>([...d.blockedBy.map((b) => b.id), ...d.children.map((c) => c.id), ...(d.parent ? [d.parent.id] : [])]);
       if (e.list.some((id) => shown.has(id))) loadSoon();
     });
@@ -380,7 +383,7 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
           );
         }
       }
-    } else if (card.wait && lane === "you") {
+    } else if (card.wait?.reason === "quota" && lane === "you") {
       // A quota question (P4-3): wait, or run once on the alternative. Replaces the generic note-and-move form.
       againAsk = ask;
       decision = (
@@ -397,7 +400,11 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
       if (unconfirmed) decision = <UnconfirmedBanner onRetry={retry} />;
     }
     // A card that waits for quota without being asked (policy wait, or no alternative): the status, and what can be done.
-    if (!decision && card.wait && lane === "queued") {
+    if (!decision && card.wait?.reason === "capability" && lane === "queued") {
+      // No running worker can run this card (P4-2): say which worker it needs. Nothing for the owner to decide.
+      decision = <WaitNote wait={card.wait} project={project} />;
+    }
+    if (!decision && card.wait?.reason === "quota" && lane === "queued") {
       decision = (
         <QuotaDecision project={project} cardId={cardId} wait={card.wait} ask="" compact={focus} locked={locked}
           onSubmit={submitted} onDone={decided} onFailed={refused} />

@@ -38,6 +38,7 @@ builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
 // P4-3 quota: the same account labels and rule as the worker (Quota:ClaudeAccount / Quota:CodexAccount in config).
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
+builder.Services.AddSingleton<TaskBoard.Board.Claims.PgWorkers>(); // P4-2: the live workers' capabilities, for "waiting for a worker with ..."
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
 builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(

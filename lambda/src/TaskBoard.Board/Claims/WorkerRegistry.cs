@@ -1,4 +1,5 @@
 using Npgsql;
+using TaskBoard.Board.Capabilities;
 using NpgsqlTypes;
 
 namespace TaskBoard.Board.Claims;
@@ -66,6 +67,40 @@ public class PgWorkers(NpgsqlDataSource db)
         return known;
     }
 
+    /// <summary>
+    /// Stores what this worker can run (P4-2). Writes only when the set differs from the row (so an unchanged re-probe, or a
+    /// heartbeat, changes nothing and notifies nothing). Returns whether the row changed. The stored JSON carries no probe
+    /// time; <c>capabilities_at_utc</c> is when the set last changed.
+    /// </summary>
+    public virtual async Task<bool> SetCapabilitiesAsync(Guid workerId, WorkerCapabilities caps, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            UPDATE worker SET capabilities = $2, capabilities_at_utc = now()
+            WHERE worker_id = $1 AND state <> 'stopped' AND capabilities IS DISTINCT FROM $2
+            """);
+        cmd.CommandTimeout = CommandTimeoutSeconds;
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = workerId });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Jsonb, Value = (caps with { ProbedAt = null }).ToJson() });
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    /// <summary>The capability sets of this project's live workers (state running, seen within <paramref name="lostAfterSeconds"/>).</summary>
+    public virtual async Task<IReadOnlyList<WorkerCapabilities>> LiveCapabilitiesAsync(string project, int lostAfterSeconds, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT capabilities::text FROM worker
+            WHERE project_id = $1 AND state = 'running' AND last_seen_utc >= now() - make_interval(secs => $2)
+            """);
+        cmd.Parameters.AddWithValue(project);
+        cmd.Parameters.AddWithValue((double)Math.Max(1, lostAfterSeconds));
+        var list = new List<WorkerCapabilities>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add(WorkerCapabilities.FromJson(r.GetString(0)));
+        return list;
+    }
+
     public virtual async Task SetStateAsync(Guid workerId, string state, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(
@@ -94,9 +129,19 @@ public interface IClaimHold
 /// is held the lease renewal carries the heartbeat in its own statement; this timer covers idle time, and skips its beat
 /// when a held lease is no longer confirmed, so a stuck renewal cannot be hidden by it (W2, M1).
 /// </summary>
-public sealed class WorkerSession(WorkerInfo info, PgWorkers store, ILogger<WorkerSession> logger, TimeSpan? beatInterval = null) : IAsyncDisposable
+public sealed class WorkerSession(WorkerInfo info, PgWorkers store, ILogger<WorkerSession> logger, TimeSpan? beatInterval = null,
+    Func<CancellationToken, Task<WorkerCapabilities>>? capabilityProbe = null, TimeSpan? probeInterval = null) : IAsyncDisposable
 {
     public static readonly TimeSpan DefaultBeat = TimeSpan.FromSeconds(15);
+
+    /// <summary>How often the capability facts are probed again (A5). A changed set writes the row; an equal one writes nothing.</summary>
+    public static readonly TimeSpan DefaultProbe = TimeSpan.FromMinutes(5);
+
+    private DateTime _lastProbe = DateTime.MinValue;
+    private WorkerCapabilities _capabilities = WorkerCapabilities.Unknown;
+
+    /// <summary>What this worker last reported about itself (unknown until the first probe).</summary>
+    public WorkerCapabilities Reported => _capabilities;
 
     private readonly object _gate = new();
     private readonly List<IClaimHold> _holds = [];
@@ -123,6 +168,7 @@ public sealed class WorkerSession(WorkerInfo info, PgWorkers store, ILogger<Work
     public async Task StartAsync(CancellationToken ct = default)
     {
         await BeatAsync(force: true, ct);
+        await ProbeAsync(force: true, ct);
         _stop = new CancellationTokenSource();
         var token = _stop.Token;
         var every = beatInterval ?? DefaultBeat;
@@ -131,10 +177,36 @@ public sealed class WorkerSession(WorkerInfo info, PgWorkers store, ILogger<Work
             using var timer = new PeriodicTimer(every);
             try
             {
-                while (await timer.WaitForNextTickAsync(token)) await BeatAsync(force: false, token);
+                while (await timer.WaitForNextTickAsync(token))
+                {
+                    await BeatAsync(force: false, token);
+                    await ProbeAsync(force: false, token);
+                }
             }
             catch (OperationCanceledException) { }
         });
+    }
+
+    /// <summary>
+    /// Probes what this worker can run and stores it when it differs from the row (never on the heartbeat statement). Due every
+    /// <see cref="DefaultProbe"/>; never throws: a failed probe or write keeps the last facts and is tried at the next due time.
+    /// </summary>
+    public async Task ProbeAsync(bool force, CancellationToken ct)
+    {
+        if (capabilityProbe is null) return;
+        if (!force && DateTime.UtcNow - _lastProbe < (probeInterval ?? DefaultProbe)) return;
+        _lastProbe = DateTime.UtcNow;
+        try
+        {
+            var caps = await capabilityProbe(ct);
+            _capabilities = caps;
+            await store.SetCapabilitiesAsync(WorkerId, caps, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not probe or store this worker's capabilities; it keeps running and tries again later");
+        }
     }
 
     /// <summary>One heartbeat. Skipped (unless <paramref name="force"/>) while a held lease is not confirmed. Never throws.</summary>

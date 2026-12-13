@@ -487,6 +487,7 @@ public static class WorkflowConfigValidator
                 errors.Add($"Role '{roleId}' has no model.");
 
             ValidateRoleFallback(roleId, role, errors);
+            errors.AddRange(TaskBoard.Board.Capabilities.Requirements.Validate(role.Requires, $"Role '{roleId}' requires"));
         }
         ValidateQuotaUse(config, errors);
         ValidateQuotaRoleUse(config, errors);
@@ -863,6 +864,8 @@ public static class WorkflowConfigValidator
         ValidateUntrustedSteps(config, errors);
         ValidateReadsUntrusted(config, errors);
         ValidateToolRoles(config, errors);
+        foreach (var (stateKey, st) in config.States)
+            errors.AddRange(TaskBoard.Board.Capabilities.Requirements.Validate(st.Requires, $"State '{stateKey}' requires"));
         ValidateTypedLiterals(config, errors);
 
         if (config.DependencyPolicy is { } dep)

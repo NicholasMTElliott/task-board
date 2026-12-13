@@ -17,7 +17,8 @@ public sealed class PollingRunner(
     ICardClaimGuard? claimGuard = null,
     TaskBoard.Board.Clients.Db.PgBoardChanges? boardChanges = null,
     Microsoft.Extensions.Options.IOptions<DbBoardOptions>? dbBoardOptions = null,
-    IQuotaGate? quotaGate = null)
+    IQuotaGate? quotaGate = null,
+    SelectionGates? gates = null)
 {
     /// <summary>With change notifications, polling is only a safety net for a missed notification.</summary>
     public static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(60);
@@ -39,8 +40,14 @@ public sealed class PollingRunner(
     /// <summary>Consecutive rate limits without a quota signal, per card (H7). Cleared when the card runs without one.</summary>
     private readonly Dictionary<string, int> _noSignalStreak = new(StringComparer.Ordinal);
 
-    /// <summary>Cards a quota hold is currently logged for, so a hold is logged when it starts and when it ends, not every cycle.</summary>
-    private readonly HashSet<string> _quotaHeldLogged = new(StringComparer.Ordinal);
+    /// <summary>
+    /// The selection gates (P4-2): capability, quota, later resources. Built from <paramref name="quotaGate"/> alone when none is
+    /// given, so a caller that only knows the quota gate behaves as before.
+    /// </summary>
+    private readonly SelectionGates _gates = gates ?? new SelectionGates(quotaGate is null ? [] : [new QuotaSelectionGate(quotaGate)]);
+
+    /// <summary>The hold kind each card is currently logged for, so a hold is logged when it starts and when it ends, not every cycle.</summary>
+    private readonly Dictionary<string, SelectionHoldKind> _heldLogged = new(StringComparer.Ordinal);
 
     private async Task<AgentRunResult> DispatchAsync(BoardCard selected, WorkflowState? state, string boardId,
         string workspacePath, CancellationToken cancellationToken) => state?.GateType switch
@@ -106,11 +113,12 @@ public sealed class PollingRunner(
                 var eligible = selectionResult.Eligible
                     .Where(c => c.ClaimedUntil is null && !_deferred.ContainsKey(c.Id)).ToList();
 
-                // Quota (P4-3): a card that needs a provider whose usage window is used up is skipped; other cards run.
-                if (quotaGate is not null)
+                // Selection gates (P4-2/P4-3): a card this worker can't run (capability), or that needs a provider whose usage
+                // window is used up (quota), is skipped without a claim; other cards run.
+                if (!_gates.IsEmpty)
                 {
-                    await quotaGate.RefreshAsync(cancellationToken);
-                    eligible = eligible.Where(c => !IsHeldByQuota(c)).ToList();
+                    await _gates.RefreshAsync(cancellationToken);
+                    eligible = eligible.Where(c => !IsHeld(c)).ToList();
                 }
 
                 foreach (var skipped in selectionResult.SkippedDueToProviders)
@@ -426,27 +434,32 @@ public sealed class PollingRunner(
             card.Id, ex.Message, delay.TotalSeconds);
     }
 
-    private bool IsHeldByQuota(BoardCard card)
+    private bool IsHeld(BoardCard card)
     {
         WorkflowState? state;
         try { state = workflowConfig.ResolveState(card); }
         catch (InvalidOperationException) { return false; }
         if (state is null) return false;
 
-        var hold = quotaGate!.Evaluate(card, state).Hold;
+        var hold = _gates.Evaluate(card, state);
         if (hold is null)
         {
-            if (_quotaHeldLogged.Remove(card.Id))
-                logger.LogInformation("Card {CardId} is no longer held by the quota state", card.Id);
+            if (_heldLogged.Remove(card.Id, out var ended))
+                logger.LogInformation("Card {CardId} is no longer held ({Kind})", card.Id, ended);
             return false;
         }
-        if (_quotaHeldLogged.Add(card.Id))
-            logger.LogInformation("Card {CardId} is held: {Family} quota is out (next try {Next:u}, policy {Policy})",
-                card.Id, hold.Family, hold.NextProbeUtc, hold.Policy);
+        // One line when a hold begins and one when it ends (or changes kind), never one per cycle.
+        if (!_heldLogged.TryGetValue(card.Id, out var logged) || logged != hold.Kind)
+        {
+            if (logged != hold.Kind && _heldLogged.ContainsKey(card.Id))
+                logger.LogInformation("Card {CardId} is no longer held ({Kind})", card.Id, logged);
+            _heldLogged[card.Id] = hold.Kind;
+            logger.LogInformation("Card {CardId} is held ({Kind}): {Reason}", card.Id, hold.Kind, hold.Reason);
+        }
         return true;
     }
 
-    /// <summary>The idle wait, cut short when an out account becomes probe-open.</summary>
+    /// <summary>The idle wait, cut short when a gate expects its answer to change (an out account becomes probe-open).</summary>
     private TimeSpan WithQuotaWake(TimeSpan wait) =>
-        quotaGate?.NextWake is { } w && w < wait ? (w < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : w) : wait;
+        _gates.NextWake is { } w && w < wait ? (w < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : w) : wait;
 }

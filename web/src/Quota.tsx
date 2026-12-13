@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, type QuotaChoice, type Wait } from "./api";
+import { api, type QuotaChoice, type QuotaWait as Wait } from "./api";
 import { resetPhrase } from "./board";
 import { BarButton, DecisionBar } from "./DecisionBar";
 

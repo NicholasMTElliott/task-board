@@ -1,3 +1,4 @@
+using TaskBoard.Board.Capabilities;
 using TaskBoard.Board.Quota;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
@@ -84,7 +85,8 @@ public sealed class QuotaGateService(
     PgQuotaDecisions decisions,
     QuotaAccounts accounts,
     ProjectKey project,
-    ILogger<QuotaGateService> logger) : IQuotaGate
+    ILogger<QuotaGateService> logger,
+    IWorkerCapabilitySource? capabilities = null) : IQuotaGate
 {
     /// <summary>How long a taken slot lasts before the run extends it.</summary>
     public static readonly TimeSpan SelectionLease = TimeSpan.FromMinutes(10);
@@ -106,8 +108,30 @@ public sealed class QuotaGateService(
         }
     }
 
+    private WorkerCapabilities? _specCaps;
+
+    private QuotaStateSpec SpecFor(WorkflowState state) =>
+        QuotaSpecs.For(config, state, capabilities is null ? null : CanRunFallback);
+
+    /// <summary>
+    /// P4-2 (H3): whether this worker can run a role's fallback (the fallback provider's implicit requirements plus the role's
+    /// <c>requires</c>). A worker whose capabilities are unknown can run anything.
+    /// </summary>
+    private bool CanRunFallback(WorkflowRole role, RoleFallback fallback)
+    {
+        var caps = capabilities?.Current;
+        if (caps is null || caps.IsUnknown) return true;
+        return CapabilityMatch.Missing(Requirements.Compose([fallback.Provider], [role.Requires], stepLoop: false), caps).Count == 0;
+    }
+
     public async Task RefreshAsync(CancellationToken ct)
     {
+        // A new capability probe result can change which fallbacks this worker may use.
+        if (capabilities is not null && !ReferenceEquals(_specCaps, capabilities.Current))
+        {
+            _specs.Clear();
+            _specCaps = capabilities.Current;
+        }
         if (_families.Count == 0) return;
         try
         {
@@ -128,7 +152,7 @@ public sealed class QuotaGateService(
     {
         if (Snapshot.IsEmpty) return QuotaVerdict.Free;
         if (!_specs.TryGetValue(state.Name, out var spec))
-            _specs[state.Name] = spec = QuotaSpecs.For(config, state);
+            _specs[state.Name] = spec = SpecFor(state);
         _decisions.TryGetValue(card.Id, out var decision);
         return QuotaGate.Evaluate(spec, Snapshot, decision, (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
     }
@@ -136,7 +160,7 @@ public sealed class QuotaGateService(
     public async Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, QuotaVerdict verdict, CancellationToken ct)
     {
         if (Snapshot.IsEmpty) return QuotaProbes.None;
-        var spec = _specs.TryGetValue(state.Name, out var s) ? s : (_specs[state.Name] = QuotaSpecs.For(config, state));
+        var spec = _specs.TryGetValue(state.Name, out var s) ? s : (_specs[state.Name] = SpecFor(state));
         var open = spec.Roles.Where(r => !r.Chain && r.Families.Count == 1 && r.Use != "merge").Select(r => r.Families[0]).Distinct()
             .Where(f => Snapshot.Status(f) == QuotaStatus.ProbeFree && !verdict.OwnerSubstitute.Contains(f)).ToList();
         if (open.Count == 0) return QuotaProbes.None;
@@ -169,7 +193,7 @@ public sealed class QuotaGateService(
         if (Snapshot.IsEmpty) return QuotaRunPlan.None;
 
         if (!_specs.TryGetValue(state.Name, out var spec))
-            _specs[state.Name] = spec = QuotaSpecs.For(config, state);
+            _specs[state.Name] = spec = SpecFor(state);
         // This run's own probe slot is not "taken by someone else": the run IS the probe, so its family runs on the primary
         // (no swap, no decision consumed). Otherwise a `substitute` role would never probe and the account would never come back.
         var snap = Snapshot.WithProbeHeld(f => QuotaProbeScope.Episode(f) is not null);
@@ -205,7 +229,7 @@ public sealed class QuotaGateService(
 
             var fallbacks = wf.Fallbacks ?? [];
             var index = fallbacks.FindIndex(f =>
-                QuotaFamily.Of(f.Provider) is var ff && ff != family && (ff is null || !snap.Blocked(ff)));
+                QuotaFamily.Of(f.Provider) is var ff && ff != family && (ff is null || !snap.Blocked(ff)) && CanRunFallback(wf, f));
             if (index < 0) continue;
             var fb = fallbacks[index];
             var effective = wf with

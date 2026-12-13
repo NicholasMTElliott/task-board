@@ -380,7 +380,9 @@ public sealed record WorkflowState(
     GateCheckConfig? GateCheck = null,
     List<OptionalStepDefinition>? OptionalSteps = null,
     List<CardFilter>? Filters = null,
-    string? Column = null);
+    string? Column = null,
+    /// <summary>What a worker must have to run a card in this state (P4-2, JSON <c>requires</c>), on top of its roles and providers.</summary>
+    List<string>? Requires = null);
 
 public sealed record WorkflowStep(
     string Name,
@@ -617,7 +619,9 @@ public sealed record WorkflowRole(
     /// Set only on the effective role of a quota substitution (never read from JSON): the substituted fallback's own
     /// provider params, which become this role's primary params for the run.
     /// </summary>
-    [property: System.Text.Json.Serialization.JsonIgnore] Dictionary<string, string>? SubstitutedParams = null)
+    [property: System.Text.Json.Serialization.JsonIgnore] Dictionary<string, string>? SubstitutedParams = null,
+    /// <summary>What a worker must have to run this role (P4-2, JSON <c>requires</c>): flags and bounds, see <c>Requirements</c>. Null = nothing beyond the provider.</summary>
+    List<string>? Requires = null)
 {
     /// <summary>The list an agent run gets: the role's own, else the default.</summary>
     public IReadOnlyList<string> EffectiveBuiltInTools => BuiltInTools ?? BuiltInToolPolicy.Default;

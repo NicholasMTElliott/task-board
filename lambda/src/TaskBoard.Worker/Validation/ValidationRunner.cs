@@ -13,7 +13,10 @@ public sealed class ValidationRunner(
     IDockerImageProbe dockerImageProbe,
     ILogger<ValidationRunner> logger,
     IEgressCheck? egressCheck = null,
-    string? agentExecutor = null)
+    string? agentExecutor = null,
+    Processing.ICapabilityProbe? capabilityProbe = null,
+    TaskBoard.Board.Claims.PgWorkers? workers = null,
+    string? project = null)
 {
     public async Task<int> RunAsync(CancellationToken ct)
     {
@@ -98,7 +101,40 @@ public sealed class ValidationRunner(
             }
         }
 
+        // Pass 5 (P4-2): a requirement no running worker offers, and this worker lacks, would park its cards.
+        if (capabilityProbe is not null)
+            await CheckRequirementsAsync(findings, ct);
+
         return Report(findings);
+    }
+
+    private async Task CheckRequirementsAsync(List<ValidationFinding> findings, CancellationToken ct)
+    {
+        try
+        {
+            var own = await capabilityProbe!.ProbeAsync(ct);
+            var live = workers is not null && project is not null
+                ? await workers.LiveCapabilitiesAsync(project, 45, ct)
+                : [];
+            var known = live.Where(w => !w.IsUnknown).Append(own).ToList();
+            foreach (var (key, state) in config.States)
+            {
+                foreach (var req in Processing.CapabilitySpecs.For(config, state))
+                {
+                    if (known.Any(w => TaskBoard.Board.Capabilities.CapabilityMatch.Meets(req, w))) continue;
+                    findings.Add(new ValidationFinding(
+                        ValidationSeverity.Warning, "capability", key,
+                        $"State '{state.Name}' needs `{req}`, and no running worker advertises it (this one does not either). " +
+                        "Its cards will wait until one does.",
+                        "Declare it under Worker:Capabilities:Tags on the right worker, or fix the name in `requires`."));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            findings.Add(new ValidationFinding(ValidationSeverity.Info, "capability", "",
+                $"Capability check failed: {ex.Message}. Skipped."));
+        }
     }
 
     private int Report(IReadOnlyList<ValidationFinding> findings)

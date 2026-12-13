@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using TaskBoard.Worker.Clients;
+using TaskBoard.Worker.Processing;
 
 namespace TaskBoard.Worker.Configuration;
 
@@ -251,6 +252,24 @@ public static class StartupConfigValidator
                 $"{NetworkSlotOptions.WaitSecondsKey} '{slotWait}' must be a whole number of seconds, 1 or more (default 600)."));
 
         AddModelGatewayFindings(findings, config);
+
+        // P4-2: owner-declared worker tags are flags in the requirement grammar; harnesses are claude, codex or qwen.
+        var capabilities = config.GetSection(WorkerCapabilityOptions.SectionName);
+        foreach (var tag in capabilities.GetSection(nameof(WorkerCapabilityOptions.Tags)).GetChildren().Select(c => c.Value))
+        {
+            if (TaskBoard.Board.Capabilities.Requirements.TryParse(tag, out var problem) is not { IsNumber: false } flag)
+                findings.Add(new Finding(Severity.Error, $"{WorkerCapabilityOptions.SectionName}:Tags",
+                    $"{WorkerCapabilityOptions.SectionName}:Tags entry '{tag}' {problem ?? "is a number requirement; numbers are probed, not declared"}."));
+            else if (flag.Name.StartsWith("os:", StringComparison.Ordinal) || flag.Name.StartsWith("harness:", StringComparison.Ordinal))
+                findings.Add(new Finding(Severity.Error, $"{WorkerCapabilityOptions.SectionName}:Tags",
+                    $"{WorkerCapabilityOptions.SectionName}:Tags entry '{tag}' is probed, not declared (use {WorkerCapabilityOptions.SectionName}:Harnesses for harnesses)."));
+        }
+        foreach (var h in capabilities.GetSection(nameof(WorkerCapabilityOptions.Harnesses)).GetChildren().Select(c => c.Value?.Trim().ToLowerInvariant()))
+        {
+            if (h is not ("claude" or "codex" or "qwen"))
+                findings.Add(new Finding(Severity.Error, $"{WorkerCapabilityOptions.SectionName}:Harnesses",
+                    $"{WorkerCapabilityOptions.SectionName}:Harnesses entry '{h}' must be claude, codex or qwen."));
+        }
 
         return findings;
     }
