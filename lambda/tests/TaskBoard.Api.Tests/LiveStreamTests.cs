@@ -51,6 +51,26 @@ public class LiveStreamTests
             return f;
         }
 
+        /// <summary>
+        /// The next <c>change</c> frame that <paramref name="wanted"/> accepts. Other change frames are skipped: the quota and worker
+        /// triggers notify EVERY project, so a parallel test's change can arrive first on an idle stream. Any other event fails.
+        /// </summary>
+        public async Task<Frame> ExpectChangeAsync(Func<Frame, bool> wanted, double seconds = 5)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(seconds);
+            while (true)
+            {
+                var f = await NextAsync(deadline - DateTime.UtcNow);
+                Assert.NotNull(f);
+                Assert.Equal("change", f.Event);
+                if (wanted(f)) return f;
+            }
+        }
+
+        /// <summary>The next <c>change</c> that names a card (list or detail ids), skipping quota- and workers-only frames.</summary>
+        public Task<Frame> ExpectCardChangeAsync(double seconds = 5) =>
+            ExpectChangeAsync(f => Ids(f, "list").Length > 0 || Ids(f, "detail").Length > 0, seconds);
+
         /// <summary>Reads until a frame named <paramref name="name"/>; returns it (null if the stream ends first).</summary>
         public async Task<Frame?> UntilAsync(string name, double seconds = 5)
         {
@@ -147,15 +167,14 @@ public class LiveStreamTests
             await sse.ExpectAsync("hello");
             var id = Guid.NewGuid();
             await db.ExecAsync("INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state) VALUES ($1, $2, 'W', 'H', 'O', 'polling', '1', 'running')", id, db.Project);
-            var change = await sse.ExpectAsync("change", 3);
+            var change = await sse.ExpectChangeAsync(f => f.Data.GetProperty("workers").GetBoolean(), 3);
             Assert.Empty(Ids(change, "list"));
             Assert.Empty(Ids(change, "detail"));
-            Assert.True(change.Data.GetProperty("workers").GetBoolean());
 
             // A heartbeat alone sends nothing; the next frame is the card change we make ourselves.
             await db.ExecAsync("UPDATE worker SET last_seen_utc = now() WHERE worker_id = $1", id);
             var card = await db.NewCardAsync("Backlog");
-            var next = await sse.ExpectAsync("change", 3);
+            var next = await sse.ExpectCardChangeAsync(3);
             Assert.Equal([card.ToString()], Ids(next, "list"));
             Assert.False(next.Data.GetProperty("workers").GetBoolean());
         });
@@ -175,9 +194,9 @@ public class LiveStreamTests
                 await sa.ExpectAsync("hello");
                 await sb.ExpectAsync("hello");
                 var ca = await a.NewCardAsync("Backlog");
-                await sa.ExpectAsync("change", 2);
+                await sa.ExpectCardChangeAsync(2);
                 var cb = await other.NewCardAsync("Backlog");
-                var fb = await sb.ExpectAsync("change", 2);
+                var fb = await sb.ExpectCardChangeAsync(2);
                 // B's first change names B's card only: A's change never leaked in.
                 Assert.Equal([cb.ToString()], Ids(fb, "list"));
                 Assert.NotEqual(ca, cb);
@@ -196,7 +215,7 @@ public class LiveStreamTests
             await sse.ExpectAsync("hello");
             await db.ExecAsync("UPDATE board_card SET claim_expires_utc = NOW() + interval '3 minutes' WHERE card_id = $1", renewed);
             var real = await db.NewCardAsync("Backlog");
-            var change = await sse.ExpectAsync("change", 2);
+            var change = await sse.ExpectCardChangeAsync(2);
             Assert.Equal([real.ToString()], Ids(change, "list"));
         });
     }
@@ -212,20 +231,20 @@ public class LiveStreamTests
             var card = await db.NewCardAsync("Backlog");
             var other = await db.NewCardAsync("Backlog");
             // Barrier on the stream under test: the setup inserts arrive as one frame; nothing later is mixed into it.
-            var setup = await sse.ExpectAsync("change", 4);
+            var setup = await sse.ExpectCardChangeAsync(4);
             Assert.Equal([card.ToString(), other.ToString()], Ids(setup, "list").Order().ToArray());
             for (var i = 0; i < 30; i++)
                 await db.ExecAsync("INSERT INTO card_event (card_id, kind, author, body) VALUES ($1, 'run', 'agent', 'b')", card);
-            var one = await sse.ExpectAsync("change", 4);
+            var one = await sse.ExpectCardChangeAsync(4);
             Assert.Equal([card.ToString()], Ids(one, "detail"));
             Assert.Empty(Ids(one, "list"));
             // Exactly one frame: the next one belongs to the next change, not to the 30 events.
             await db.ExecAsync("UPDATE board_card SET column_name = 'Designed' WHERE card_id = $1", other);
-            var move = await sse.ExpectAsync("change", 4);
+            var move = await sse.ExpectCardChangeAsync(4);
             Assert.Equal([other.ToString()], Ids(move, "list"));
             Assert.Empty(Ids(move, "detail"));
             await db.ExecAsync("INSERT INTO board_comment (card_id, author, body) VALUES ($1, 'me', 'hi')", card);
-            var comment = await sse.ExpectAsync("change", 4);
+            var comment = await sse.ExpectCardChangeAsync(4);
             Assert.Equal([card.ToString()], Ids(comment, "detail"));
             Assert.Empty(Ids(comment, "list"));
         });
@@ -239,7 +258,8 @@ public class LiveStreamTests
         {
             await using var sse = await OpenAsync(f, db.Project);
             await sse.ExpectAsync("hello");
-            await sse.ExpectAsync("ping", 3);
+            // Not "the next frame": a quota or workers change from a parallel test reaches every project's stream.
+            Assert.NotNull(await sse.UntilAsync("ping", 3));
         });
     }
 
@@ -328,8 +348,7 @@ public class LiveStreamTests
             try
             {
                 await store.MarkOutAsync("claude", account, null, null, null, default);
-                var change = await s.ExpectAsync("change", 3);
-                Assert.True(change.Data.GetProperty("quota").GetBoolean());
+                var change = await s.ExpectChangeAsync(f => f.Data.GetProperty("quota").GetBoolean(), 3);
                 Assert.Empty(Ids(change, "list"));
                 Assert.Empty(Ids(change, "detail"));
 
@@ -415,7 +434,7 @@ public class LiveStreamTests
             await using var sse = await OpenAsync(f, db.Project);
             await sse.ExpectAsync("hello");
             await db.ExecAsync("INSERT INTO board_card (project_id, title, column_name) SELECT $1, 't', 'Backlog' FROM generate_series(1, 300)", db.Project);
-            await sse.ExpectAsync("reset", 4); // the burst overflowed: one reset, not 300 ids
+            Assert.NotNull(await sse.UntilAsync("reset", 4)); // the burst overflowed: one reset, not 300 ids (a parallel test's quota change may come first)
             var control = await db.NewCardAsync("Backlog");
             // On a slow runner the tail of the burst can still arrive after the reset was written; those frames
             // may only name burst cards (ids below the control) and stay under the overflow limit.
