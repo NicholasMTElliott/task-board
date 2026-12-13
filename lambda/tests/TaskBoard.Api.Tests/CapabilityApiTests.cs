@@ -338,6 +338,23 @@ public class CapabilityApiTests
     }
 
     [Fact]
+    public async Task AFallbackWhoseAccountIsOutIsNoWayOut_EvenThoughNoRoleRunsOnIt()
+    {
+        // Codex is only a fallback in this workflow's Sub state, yet its quota row is read: with both accounts out the card waits
+        // (for quota) instead of "running on Codex".
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var sub = await f.CardAsync("Ready for Sub");
+        await f.WorkerAsync(Caps(flags: ["docker", "godot", "harness:claude", "harness:codex"]));
+        await f.MarkClaudeOutAsync();
+        Assert.Null(await f.WaitAsync(sub)); // Codex is free: substitute runs it there
+        await new PgHarnessQuota(f.Db).MarkOutAsync("codex", f.Account + "-codex", null, null, null, default);
+        var w = (await f.WaitAsync(sub))!.Value;
+        Assert.Equal("quota", w.GetProperty("reason").GetString());
+        Assert.False(w.GetProperty("canSubstitute").GetBoolean());
+    }
+
+    [Fact]
     public async Task SubstitutionIsJudgedPerWorker_NeverByMixingTwoWorkers()
     {
         // A can run everything but Codex; B has Codex but not godot. Neither can run the substituted card, so the owner must not be

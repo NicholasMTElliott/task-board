@@ -517,6 +517,7 @@ public class AgentRunnerRoleFallbackTests : IDisposable
     [Theory]
     [InlineData("wait")] // waiting is the policy: held
     [InlineData("ask")]  // the owner has not chosen the alternative: held (and asked)
+    [InlineData("substitute")] // the fallback's own account is out too (loaded although Codex is no role's primary): held
     public async Task QuotaGoingOutBetweenSelectionAndPlan_HoldsTheRun_ReleasesTheClaim_AndDefersTheCard(string policy)
     {
         // The whole path on the scratch database: the poller selects the card (quota free), the real claim guard claims it, the run
@@ -544,7 +545,11 @@ public class AgentRunnerRoleFallbackTests : IDisposable
                 { ["claude"] = account, ["codex"] = account + "-codex" });
             var real = new QuotaGateService(config, store, new TaskBoard.Board.Quota.PgQuotaDecisions(ds), accounts,
                 new ProjectKey(project), NullLogger<QuotaGateService>.Instance);
-            var gate = new RaceGate(real, () => store.MarkOutAsync("claude", account, null, null, null, default));
+            var gate = new RaceGate(real, async () =>
+            {
+                await store.MarkOutAsync("claude", account, null, null, null, default);
+                if (policy == "substitute") await store.MarkOutAsync("codex", account + "-codex", null, null, null, default);
+            });
 
             var primary = Substitute.For<IAgentExecutor>();
             var fallback = Substitute.For<IAgentExecutor>();

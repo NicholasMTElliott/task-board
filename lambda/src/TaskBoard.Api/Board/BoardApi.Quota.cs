@@ -56,7 +56,9 @@ public static partial class BoardApi
         var result = new Dictionary<string, WaitDto>(StringComparer.Ordinal);
         var live = await workers.LiveCapabilitiesAsync(project, workerOptions.Value.LostAfterSeconds, ct);
 
-        var families = wf.States.Where(s => s.Quota is not null).SelectMany(s => s.Quota!.Roles).SelectMany(r => r.Families)
+        // Primaries decide the hold; fallback families are loaded too so a fallback whose account is out is never offered or used.
+        var families = wf.States.Where(s => s.Quota is not null).SelectMany(s => s.Quota!.Roles)
+            .SelectMany(r => r.Families.Concat(r.FallbackFamilies.Where(f => f is not null).Select(f => f!)))
             .Distinct(StringComparer.Ordinal).ToList();
         var snapshot = families.Count == 0 ? QuotaSnapshot.Empty : await store.LoadAsync(families, accounts, ct);
         var latest = snapshot.IsEmpty ? new Dictionary<string, QuotaDecisionView>() : await decisions.LoadLatestAsync(project, null, ct);

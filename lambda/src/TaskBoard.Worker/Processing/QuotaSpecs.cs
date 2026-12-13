@@ -50,8 +50,12 @@ public static class QuotaSpecs
         return new QuotaStateSpec(state.Name, roles);
     }
 
-    /// <summary>The families a state's primary roles draw on, for deciding which quota rows to load.</summary>
+    /// <summary>
+    /// The families a state's roles draw on, for deciding which quota rows to load: primaries (they decide the hold) AND fallbacks
+    /// (a fallback whose account is out is not a usable way out, so a swap must never land on it).
+    /// </summary>
     public static IReadOnlyList<string> Families(WorkflowConfig config) =>
-        config.States.Values.SelectMany(s => For(config, s).Roles).SelectMany(r => r.Families)
+        config.States.Values.SelectMany(s => For(config, s).Roles)
+            .SelectMany(r => r.Families.Concat(r.FallbackFamilies.Where(f => f is not null).Select(f => f!)))
             .Distinct(StringComparer.Ordinal).ToList();
 }
