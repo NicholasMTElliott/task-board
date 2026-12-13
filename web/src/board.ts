@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, HistoryEntry, MergeReceipt, Wait } from "./api";
+import type { CardSummary, Column, HistoryEntry, MergeReceipt, QuotaWait, Wait } from "./api";
 import { serverNow } from "./serverTime";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
@@ -79,7 +79,7 @@ export function workingTag(card: CardSummary, nowMs: number = serverNow()): stri
 /** Plain-language question the owner answers for a card in their lane. */
 export function askFor(card: CardSummary, columns: Column[] = []): string {
   const c = card.column;
-  if (card.wait?.needsOwner) {
+  if (card.wait?.reason === "quota" && card.wait.needsOwner) {
     const alt = card.wait.substituteProvider ?? "the alternative";
     return `${card.wait.provider} quota is out${resetPhrase(card.wait)}. Wait, or run this step on ${alt}?`;
   }
@@ -373,14 +373,47 @@ export function resetStamp(iso: string, now: Date = new Date(serverNow())): stri
 }
 
 /** " until 14:00", or ", reset time unknown (trying again at 14:30)". Follows "quota is out". */
-export function resetPhrase(w: Wait): string {
+export function resetPhrase(w: QuotaWait): string {
   if (w.resetsAt) return ` until ${resetStamp(w.resetsAt)}`;
   if (w.nextTryAt) return `, reset time unknown (trying again at ${resetStamp(w.nextTryAt)})`;
   return "";
 }
 
-/** Tag text for a card waiting for quota: "Waiting for Claude quota · resets 14:00". */
+const HARNESS: Record<string, string> = { claude: "the Claude harness", codex: "the Codex harness", qwen: "the local Qwen harness" };
+const OS: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "macOS" };
+
+/**
+ * One requirement in plain words (P4-2): "gpu" is "a GPU", "ram>=16" is "16 GB of memory". Known names get a plain form; an
+ * owner's tag is shown as it is (plain text, never markup).
+ */
+export function requirementText(req: string): string {
+  const num = /^(ram|vram|cpu)>=(\d+)$/.exec(req);
+  if (num) {
+    const n = num[2];
+    return num[1] === "ram" ? `${n} GB of memory` : num[1] === "vram" ? `${n} GB of GPU memory` : `${n} CPU cores`;
+  }
+  if (req === "gpu") return "a GPU";
+  if (req === "docker") return "Docker";
+  if (req === "executor:stub") return "the stub executor";
+  if (req.startsWith("harness:")) return HARNESS[req.slice(8)] ?? req;
+  if (req.startsWith("os:")) return OS[req.slice(3)] ?? req;
+  return req;
+}
+
+/** "a GPU", "a GPU and Docker", "a GPU, Docker and godot". */
+export function missingPhrase(missing: string[]): string {
+  const parts = missing.map(requirementText);
+  return parts.length <= 1 ? (parts[0] ?? "") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/** "waiting for a worker with a GPU": the short form after a stage name or after "Waiting". */
+export function capabilityPhrase(w: Wait): string {
+  return w.reason === "capability" ? `waiting for a worker with ${missingPhrase(w.missing)}` : "";
+}
+
+/** Tag text for a card waiting for quota: "Waiting for Claude quota · resets 14:00"; for a worker: "Waiting for a worker with a GPU". */
 export function waitTag(w: Wait): string {
+  if (w.reason === "capability") return `Waiting for a worker with ${missingPhrase(w.missing)}`;
   if (w.decided === "substitute") return `Will run on ${w.substituteProvider ?? "the alternative"}`;
   if (w.resetsAt) return `Waiting for ${w.provider} quota · resets ${resetStamp(w.resetsAt)}`;
   if (w.nextTryAt) return `Waiting for ${w.provider} quota · reset time unknown, trying again at ${resetStamp(w.nextTryAt)}`;

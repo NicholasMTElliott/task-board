@@ -14,11 +14,17 @@ export type Column = {
  * `nextTryAt`: the reset, else the next probe. `needsOwner`: asked to choose. `decided`: "wait" (stop asking) or "substitute"
  * (the card runs on the alternative at its next pickup). `episode` goes back with a decision so a stale page is refused.
  */
-export type Wait = {
+export type QuotaWait = {
   reason: "quota"; family: string; provider: string; resetsAt: string | null; nextTryAt: string | null; limitType: string | null;
   policy: "wait" | "ask"; needsOwner: boolean; canSubstitute: boolean; substituteProvider: string | null;
   decided: "wait" | "substitute" | null; episode: string;
 };
+/**
+ * No running worker can run the card (P4-2). `missing`: what the closest running worker still lacks (requirement texts such as
+ * "gpu", "harness:codex", "ram>=16" or an owner tag); `workers`: how many are running. Never asks the owner anything.
+ */
+export type CapabilityWait = { reason: "capability"; missing: string[]; workers: number; needsOwner: false };
+export type Wait = QuotaWait | CapabilityWait;
 export type QuotaChoice = "wait" | "substitute" | "try_now";
 export type CardSummary = {
   id: string;
@@ -155,6 +161,13 @@ export type Worker = {
   id: string; name: string; host: string; os: string; mode: string; version: string;
   state: "running" | "stopping" | "stopped"; status: "running" | "stopping" | "stopped" | "lost";
   startedAt: string; secondsSinceSeen: number; card: WorkerCard | null;
+  /** What it can run (P4-2). `known` false = an older build that has not reported it. All text is plain. */
+  can?: WorkerCan | null;
+};
+export type WorkerCan = {
+  known: boolean; os: string | null; ramGb: number; cpu: number; gpuName: string | null; vramGb: number; flags: string[];
+  /** When the set last changed. */
+  at: string | null;
 };
 export type WorkersInfo = { lostAfterSeconds: number; workers: Worker[] };
 

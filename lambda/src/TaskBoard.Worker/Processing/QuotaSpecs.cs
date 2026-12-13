@@ -9,7 +9,8 @@ namespace TaskBoard.Worker.Processing;
 /// </summary>
 public static class QuotaSpecs
 {
-    public static QuotaStateSpec For(WorkflowConfig config, WorkflowState state)
+    /// <param name="canRunFallback">P4-2 (H3): a fallback this worker cannot run is left out, so a card whose only fallback is one of those is held.</param>
+    public static QuotaStateSpec For(WorkflowConfig config, WorkflowState state, Func<WorkflowRole, RoleFallback, bool>? canRunFallback = null)
     {
         var roles = new List<QuotaRoleSpec>();
 
@@ -18,7 +19,7 @@ public static class QuotaSpecs
             if (!config.Roles.TryGetValue(roleKey, out var role)) return;
             var family = QuotaFamily.Of(role.Provider);
             roles.Add(new QuotaRoleSpec(roleKey, family is null ? [] : [family], role.EffectiveOnQuotaOut,
-                (role.Fallbacks ?? []).Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use));
+                (role.Fallbacks ?? []).Where(f => canRunFallback?.Invoke(role, f) ?? true).Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use));
         }
 
         foreach (var step in state.Steps ?? [])

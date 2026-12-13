@@ -21,7 +21,10 @@ public sealed record WorkerCardDto(string Id, string Title, string Column, DateT
 /// <param name="Status">running | stopping | stopped | lost. lost = running or stopping with no report for <c>lostAfterSeconds</c> (derived in SQL on the database clock).</param>
 /// <param name="Card">The card this worker holds right now (the working rule), or null.</param>
 public sealed record WorkerDto(string Id, string Name, string Host, string Os, string Mode, string Version, string State, string Status,
-    DateTimeOffset StartedAt, double SecondsSinceSeen, WorkerCardDto? Card);
+    DateTimeOffset StartedAt, double SecondsSinceSeen, WorkerCardDto? Card, WorkerCanDto? Can = null);
+
+/// <summary>What a worker can run (P4-2). <c>Known</c> false = an older worker that has not reported it. Tag and GPU names are owner/host data: plain text.</summary>
+public sealed record WorkerCanDto(bool Known, string? Os, int RamGb, int Cpu, string? GpuName, int VramGb, IReadOnlyList<string> Flags, DateTimeOffset? At);
 
 public sealed record WorkersDto(int LostAfterSeconds, IReadOnlyList<WorkerDto> Workers);
 
@@ -47,7 +50,8 @@ public static class WorkersApi
             $"""
             SELECT w.worker_id, w.display_name, w.host, w.os, w.mode, w.version, w.state, s.status,
                    extract(epoch FROM now() - w.last_seen_utc)::float8, w.started_at_utc,
-                   c.card_id, c.title, c.column_name, c.claimed_at_utc, extract(epoch FROM c.claim_expires_utc - now())::float8
+                   c.card_id, c.title, c.column_name, c.claimed_at_utc, extract(epoch FROM c.claim_expires_utc - now())::float8,
+                   w.capabilities::text, w.capabilities_at_utc
             FROM worker w
             CROSS JOIN LATERAL (SELECT CASE WHEN w.state IN ('running', 'stopping') AND w.last_seen_utc < now() - make_interval(secs => $2)
                                             THEN 'lost' ELSE w.state END AS status) s
@@ -71,9 +75,18 @@ public static class WorkersApi
                     new DateTimeOffset(DateTime.SpecifyKind(r.GetDateTime(13), DateTimeKind.Utc)), Math.Max(0, r.GetDouble(14)));
             list.Add(new WorkerDto(r.GetGuid(0).ToString(), Cut(r.GetString(1), 100), Cut(r.GetString(2), 100), Cut(r.GetString(3), 100),
                 r.GetString(4), Cut(r.GetString(5), 64), r.GetString(6), r.GetString(7), r.GetFieldValue<DateTimeOffset>(9),
-                Math.Max(0, r.GetDouble(8)), card));
+                Math.Max(0, r.GetDouble(8)), card, Can(r.GetString(15), r.IsDBNull(16) ? null : r.GetFieldValue<DateTimeOffset>(16))));
         }
         return Results.Ok(new WorkersDto(lostAfter, list));
+    }
+
+    private static WorkerCanDto Can(string json, DateTimeOffset? at)
+    {
+        var c = TaskBoard.Board.Capabilities.WorkerCapabilities.FromJson(json);
+        if (c.IsUnknown) return new WorkerCanDto(false, null, 0, 0, null, 0, [], at);
+        return new WorkerCanDto(true, Cut(c.Os ?? "", 20), Math.Max(0, c.RamGb), Math.Max(0, c.Cpu),
+            c.Gpu is { } g ? Cut(g.Name, 100) : null, c.Gpu?.VramGb ?? 0,
+            c.FlagList.Take(40).Select(f => Cut(f, 40)).ToList(), at);
     }
 
     private static string Cut(string s, int max)

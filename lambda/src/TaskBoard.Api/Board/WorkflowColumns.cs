@@ -18,7 +18,11 @@ public sealed record WorkflowStepInfo(string Name, string? Section, bool Produce
 /// </summary>
 public sealed record WorkflowStateInfo(string Key, string Name, string Column, string GateType,
     IReadOnlyList<WorkflowStepInfo> Steps, IReadOnlyDictionary<string, string> Transitions,
-    TaskBoard.Board.Quota.QuotaStateSpec? Quota = null);
+    TaskBoard.Board.Quota.QuotaStateSpec? Quota = null,
+    // P4-2: what a worker needs to run a card here (the worker's CapabilitySpecs.For, from the JSON), and the quota spec rebuilt
+    // without the fallbacks a given worker set cannot run (H3).
+    IReadOnlyList<TaskBoard.Board.Capabilities.Requirement>? Needs = null,
+    Func<Func<string?, IReadOnlyList<string>, bool>, TaskBoard.Board.Quota.QuotaStateSpec>? QuotaFor = null);
 
 /// <summary>The worker's <c>dependencyPolicy</c> (the parts the board shows). See <c>DependencyGuard</c>.</summary>
 public sealed record DependencyPolicyInfo(bool Enabled, IReadOnlyList<string> EnforcedStates, IReadOnlyList<string> SatisfiedColumns);
@@ -154,8 +158,11 @@ public sealed class WorkflowColumns
                     if (MoveTarget(t.Value) is { } target) transitions[t.Name] = target;
             var stateName = s.TryGetProperty("name", out var nm) && nm.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nm.GetString())
                 ? nm.GetString()! : state.Name;
+            // The rebuild closure outlives the JsonDocument: it works on a detached copy of the state.
+            var detached = s.Clone();
             states.Add(new WorkflowStateInfo(state.Name, stateName, name, gate, stepInfos, transitions,
-                QuotaSpec(stateName, gate, s, roles, mergeRole)));
+                QuotaSpec(stateName, gate, s, roles, mergeRole), Needs(gate, s, roles),
+                canRun => QuotaSpec(stateName, gate, detached, roles, mergeRole, canRun)));
             if (columns.Any(x => x.Name == name)) continue;
             var order = s.TryGetProperty("pipelineOrder", out var o) && o.TryGetInt32(out var oi) ? oi : 0;
             columns.Add(new WorkflowColumn(name, gate, order));
@@ -188,7 +195,13 @@ public sealed class WorkflowColumns
 
     // ── Quota (P4-3): the roles of a state, as the worker's QuotaSpecs.For reads them (a parity test keeps the two equal) ──
 
-    private sealed record QuotaRole(string? Family, string Policy, IReadOnlyList<string?> FallbackFamilies);
+    private sealed record QuotaRole(string? Family, string Policy, IReadOnlyList<string?> FallbackFamilies,
+        string? Provider = null, IReadOnlyList<string>? Requires = null, IReadOnlyList<string?>? FallbackProviders = null);
+
+    private static IReadOnlyList<string> StringList(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array
+            ? v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+            : [];
 
     private static Dictionary<string, QuotaRole> QuotaRoles(JsonElement root)
     {
@@ -201,23 +214,33 @@ public sealed class WorkflowColumns
             var policy = r.Value.TryGetProperty("onQuotaOut", out var q) && q.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(q.GetString())
                 ? q.GetString()!.Trim().ToLowerInvariant() : TaskBoard.Board.Quota.QuotaPolicy.Wait;
             var fallbacks = new List<string?>();
+            var fallbackProviders = new List<string?>();
             if (r.Value.TryGetProperty("fallbacks", out var fb) && fb.ValueKind == JsonValueKind.Array)
                 foreach (var f in fb.EnumerateArray())
-                    fallbacks.Add(f.ValueKind == JsonValueKind.Object && f.TryGetProperty("provider", out var fp) && fp.ValueKind == JsonValueKind.String
-                        ? TaskBoard.Board.Quota.QuotaFamily.Of(fp.GetString()) : null);
-            map[r.Name] = new QuotaRole(TaskBoard.Board.Quota.QuotaFamily.Of(provider), policy, fallbacks);
+                {
+                    var fprovider = f.ValueKind == JsonValueKind.Object && f.TryGetProperty("provider", out var fp) && fp.ValueKind == JsonValueKind.String
+                        ? fp.GetString() : null;
+                    fallbackProviders.Add(fprovider);
+                    fallbacks.Add(fprovider is null ? null : TaskBoard.Board.Quota.QuotaFamily.Of(fprovider));
+                }
+            map[r.Name] = new QuotaRole(TaskBoard.Board.Quota.QuotaFamily.Of(provider), policy, fallbacks, provider,
+                StringList(r.Value, "requires"), fallbackProviders);
         }
         return map;
     }
 
     private static TaskBoard.Board.Quota.QuotaStateSpec QuotaSpec(string stateName, string gate, JsonElement state,
-        Dictionary<string, QuotaRole> roles, string? mergeRole)
+        Dictionary<string, QuotaRole> roles, string? mergeRole, Func<string?, IReadOnlyList<string>, bool>? canRun = null)
     {
         var list = new List<TaskBoard.Board.Quota.QuotaRoleSpec>();
         void Simple(string? key, string use = "main")
         {
             if (key is null || !roles.TryGetValue(key, out var r)) return;
-            list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(key, r.Family is null ? [] : [r.Family], r.Policy, r.FallbackFamilies, Use: use));
+            // H3: a fallback no worker can run is not a way out of a quota hold.
+            var fallbacks = canRun is null || r.FallbackProviders is null
+                ? r.FallbackFamilies
+                : r.FallbackFamilies.Where((_, i) => canRun(r.FallbackProviders[i], r.Requires ?? [])).ToList();
+            list.Add(new TaskBoard.Board.Quota.QuotaRoleSpec(key, r.Family is null ? [] : [r.Family], r.Policy, fallbacks, Use: use));
         }
         static string? Str(JsonElement e, string name) =>
             e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -245,6 +268,49 @@ public sealed class WorkflowColumns
         foreach (var opt in Items(state, "optionalSteps")) Simple(Str(opt, "role"));
         if (string.Equals(gate, "system_merge", StringComparison.OrdinalIgnoreCase)) Simple(mergeRole, "merge");
         return new TaskBoard.Board.Quota.QuotaStateSpec(stateName, list);
+    }
+
+    /// <summary>
+    /// What a worker needs to run a card in this state (P4-2, A1): the worker's <c>CapabilitySpecs.For</c>, read from the JSON.
+    /// A parity test keeps the two equal. The merge resolver and fallback roles are not included.
+    /// </summary>
+    private static IReadOnlyList<TaskBoard.Board.Capabilities.Requirement> Needs(string gate, JsonElement state, Dictionary<string, QuotaRole> roles)
+    {
+        var providers = new List<string?>();
+        var lists = new List<IReadOnlyList<string>?>();
+        static string? Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static IEnumerable<JsonElement> Items(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array ? v.EnumerateArray() : [];
+        void Role(string? key, bool withProvider)
+        {
+            if (key is null || !roles.TryGetValue(key, out var r)) return;
+            if (withProvider) providers.Add(r.Provider);
+            lists.Add(r.Requires);
+        }
+
+        foreach (var step in Items(state, "steps"))
+        {
+            var chains = Items(step, "slots").Select(sl => (Candidates: Items(sl, "candidates").ToList(), Evaluator: sl.TryGetProperty("evaluator", out var ev) ? ev : default)).ToList();
+            var legacy = Items(step, "candidates").ToList();
+            if (legacy.Count > 0)
+                chains.Add((legacy, step.TryGetProperty("evaluator", out var le) ? le : default));
+            if (chains.Count > 0)
+            {
+                Role(Str(step, "role"), withProvider: false);
+                foreach (var c in chains)
+                {
+                    foreach (var cand in c.Candidates) providers.Add(Str(cand, "provider"));
+                    Role(Str(c.Evaluator, "role"), withProvider: true);
+                }
+            }
+            else Role(Str(step, "role"), withProvider: true);
+        }
+        if (state.TryGetProperty("gateCheck", out var gc)) Role(Str(gc, "role"), withProvider: true);
+        foreach (var opt in Items(state, "optionalSteps")) Role(Str(opt, "role"), withProvider: true);
+        lists.Add(StringList(state, "requires"));
+        return TaskBoard.Board.Capabilities.Requirements.Compose(providers, lists,
+            stepLoop: string.Equals(gate, "step_loop", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>The column a transition moves to: the string itself, or the first <c>moveToColumn</c> of an action array.</summary>
