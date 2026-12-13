@@ -195,6 +195,10 @@ public sealed class GpuSignalPublisher(
     private long _lastOwnLeaseEnd;
     private bool _ownLeaseEnded;
     private (string Reason, string? Detail, long At)? _published;
+    private long _lastFreeMiB = -1;
+
+    /// <summary>Free video memory (MiB) at the last sample, or null when unknown (no sample yet, no tool, or a hold file decided).</summary>
+    public long? LastFreeMiB => Volatile.Read(ref _lastFreeMiB) is var v and >= 0 ? v : null;
 
     /// <summary>The resource names whose leases need the GPU to be free of outside use.</summary>
     public static readonly IReadOnlyList<string> GatedResources = [ResourceConfig.Gpu, ResourceConfig.LocalLlm];
@@ -237,6 +241,7 @@ public sealed class GpuSignalPublisher(
                     if (await reader.ReadAsync(ct) is { } sample) samples.Add(sample);
                 }
 
+                Volatile.Write(ref _lastFreeMiB, samples.Count > 0 ? samples.Min(s => s.MemoryFreeMiB) : -1L);
                 var ownLive = samples.Count > 0 && (await store.PeekAsync(GatedResources, host, ct)).Any(u => u.Held > 0);
                 var grace = Volatile.Read(ref _ownLeaseEnded)
                     && _clock.GetElapsedTime(Volatile.Read(ref _lastOwnLeaseEnd)) < options.GraceAfterOwnLease;

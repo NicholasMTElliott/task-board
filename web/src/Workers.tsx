@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import "./workers.css";
-import type { Worker } from "./api";
+import type { ResourceRow, Worker } from "./api";
 import { elapsed, stageName } from "./board";
 import { retryText, type WorkerStatus, type WorkersRes } from "./workersResource";
 import { useMinuteClock } from "./useMinuteClock";
@@ -64,6 +64,8 @@ export function Workers({ project, res, focusHeading }: { project: string; res: 
           </ul>
         </>
       )}
+
+      {res.loaded && <SharedResources project={project} rows={info?.resources ?? []} />}
 
       {stopped.length > 0 && (
         <details className="stopped-workers" data-testid="stopped-workers">
@@ -137,5 +139,47 @@ function WorkerRow({ project, w, status, now, fetchedAt }: { project: string; w:
         <div><dt>Version</dt><dd>{w.version}</dd></div>
       </dl>
     </li>
+  );
+}
+
+/**
+ * The shared slots (P4-4): how many of each are in use and by whom. The Claude and Codex logins count across every project and
+ * worker; the local model and the GPU count per machine, one row each. A slot held by another project names no card. "Held outside
+ * the board" means something that is not an agent (a render, a game) is using the GPU, and new GPU slots wait for it.
+ * All names and reasons are plain text; the only link is to a card of this project.
+ */
+export function SharedResources({ project, rows }: { project: string; rows: ResourceRow[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <section className="resources" aria-labelledby="resources-h2" data-testid="resources">
+      <h2 id="resources-h2">Shared slots</h2>
+      <p className="quiet workers-note">How many agents may use each at once. A card waits when every slot is taken.</p>
+      <ul className="resource-list">
+        {rows.map((r) => (
+          <li key={r.id} className={`resource${r.external ? " outside" : ""}${r.held >= r.capacity ? " full" : ""}`} data-testid="resource" data-resource={r.id}>
+            <h3 className="resource-name">{r.name}{r.host ? <span className="quiet"> · {r.host}</span> : null}</h3>
+            <p className="resource-count" data-testid="resource-count">{r.held} of {r.capacity} in use</p>
+            {r.external && (
+              <p className="resource-outside" data-testid="resource-outside">
+                <span aria-hidden="true">▲ </span>Held outside the board: {r.external.reason === "hold-file" ? "hold file" : r.external.reason === "gpu-utilization" ? "busy" : r.external.reason}
+                {r.external.detail ? `. ${r.external.detail}` : ""}
+              </p>
+            )}
+            {r.holders.length > 0 && (
+              <ul className="resource-holders" data-testid="resource-holders">
+                {r.holders.map((h, i) => (
+                  <li key={i}>
+                    {h.worker ?? "A worker"}
+                    {h.cardId
+                      ? <> · <a href={`#/p/${encodeURIComponent(project)}/c/${encodeURIComponent(h.cardId)}`}>#{h.cardId} {h.cardTitle}</a></>
+                      : <span className="quiet"> · a card of another project</span>}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

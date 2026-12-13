@@ -401,7 +401,8 @@ public class StartupConfigValidatorTests
                                       && f.Message.Contains("`docker-codex`"));
         Assert.Single(findings, f => f.Key == "ResourcePool:ProviderResources:docker-opencode"
                                       && f.Message.Contains("`docker-claude-qwen`"));
-        Assert.DoesNotContain(findings, f => f.Key == "ResourcePool:ProviderResources:docker-codex");
+        // A valid provider is not an error (it only gets the deprecation warning of the alias).
+        Assert.DoesNotContain(findings, f => f.Severity == StartupConfigValidator.Severity.Error && f.Key == "ResourcePool:ProviderResources:docker-codex");
     }
 
     // ── Error 11: Docker ContainerUser root is unsupported ──────────────────

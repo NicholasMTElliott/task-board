@@ -124,7 +124,51 @@ export class Seed {
     return s;
   }
 
+  /** Resource names this seed created (the rows are global, so they are removed with it). */
+  private resources: string[] = [];
+
+  /** A shared resource row (P4-4). `host` scope counts per machine. The e2e API names its Claude login "e2e-quota" (QUOTA_ACCOUNT). */
+  async resource(name: string, capacity: number, scope: "global" | "host" = "global") {
+    await this.db.query(
+      `INSERT INTO resource (name, kind, scope, capacity) VALUES ($1, 'custom', $2, $3)
+       ON CONFLICT (name) DO UPDATE SET capacity = EXCLUDED.capacity, scope = EXCLUDED.scope`, [name, scope, capacity]);
+    this.resources.push(name);
+  }
+
+  /** A live lease held by `cardId` of this project (or of another project when `project` is given). Returns its id. */
+  async lease(name: string, cardId: string, o: { host?: string; worker?: string; project?: string; secondsLeft?: number } = {}): Promise<string> {
+    const host = o.host ?? "BUILD-PC";
+    const r = await this.db.query(
+      `INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, worker_id, host, expires_at_utc)
+       SELECT gen_random_uuid(), CASE WHEN scope = 'host' THEN name || '@' || $5 ELSE name END, name, $2, $3, 'e2e', $4, $5,
+              NOW() + make_interval(secs => $6)
+       FROM resource WHERE name = $1 RETURNING lease_id`,
+      [name, o.project ?? this.project, cardId, o.worker ?? null, host, o.secondsLeft ?? 120]);
+    return r.rows[0].lease_id as string;
+  }
+
+  async releaseLease(leaseId: string) {
+    await this.db.query("DELETE FROM resource_lease WHERE lease_id = $1", [leaseId]);
+  }
+
+  /** Something outside the board is using the resource on a machine (the GPU signal). */
+  async outside(name: string, host: string, reason: string, detail: string | null = null) {
+    await this.db.query(
+      `INSERT INTO resource_external (resource_key, until_utc, reason, detail) VALUES ($1, NOW() + interval '10 minutes', $2, $3)
+       ON CONFLICT (resource_key) DO UPDATE SET until_utc = EXCLUDED.until_utc, reason = EXCLUDED.reason, detail = EXCLUDED.detail`,
+      [`${name}@${host}`, reason, detail]);
+  }
+
+  async clearOutside(name: string, host: string) {
+    await this.db.query("DELETE FROM resource_external WHERE resource_key = $1", [`${name}@${host}`]);
+  }
+
   async close() {
+    for (const n of this.resources) {
+      await this.db.query("DELETE FROM resource WHERE name = $1", [n]);
+      await this.db.query("DELETE FROM resource_external WHERE resource_key LIKE $1", [n + "@%"]);
+    }
+    await this.db.query("DELETE FROM resource_lease WHERE project_id = $1", [this.project]);
     await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);
     await this.db.query("WITH c AS (DELETE FROM board_card WHERE project_id = $1) DELETE FROM board_project WHERE project_id = $1", [this.project]);
     await this.db.end();

@@ -102,7 +102,7 @@ export function useWorkersResource(project: string | undefined, live: LiveApi, o
   }, [visibleLoad, live.status, lostAfterMs]);
   const { subscribe } = live;
   // A change in the card list can be a claim or a release (the card a worker holds), so it asks too.
-  useEffect(() => subscribe((e) => { if (e.type === "reset" || e.workers || e.list.length > 0) loadSoon(); }), [subscribe, loadSoon]);
+  useEffect(() => subscribe((e) => { if (e.type === "reset" || e.workers || e.quota || e.list.length > 0) loadSoon(); }), [subscribe, loadSoon]);
   // When a worker the server called running could have crossed the line by now, ask; keep the server's status until it answers.
   useEffect(() => {
     if (!state) return;

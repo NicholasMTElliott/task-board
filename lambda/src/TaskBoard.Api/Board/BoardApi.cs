@@ -111,7 +111,7 @@ public static partial class BoardApi
 
         cards.MapGet("", async (string project, NpgsqlDataSource db, WorkflowColumns wf, TaskBoard.Board.Steps.PgStepStore steps,
             TaskBoard.Board.Questions.PgQuestionStore questions, PgHarnessQuota quota, PgQuotaDecisions quotaDecisions,
-            QuotaAccounts quotaAccounts, TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions,
+            QuotaAccounts quotaAccounts, TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions, TaskBoard.Board.Resources.PgResourceReader resources,
             CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
@@ -122,7 +122,7 @@ public static partial class BoardApi
             // Open dependents of each card: not closed, not done (terminal or satisfied column), not in the backlog.
             var finished = wf.TerminalColumns.Concat(wf.SatisfiedColumns).Concat(wf.ManualEntryColumns).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var unblocks = await new DbCardDependencyClient(db, Opts(project, null)).GetOpenDependentCountsAsync(finished, ct);
-            var waits = await WaitsAsync(workers, workerOptions, quota, quotaDecisions, quotaAccounts, wf, project, all, ct);
+            var waits = await WaitsAsync(workers, workerOptions, resources, quota, quotaDecisions, quotaAccounts, wf, project, all, ct);
             return Results.Ok(all.Select(c => long.TryParse(c.Id, out var n)
                 ? Summary(c) with
                 {
@@ -135,7 +135,7 @@ public static partial class BoardApi
         cards.MapGet("/{id}", async (string project, string id, NpgsqlDataSource db, WorkflowColumns wf,
             TaskBoard.Board.Questions.PgQuestionStore questions, TaskBoard.Board.Steps.PgStepStore stepStore,
             TaskBoard.Board.Artifacts.FileArtifactStore artifacts, PgHarnessQuota quota, PgQuotaDecisions quotaDecisions,
-            QuotaAccounts quotaAccounts, TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions,
+            QuotaAccounts quotaAccounts, TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions, TaskBoard.Board.Resources.PgResourceReader resources,
             CancellationToken ct) =>
         {
             if (await RequireProjectAsync(db, project, ct) is { } bad) return bad;
@@ -166,7 +166,7 @@ public static partial class BoardApi
                     ? MergeReceiptView.Resolve(wf, card.ColumnId, events, await stepStore.GetMergeExpectationAsync(long.Parse(card.Id), ct, project))
                     : null;
                 var parent = structured.FirstOrDefault(r => r.ReferenceType == "parent_item");
-                var wait = (await WaitsAsync(workers, workerOptions, quota, quotaDecisions, quotaAccounts, wf, project, [card], ct)).GetValueOrDefault(card.Id);
+                var wait = (await WaitsAsync(workers, workerOptions, resources, quota, quotaDecisions, quotaAccounts, wf, project, [card], ct)).GetValueOrDefault(card.Id);
                 return Results.Ok(new CardDetailDto(
                     Summary(card) with { Wait = wait }, card.Body,
                     history,

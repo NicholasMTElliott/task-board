@@ -355,7 +355,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 ### Phase 4: Worker pool
 
 - Leases and heartbeats, capability matching, a second worker (the min-spec laptop).
-- GPU as an exclusive resource. **Built in P4-4** ([plan](plans/P4-4-resource-leases.md), D27): resource leases in the database (V46), the Claude cap (default 2), Codex serialised per login (default 1), the local-model slot and the GPU (1 each, per host), every cap configurable under `Resources:*`. The GPU honours an outside-use signal (a read-only `nvidia-smi` sample and an owner hold file). Open until P4-2 lands: the selection gate (a full cap holds a card before it is claimed), the card's wait line and the Workers screen list.
+- GPU as an exclusive resource. **Built in P4-4** ([plan](plans/P4-4-resource-leases.md), D27): resource leases in the database (V46), the Claude cap (default 2), Codex serialised per login (default 1), the local-model slot and the GPU (1 each, per host), every cap configurable under `Resources:*`. The GPU honours an outside-use signal (a read-only `nvidia-smi` sample and an owner hold file). A full cap holds a card before it is claimed (the third gate, after capability and quota), the card says "Waiting for a free Claude slot", and the Workers screen lists the shared slots.
 - Lease length (P4-1b) stays at 2 minutes: dropped (D27).
 - GPU broker capabilities (`godot.capture`, frame-rate run) on the laptop. The laptop holds no logins and runs no coding agents.
 - Tiers, standing rules, notifications, review-queue backpressure.

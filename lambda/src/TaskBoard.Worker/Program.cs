@@ -443,7 +443,7 @@ if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
     builder.Services.AddSingleton<TaskBoard.Board.Claims.PgWorkers>();
     builder.Services.AddSingleton(sp => new TaskBoard.Board.Claims.WorkerSession(
         new TaskBoard.Board.Claims.WorkerInfo(Guid.NewGuid(), sp.GetRequiredService<ProjectKey>().Id, agentIdentity.DisplayName,
-            Environment.MachineName, System.Runtime.InteropServices.RuntimeInformation.OSDescription,
+            ResourceConfig.Host(builder.Configuration), System.Runtime.InteropServices.RuntimeInformation.OSDescription,
             builder.Configuration["Mode"]!.ToLowerInvariant(),
             (System.Reflection.Assembly.GetEntryAssembly()?.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "unknown")),
@@ -509,9 +509,20 @@ if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
     });
 }
 builder.Services.AddSingleton<IQuotaGate, QuotaGateService>();
-// The ordered gate chain the poller asks (P4-2): capability, then quota. P4-4 adds the resource gate here.
-builder.Services.AddSingleton(sp => new SelectionGates(
-    [sp.GetRequiredService<CapabilityGate>(), new QuotaSelectionGate(sp.GetRequiredService<IQuotaGate>())]));
+// The ordered gate chain the poller asks: capability, then quota, then resources (P4-4; only a process that takes leases).
+builder.Services.AddSingleton(sp =>
+{
+    var gates = new List<ISelectionGate> { sp.GetRequiredService<CapabilityGate>(), new QuotaSelectionGate(sp.GetRequiredService<IQuotaGate>()) };
+    if (sp.GetService<ResourceLeaseContext>() is { } leases)
+    {
+        var plan = sp.GetRequiredService<ResourcePlan>();
+        gates.Add(new ResourceSelectionGate(
+            sp.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>(), sp.GetRequiredService<WorkflowConfig>(),
+            plan.For, plan.Defs.Select(d => d.Name).ToList(), plan.Host, leases.Gpu,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("ResourceGate"), sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>()));
+    }
+    return new SelectionGates(gates);
+});
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
 // After a takeover (and at startup), remove the dead worker's containers. Registered in every mode, stub included: step checks

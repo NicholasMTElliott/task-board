@@ -101,6 +101,22 @@ public class PgWorkers(NpgsqlDataSource db)
         return list;
     }
 
+    /// <summary>The hosts of this project's running workers (P4-4): the places a card's first resource lease could be taken.</summary>
+    public virtual async Task<IReadOnlyList<string>> LiveHostsAsync(string project, int lostAfterSeconds, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT DISTINCT host FROM worker
+            WHERE project_id = $1 AND state = 'running' AND last_seen_utc >= now() - make_interval(secs => $2)
+            """);
+        cmd.Parameters.AddWithValue(project);
+        cmd.Parameters.AddWithValue((double)Math.Max(1, lostAfterSeconds));
+        var list = new List<string>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add(r.GetString(0));
+        return list;
+    }
+
     public virtual async Task SetStateAsync(Guid workerId, string state, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand(

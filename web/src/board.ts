@@ -1,7 +1,7 @@
 // Board rules the UI needs on top of the workflow columns: who a card is waiting on, which
 // moves to offer, and how to turn history entries (comments and run-log events) into short, labelled history chunks.
 
-import type { CardSummary, Column, HistoryEntry, MergeReceipt, QuotaWait, Wait } from "./api";
+import type { CardSummary, Column, HistoryEntry, MergeReceipt, QuotaWait, ResourceWait, Wait } from "./api";
 import { serverNow } from "./serverTime";
 
 export type Lane = "you" | "agents" | "queued" | "backlog" | "done" | "other";
@@ -411,9 +411,29 @@ export function capabilityPhrase(w: Wait): string {
   return w.reason === "capability" ? `waiting for a worker with ${missingPhrase(w.missing)}` : "";
 }
 
+/** What the card waits for, in words: "a free Claude slot" for a login, "the GPU" or "the local model" otherwise. */
+function resourceWhat(w: ResourceWait): string {
+  const r = w.resource;
+  return r.display === "Claude" || r.display === "Codex" ? `a free ${r.display} slot` : r.display;
+}
+
+/** "Waiting for a free Claude slot (2 of 2 in use)" / "Waiting for the GPU (in use outside the board)". */
+export function resourceTag(w: ResourceWait): string {
+  const r = w.resource;
+  return `Waiting for ${resourceWhat(w)} (${r.external ? "in use outside the board" : `${r.held} of ${r.capacity} in use`})`;
+}
+
+/** The short form after a stage name: "waiting for a Claude slot", "waiting for the GPU". */
+export function resourcePhrase(w: Wait): string {
+  if (w.reason !== "resource") return "";
+  const r = w.resource;
+  return r.display === "Claude" || r.display === "Codex" ? `waiting for a ${r.display} slot` : `waiting for ${r.display}`;
+}
+
 /** Tag text for a card waiting for quota: "Waiting for Claude quota · resets 14:00"; for a worker: "Waiting for a worker with a GPU". */
 export function waitTag(w: Wait): string {
   if (w.reason === "capability") return `Waiting for a worker with ${missingPhrase(w.missing)}`;
+  if (w.reason === "resource") return resourceTag(w);
   if (w.decided === "substitute") return `Will run on ${w.substituteProvider ?? "the alternative"}`;
   if (w.resetsAt) return `Waiting for ${w.provider} quota · resets ${resetStamp(w.resetsAt)}`;
   if (w.nextTryAt) return `Waiting for ${w.provider} quota · reset time unknown, trying again at ${resetStamp(w.nextTryAt)}`;

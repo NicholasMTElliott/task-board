@@ -59,3 +59,23 @@
 .wait-note p { margin: 0 0 0.4rem; overflow-wrap: anywhere; }
 .wait-note-head { font-weight: 700; }
 .wait-note-link a { display: inline-flex; align-items: center; min-height: var(--tap-min); }
+
+/* ── Shared slots (P4-4) ───────────────────────────────── */
+.resources { margin: 0 0 1.5rem; }
+.resources h2 { margin: 0 0 0.25rem; font-size: var(--step-1); }
+.resource-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.75rem; }
+.resource {
+  background: var(--surface); border: 1px solid var(--rule); border-left-width: 6px; border-left-color: var(--agent);
+  border-radius: 8px; padding: 0.75rem 1rem; min-width: 0; overflow-wrap: anywhere;
+}
+.resource.full { border-left-color: var(--control); }
+.resource.outside { border-left-color: var(--stop); background: var(--stop-wash); }
+.resource-name { font-size: var(--step-0); margin: 0 0 0.2rem; }
+.resource-count { margin: 0 0 0.3rem; font-weight: 700; }
+.resource-outside { margin: 0 0 0.3rem; font-weight: 700; color: var(--stop); }
+.resource-holders { list-style: none; margin: 0; padding: 0; font-size: var(--step--1); display: grid; gap: 0.1rem; }
+.resource-holders a { display: inline-flex; align-items: center; min-height: var(--tap-min); overflow-wrap: anywhere; }
+
+.wait-note-holders ul { list-style: none; margin: 0 0 0.4rem; padding: 0; }
+.wait-note-label { margin: 0; font-weight: 700; }
+.wait-note-holders a { display: inline-flex; align-items: center; min-height: var(--tap-min); overflow-wrap: anywhere; }
