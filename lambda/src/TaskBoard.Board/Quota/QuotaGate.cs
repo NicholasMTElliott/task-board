@@ -64,6 +64,30 @@ public static class QuotaGate
         return hold is null && ownerSubstitute.Count == 0 ? QuotaVerdict.Free : new QuotaVerdict(hold, ownerSubstitute);
     }
 
+    /// <summary>
+    /// Which main roles run on their fallback this pickup (P4-2: the worker's capability gate and the API use it to work out what a
+    /// substituted card needs from a machine). The spec is the one built for THAT worker (fallbacks it cannot run left out). Pure:
+    /// nothing is consumed, so an owner's choice is judged, not used up. Evaluators and merge resolvers are never swapped.
+    /// </summary>
+    public static IReadOnlyDictionary<string, PlannedSwap> Swaps(
+        QuotaStateSpec spec, QuotaSnapshot snapshot, QuotaDecisionView? decision, DateTime columnEnteredUtc)
+    {
+        var swaps = new Dictionary<string, PlannedSwap>(StringComparer.Ordinal);
+        if (snapshot.IsEmpty) return swaps;
+        var verdict = Evaluate(spec, snapshot, decision, columnEnteredUtc);
+        foreach (var role in spec.Roles.Where(r => !r.Chain && r.Families.Count == 1 && r.Use == "main"))
+        {
+            if (swaps.ContainsKey(role.Name)) continue;
+            var family = role.Families[0];
+            var reason = verdict.OwnerSubstitute.Contains(family) ? "owner" : SubstitutesByPolicy(role, snapshot) ? "policy" : null;
+            if (reason is null) continue;
+            var index = role.FallbackFamilies.ToList().FindIndex(f => f != family && (f is null || !snapshot.Blocked(f)));
+            if (index < 0) continue;
+            swaps[role.Name] = new PlannedSwap(role.Name, role.FallbackProviders is { } p && index < p.Count ? p[index] : null, reason);
+        }
+        return swaps;
+    }
+
     /// <summary>True when <paramref name="role"/> runs on its fallback this pickup because its family is blocked and it says <c>substitute</c>. An evaluator or merge resolver is never swapped by a plan.</summary>
     public static bool SubstitutesByPolicy(QuotaRoleSpec role, QuotaSnapshot snapshot) =>
         !role.Chain && role.Use == "main" && role.Families.Count == 1 && role.Policy == QuotaPolicy.Substitute

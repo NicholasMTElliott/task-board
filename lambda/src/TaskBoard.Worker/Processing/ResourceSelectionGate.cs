@@ -38,7 +38,8 @@ public static class ResourceSpecs
 /// </summary>
 public sealed class ResourceSelectionGate(
     IResourceStore store, WorkflowConfig config, Func<string?, IReadOnlyList<string>> namesFor, IReadOnlyList<string> allNames,
-    string host, GpuSignalPublisher? gpu, ILogger logger, TaskBoard.Board.Quota.QuotaAccounts? accounts = null) : ISelectionGate
+    string host, GpuSignalPublisher? gpu, ILogger logger, TaskBoard.Board.Quota.QuotaAccounts? accounts = null,
+    IQuotaGate? quota = null, IWorkerCapabilitySource? capabilities = null) : ISelectionGate
 {
     /// <summary>A held card is looked at again at least this often: an outside-use mark can clear with no notify.</summary>
     public static readonly TimeSpan Recheck = TimeSpan.FromSeconds(30);
@@ -68,6 +69,18 @@ public sealed class ResourceSelectionGate(
         }
     }
 
+    private IReadOnlyList<string?> Effective(BoardCard card, WorkflowState state, IReadOnlyList<string?> providers)
+    {
+        if (quota is null || state.Steps is not { Count: > 0 } steps || steps[0].GetEffectiveSlots().Count > 0) return providers;
+        var role = steps[0].Role;
+        var caps = capabilities?.Current;
+        var spec = QuotaSpecs.For(config, state,
+            (r, fb) => caps is null || EffectiveNeeds.CanRunFallback(caps, fb.Provider, r.Requires ?? []));
+        var swaps = TaskBoard.Board.Quota.QuotaGate.Swaps(spec, quota.Snapshot, quota.DecisionFor(card),
+            (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
+        return swaps.TryGetValue(role, out var swap) ? [swap.FallbackProvider] : providers;
+    }
+
     public SelectionHold? Evaluate(BoardCard card, WorkflowState state)
     {
         if (!_first.TryGetValue(state.Name, out var providers))
@@ -75,6 +88,10 @@ public sealed class ResourceSelectionGate(
             _first[state.Name] = providers = ResourceSpecs.FirstCall(config, state);
             _vram[state.Name] = ResourceSpecs.VramGb(config, state);
         }
+
+        // Quota may move the first call's role to its fallback this pickup (substitute policy, or the owner chose it): the slot that
+        // matters is the fallback's. A fallback this worker cannot run is not a way out, so it is not counted (the capability gate's rule).
+        providers = Effective(card, state, providers);
 
         if (providers.Any(p => namesFor(p).Any(ResourceMapping.IsGpuGated)) || _vram[state.Name] is not null) _needsGpu = true;
 

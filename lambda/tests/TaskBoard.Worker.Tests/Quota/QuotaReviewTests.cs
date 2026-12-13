@@ -247,6 +247,7 @@ public class QuotaReviewTests
             using var fence = ClaimFence.Enter(f.CardId, f.Token);
             var plan = await gate.PlanRunAsync(f.Card, state, "run", default);
             Assert.True(plan.IsEmpty, "the probe runs on the primary");
+            Assert.False(plan.IsHeld, "a run that holds its own probe slot sees ProbeFree, so it is never held");
             if (policy == "ask") Assert.Single(await f.Decisions.LoadLatestAsync(f.Project, null, default)); // not consumed
 
             // Another run, not holding the slot, does see it taken and (policy substitute) goes to the fallback.
@@ -255,6 +256,42 @@ public class QuotaReviewTests
                 using var other = QuotaProbeScope.Enter(new Dictionary<string, DateTime>());
                 Assert.False((await gate.PlanRunAsync(f.Card, state, "run2", default)).IsEmpty);
             }
+        }
+        finally { await TearDown(f); }
+    }
+
+    [Fact]
+    public async Task AStaleProbeSlot_FromAnEarlierEpisode_IsNotThisRunsProbe_SoTheRunIsHeld()
+    {
+        // Quota cleared and went out again (episode E2), and ANOTHER run holds E2's probe slot. A run that still carries E1's slot
+        // must not read the account as ProbeFree and run the primary.
+        if (await SetUpAsync() is not { } f) return;
+        try
+        {
+            var config = PolicyConfig("wait");
+            var state = config.States["Ready for Design"];
+            var gate = Gate(f, config);
+            await f.Store.MarkOutAsync("claude", f.Account, null, null, null, default);
+            await SqlAsync(f, "UPDATE harness_quota SET next_probe_utc = now() - interval '1 second' WHERE account_key = $1", f.Account);
+            await gate.RefreshAsync(default);
+            var e1 = gate.Snapshot.ByFamily["claude"].OutSinceUtc!.Value;
+
+            await f.Store.ClearAsync("claude", f.Account, null, default);
+            await Task.Delay(20); // a new episode has a later start
+            await f.Store.MarkOutAsync("claude", f.Account, null, null, null, default);
+            await SqlAsync(f, "UPDATE harness_quota SET next_probe_utc = now() - interval '1 second', probe_until_utc = now() + interval '5 minutes' WHERE account_key = $1", f.Account);
+            await gate.RefreshAsync(default);
+            var e2 = gate.Snapshot.ByFamily["claude"].OutSinceUtc!.Value;
+            Assert.NotEqual(e1, e2);
+            Assert.Equal(QuotaStatus.ProbeTaken, gate.Snapshot.Status("claude"));
+
+            using var fence = ClaimFence.Enter(f.CardId, f.Token);
+            using (QuotaProbeScope.Enter(new Dictionary<string, DateTime> { ["claude"] = e1 }))
+                Assert.True((await gate.PlanRunAsync(f.Card, state, "stale", default)).IsHeld);
+
+            // The slot of the CURRENT episode is the run's own probe: it runs the primary.
+            using (QuotaProbeScope.Enter(new Dictionary<string, DateTime> { ["claude"] = e2 }))
+                Assert.False((await gate.PlanRunAsync(f.Card, state, "own", default)).IsHeld);
         }
         finally { await TearDown(f); }
     }

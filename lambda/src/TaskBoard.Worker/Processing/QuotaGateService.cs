@@ -41,6 +41,9 @@ public interface IQuotaGate
 
     /// <summary>The snapshot of the last refresh.</summary>
     QuotaSnapshot Snapshot { get; }
+
+    /// <summary>The owner's latest decision for the card as of the last refresh (P4-2: what a substituted card needs from a machine).</summary>
+    QuotaDecisionView? DecisionFor(BoardCard card) => null;
 }
 
 /// <summary>One role that runs on its fallback this pickup. <see cref="Role"/> is the effective role (provider, model, later fallbacks).</summary>
@@ -59,6 +62,17 @@ public sealed class QuotaRunPlan(IReadOnlyDictionary<string, QuotaSwap> swaps)
     public IReadOnlyDictionary<string, QuotaSwap> Swaps { get; } = swaps;
 
     public bool IsEmpty => Swaps.Count == 0;
+
+    public const string HeldMessage = "Held: its provider's quota is out and no fallback can run on this worker. Nothing was run.";
+
+    /// <summary>
+    /// Quota changed between selection and this plan (the account went out, the policy is `wait`, every fallback is out or this
+    /// worker can run none): the card has no way to run here now. The caller returns a held result without executing anything, so
+    /// the claim is released; the card is selected again when something changes.
+    /// </summary>
+    public bool IsHeld { get; private init; }
+
+    public static QuotaRunPlan Held() => new(new Dictionary<string, QuotaSwap>()) { IsHeld = true };
 
     /// <summary>The plan of the run this flow belongs to; <see cref="None"/> outside a run.</summary>
     public static QuotaRunPlan Current => Slot.Value ?? None;
@@ -148,6 +162,8 @@ public sealed class QuotaGateService(
         }
     }
 
+    public QuotaDecisionView? DecisionFor(BoardCard card) => _decisions.GetValueOrDefault(card.Id);
+
     public QuotaVerdict Evaluate(BoardCard card, WorkflowState state)
     {
         if (Snapshot.IsEmpty) return QuotaVerdict.Free;
@@ -196,9 +212,18 @@ public sealed class QuotaGateService(
             _specs[state.Name] = spec = SpecFor(state);
         // This run's own probe slot is not "taken by someone else": the run IS the probe, so its family runs on the primary
         // (no swap, no decision consumed). Otherwise a `substitute` role would never probe and the account would never come back.
-        var snap = Snapshot.WithProbeHeld(f => QuotaProbeScope.Episode(f) is not null);
+        // Owned only for the CURRENT episode: if quota cleared and went out again (a new episode that someone else probes), a stale
+        // slot from the old one is not this run's probe. Compared to the microsecond, like the owner's decisions (Postgres precision).
+        var current = Snapshot;
+        var snap = current.WithProbeHeld(f => QuotaProbeScope.Episode(f) is { } held
+            && current.ByFamily.TryGetValue(f, out var st) && st.OutSinceUtc is { } since && Math.Abs((held - since).Ticks) < 10);
         _decisions.TryGetValue(card.Id, out var latest);
-        var verdict = QuotaGate.Evaluate(spec, snap, latest, (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
+        var entered = (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime;
+        var verdict = QuotaGate.Evaluate(spec, snap, latest, entered);
+
+        // A fresh hold means quota changed after selection (or no fallback is usable on this worker, H3): run nothing, the caller
+        // releases the claim. `snap` already treats this run's own probe slot as ProbeFree, so a probe run is never held.
+        if (verdict.Hold is not null) return QuotaRunPlan.Held();
 
         // The owner's "use the alternative" is consumed here, under the claim: a worker that lost the card consumes nothing.
         var owner = verdict.OwnerSubstitute;

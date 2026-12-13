@@ -469,7 +469,7 @@ builder.Services.AddSingleton<ICapabilityProbe>(sp => new CapabilityProbe(
     sp.GetRequiredService<IOptions<WorkerCapabilityOptions>>().Value,
     sp.GetRequiredService<IGpuReader>(),
     sp.GetRequiredService<ILogger<CapabilityProbe>>()));
-builder.Services.AddSingleton<CapabilityGate>(sp => new CapabilityGate(sp.GetRequiredService<WorkflowConfig>(), sp.GetRequiredService<IWorkerCapabilitySource>()));
+builder.Services.AddSingleton<CapabilityGate>(sp => new CapabilityGate(sp.GetRequiredService<WorkflowConfig>(), sp.GetRequiredService<IWorkerCapabilitySource>(), sp.GetRequiredService<IQuotaGate>()));
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 // P4-3 quota: account labels from config, the quota rows, the owner's decisions, and the hold rule the poller asks.
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
@@ -519,7 +519,8 @@ builder.Services.AddSingleton(sp =>
         gates.Add(new ResourceSelectionGate(
             sp.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>(), sp.GetRequiredService<WorkflowConfig>(),
             plan.For, plan.Defs.Select(d => d.Name).ToList(), plan.Host, leases.Gpu,
-            sp.GetRequiredService<ILoggerFactory>().CreateLogger("ResourceGate"), sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>()));
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("ResourceGate"), sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>(),
+            sp.GetRequiredService<IQuotaGate>(), sp.GetRequiredService<IWorkerCapabilitySource>()));
     }
     return new SelectionGates(gates);
 });
@@ -826,8 +827,10 @@ if (mode == "agent")
         return;
     }
     // P4-2 (A3): a worker that lacks what the card needs refuses, and says what is missing. Quota and resources are not checked here.
+    // The quota view is read once so a card whose provider is out is judged against the fallback it would run on.
+    if (cardState is not null) await scope.ServiceProvider.GetRequiredService<IQuotaGate>().RefreshAsync(CancellationToken.None);
     if (cardState is not null
-        && scope.ServiceProvider.GetRequiredService<CapabilityGate>().Refusal(cardId, cardState) is { } refusal)
+        && scope.ServiceProvider.GetRequiredService<CapabilityGate>().Refusal(cardId, cardState, targetCard) is { } refusal)
     {
         logger.LogError("{Refusal}", refusal);
         Environment.ExitCode = 1;
@@ -851,6 +854,14 @@ if (mode == "agent")
             "The agent environment is unusable for card {CardId} (Claude token file or egress proxy). The card stays in its column. " +
             "Fix it as the message says and run again.",
             cardId);
+        return;
+    }
+
+    // P4-2: quota changed and nothing here can run the card. Nothing ran; say so and fail the command (polling just defers the card).
+    if (DirectRunOutcome.NotRun(result, out var notRunReason))
+    {
+        logger.LogError("Card {CardId} was not run: {Reason}", cardId, notRunReason);
+        Environment.ExitCode = DirectRunOutcome.ExitCode(result) ?? 1;
         return;
     }
 

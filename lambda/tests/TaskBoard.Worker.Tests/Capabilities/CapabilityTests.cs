@@ -160,6 +160,7 @@ public class CapabilityTests
         "Ready for Mixed:docker,harness:claude,harness:codex,harness:qwen",
         "Ready for Local:docker,harness:qwen",
         "Ready for Swap:docker,harness:claude",
+        "Ready for Sub:docker,godot,harness:claude",
         "Steps:docker",
         "Approved:broker",
         "Designed:",
@@ -253,6 +254,124 @@ public class CapabilityTests
         var roles = new Dictionary<string, WorkflowRole> { ["r"] = Role("stub", requires: ["gpu", "vram>=12", "godot"]) };
         var errors = WorkflowConfigValidator.Validate(Config(roles, State([new("a", "r")], requires: ["os:windows"])));
         Assert.DoesNotContain(errors, e => e.Contains("requires"));
+    }
+
+    // ── Review findings ──────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Stub_NeverSatisfiesExplicitRequirements_EvenOnAGpuHostWithDeclaredTags()
+    {
+        // A2: a stub worker advertises docker, executor:stub and the harnesses, and nothing else. A GPU on the host, its memory and
+        // CPU, its OS and any declared tag are not offered, or the stub would "complete" a card that needs the real thing.
+        var options = new WorkerCapabilityOptions { Tags = ["gpu", "godot"] };
+        var caps = await new CapabilityProbe(dockerMode: false, new HashSet<string> { "docker-claude-cli" }, new HarnessImages("c", "x", "q"),
+            options, new FakeGpu(new GpuInfo("RTX", 24)), NullLogger<CapabilityProbe>.Instance).ProbeAsync(default);
+
+        Assert.False(caps.IsUnknown); // known, so it is judged (the unknown of an older build would be "could run anything")
+        Assert.Null(caps.Gpu);
+        Assert.DoesNotContain("gpu", caps.FlagList);
+        Assert.DoesNotContain("godot", caps.FlagList);
+        foreach (var explicitNeed in new[] { "gpu", "godot", "vram>=1", "ram>=1", "cpu>=1", "os:linux", "os:windows", "os:macos" })
+            Assert.Single(CapabilityMatch.Missing(Req(explicitNeed), caps));
+        Assert.Empty(CapabilityMatch.Missing(Req("docker", "executor:stub", "harness:claude", "harness:codex", "harness:qwen"), caps));
+    }
+
+    [Fact]
+    public async Task DeclaredQwen_StillNeedsTheProxyOnTheLocalModelNetwork()
+    {
+        var options = new WorkerCapabilityOptions { Harnesses = ["qwen", "claude"] };
+        var off = await Probe(Docker(up: true, missingImages: [], networks: "{\"aiboard-agents\":{}}"), options: options).ProbeAsync(default);
+        Assert.DoesNotContain("harness:qwen", off.FlagList);
+        Assert.Contains("harness:claude", off.FlagList); // the others are declared, trusted
+        var on = await Probe(Docker(up: true, missingImages: [], networks: "{\"llm-net\":{}}"), options: options).ProbeAsync(default);
+        Assert.Contains("harness:qwen", on.FlagList);
+    }
+
+    private sealed class SnapshotQuota(TaskBoard.Board.Quota.QuotaSnapshot snapshot) : IQuotaGate
+    {
+        public TaskBoard.Board.Quota.QuotaSnapshot Snapshot => snapshot;
+        public TimeSpan? NextWake => null;
+        public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
+        public TaskBoard.Board.Quota.QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => TaskBoard.Board.Quota.QuotaVerdict.Free;
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, TaskBoard.Board.Quota.QuotaVerdict verdict, CancellationToken ct) => Task.FromResult(QuotaProbes.None);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => Task.CompletedTask;
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) => Task.FromResult(QuotaRunPlan.None);
+    }
+
+    private static TaskBoard.Board.Quota.QuotaSnapshot ClaudeOut() => new(new Dictionary<string, TaskBoard.Board.Quota.QuotaFamilyState>
+    {
+        ["claude"] = new("claude", "acct", TaskBoard.Board.Quota.QuotaStatus.Out, DateTime.UtcNow, null, null, DateTime.UtcNow.AddHours(1), 3600),
+    });
+
+    private static WorkflowConfig SubstituteConfig() => Config(
+        new() { ["r"] = Role(requires: ["godot"], fallbacks: [new RoleFallback("docker-codex")]) with { OnQuotaOut = "substitute" } },
+        State([new("a", "r")]));
+
+    [Fact]
+    public void Gate_AWorkerThatCanOnlyRunTheFallback_TakesTheCard_WhileClaudeQuotaIsOut()
+    {
+        // H3: the card needs docker + harness:claude + godot normally; with Claude out and policy `substitute` it runs on Codex, so
+        // a worker with Codex and godot but NO Claude is the right one, and one with Claude but no Codex is not.
+        var config = SubstituteConfig();
+        var state = config.States["S"];
+        var card = new BoardCard("1", "t", "b", "S");
+        var codexOnly = Caps(flags: ["docker", "harness:codex", "godot"]);
+        var claudeOnly = Caps(flags: ["docker", "harness:claude", "godot"]);
+
+        // Claude free: the primary's needs apply, so the Codex-only worker waits and the Claude one runs it.
+        var free = new SnapshotQuota(TaskBoard.Board.Quota.QuotaSnapshot.Empty);
+        Assert.NotNull(new CapabilityGate(config, new FixedCapabilities(codexOnly), free).Evaluate(card, state));
+        Assert.Null(new CapabilityGate(config, new FixedCapabilities(claudeOnly), free).Evaluate(card, state));
+
+        // Claude out: the effective role is Codex.
+        var out_ = new SnapshotQuota(ClaudeOut());
+        Assert.Null(new CapabilityGate(config, new FixedCapabilities(codexOnly), out_).Evaluate(card, state));
+        var hold = new CapabilityGate(config, new FixedCapabilities(claudeOnly), out_).Evaluate(card, state);
+        Assert.Null(hold); // it has no Codex, so no swap is possible for it: it is judged on the primary and meets it (quota holds the card, not capability)
+    }
+
+    [Fact]
+    public void Gate_TheStatesOwnRequirementsStillApplyToTheFallbackWorker()
+    {
+        // The state needs godot whatever provider runs it. A Codex-only worker without godot is judged on the FALLBACK (no
+        // harness:claude in what it lacks) and still lacks godot.
+        var config = Config(new() { ["r"] = Role(fallbacks: [new RoleFallback("docker-codex")]) with { OnQuotaOut = "substitute" } },
+            State([new("a", "r")], requires: ["godot"]));
+        var state = config.States["S"];
+        var card = new BoardCard("1", "t", "b", "S");
+        var hold = new CapabilityGate(config, new FixedCapabilities(Caps(flags: ["docker", "harness:codex"])), new SnapshotQuota(ClaudeOut()))
+            .Evaluate(card, state);
+        Assert.NotNull(hold);
+        Assert.Contains("godot", hold!.Reason);
+        Assert.DoesNotContain("harness:claude", hold.Reason);
+    }
+
+    [Fact]
+    public void Gate_ARoleRequirementOnTheFallbackWorkerKeepsItOnThePrimaryNeeds()
+    {
+        // The role's own `requires: godot` applies to its fallback too: a Codex-only worker without godot cannot use the fallback, so
+        // it is judged on the primary (and lacks both Claude and godot).
+        var config = SubstituteConfig();
+        var hold = new CapabilityGate(config, new FixedCapabilities(Caps(flags: ["docker", "harness:codex"])), new SnapshotQuota(ClaudeOut()))
+            .Evaluate(new BoardCard("1", "t", "b", "S"), config.States["S"]);
+        Assert.NotNull(hold);
+        Assert.Contains("harness:claude", hold!.Reason);
+        Assert.Contains("godot", hold.Reason);
+    }
+
+    [Fact]
+    public void DirectRun_AHeldResultExitsOne_WithItsReason_AndAnOrdinaryResultDoesNot()
+    {
+        var held = new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage, Held: true);
+        Assert.True(DirectRunOutcome.NotRun(held, out var reason));
+        Assert.Equal(QuotaRunPlan.HeldMessage, reason);
+        Assert.Equal(1, DirectRunOutcome.ExitCode(held));
+
+        var ordinary = new AgentRunResult(AgentOutcome.COMPLETE, "ok");
+        Assert.False(DirectRunOutcome.NotRun(ordinary, out _));
+        Assert.Null(DirectRunOutcome.ExitCode(ordinary));
+        // A message that merely looks like the held one is not held: the status is explicit, never matched on text.
+        Assert.False(DirectRunOutcome.NotRun(new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage), out _));
     }
 
     // ── Worker config ────────────────────────────────────────────────────────

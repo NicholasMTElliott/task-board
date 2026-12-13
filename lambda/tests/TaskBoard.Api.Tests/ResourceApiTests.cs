@@ -34,6 +34,7 @@ public class ResourceApiTests
         "Ready for Mixed:docker-claude-cli,docker-claude-qwen",
         "Ready for Local:docker-claude-qwen",
         "Ready for Swap:docker-claude-cli",
+        "Ready for Sub:docker-claude-cli",
         "Steps:stub",
         "Approved:",
         "Designed:",

@@ -195,6 +195,27 @@ public class AgentRunnerRoleFallbackTests : IDisposable
     }
 
     [Fact]
+    public async Task HeldPlan_RunsNothing_AndLeavesTheCardWhereItIs()
+    {
+        // P4-2 (H3): quota changed after selection and this worker can run no fallback: no executor starts, the card is not moved,
+        // and the run returns at once so the claim guard releases the claim.
+        var primary = Substitute.For<IAgentExecutor>();
+        var fallback = Substitute.For<IAgentExecutor>();
+        var config = BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5")], onQuotaOut: "substitute");
+        var events = new Helpers.FakeCardEvents();
+
+        var result = await CreateRunner(primary, fallback, config, gate: new PlanGate(_ => QuotaRunPlan.Held(), config), events: events)
+            .ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.True(result.Held); // an explicit status, not message text
+        await primary.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+        await fallback.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+        Assert.DoesNotContain(events.Added, e => e.Outcome == "substituted");
+    }
+
+    [Fact]
     public async Task FallbackOnFailure_IsNeverSilent_TheHistoryNamesIt()
     {
         var primary = Substitute.For<IAgentExecutor>();
@@ -472,6 +493,91 @@ public class AgentRunnerRoleFallbackTests : IDisposable
         // The agent's ERROR outcome routes via the workflow's ERROR transition.
         await _boardClient.Received().MoveCardToColumnAsync(
             CardId, "Error", Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>The real quota gate, except that the account goes out right before a run is planned (the race: free at selection, out at the plan).</summary>
+    private sealed class RaceGate(IQuotaGate inner, Func<Task> goOut) : IQuotaGate
+    {
+        public int Plans;
+        public TaskBoard.Board.Quota.QuotaSnapshot Snapshot => inner.Snapshot;
+        public TimeSpan? NextWake => inner.NextWake;
+        public Task RefreshAsync(CancellationToken ct) => inner.RefreshAsync(ct);
+        public TaskBoard.Board.Quota.QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => inner.Evaluate(card, state);
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, TaskBoard.Board.Quota.QuotaVerdict v, CancellationToken ct) =>
+            inner.TryTakeProbesAsync(card, state, v, ct);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => inner.ReleaseProbesAsync(probes, ct);
+        public async Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Plans);
+            await goOut();
+            return await inner.PlanRunAsync(card, state, runId, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData("wait")] // waiting is the policy: held
+    [InlineData("ask")]  // the owner has not chosen the alternative: held (and asked)
+    [InlineData("substitute")] // the fallback's own account is out too (loaded although Codex is no role's primary): held
+    public async Task QuotaGoingOutBetweenSelectionAndPlan_HoldsTheRun_ReleasesTheClaim_AndDefersTheCard(string policy)
+    {
+        // The whole path on the scratch database: the poller selects the card (quota free), the real claim guard claims it, the run
+        // plans and finds the account out. It must run nothing, release the claim, leave the card where it is and not be picked again
+        // at once.
+        var project = "held-" + Guid.NewGuid().ToString("N")[..8];
+        var account = "h-" + Guid.NewGuid().ToString("N")[..8];
+        using var ds = Npgsql.NpgsqlDataSource.Create(TaskBoard.Worker.Tests.Helpers.TestDatabase.ConnectionString);
+        try { await using var probe = ds.CreateCommand("SELECT 1 FROM harness_quota LIMIT 1"); await probe.ExecuteScalarAsync(); }
+        catch (Exception e) { TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e); return; }
+        try
+        {
+            var db = new DbTaskBoardClient(ds,
+                Microsoft.Extensions.Options.Options.Create(new DbBoardOptions { Project = project }),
+                NullLogger<DbTaskBoardClient>.Instance);
+            var id = await db.CreateCardAsync(new CreateCardRequest("Held card", "", TargetColumn: TriggerColumn), CancellationToken.None);
+            var card = new BoardCard(id, "Held card", "Description", TriggerColumn);
+            _boardClient.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>())
+                .Returns(new List<BoardCard> { card });
+            _boardClient.GetCardAsync(id, Arg.Any<CancellationToken>()).Returns(card);
+
+            var config = BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5")], onQuotaOut: policy);
+            var store = new TaskBoard.Board.Quota.PgHarnessQuota(ds);
+            var accounts = new TaskBoard.Board.Quota.QuotaAccounts(new Dictionary<string, string>
+                { ["claude"] = account, ["codex"] = account + "-codex" });
+            var real = new QuotaGateService(config, store, new TaskBoard.Board.Quota.PgQuotaDecisions(ds), accounts,
+                new ProjectKey(project), NullLogger<QuotaGateService>.Instance);
+            var gate = new RaceGate(real, async () =>
+            {
+                await store.MarkOutAsync("claude", account, null, null, null, default);
+                if (policy == "substitute") await store.MarkOutAsync("codex", account + "-codex", null, null, null, default);
+            });
+
+            var primary = Substitute.For<IAgentExecutor>();
+            var fallback = Substitute.For<IAgentExecutor>();
+            var runner = CreateRunner(primary, fallback, config, gate: gate);
+            var guard = new CardClaimGuard(new TaskBoard.Board.Claims.PgCardClaims(ds), new AgentIdentity("Test", "HOST"),
+                NullLogger<CardClaimGuard>.Instance);
+            var polling = new PollingRunner(_boardClient, runner, null!, null!, config,
+                AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
+                NullLogger<PollingRunner>.Instance, claimGuard: guard, quotaGate: gate);
+            using var cts = new CancellationTokenSource(2500);
+            await polling.RunAsync(BoardId, _tempDir, TimeSpan.FromMilliseconds(20), cts.Token);
+
+            Assert.Equal(1, gate.Plans);                                   // planned once, then held (no second pickup)
+            await primary.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+            await fallback.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+            await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+            await using var claim = ds.CreateCommand("SELECT claim_token, column_name FROM board_card WHERE card_id = $1");
+            claim.Parameters.AddWithValue(long.Parse(id));
+            await using var r = await claim.ExecuteReaderAsync();
+            Assert.True(await r.ReadAsync());
+            Assert.True(r.IsDBNull(0), "the claim is released");
+            Assert.Equal(TriggerColumn, r.GetString(1));
+        }
+        finally
+        {
+            await using (var c = ds.CreateCommand("DELETE FROM harness_quota WHERE account_key LIKE $1")) { c.Parameters.AddWithValue(account + "%"); await c.ExecuteNonQueryAsync(); }
+            await TaskBoard.Worker.Tests.Helpers.TestDb.DeleteProjectAsync(ds, project);
+        }
     }
 
     [Fact]

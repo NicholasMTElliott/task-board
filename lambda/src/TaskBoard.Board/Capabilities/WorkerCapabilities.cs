@@ -84,14 +84,20 @@ public static class CapabilityMatch
     /// or is unknown). Otherwise the smallest missing set of any live worker; ties break by fewest items, then lexicographic
     /// on the sorted list, so two reads agree (M2).
     /// </summary>
-    public static IReadOnlyList<Requirement>? WaitFor(IReadOnlyList<Requirement> required, IReadOnlyCollection<WorkerCapabilities> liveWorkers)
+    public static IReadOnlyList<Requirement>? WaitFor(IReadOnlyList<Requirement> required, IReadOnlyCollection<WorkerCapabilities> liveWorkers) =>
+        WaitFor(_ => required, liveWorkers);
+
+    /// <summary>As above, with what each worker needs worked out per worker (quota may move a role to a fallback that only some can run).</summary>
+    public static IReadOnlyList<Requirement>? WaitFor(Func<WorkerCapabilities, IReadOnlyList<Requirement>> requiredFor, IReadOnlyCollection<WorkerCapabilities> liveWorkers)
     {
-        if (required.Count == 0 || liveWorkers.Count == 0) return null;
+        if (liveWorkers.Count == 0) return null;
         IReadOnlyList<Requirement>? best = null;
         string bestKey = "";
         foreach (var w in liveWorkers)
         {
             if (w.IsUnknown) return null;
+            var required = requiredFor(w);
+            if (required.Count == 0) return null;
             var missing = Missing(required, w);
             if (missing.Count == 0) return null;
             var sorted = missing.OrderBy(m => m.ToString(), StringComparer.Ordinal).ToList();

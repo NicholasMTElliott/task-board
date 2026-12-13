@@ -34,6 +34,7 @@ public class ResourceGateTests
                 Candidates: [new CandidateOverride("docker-claude-cli"), new CandidateOverride("docker-claude-qwen")],
                 Evaluator: new EvaluatorConfig("claude", TaskPrompt: "judge"))),
             ["Ready for Local"] = Agent("Ready for Local", 5, new WorkflowStep("local", "qwen", TaskPrompt: "x")),
+            ["Ready for Swap"] = Agent("Ready for Swap", 7, new WorkflowStep("swap", "swapper", TaskPrompt: "x")),
             ["Ready for Render"] = Agent("Ready for Render", 6, new WorkflowStep("render", "qwen", TaskPrompt: "x")) with { Requires = ["vram>=12"] },
             ["Designed"] = new("Designed", null, "manual_gate", null, new Dictionary<string, TransitionTarget>()),
         },
@@ -43,6 +44,8 @@ public class ResourceGateTests
             ["codex"] = new("m", "x", new List<string>(), Provider: "docker-codex"),
             ["stub"] = new("m", "x", new List<string>(), Provider: "stub"),
             ["qwen"] = new("m", "x", new List<string>(), Provider: "docker-claude-qwen"),
+            ["swapper"] = new("m", "x", new List<string>(), Provider: "docker-claude-cli", OnQuotaOut: "substitute",
+                Fallbacks: [new RoleFallback("docker-codex", "gpt-5.5")]),
         }).Normalised();
 
     private static readonly ResourcePlan Plan = ResourceConfig.Resolve(
@@ -159,6 +162,77 @@ public class ResourceGateTests
         public Task ClearExternalAsync(string k, CancellationToken ct) => throw new NotSupportedException();
     }
 
+    // ── Quota moves the first call's role to its fallback (P4-2 effective needs): the slot that matters is the fallback's ─────
+
+    private sealed class OutClaude(bool claudeOut = true) : IQuotaGate
+    {
+        public QuotaSnapshot Snapshot { get; } = claudeOut
+            ? new QuotaSnapshot(new Dictionary<string, QuotaFamilyState>
+            {
+                ["claude"] = new("claude", "claude:subscription", QuotaStatus.Out, DateTime.UtcNow.AddMinutes(-5), DateTime.UtcNow.AddHours(2), null, DateTime.UtcNow.AddHours(2), 7200),
+            })
+            : QuotaSnapshot.Empty;
+        public TimeSpan? NextWake => null;
+        public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
+        public QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => QuotaVerdict.Free;
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, QuotaVerdict v, CancellationToken ct) => Task.FromResult(QuotaProbes.None);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => Task.CompletedTask;
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) => Task.FromResult(QuotaRunPlan.None);
+    }
+
+    private static ResourceSelectionGate SwapGate(FakeResourceStore store, IQuotaGate? quota, WorkerCapabilities? caps = null) =>
+        new(store, Config, Plan.For, Plan.Defs.Select(d => d.Name).ToList(), "host-a", null, NullLogger.Instance, new QuotaAccounts(),
+            quota, caps is null ? null : new FixedCapabilities(caps));
+
+    [Fact]
+    public async Task AQuotaSwappedRole_IsJudgedByTheFallbacksSlot_NotThePrimarys()
+    {
+        var store = Store();
+        await Fill(store, Claude, 2); // the primary's cap is full ...
+        var gate = SwapGate(store, new OutClaude());
+        await gate.RefreshAsync(default);
+        Assert.Null(Eval(gate, "Ready for Swap")); // ... but the role runs on Codex this pickup, and Codex is free
+
+        await Fill(store, Codex, 1); // now the fallback's cap is full
+        await gate.RefreshAsync(default);
+        var hold = Eval(gate, "Ready for Swap");
+        Assert.Equal(SelectionHoldKind.Resource, hold!.Kind);
+        Assert.Contains("Codex slots are full (1 of 1 in use)", hold.Reason);
+    }
+
+    [Fact]
+    public async Task WithoutASwap_ThePrimarysSlotDecides()
+    {
+        var store = Store();
+        await Fill(store, Claude, 2);
+        await Fill(store, Codex, 1);
+        var open = SwapGate(store, new OutClaude(claudeOut: false)); // no quota out: no swap
+        await open.RefreshAsync(default);
+        Assert.Contains("Claude slots are full", Eval(open, "Ready for Swap")!.Reason);
+
+        var noQuota = SwapGate(store, null); // no quota gate at all
+        await noQuota.RefreshAsync(default);
+        Assert.Contains("Claude slots are full", Eval(noQuota, "Ready for Swap")!.Reason);
+    }
+
+    [Fact]
+    public async Task AFallbackThisWorkerCannotRun_IsNotAWayOut()
+    {
+        var store = Store();
+        await Fill(store, Claude, 2);
+        // A worker with Docker and Claude but no Codex harness: the fallback is not an option, so the primary's full cap holds the card.
+        var noCodex = new WorkerCapabilities("linux", 16, 8, null, ["docker", "harness:claude"], DateTimeOffset.UtcNow);
+        var gate = SwapGate(store, new OutClaude(), noCodex);
+        await gate.RefreshAsync(default);
+
+        Assert.Contains("Claude slots are full", Eval(gate, "Ready for Swap")!.Reason);
+
+        var withCodex = new WorkerCapabilities("linux", 16, 8, null, ["docker", "harness:claude", "harness:codex"], DateTimeOffset.UtcNow);
+        var capable = SwapGate(store, new OutClaude(), withCodex);
+        await capable.RefreshAsync(default);
+        Assert.Null(Eval(capable, "Ready for Swap"));
+    }
+
     [Fact]
     public async Task AStateNeedingVram_IsHeldWhileTheLastSampleShowsLessFree()
     {
@@ -239,7 +313,7 @@ public class ResourceGateTests
         Assert.Equal(
         [
             "Backlog:", "Ready for Design:docker-claude-cli", "Ready for Art:docker-claude-cli", "Ready for Build:docker-claude-cli,docker-codex",
-            "Ready for Mixed:docker-claude-cli,docker-claude-qwen", "Ready for Local:docker-claude-qwen", "Ready for Swap:docker-claude-cli",
+            "Ready for Mixed:docker-claude-cli,docker-claude-qwen", "Ready for Local:docker-claude-qwen", "Ready for Swap:docker-claude-cli", "Ready for Sub:docker-claude-cli",
             "Steps:stub", "Approved:", "Designed:", "Done:",
         ], lines);
     }
