@@ -24,7 +24,8 @@ public sealed class PgRunStore(
     /// <summary>
     /// One transaction per write. Under a claim fence the fenced card is locked first and the run (or card id) must be
     /// that card's, else <see cref="ClaimLostException"/> / <see cref="InvalidOperationException"/> and nothing is
-    /// written. A run id that does not exist in this project is let through: its write changes no row. No fence
+    /// written. A run id that does not exist in this project is refused too (a lookup that passed an absent id could
+    /// meet another card's run created a moment later). No fence
     /// (owner paths, tests of the store itself) = no lock and no check.
     /// </summary>
     private async Task<FencedScope> OpenScopeAsync(string? runId, string? cardId, CancellationToken ct)
@@ -37,11 +38,14 @@ public sealed class PgRunStore(
                 if (cardId is not null) scope.RequireCard(long.TryParse(cardId, out var c) ? c : null, $"Card '{cardId}'");
                 if (runId is not null)
                 {
-                    await using var cmd = scope.Command("SELECT card_id FROM agent_run WHERE project_id = $1 AND run_id = $2");
+                    // The run must exist and be the fenced card's. KEY SHARE keeps the row (and its card_id) in place until
+                    // commit, so another card cannot create or delete it between this check and the write.
+                    await using var cmd = scope.Command("SELECT card_id FROM agent_run WHERE project_id = $1 AND run_id = $2 FOR KEY SHARE");
                     cmd.Parameters.AddWithValue(project.Id);
                     cmd.Parameters.AddWithValue(runId);
-                    if (await cmd.ExecuteScalarAsync(ct) is string owner)
-                        scope.RequireCard(long.TryParse(owner, out var o) ? o : null, $"Run '{runId}'");
+                    if (await cmd.ExecuteScalarAsync(ct) is not string owner)
+                        throw new InvalidOperationException($"Run '{runId}' does not exist; nothing was written.");
+                    scope.RequireCard(long.TryParse(owner, out var o) ? o : null, $"Run '{runId}'");
                 }
             }
             return scope;

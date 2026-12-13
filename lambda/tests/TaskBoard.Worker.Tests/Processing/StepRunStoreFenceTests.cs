@@ -46,8 +46,8 @@ public class StepRunStoreFenceTests : IAsyncLifetime
         }
         catch (Exception e)
         {
-            global::TaskBoard.Worker.Tests.Helpers.TestDb.FailIfRequired(e);
-            return null;
+            // A security proof that cannot run must fail, not pass by returning early.
+            throw new InvalidOperationException("The claim-fence proof needs the scratch Postgres database (scripts/test-db.ps1).", e);
         }
         var board = new DbTaskBoardClient(_ds, Options.Create(new DbBoardOptions { Project = _project }), NullLogger<DbTaskBoardClient>.Instance);
         return new Ctx(new PgStepStore(_ds), new PgRunStore(_ds, new ProjectKey(_project), NullLogger<PgRunStore>.Instance), board);
@@ -110,13 +110,16 @@ public class StepRunStoreFenceTests : IAsyncLifetime
         "fail" => s.FailAttemptAsync(attempt, "boom", default),
         "requeue" => s.RequeueAsync(attempt, "again", default),
         "accept" => s.AcceptAsync(attempt, "w", auto: true, default),
+        "reject" => s.RejectAsync(attempt, "w", "note", default),
         _ => throw new ArgumentException(op),
     };
+
+    private static readonly string[] DecisionOps = ["accept", "reject"];
 
     public static TheoryData<string, string> StaleCases()
     {
         var d = new TheoryData<string, string>();
-        foreach (var op in new[] { "commit", "result", "check", "evidence", "present", "fail", "requeue", "accept" })
+        foreach (var op in new[] { "commit", "result", "check", "evidence", "present", "fail", "requeue", "accept", "reject" })
             foreach (var how in new[] { "taken", "expired", "moved" })
                 d.Add(op, how);
         return d;
@@ -133,7 +136,7 @@ public class StepRunStoreFenceTests : IAsyncLifetime
         using (ClaimFence.Enter(card, Mine))
         {
             attempt = await c.Steps.StartAttemptAsync(step, "base", default);
-            if (op == "accept")
+            if (DecisionOps.Contains(op))
             {
                 await c.Steps.RecordAttemptResultAsync(attempt, "c0ffee", "refs/x", "ok", null, [], 1, 1, 0, default);
                 await c.Steps.PresentAsync(attempt, default);
@@ -215,7 +218,7 @@ public class StepRunStoreFenceTests : IAsyncLifetime
 
         using (ClaimFence.Enter(a, Mine))
         {
-            foreach (var op in new[] { "commit", "result", "check", "evidence", "present", "fail", "requeue", "accept" })
+            foreach (var op in new[] { "commit", "result", "check", "evidence", "present", "fail", "requeue", "accept", "reject" })
                 await Assert.ThrowsAsync<InvalidOperationException>(() => Op(op, c.Steps, attemptB));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Steps.StartAttemptAsync(stepB, "base", default));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Steps.StartAttemptAsync(long.MaxValue, "base", default));
@@ -303,6 +306,7 @@ public class StepRunStoreFenceTests : IAsyncLifetime
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.CreateRunAsync(Run("r-new", card), default));
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.UpdateRunProgressAsync(run, 1, default));
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.SaveStepResultAsync(Result(run, card), default));
+            await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.UpdateCandidateEvaluationAsync(run, Guid.NewGuid(), 0, true, 1m, "r", default));
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.UpdateRunEstimateAsync(run, 3, default));
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.UpdateRunSessionStartupMsAsync(run, 5, default));
             await Assert.ThrowsAsync<ClaimLostException>(() => c.Runs.SetStateEntryShaAsync(run, "abc", default));
@@ -336,12 +340,107 @@ public class StepRunStoreFenceTests : IAsyncLifetime
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.CreateRunAsync(Run("r-x", b), default));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.UpdateRunProgressAsync(runB, 1, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.UpdateCandidateEvaluationAsync(runB, Guid.NewGuid(), 0, true, 1m, "r", default));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.CompleteRunAsync(runB, AgentOutcome.ERROR, "x", null, default));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.SaveStepResultAsync(Result(runB, b), default));
             await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.UpdateStateEntryShaForCardStateAsync(b.ToString(), "Steps", "abc", default));
         }
         Assert.Equal($"{runA}/1/COMPLETE/1", await RunSnapshotAsync(a));
         Assert.Equal(beforeB, await RunSnapshotAsync(b));
+    }
+
+    [Fact]
+    public async Task AnAbsentRun_IsRefusedUnderAFence_NothingCreated()
+    {
+        if (await StartAsync() is not { } c) return;
+        var card = await CardAsync(c);
+        using (ClaimFence.Enter(card, Mine))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.UpdateRunProgressAsync("r-absent", 1, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.CompleteRunAsync("r-absent", AgentOutcome.COMPLETE, null, null, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.SaveStepResultAsync(Result("r-absent", card), default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.SetStateEntryShaAsync("r-absent", "abc", default));
+        }
+        // Another card creates that id afterwards: the fenced worker still cannot touch it.
+        var other = await CardAsync(c, "theirs");
+        using (ClaimFence.Enter(other, "theirs"))
+            await c.Runs.CreateRunAsync(Run("r-absent", other), default);
+        using (ClaimFence.Enter(card, Mine))
+            await Assert.ThrowsAsync<InvalidOperationException>(() => c.Runs.UpdateRunProgressAsync("r-absent", 9, default));
+        Assert.Equal("r-absent/0/-/0", await RunSnapshotAsync(other));
+    }
+
+    // ── races: the takeover or move commits while the store op waits on the card lock ──
+
+    /// <summary>
+    /// Holds the card lock in another transaction, starts <paramref name="op"/> under the fence (it blocks on the lock),
+    /// then commits the takeover or move. A check-then-write without the row lock would already have passed its check.
+    /// </summary>
+    private async Task RaceAsync(long card, Func<Task> op, string how)
+    {
+        await using var conn = await _ds!.OpenConnectionAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+        await using (var l = new NpgsqlCommand("SELECT 1 FROM board_card WHERE card_id = $1 FOR UPDATE", conn, tx))
+        {
+            l.Parameters.AddWithValue(card);
+            await l.ExecuteScalarAsync();
+        }
+        Task running;
+        using (ClaimFence.Enter(card, Mine)) running = op();
+        await Task.Delay(700);
+        Assert.False(running.IsCompleted, "the write must wait for the card lock");
+        await using (var u = new NpgsqlCommand(
+            how == "taken"
+                ? "UPDATE board_card SET claim_token = 'someone-else' WHERE card_id = $1"
+                : "UPDATE board_card SET claimed_column = NULL WHERE card_id = $1", conn, tx))
+        {
+            u.Parameters.AddWithValue(card);
+            await u.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
+        await Assert.ThrowsAsync<ClaimLostException>(() => running);
+    }
+
+    [Theory]
+    [InlineData("check", "taken")]
+    [InlineData("check", "moved")]
+    [InlineData("evidence", "taken")]
+    [InlineData("present", "moved")]
+    [InlineData("accept", "taken")]
+    [InlineData("reject", "moved")]
+    public async Task StepWrite_WaitingOnTheCardLock_IsRefusedWhenTheClaimIsLostMeanwhile(string op, string how)
+    {
+        if (await StartAsync() is not { } c) return;
+        var card = await CardAsync(c);
+        var step = await StepAsync(c, card);
+        long attempt;
+        using (ClaimFence.Enter(card, Mine))
+        {
+            attempt = await c.Steps.StartAttemptAsync(step, "base", default);
+            if (DecisionOps.Contains(op))
+            {
+                await c.Steps.RecordAttemptResultAsync(attempt, "c0ffee", "refs/x", "ok", null, [], 1, 1, 0, default);
+                await c.Steps.PresentAsync(attempt, default);
+            }
+        }
+        var before = await SnapshotAsync(card);
+        await RaceAsync(card, () => Op(op, c.Steps, attempt), how);
+        Assert.Equal(before, await SnapshotAsync(card));
+    }
+
+    [Theory]
+    [InlineData("taken")]
+    [InlineData("moved")]
+    public async Task RunWrite_WaitingOnTheCardLock_IsRefusedWhenTheClaimIsLostMeanwhile(string how)
+    {
+        if (await StartAsync() is not { } c) return;
+        var card = await CardAsync(c);
+        var run = "r-" + Guid.NewGuid().ToString("N")[..8];
+        using (ClaimFence.Enter(card, Mine))
+            await c.Runs.CreateRunAsync(Run(run, card), default);
+        var before = await RunSnapshotAsync(card);
+        await RaceAsync(card, () => c.Runs.CompleteRunAsync(run, AgentOutcome.COMPLETE, null, null, default), how);
+        Assert.Equal(before, await RunSnapshotAsync(card));
     }
 
     [Fact]

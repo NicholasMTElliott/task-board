@@ -481,6 +481,10 @@ public sealed partial class AgentRunner(
                         stateEntryAdvancedByMerge ? "advanced-by-merge"
                             : stateEntryCarriedForward ? "carried-forward" : "captured-now");
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex,
@@ -3768,6 +3772,11 @@ public sealed partial class AgentRunner(
         try
         {
             await action();
+        }
+        catch (OperationCanceledException)
+        {
+            // Includes ClaimLostException: a lost claim must stop the run, not be logged and ignored.
+            throw;
         }
         catch (Exception ex)
         {

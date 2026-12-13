@@ -26,18 +26,25 @@ Card ids are global, so card to project needs no extra check locally. Run lookup
 | `PgStepStore` | `StartAttemptAsync` | step belongs to the card, not stale, status `queued` |
 | | `RecordAttemptCommitAsync`, `RecordAttemptResultAsync`, `RecordCheckAsync`, `AddEvidenceAsync`, `PresentAsync` | current attempt, `running\|verifying`; the UPDATE/INSERT also carries the status guard (0 rows throws `InvalidOperationException`) |
 | | `FailAttemptAsync`, `RequeueAsync` | attempt belongs to the card; unfinished-only filter unchanged |
-| | `AcceptAsync` / `RejectAsync` (`DecideAttemptAsync`) | under a fence the locked card must be the fenced card and the claim live; owner calls have no fence |
+| | `AcceptAsync` / `RejectAsync` (`DecideAttemptAsync`) | under a fence the fenced card is locked first and the claim must be live; the attempt must belong to it; owner calls have no fence |
+| | `FailAttemptAfterLeakAsync` | deliberately NOT fenced: fail-only, running\|verifying attempts only (secret leak path) |
 | | `ProposeContractAsync`, `AppendFixRoundAsync` | already fenced (unchanged) |
-| `PgRunStore` | `CreateRunAsync`, `SaveStepResultAsync` (card id), `UpdateRunProgressAsync`, `CompleteRunAsync`, `UpdateRunEstimateAsync`, `UpdateRunSessionStartupMsAsync`, `UpdateCandidateEvaluationAsync`, `IncrementRateLimitEventsAsync`, `FlagWinnersRegressedForRunAsync`, `SetStateEntryShaAsync`, `UpdateStateEntryShaForCardStateAsync` | run's `card_id` (or the given card) must be the fenced card. A run id that does not exist in the project passes (its write changes no row). The two best-effort methods no longer swallow cancellation, so a lost claim is not hidden |
+| `PgRunStore` | `CreateRunAsync`, `SaveStepResultAsync` (card id), `UpdateRunProgressAsync`, `CompleteRunAsync`, `UpdateRunEstimateAsync`, `UpdateRunSessionStartupMsAsync`, `UpdateCandidateEvaluationAsync`, `IncrementRateLimitEventsAsync`, `FlagWinnersRegressedForRunAsync`, `SetStateEntryShaAsync`, `UpdateStateEntryShaForCardStateAsync` | run's `card_id` (or the given card) must be the fenced card. A run id that does not exist in the project is refused (lookup is `FOR KEY SHARE`). The two best-effort methods and the callers' persistence wrappers no longer swallow cancellation |
 
 Reads, `SetApprovalModeAsync` and `SetContractStatusAsync` (owner side) are not fenced.
 
 `StepLoopRunner` already treats `ClaimLostException` as a stop (no requeue, no fail). Its cleanup calls (`FailAttempt`, `Requeue`) now throw it from inside a catch when the claim is gone; that ends the run, which is the intended outcome.
 
+## Review amendments (Codex review)
+
+- **Run ids must exist.** Under a fence a run-keyed write requires the run to exist and belong to the fenced card; the lookup takes `FOR KEY SHARE`. Letting an absent id through allowed a cross-card race (another card creates the same id between lookup and write).
+- **Lock order.** `DecideAttemptAsync` under a fence locks the fenced card first, then resolves the attempt's card and refuses a foreign one, so a foreign attempt id never locks an unrelated card.
+- **Cancellation is not swallowed.** `AgentRunner.SafeDbCallAsync`, its state-entry SHA catch and the three `CandidateExecutor` persistence catches rethrow `OperationCanceledException` (so `ClaimLostException` stops the run).
+- **Secret leak with a lost claim.** The `SecretLeakException` paths in `StepLoopRunner` close the attempt with `PgStepStore.FailAttemptAfterLeakAsync`, a fail-only write outside the fence (only running|verifying attempts, never advances anything). The successor then finds a failed attempt and hands the card to the owner instead of requeueing it and running the agent again. Inherited unfinished attempts after a plain worker death are still requeued (the P4-1a kill-a-worker row).
+
 ## Not done here
 
 - No `clientOpId` idempotency and no `/worker/v1` routes (P4-5 slice 4).
-- Run-store writes for a run that no longer exists are not refused.
 
 ## Proofs
 
@@ -47,5 +54,10 @@ Reads, `SetApprovalModeAsync` and `SetContractStatusAsync` (owner side) are not 
 - The live holder runs a whole attempt and a whole run.
 - An attempt, step or run of another card is refused with nothing written.
 - A presented attempt is immutable (commit, result, check, evidence, present refused, with and without a fence); a non-queued step cannot start an attempt.
+- Barrier races: the card lock is held elsewhere, the store write is started and must wait, then the takeover or owner move commits; the write is refused (check, evidence, present, accept, reject, run complete).
+- Absent run ids refused; reject and candidate evaluation covered.
+- Leak plus stolen claim: the attempt ends failed, the successor sends the card to Step Review and the executor is not called again (`StepLoop_LeakThenClaimStolen_...`).
+- Caller level: a `ClaimLostException` from the run store stops `AgentRunner` (`AgentRunner_ALostClaimInTheRunStore_...`).
+- The class fails (does not pass) when Postgres is missing.
 - No fence: unchanged behaviour.
 - Existing `StepLoopRunnerTests`, `CardClaimGuardTests`, `OwnerDecisionTests`, `StepMergeGuardTests`, `KillWorkerProofTests` still pass.

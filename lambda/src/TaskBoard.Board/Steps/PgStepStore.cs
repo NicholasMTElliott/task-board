@@ -426,6 +426,26 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     }
 
     /// <summary>
+    /// Fail-only write for a secret leak, deliberately outside the claim fence. It can only stop work, never advance it:
+    /// it touches a running or verifying attempt and nothing else. A worker whose claim was taken over mid-leak still
+    /// closes the attempt, so the successor finds it failed and hands the card to the owner instead of requeueing it
+    /// and running the agent again. If the successor already closed the attempt, no row matches and nothing changes.
+    /// </summary>
+    public async Task FailAttemptAfterLeakAsync(long attemptId, string reason, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            WITH f AS (
+                UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW()
+                WHERE attempt_id = $1 AND status IN ('running', 'verifying') RETURNING step_id)
+            UPDATE task_step SET status = 'failed' WHERE step_id IN (SELECT step_id FROM f)
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        cmd.Parameters.AddWithValue(reason);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
     /// Fails an attempt for a reason that is not the work's fault (rate limit, worker stopped mid-run)
     /// and queues the step again so the next pickup starts a fresh attempt without owner input.
     /// </summary>
@@ -498,6 +518,18 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         string fromStatuses, string stepStatus, CancellationToken ct, params object[] args)
     {
         // Card row first: the order every other decision path (contract, answers, proposals) takes, so none can wait on another in a circle.
+        // Under a fence the fenced card is locked first and the claim judged on it; only then is the attempt's card
+        // resolved, so a foreign attempt id never makes the worker lock an unrelated card.
+        if (ClaimFence.Current is { } fence)
+        {
+            await Claims.CardLock.LockAsync(conn, tx, fence.CardId, ct);
+            await using var owner = new NpgsqlCommand(
+                "SELECT s.card_id FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE a.attempt_id = $1", conn, tx);
+            owner.Parameters.AddWithValue(attemptId);
+            if (await owner.ExecuteScalarAsync(ct) is not long attemptCard) return null;
+            if (attemptCard != fence.CardId)
+                throw new InvalidOperationException($"Attempt {attemptId} does not belong to card #{fence.CardId}; nothing was written.");
+        }
         long lockedCard;
         await using (var lockCard = new NpgsqlCommand(
             """
@@ -508,13 +540,6 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             lockCard.Parameters.AddWithValue(attemptId);
             if (await lockCard.ExecuteScalarAsync(ct) is not long locked) return null;
             lockedCard = locked;
-        }
-        // A worker deciding an attempt (auto-accept) must still hold its claim, judged on the row just locked.
-        if (ClaimFence.Current is { } fence)
-        {
-            if (fence.CardId != lockedCard)
-                throw new InvalidOperationException($"Attempt {attemptId} does not belong to card #{fence.CardId}; nothing was written.");
-            await Claims.CardLock.LockAsync(conn, tx, lockedCard, ct);
         }
         long stepId;
         await using (var cmd = new NpgsqlCommand(
