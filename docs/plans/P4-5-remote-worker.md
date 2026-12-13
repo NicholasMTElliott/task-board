@@ -263,7 +263,7 @@ Slices 0 to 7 run on this PC alone. Slices 8 and 9 need the laptop.
   - Accepted, presented and failed attempts are **immutable**: commit, base, evidence and check cannot change. Run-store writes follow the same rule (run → card → claim held; a run id of another card or project is refused).
   - **Idempotency fix.** `StartAttempt`, `AddEvidence` and the run writes are not idempotent today, so the section 1 "state-conditional" claim is withdrawn for them: they carry `clientOpId`, stored unique per `(card_id, client_op_id)` (not globally), and a replay returns the first result.
   - A **fenced `RecordAttemptCommit` precedes every push** (already the order; now a stale or foreign worker is refused before it can push).
-  - **Pre-existing gap, both transports.** The local worker's step writes are equally unfenced today: a stale local worker (its claim lost) can still write attempt rows. Slice 4 fixes it for the Pg path as well, with the same locked-chain check, and the shared contract tests assert it on both.
+  - **Pre-existing gap, both transports.** CLOSED for the Pg path (docs/plans/P4-fence-step-run-stores.md): `PgStepStore` attempt writes and `PgRunStore` writes run under the claim fence with the locked-chain check. Slice 4 reuses `FencedScope` for the HTTP variants and runs the shared contract tests on both transports.
 - **B2. Worker-supplied fields that carry owner or orchestrator authority.**
   - `Ask`: the endpoint **ignores `QuestionOption.MoveTo`** (it is orchestrator-authored only), computes `return_column` on the server from the asking state's column, and checks `attempt_id` against the claimed card's current attempt. Evidence file references are validated against the uploads ledger (M1).
   - **Auto-accept moves server-side** into the attempt `finish` call. For a remote credential the default is **never auto-accept** (the attempt is presented) unless a trusted host re-ran the check (H2). Owner decision 1.
@@ -325,7 +325,7 @@ Slices 0 to 7 run on this PC alone. Slices 8 and 9 need the laptop.
 
 **Risks added**
 
-- The local worker's unfenced step writes are a pre-existing gap (stale local worker). Slice 4 closes it for both transports.
+- The local worker's unfenced step writes (stale local worker) are closed for the Pg path (docs/plans/P4-fence-step-run-stores.md); slice 4 adds the HTTP transport.
 - A trusted-host verify step adds latency to every remote attempt and needs a trusted worker to be running; a card waits in `verifying` otherwise (shown on the card).
 - Per-credential claim limits can slow a legitimate laptop that drains a long queue; the limit is configurable.
 

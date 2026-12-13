@@ -7,7 +7,7 @@ namespace TaskBoard.Board.Claims;
 /// Under a <see cref="ClaimFence"/> for the card the worker must still hold a live claim, judged on the locked row:
 /// same token, lease not over, and the working flag still set on the card's current column (an owner move clears it).
 /// </summary>
-internal static class CardLock
+public static class CardLock
 {
     public static async Task LockAsync(NpgsqlConnection conn, NpgsqlTransaction tx, long cardId, CancellationToken ct)
     {

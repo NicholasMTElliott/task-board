@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
+using TaskBoard.Board.Claims;
 
 namespace TaskBoard.Board.Steps;
 
@@ -266,9 +267,19 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// <summary>Starts attempt n+1 of a queued step. Carries the last rejection note as the owner's change request.</summary>
     public async Task<long> StartAttemptAsync(long stepId, string? baseSha, CancellationToken ct)
     {
-        await using var conn = await db.OpenConnectionAsync(ct);
-        await using var tx = await conn.BeginTransactionAsync(ct);
-        await using var cmd = new NpgsqlCommand(
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        if (scope.Fence is not null)
+        {
+            // The step must be this card's live, queued step.
+            await using var chk = scope.Command("SELECT card_id, status, stale FROM task_step WHERE step_id = $1");
+            chk.Parameters.AddWithValue(stepId);
+            await using var r = await chk.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct)) throw new InvalidOperationException($"Step {stepId} does not exist; nothing was written.");
+            scope.RequireCard(r.GetInt64(0), $"Step {stepId}");
+            if (r.GetString(1) != StepStatus.Queued || r.GetBoolean(2))
+                throw new InvalidOperationException($"Step {stepId} is not queued; no attempt was started.");
+        }
+        await using var cmd = scope.Command(
             """
             WITH prev AS (SELECT COALESCE(MAX(n), 0) AS n,
                                  (SELECT reject_note FROM step_attempt WHERE step_id = $1 ORDER BY n DESC LIMIT 1) AS note
@@ -276,13 +287,40 @@ public sealed class PgStepStore(NpgsqlDataSource db)
             INSERT INTO step_attempt (step_id, n, status, owner_note, base_sha)
             SELECT $1, prev.n + 1, 'running', prev.note, $2 FROM prev
             RETURNING attempt_id
-            """, conn, tx);
+            """);
         cmd.Parameters.AddWithValue(stepId);
         cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)baseSha ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text });
         var id = (long)(await cmd.ExecuteScalarAsync(ct))!;
-        await Exec(conn, tx, ct, "UPDATE task_step SET status = 'running' WHERE step_id = $1", stepId);
-        await tx.CommitAsync(ct);
+        await Exec(scope.Conn, scope.Tx, ct, "UPDATE task_step SET status = 'running' WHERE step_id = $1", stepId);
+        await scope.CommitAsync(ct);
         return id;
+    }
+
+    /// <summary>
+    /// Under a claim fence: the attempt must belong to the fenced card and, when <paramref name="current"/>, be that
+    /// card's current attempt of a live step, still running or verifying. Refusal throws; without a fence nothing is checked.
+    /// </summary>
+    private static async Task RequireAttemptAsync(Claims.FencedScope scope, long attemptId, bool current, CancellationToken ct)
+    {
+        if (scope.Fence is null) return;
+        await using var cmd = scope.Command(
+            """
+            SELECT s.card_id, a.status IN ('running', 'verifying'),
+                   a.n = (SELECT MAX(x.n) FROM step_attempt x WHERE x.step_id = a.step_id), s.stale
+            FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE a.attempt_id = $1
+            """);
+        cmd.Parameters.AddWithValue(attemptId);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) throw new InvalidOperationException($"Attempt {attemptId} does not exist; nothing was written.");
+        scope.RequireCard(r.GetInt64(0), $"Attempt {attemptId}");
+        if (current && (!r.GetBoolean(1) || !r.GetBoolean(2) || r.GetBoolean(3)))
+            throw new InvalidOperationException($"Attempt {attemptId} is not the card's current running attempt; nothing was written.");
+    }
+
+    private static async Task RequireOneAsync(NpgsqlCommand cmd, long attemptId, string what, CancellationToken ct)
+    {
+        if (await cmd.ExecuteNonQueryAsync(ct) == 0)
+            throw new InvalidOperationException($"Attempt {attemptId} is no longer running; {what} was not saved.");
     }
 
     /// <summary>
@@ -291,23 +329,27 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// </summary>
     public async Task RecordAttemptCommitAsync(long attemptId, string commitSha, string attemptRef, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: true, ct);
+        await using var cmd = scope.Command(
             "UPDATE step_attempt SET commit_sha = $2, attempt_ref = $3 WHERE attempt_id = $1 AND status IN ('running', 'verifying')");
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.AddWithValue(commitSha);
         cmd.Parameters.AddWithValue(attemptRef);
-        if (await cmd.ExecuteNonQueryAsync(ct) == 0)
-            throw new InvalidOperationException($"Attempt {attemptId} is no longer running; its commit was not saved.");
+        await RequireOneAsync(cmd, attemptId, "its commit", ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task RecordAttemptResultAsync(long attemptId, string? commitSha, string? attemptRef, string verdict, string? detail,
         IReadOnlyList<Callout> callouts, int? filesChanged, int? added, int? removed, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: true, ct);
+        await using var cmd = scope.Command(
             """
             UPDATE step_attempt SET status = 'verifying', commit_sha = $2, attempt_ref = $3, verdict = $4, detail = $5,
                 callouts = $6::jsonb, files_changed = $7, lines_added = $8, lines_removed = $9
-            WHERE attempt_id = $1
+            WHERE attempt_id = $1 AND status IN ('running', 'verifying')
             """);
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.Add(Text(commitSha));
@@ -318,28 +360,35 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         cmd.Parameters.Add(Int(filesChanged));
         cmd.Parameters.Add(Int(added));
         cmd.Parameters.Add(Int(removed));
-        await cmd.ExecuteNonQueryAsync(ct);
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Verifying, ct);
+        await RequireOneAsync(cmd, attemptId, "its result", ct);
+        await SetStepStatusForAttemptAsync(scope, attemptId, StepStatus.Verifying, ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task RecordCheckAsync(long attemptId, string checkStatus, int? exitCode, string? output, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
-            "UPDATE step_attempt SET check_status = $2, check_exit_code = $3, check_output = $4, checked_at_utc = NOW() WHERE attempt_id = $1");
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: true, ct);
+        await using var cmd = scope.Command(
+            "UPDATE step_attempt SET check_status = $2, check_exit_code = $3, check_output = $4, checked_at_utc = NOW() WHERE attempt_id = $1 AND status IN ('running', 'verifying')");
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.AddWithValue(checkStatus);
         cmd.Parameters.Add(Int(exitCode));
         cmd.Parameters.Add(Text(output));
-        await cmd.ExecuteNonQueryAsync(ct);
+        await RequireOneAsync(cmd, attemptId, "its check", ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task AddEvidenceAsync(long attemptId, string kind, string caption, int? criterionIndex,
         string sha256, string contentType, long bytes, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: true, ct);
+        await using var cmd = scope.Command(
             """
             INSERT INTO step_evidence (attempt_id, seq, kind, caption, criterion_index, artifact_sha256, content_type, bytes)
             SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, $5, $6, $7 FROM step_evidence WHERE attempt_id = $1
+            HAVING EXISTS (SELECT 1 FROM step_attempt WHERE attempt_id = $1 AND status IN ('running', 'verifying'))
             """);
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.AddWithValue(kind);
@@ -348,20 +397,32 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         cmd.Parameters.AddWithValue(sha256);
         cmd.Parameters.AddWithValue(contentType);
         cmd.Parameters.AddWithValue(bytes);
-        await cmd.ExecuteNonQueryAsync(ct);
+        await RequireOneAsync(cmd, attemptId, "its evidence", ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task PresentAsync(long attemptId, CancellationToken ct)
     {
-        await SetAttemptStatusAsync(attemptId, StepStatus.Presented, finished: true, ct);
-        await SetStepStatusForAttemptAsync(attemptId, StepStatus.Presented, ct);
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: true, ct);
+        await using (var cmd = scope.Command(
+            "UPDATE step_attempt SET status = 'presented', finished_at_utc = NOW() WHERE attempt_id = $1 AND status IN ('running', 'verifying')"))
+        {
+            cmd.Parameters.AddWithValue(attemptId);
+            await RequireOneAsync(cmd, attemptId, "its presentation", ct);
+        }
+        await SetStepStatusForAttemptAsync(scope, attemptId, StepStatus.Presented, ct);
+        await scope.CommitAsync(ct);
     }
 
     /// <summary>Fails an unfinished (running/verifying) attempt; a decided or presented attempt is left alone.</summary>
     public async Task FailAttemptAsync(long attemptId, string reason, CancellationToken ct)
     {
-        if (await CloseUnfinishedAsync(attemptId, reason, ct))
-            await SetStepStatusForAttemptAsync(attemptId, StepStatus.Failed, ct);
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: false, ct);
+        if (await CloseUnfinishedAsync(scope, attemptId, reason, ct))
+            await SetStepStatusForAttemptAsync(scope, attemptId, StepStatus.Failed, ct);
+        await scope.CommitAsync(ct);
     }
 
     /// <summary>
@@ -370,13 +431,16 @@ public sealed class PgStepStore(NpgsqlDataSource db)
     /// </summary>
     public async Task RequeueAsync(long attemptId, string reason, CancellationToken ct)
     {
-        if (await CloseUnfinishedAsync(attemptId, reason, ct))
-            await SetStepStatusForAttemptAsync(attemptId, StepStatus.Queued, ct);
+        await using var scope = await Claims.FencedScope.OpenAsync(db, ct);
+        await RequireAttemptAsync(scope, attemptId, current: false, ct);
+        if (await CloseUnfinishedAsync(scope, attemptId, reason, ct))
+            await SetStepStatusForAttemptAsync(scope, attemptId, StepStatus.Queued, ct);
+        await scope.CommitAsync(ct);
     }
 
-    private async Task<bool> CloseUnfinishedAsync(long attemptId, string reason, CancellationToken ct)
+    private static async Task<bool> CloseUnfinishedAsync(Claims.FencedScope scope, long attemptId, string reason, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
+        await using var cmd = scope.Command(
             """
             UPDATE step_attempt SET status = 'failed', verdict = COALESCE(verdict, $2), finished_at_utc = NOW()
             WHERE attempt_id = $1 AND status IN ('running', 'verifying')
@@ -434,14 +498,23 @@ public sealed class PgStepStore(NpgsqlDataSource db)
         string fromStatuses, string stepStatus, CancellationToken ct, params object[] args)
     {
         // Card row first: the order every other decision path (contract, answers, proposals) takes, so none can wait on another in a circle.
+        long lockedCard;
         await using (var lockCard = new NpgsqlCommand(
             """
-            SELECT 1 FROM board_card WHERE card_id = (SELECT s.card_id FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE a.attempt_id = $1)
+            SELECT card_id FROM board_card WHERE card_id = (SELECT s.card_id FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE a.attempt_id = $1)
             FOR UPDATE
             """, conn, tx))
         {
             lockCard.Parameters.AddWithValue(attemptId);
-            if (await lockCard.ExecuteScalarAsync(ct) is null) return null;
+            if (await lockCard.ExecuteScalarAsync(ct) is not long locked) return null;
+            lockedCard = locked;
+        }
+        // A worker deciding an attempt (auto-accept) must still hold its claim, judged on the row just locked.
+        if (ClaimFence.Current is { } fence)
+        {
+            if (fence.CardId != lockedCard)
+                throw new InvalidOperationException($"Attempt {attemptId} does not belong to card #{fence.CardId}; nothing was written.");
+            await Claims.CardLock.LockAsync(conn, tx, lockedCard, ct);
         }
         long stepId;
         await using (var cmd = new NpgsqlCommand(
@@ -506,18 +579,9 @@ public sealed class PgStepStore(NpgsqlDataSource db)
 
     // ── helpers ──────────────────────────────────────────────────────────
 
-    private async Task SetAttemptStatusAsync(long attemptId, string status, bool finished, CancellationToken ct)
+    private static async Task SetStepStatusForAttemptAsync(Claims.FencedScope scope, long attemptId, string status, CancellationToken ct)
     {
-        await using var cmd = db.CreateCommand(
-            $"UPDATE step_attempt SET status = $2{(finished ? ", finished_at_utc = NOW()" : "")} WHERE attempt_id = $1");
-        cmd.Parameters.AddWithValue(attemptId);
-        cmd.Parameters.AddWithValue(status);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    private async Task SetStepStatusForAttemptAsync(long attemptId, string status, CancellationToken ct)
-    {
-        await using var cmd = db.CreateCommand(
+        await using var cmd = scope.Command(
             "UPDATE task_step SET status = $2 WHERE step_id = (SELECT step_id FROM step_attempt WHERE attempt_id = $1)");
         cmd.Parameters.AddWithValue(attemptId);
         cmd.Parameters.AddWithValue(status);
