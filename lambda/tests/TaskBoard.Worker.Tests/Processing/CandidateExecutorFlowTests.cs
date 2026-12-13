@@ -770,7 +770,7 @@ public class CandidateExecutorFlowTests : IDisposable
         // contributed several model variants.
         //
         // Concurrency caps that genuinely matter (a single shared local llama.cpp
-        // server) are now expressed via ResourcePool, not by reflexive grouping.
+        // server) are expressed as resource leases (Resources:*), not by reflexive grouping.
         var sleepDuration = TimeSpan.FromMilliseconds(250);
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
@@ -829,24 +829,34 @@ public class CandidateExecutorFlowTests : IDisposable
             $"Candidate 2 (qwen) should start before any candidate finishes. earliestCompletion={earliestCompletion:O}, qwen.StartedAtUtc={qwen.StartedAtUtc:O}");
     }
 
-    // ── V22: ResourcePool serialization across providers ─────────────────────
+    // ── V22 / P4-4: a shared resource serialises candidates across providers ─────────────────
 
     [Fact]
-    public async Task ResourcePool_SharedResource_SerializesAcrossProviders()
+    public async Task SharedResource_SerializesCandidatesAcrossProviders()
     {
         // V22: two providers can target a single shared backend (e.g. the
-        // local llama.cpp server). Without the resource pool, the parallel-by-
-        // provider path lets them hit the proxy concurrently — the second waits
-        // minutes for a slot, the inactivity timer fires, and the candidate
-        // looks like a timeout. With the pool tagging both providers to a
-        // local-llm resource of capacity 1, the second waits cleanly on the
-        // semaphore until the first releases.
+        // local llama.cpp server). Without a cap, the parallel-by-provider path
+        // lets them hit the proxy concurrently — the second waits minutes for a
+        // slot, the inactivity timer fires, and the candidate looks like a
+        // timeout. P4-4: the cap is a database lease taken inside the executor
+        // (ResourceLeasingExecutor); both providers need local-llm (capacity 1),
+        // so the second waits cleanly until the first releases. The in-memory
+        // store here stands for the database; the cross-process proof is in
+        // ResourceStoreTests.
         var sleepDuration = TimeSpan.FromMilliseconds(250);
+
+        var store = new FakeResourceStore().With("local-llm", 1);
+        var timing = new ResourceLeaseTiming(TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+        var leases = new ResourceLeaseContext(store, new ResourceLeaseKeeper(store, timing, NullLogger<ResourceLeaseKeeper>.Instance), timing,
+            "proj", "host", TimeSpan.FromSeconds(30), () => null, NullLogger.Instance, null, TimeSpan.FromMilliseconds(20));
+        using var fence = TaskBoard.Board.Claims.ClaimFence.Enter(long.Parse(TestCardId), "tok");
 
         var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
         {
-            ["docker-codex"]       = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-1"),
-            ["docker-claude-qwen"] = new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-2"),
+            ["docker-codex"]       = new ResourceLeasingExecutor(
+                new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-1"), "docker-codex", ["local-llm"], leases),
+            ["docker-claude-qwen"] = new ResourceLeasingExecutor(
+                new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "qwen-2"), "docker-claude-qwen", ["local-llm"], leases),
             ["claude-cli"]         = new ScriptedExecutor(AgentOutcome.COMPLETE,
                 """
                 {"outcome":"COMPLETE","winner_index":0,"scores":[
@@ -856,26 +866,12 @@ public class CandidateExecutorFlowTests : IDisposable
                 """),
         };
 
-        var poolOpts = new ResourcePoolOptions
-        {
-            Pools = { ["local-llm"] = new ResourcePoolDefinition { MaxConcurrent = 1 } },
-            ProviderResources =
-            {
-                ["docker-codex"] = ["local-llm"],
-                ["docker-claude-qwen"] = ["local-llm"],
-            },
-        };
-        using var pool = new ResourcePool(
-            Microsoft.Extensions.Options.Options.Create(poolOpts),
-            NullLogger<ResourcePool>.Instance);
-
         var candidateExecutor = new CandidateExecutor(
             _git,
             new MapResolver(byProvider),
             _runStore,
             _boardClient,
-            NullLogger<CandidateExecutor>.Instance,
-            resourcePool: pool);
+            NullLogger<CandidateExecutor>.Instance);
 
         var request = NewRequest(
             stepName: "implement",
@@ -921,6 +917,45 @@ public class CandidateExecutorFlowTests : IDisposable
             maxElapsed >= sleepDuration * 1.8,
             $"At least one candidate should have waited on the semaphore. " +
             $"Max elapsed = {maxElapsed.TotalMilliseconds:F0}ms; expected ≥ ~{(sleepDuration * 1.8).TotalMilliseconds:F0}ms.");
+    }
+
+    [Fact]
+    public async Task ThreeCandidatesOnOneLogin_UnderCapTwo_AllComplete_TheThirdWaitsForASibling()
+    {
+        // P4-4 (H1) exit row: more candidates than the cap, running longer than the first-acquisition wait, finish with all three
+        // results and no abort. The first wait here is 150 ms, the candidates sleep 500 ms.
+        var sleepDuration = TimeSpan.FromMilliseconds(500);
+        var store = new FakeResourceStore().With("claude", 2);
+        var timing = new ResourceLeaseTiming(TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+        var leases = new ResourceLeaseContext(store, new ResourceLeaseKeeper(store, timing, NullLogger<ResourceLeaseKeeper>.Instance), timing,
+            "proj", "host", TimeSpan.FromMilliseconds(150), () => null, NullLogger.Instance, null, TimeSpan.FromMilliseconds(20));
+        using var fence = TaskBoard.Board.Claims.ClaimFence.Enter(long.Parse(TestCardId), "tok");
+
+        var byProvider = new Dictionary<string, IAgentExecutor>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["docker-claude-cli"] = new ResourceLeasingExecutor(
+                new SleepingExecutor(sleepDuration, AgentOutcome.COMPLETE, "claude-x"), "docker-claude-cli", ["claude"], leases),
+            ["claude-cli"] = new ScriptedExecutor(AgentOutcome.COMPLETE,
+                """
+                {"outcome":"COMPLETE","winner_index":0,"scores":[
+                  {"index":0,"score":7,"reasoning":"a"},{"index":1,"score":7,"reasoning":"b"},{"index":2,"score":7,"reasoning":"c"}
+                ]}
+                """),
+        };
+        var candidateExecutor = new CandidateExecutor(
+            _git, new MapResolver(byProvider), _runStore, _boardClient, NullLogger<CandidateExecutor>.Instance);
+
+        var result = await candidateExecutor.ExecuteCandidateGroupAsync(
+            NewRequest(stepName: "implement", providers: ["docker-claude-cli", "docker-claude-cli", "docker-claude-cli"]),
+            CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        var rows = _runStore.SavedSteps.Where(r => r.CandidateGroupId is not null).ToList();
+        Assert.Equal(3, rows.Count);
+        Assert.All(rows, r => Assert.Equal(AgentOutcome.COMPLETE, r.Outcome));
+        var span = rows.Max(r => r.CompletedAtUtc) - rows.Min(r => r.StartedAtUtc);
+        Assert.True(span >= sleepDuration * 1.8, $"two waves expected, got {span.TotalMilliseconds:F0} ms");
+        Assert.Equal(0, store.Live("claude"));
     }
 
     // ── CommentsFilePath candidate-relative rewrite ──────────────────────────

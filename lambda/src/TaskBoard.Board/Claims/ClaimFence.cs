@@ -10,6 +10,17 @@ public sealed record ClaimFence(long CardId, string Token)
 {
     private static readonly AsyncLocal<ClaimFence?> Slot = new();
 
+    private int _resourceAcquired;
+
+    /// <summary>
+    /// True once any call of this run has taken a resource lease (P4-4, H1). Only the run's FIRST acquisition waits a bounded
+    /// time; once any call of the run holds a slot, a sibling that has to wait keeps waiting (a timeout there would kill the run).
+    /// Shared by every async flow of the run, because the fence object is.
+    /// </summary>
+    public bool ResourceAcquired => Volatile.Read(ref _resourceAcquired) == 1;
+
+    public void MarkResourceAcquired() => Volatile.Write(ref _resourceAcquired, 1);
+
     public static ClaimFence? Current => Slot.Value;
 
     /// <summary>The fence that applies to <paramref name="cardId"/>, if any.</summary>

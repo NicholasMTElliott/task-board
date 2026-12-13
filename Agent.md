@@ -594,7 +594,7 @@ Opt-in per step. Lets you race N agents on the same task, have an evaluator pick
 
 **Concurrency model**: every candidate in a slot runs **fully in parallel**, regardless of provider. Wall-clock time is bounded by the slowest *single* candidate, not by the sum or by per-provider group totals. So `[claude×2, qwen×1, codex×2]` runs all five concurrently — if each candidate is ~3 minutes, total wall-clock is ~3 minutes.
 
-Genuine concurrency caps (a single shared local llama.cpp server backing multiple Qwen-target providers) are expressed declaratively via the **resource pool** — see §10.3 for `ResourcePool` config. Account-level rate limits (Anthropic, OpenAI) are handled by the per-candidate retry loop, which converts a 429 to an ERROR-with-rate-limit-flag for slot/chain-level fallback. Earlier versions of aiboard grouped candidates by provider and serialised same-provider candidates within each group; that grouping was removed in v0.0.24 because it cost wall-clock without preventing real failures.
+Concurrency caps (the Claude login, the Codex login, a single shared local llama.cpp server backing multiple Qwen-target providers, the GPU) are **resource leases in the database** — see §10.3 for the `Resources` config. A candidate above a cap waits for a sibling to finish. Account-level rate limits (Anthropic, OpenAI) are handled by the per-candidate retry loop, which converts a 429 to an ERROR-with-rate-limit-flag for slot/chain-level fallback. Earlier versions of aiboard grouped candidates by provider and serialised same-provider candidates within each group; that grouping was removed in v0.0.24 because it cost wall-clock without preventing real failures.
 
 **How to opt in** — add `candidates[]` and `evaluator` to a step:
 
@@ -762,34 +762,38 @@ The runtime detects unchanged completed steps mechanically before invoking the a
 
 ---
 
-### 10.3 Named-resource concurrency pool
+### 10.3 Resource leases (concurrency caps)
 
-Candidates within a slot run fully in parallel (§10.1), which is great for wall-clock but a problem when two providers share an external bottleneck. The most common case: several `docker-claude-qwen` candidates target the same local llama.cpp server, and `local-llm`'s `llama-server` runs `--parallel 1`. Without serialization, two concurrent Qwen-target candidates hammer the proxy at once; the second waits minutes for a slot, and the inactivity timer fires before any tokens stream back.
+Candidates within a slot run fully in parallel (§10.1), which is great for wall-clock but a problem when they share a bottleneck: one Claude login, one Codex login, the single local llama.cpp server (`local-llm`'s `llama-server` runs `--parallel 1`), the GPU. Without a cap, two concurrent Qwen-target candidates hammer the proxy at once; the second waits minutes for a slot, and the inactivity timer fires before any tokens stream back.
 
-**This is required, not optional, when more than one Qwen-target candidate is present in the same candidate slot.** Declare resources with concurrency caps in `appsettings.json` and tag the providers that need them:
+Caps are **leases in the database** (`resource` and `resource_lease`, V46), so they hold across worker processes, not only inside one. A lease is a row with an expiry: the holder renews it while its call runs, the database clock judges it, and a killed worker frees its slot when the lease runs out (the claim lease plus 30 s). Every call of an executor takes the leases its provider needs (an agent step, a gate, an optional step, an evaluator, the merge resolver, a candidate, a step-loop attempt) and gives them back when the call ends, so a card between two calls holds nothing. The step loop is inside the cap too.
+
+| Resource | Providers | Scope | Default cap | Config |
+|---|---|---|---|---|
+| Claude login (named by `Quota:ClaudeAccount`, default `claude:subscription`) | `claude-cli`, `docker-claude-cli` | all projects, all hosts | 2 | `Resources:Claude:Capacity` |
+| Codex login (`codex:default`) | `docker-codex` | all projects, all hosts | 1 | `Resources:Codex:Capacity` |
+| `local-llm` | `docker-claude-qwen` | per host | 1 | `Resources:LocalLlm:Capacity` |
+| `gpu` | none yet (broker jobs, P4-6) | per host | 1 | `Resources:Gpu:Capacity` |
 
 ```json
-"ResourcePool": {
-  "Pools": {
-    "local-llm": { "MaxConcurrent": 1 }
-  },
-  "ProviderResources": {
-    "docker-claude-qwen": ["local-llm"]
-  }
+"Resources": {
+  "Claude":   { "Capacity": 2 },
+  "Codex":    { "Capacity": 1 },
+  "LocalLlm": { "Capacity": 1 },
+  "Gpu":      { "Capacity": 1, "BusyUtilizationPercent": 25 },
+  "WaitSeconds": 30
 }
 ```
 
-The pool acquires a `SemaphoreSlim` slot on every declared resource for the calling provider before invoking the executor and releases it on dispose. Wired at three executor invocation sites: regular step / gate / optional reviewer (in `AgentRunner`), per-candidate retries, and the evaluator. **The lease wraps only the LLM call itself** — not the retry backoff or post-step git operations — so a waiting candidate makes progress as soon as the previous one releases the resource.
+Every capacity is a whole number from 1 to 64. Set them in the worker's own config (or `.aiboard/appsettings.user.json`); the repo-tracked `.aiboard/appsettings.json` refuses the section. A capacity you set overwrites the stored one when the worker starts and logs a warning naming both numbers if it changed; a default only creates the row. `Worker:Host` names this machine in the keys of per-host resources (default: the machine name).
 
-**Opt-in.** An empty `ResourcePool` config (the default) registers a singleton with no pools, so every acquire is a no-op. Zero overhead for users who don't need it.
+**Waiting.** A run's first call waits up to `Resources:WaitSeconds` for a free slot, then the card stays in its column and the worker moves on to other cards (it does not sleep or back off; the run is logged as an infrastructure stop, not a rate limit). Once any call of the run holds a slot, a sibling that has to wait (the third candidate under a cap of 2) keeps waiting until the run is cancelled, so fan-out above the cap finishes slower but never aborts. The workflow audit warns when a slot has more same-login candidates than the cap.
 
-**Other useful patterns:**
+**The GPU is shared** with other programs on the machine. A worker that is about to take a `gpu` or `local-llm` lease reads, passively, an owner hold file (`~/.aiboard/gpu-hold`, or `AIBOARD_GPU_HOLD_FILE`; present means held, its first line is the reason) and one read-only `nvidia-smi` sample (mean of three at or above `BusyUtilizationPercent`, ignored while one of our own leases is live or just ended). If either says busy, new GPU leases wait; a run that already holds one is never interrupted. It never talks to any other stack.
 
-- **Per-provider rate-limit budgets**: declare `claude-cli-budget` with `MaxConcurrent: 2` and tag `["claude-cli", "docker-claude-cli"]` to cap concurrent Anthropic API calls across both executor flavors.
-- **Host CPU caps**: declare `host-cpu` with cap N sized for your machine and tag every provider, turning unbounded cross-provider parallelism into a global cap.
-- **Multi-resource providers**: list more than one resource per provider — the pool acquires all in alphabetical order and releases in reverse, deadlock-free.
+**Deprecated alias.** The old in-process `ResourcePool` section (`Pools` with `MaxConcurrent`, `ProviderResources`) is still read, with a warning that names the key: a pool becomes a resource of that name (`local-llm` and `gpu` are per host, others global) and a provider binding still applies. A `ResourcePool` entry that sets the same resource as `Resources:*` is a startup error.
 
-Unknown resource names in a provider's list are filtered out at startup with a warning so config typos degrade gracefully.
+**Other useful patterns:** a custom pool (`"ResourcePool": { "Pools": { "host-cpu": { "MaxConcurrent": 3 } }, "ProviderResources": { "docker-codex": ["host-cpu"] } }`) still caps any provider across processes. Several resources per provider are taken together, all or none, in name order.
 
 ### 10.4 Cost & token tracking
 

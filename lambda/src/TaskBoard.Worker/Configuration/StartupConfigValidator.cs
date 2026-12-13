@@ -220,6 +220,9 @@ public static class StartupConfigValidator
                 $" Move the ResourcePool:ProviderResources binding to `{removed.Replacement}`."));
         }
 
+        // ── Resources (P4-4): capacities, wait, host name, the legacy ResourcePool alias ──
+        AddResourceFindings(findings, config);
+
         // ── Error 11: Docker agents must not run as root ────────────────────
         // Claude CLI rejects bypass-permissions mode when run as root/sudo, and
         // root also changes HOME for several CLIs.
@@ -370,6 +373,78 @@ public static class StartupConfigValidator
             if (SectionHasValues(child)) return true;
         }
         return false;
+    }
+
+    /// <summary>The <c>Resources</c> section (P4-4): each capacity 1 to 64 (whole numbers), the wait and the busy threshold in range,
+    /// a usable <c>Worker:Host</c>, and the deprecated <c>ResourcePool</c> alias (a warning; an error where it fights <c>Resources</c>).</summary>
+    private static void AddResourceFindings(List<Finding> findings, IConfiguration config)
+    {
+        foreach (var key in new[] { "Claude", "Codex", "LocalLlm", "Gpu" })
+        {
+            var full = $"{ResourceConfig.SectionName}:{key}:Capacity";
+            var raw = config[full];
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (!int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n)
+                || n < ResourceConfig.MinCapacity || n > ResourceConfig.MaxCapacity)
+                findings.Add(new Finding(Severity.Error, full,
+                    $"{full} is '{raw}'. A capacity is a whole number from {ResourceConfig.MinCapacity} to {ResourceConfig.MaxCapacity}."));
+        }
+
+        void Range(string key, int min, int max)
+        {
+            var raw = config[key];
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            if (!int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n) || n < min || n > max)
+                findings.Add(new Finding(Severity.Error, key, $"{key} is '{raw}'. It must be a whole number from {min} to {max}."));
+        }
+        Range($"{ResourceConfig.SectionName}:WaitSeconds", 1, 3600);
+        Range($"{ResourceConfig.SectionName}:Gpu:BusyUtilizationPercent", 1, 100);
+
+        if (config["Worker:Host"] is { } host && (string.IsNullOrWhiteSpace(host) || host.Length > 80 || host.Any(char.IsControl)))
+            findings.Add(new Finding(Severity.Error, "Worker:Host",
+                "Worker:Host names this machine in resource lease keys. Use 1 to 80 printable characters, or leave it unset (the machine name)."));
+
+        // A quota account label is the resource name of the Claude / Codex cap: it must not be one of the fixed names.
+        foreach (var key in new[] { "Quota:ClaudeAccount", "Quota:CodexAccount" })
+            if (config[key]?.Trim() is { } label
+                && (label == ResourceConfig.Gpu || label == ResourceConfig.LocalLlm))
+                findings.Add(new Finding(Severity.Error, key,
+                    $"{key} '{label}' is a fixed resource name (the label is also the name of the login's concurrency cap). Choose another label."));
+
+        // The deprecated alias: pools and provider bindings become resources. One warning per key; an error where it contradicts
+        // an explicit Resources capacity for the same resource.
+        var claude = config["Quota:ClaudeAccount"]?.Trim() is { Length: > 0 } c ? c : TaskBoard.Board.Quota.QuotaFamily.DefaultAccount(TaskBoard.Board.Quota.QuotaFamily.Claude);
+        var codex = config["Quota:CodexAccount"]?.Trim() is { Length: > 0 } x ? x : TaskBoard.Board.Quota.QuotaFamily.DefaultAccount(TaskBoard.Board.Quota.QuotaFamily.Codex);
+        foreach (var pool in config.GetSection("ResourcePool:Pools").GetChildren())
+        {
+            var key = $"ResourcePool:Pools:{pool.Key}";
+            var replacement = pool.Key == ResourceConfig.LocalLlm ? "Resources:LocalLlm:Capacity"
+                : pool.Key == ResourceConfig.Gpu ? "Resources:Gpu:Capacity"
+                : pool.Key == claude ? "Resources:Claude:Capacity"
+                : pool.Key == codex ? "Resources:Codex:Capacity"
+                : null;
+            if (replacement is not null && !string.IsNullOrWhiteSpace(config[replacement]))
+            {
+                findings.Add(new Finding(Severity.Error, key,
+                    $"{key} and {replacement} both set the capacity of '{pool.Key}'. Remove the deprecated ResourcePool entry."));
+                continue;
+            }
+            var max = pool["MaxConcurrent"];
+            if (!string.IsNullOrWhiteSpace(max)
+                && (!int.TryParse(max, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n) || n < 1))
+                findings.Add(new Finding(Severity.Error, $"{key}:MaxConcurrent", $"{key}:MaxConcurrent is '{max}'. A capacity is a whole number from 1 to {ResourceConfig.MaxCapacity}."));
+            else if (int.TryParse(max, out var big) && big > ResourceConfig.MaxCapacity)
+                findings.Add(new Finding(Severity.Warning, $"{key}:MaxConcurrent", $"{key}:MaxConcurrent is {big}; a capacity is at most {ResourceConfig.MaxCapacity} and is clamped."));
+            findings.Add(new Finding(Severity.Warning, key,
+                $"ResourcePool is deprecated (P4-4): '{pool.Key}' now works as a database-backed resource of that name" +
+                (replacement is null ? "." : $", the same as {replacement}. Move the value there.")));
+        }
+        foreach (var binding in config.GetSection("ResourcePool:ProviderResources").GetChildren())
+        {
+            if (FindRemovedProvider(binding.Key) is not null) continue; // reported as an error above
+            findings.Add(new Finding(Severity.Warning, $"ResourcePool:ProviderResources:{binding.Key}",
+                $"ResourcePool:ProviderResources:{binding.Key} is deprecated (P4-4) and still works as a binding of that provider to the named resource(s)."));
+        }
     }
 
     private static void AddRootContainerUserFindings(

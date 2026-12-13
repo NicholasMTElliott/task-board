@@ -22,6 +22,9 @@ public sealed class PollingRunner(
     /// <summary>With change notifications, polling is only a safety net for a missed notification.</summary>
     public static readonly TimeSpan SafetyPollInterval = TimeSpan.FromSeconds(60);
 
+    /// <summary>A card whose first resource lease was refused (P4-4) is skipped this long; the other cards go first.</summary>
+    public static readonly TimeSpan ResourceBusyDeferral = TimeSpan.FromSeconds(10);
+
     // Adaptive polling constants
     private const int MaxConsecutiveIdleCycles = 10;   // idle stretch before hitting max delay
     private const double IdleBackoffMultiplier = 1.5;  // each idle cycle multiplies delay
@@ -209,6 +212,15 @@ public sealed class PollingRunner(
                         // The executor wrapper has recorded a usage-window limit. The card is held by the next snapshot; if
                         // it is not (no signal, the mark did not land, a fallback provider), defer THIS card, never the worker.
                         await DeferAfterRateLimitAsync(selected, ex, probes, cancellationToken);
+                        continue;
+                    }
+                    catch (ResourceBusyException ex)
+                    {
+                        // P4-4 (H2): the Claude/Codex cap or the GPU was full for this card's first call. Defer THIS card only: no
+                        // error count, no backoff sleep, the other cards keep going (the run is already closed, the claim released).
+                        logger.LogInformation("Card {CardId} is waiting for a free resource ({Resource}); trying it again in {Seconds}s",
+                            selected.Id, ex.Resource, ResourceBusyDeferral.TotalSeconds);
+                        _deferred[selected.Id] = DateTime.UtcNow + ResourceBusyDeferral;
                         continue;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)

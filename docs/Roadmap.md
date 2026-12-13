@@ -355,7 +355,8 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 ### Phase 4: Worker pool
 
 - Leases and heartbeats, capability matching, a second worker (the min-spec laptop).
-- GPU as an exclusive resource.
+- GPU as an exclusive resource. **Built in P4-4** ([plan](plans/P4-4-resource-leases.md), D27): resource leases in the database (V46), the Claude cap (default 2), Codex serialised per login (default 1), the local-model slot and the GPU (1 each, per host), every cap configurable under `Resources:*`. The GPU honours an outside-use signal (a read-only `nvidia-smi` sample and an owner hold file). Open until P4-2 lands: the selection gate (a full cap holds a card before it is claimed), the card's wait line and the Workers screen list.
+- Lease length (P4-1b) stays at 2 minutes: dropped (D27).
 - GPU broker capabilities (`godot.capture`, frame-rate run) on the laptop. The laptop holds no logins and runs no coding agents.
 - Tiers, standing rules, notifications, review-queue backpressure.
 - **Quota out, the Wait card and the substitution policy: built in P4-3** ([plan](plans/P4-3-quota.md), [WebBoard](WebBoard.md#when-a-providers-quota-runs-out)). Per-role `onQuotaOut` (`wait`/`ask`/`substitute`), quota recorded per account (V44), per-provider selection instead of a whole-worker sleep, probe-based clearing, a one-run owner decision. Open: model-scoped limits hold the whole account, the first real rejected event is captured as a fixture when it happens, a live card on a real limit.
@@ -365,7 +366,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - A whitehole frame-rate run on the laptop through the broker.
 - A "quota out → Wait" card.
 
-**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). Open: lease length (1b), quota, capability matching, the laptop.
+**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). Open: capability matching, the laptop (the lease stays at 2 minutes: P4-1b dropped, D27).
 
 ### Phase 5: Close the loops
 
@@ -393,7 +394,7 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 | Keep | Change | Drop |
 |---|---|---|
 | Executor interfaces + the 3 Docker executors | Polling → leased worker jobs | GitHub Projects + Trello clients, `scaffold-board`, the board-shape probe in `validation`, GitHub-specific `init` templates |
-| `ResourcePool` (basis for exclusive GPU) | Becomes DB-backed resources claimed with the job | |
+| | `ResourcePool` became database leases (`resource_lease`, P4-4) | `IResourcePool` and `ResourcePool` (deleted; the config is read as a deprecated alias) |
 | Orchestrator-owned git, read-only `.git` | Commit per step | PGMQ / Lambda / Cloudflare-Worker queue path |
 | Rate-limit detection, failure classes, inactivity timeout | Credentials and network (see §4) | `--unsafe` host executors (removed in P3-1b), Docker socket, host network (removed in P3-1a) |
 | Role fallback chains | Add the substitution policy (wait / ask / substitute) | `effort: max` defaults |

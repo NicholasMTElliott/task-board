@@ -26,7 +26,6 @@ public sealed partial class AgentRunner(
     DockerClaudeMountBuilder? mountBuilder = null,
     ShutdownCoordinator? shutdownCoordinator = null,
     CandidateExecutor? candidateExecutor = null,
-    IResourcePool? resourcePool = null,
     DependencyGuard? dependencyGuard = null,
     // Rerun redesign Problem 1 + 3 wiring. Optional so existing tests that
     // don't inject these continue to work — non-cached single-agent steps
@@ -1478,6 +1477,19 @@ public sealed partial class AgentRunner(
             // Rethrow so PollingRunner can back off, or Program.cs can handle cleanly
             throw;
         }
+        catch (ResourceBusyException busy)
+        {
+            // P4-4 (H2): a full Claude/Codex cap or a busy GPU is not a broken environment. The card stays, the claim is released
+            // by the caller, the poller defers THIS card and carries on. No error log, no worktree removal (the next try reuses
+            // it). The run row is closed INFRASTRUCTURE like the other environment exceptions: RATE_LIMIT would inflate
+            // is_rate_limited and look like quota.
+            logger.LogInformation(
+                "Card {CardId} could not start: {Message} It stays in {TriggerColumn} and is tried again later.",
+                cardId, busy.Message, targetCard.ColumnId);
+            await SafeDbCallAsync(() => runStore.CompleteRunAsync(
+                runId, AgentOutcome.ERROR, busy.Message, FailureReason.INFRASTRUCTURE, cancellationToken));
+            throw;
+        }
         catch (AgentEnvironmentUnavailableException tokenEx)
         {
             // Handled like a rate limit: the card never leaves its column, the claim is released
@@ -2832,7 +2844,7 @@ public sealed partial class AgentRunner(
     /// Sessions are tied to the primary provider's image, so fallback attempts
     /// always pass <c>session=null</c> to <see cref="ExecuteWithSessionAsync"/>
     /// (which then falls through to the executor-resolver direct path). The
-    /// init-mirror, resource-pool lease, and provider-mismatch fall-through
+    /// init-mirror and provider-mismatch fall-through
     /// inside <see cref="ExecuteWithSessionAsync"/> all run unchanged for each
     /// attempt.
     /// </para>
@@ -2954,13 +2966,8 @@ public sealed partial class AgentRunner(
         var initMirror = AgentInitFileResolver.EnsureInitFile(
             context.WorkspacePath, providerKey, logger);
 
-        // Acquire any named resources this provider needs (e.g. local-llm).
-        // The lease is a no-op for providers without declared resources or when
-        // the pool isn't injected (legacy DI / test setups).
-        var lease = resourcePool is not null
-            ? await resourcePool.AcquireAsync(providerKey, cancellationToken)
-            : null;
-
+        // Resource leases (Claude cap, Codex login, local model) are taken inside the executor the resolver returns
+        // (ResourceLeasingExecutor, P4-4), so no call site here takes them.
         try
         {
             // Provider mismatch: step uses a different provider than the session
@@ -3011,10 +3018,6 @@ public sealed partial class AgentRunner(
         }
         finally
         {
-            if (lease is not null)
-            {
-                await lease.DisposeAsync();
-            }
             AgentInitFileResolver.CleanupInitFile(initMirror, logger);
             // The agent is done; remove any links it left before the worker reads or writes .aiboard/.
             WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);

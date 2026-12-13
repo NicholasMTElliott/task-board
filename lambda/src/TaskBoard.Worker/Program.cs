@@ -207,7 +207,7 @@ builder.Services.AddSingleton<WorkflowConfig>(serviceProvider =>
 
     // Non-fatal audit — surface configurations that are valid but may not match
     // operator intent (e.g. Codex role without an explicit sandbox policy).
-    foreach (var warning in WorkflowConfigValidator.Audit(config))
+    foreach (var warning in WorkflowConfigValidator.Audit(config, ResourceConfig.ProviderCapacities(builder.Configuration)))
     {
         logger.LogWarning("Workflow audit: {Warning}", warning);
     }
@@ -306,17 +306,23 @@ builder.Services.AddSingleton<IAgentExecutorResolver>(sp =>
     var quotaStore = sp.GetRequiredService<TaskBoard.Board.Quota.PgHarnessQuota>();
     var quotaAccounts = sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>();
     var quotaLog = sp.GetRequiredService<ILoggerFactory>().CreateLogger<QuotaTrackingExecutor>();
+    // P4-4: an agent or polling process takes resource leases around every call. Quota is the OUTER wrapper, the lease the inner
+    // one, so a quota probe keeps its probe slot while it waits for a lease and a rate limit still marks the account on the way out.
+    var leaseContext = sp.GetService<ResourceLeaseContext>();
+    var resourcePlan = leaseContext is null ? null : sp.GetRequiredService<ResourcePlan>();
     foreach (var (provider, type) in executorTypes)
     {
         var executor = (IAgentExecutor)sp.GetRequiredService(type);
         // P4-3: every Claude and Codex executor (the stub standing in for them too) records usage-window limits.
-        // The probe slot lasts as long as the executor may run (its hard timeout) plus ten minutes.
-        executors[provider] = TaskBoard.Board.Quota.QuotaFamily.Of(provider) is { } family
-            ? new QuotaTrackingExecutor(executor, family, quotaStore, quotaAccounts, quotaLog, TimeSpan.FromSeconds(
-                (family == TaskBoard.Board.Quota.QuotaFamily.Codex
-                    ? sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.TimeoutSeconds
-                    : sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.TimeoutSeconds) + 600))
-            : executor;
+        // The probe slot lasts as long as the executor may run (its hard timeout), the wait for its first lease, and ten minutes.
+        executors[provider] = ResourceLeasing.Wrap(provider, executor, resourcePlan, leaseContext,
+            inner => TaskBoard.Board.Quota.QuotaFamily.Of(provider) is { } family
+                ? new QuotaTrackingExecutor(inner, family, quotaStore, quotaAccounts, quotaLog, ResourceLeasing.ProbeLease(
+                    family == TaskBoard.Board.Quota.QuotaFamily.Codex
+                        ? sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.TimeoutSeconds
+                        : sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.TimeoutSeconds,
+                    resourcePlan?.FirstWait ?? TimeSpan.Zero))
+                : inner);
     }
     return new AgentExecutorResolver(executors);
 });
@@ -403,9 +409,6 @@ builder.Services.AddRunLog();
 // single-agent step on every card. Cache misses still pay the executor cost;
 // hits skip the executor and reuse the prior step_result.
 builder.Services.AddSingleton<RerunCacheGate>();
-builder.Services.Configure<ResourcePoolOptions>(
-    builder.Configuration.GetSection(ResourcePoolOptions.SectionName));
-builder.Services.AddSingleton<IResourcePool, ResourcePool>();
 builder.Services.AddSingleton<DependencyGuard>();
 builder.Services.AddSingleton<CandidateExecutor>();
 builder.Services.AddSingleton<AgentRunner>();
@@ -452,6 +455,39 @@ builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
+// P4-4 resource leases (V46): the Claude and Codex caps, the local-model slot and the GPU, counted in the database across processes.
+// Only a process that runs agents takes leases; the ResourceLeasingExecutor wraps each executor in the resolver below.
+if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
+{
+    builder.Services.AddSingleton<TaskBoard.Board.Resources.IResourceStore, TaskBoard.Board.Resources.PgResourceStore>();
+    builder.Services.AddSingleton(sp => ResourceConfig.Resolve(
+        builder.Configuration, sp.GetRequiredService<TaskBoard.Board.Quota.QuotaAccounts>(),
+        sp.GetRequiredService<WorkflowConfig>().GetAllReferencedProviders()));
+    builder.Services.AddSingleton<IGpuUsageReader, NvidiaSmiReader>();
+    builder.Services.AddSingleton(sp => new GpuSignalPublisher(
+        sp.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>(),
+        sp.GetRequiredService<IGpuUsageReader>(),
+        new GpuSignalOptions { BusyUtilizationPercent = sp.GetRequiredService<ResourcePlan>().GpuBusyPercent },
+        sp.GetRequiredService<ResourcePlan>().Host,
+        sp.GetRequiredService<AgentIdentity>().DisplayName,
+        sp.GetRequiredService<ILogger<GpuSignalPublisher>>()));
+    builder.Services.AddSingleton(sp => new ResourceLeaseKeeper(
+        sp.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>(),
+        ResourceLeaseTiming.ForClaimLease(TaskBoard.Board.Claims.PgCardClaims.DefaultLease),
+        sp.GetRequiredService<ILogger<ResourceLeaseKeeper>>()));
+    builder.Services.AddSingleton(sp =>
+    {
+        var plan = sp.GetRequiredService<ResourcePlan>();
+        return new ResourceLeaseContext(
+            sp.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>(),
+            sp.GetRequiredService<ResourceLeaseKeeper>(),
+            ResourceLeaseTiming.ForClaimLease(TaskBoard.Board.Claims.PgCardClaims.DefaultLease),
+            sp.GetRequiredService<ProjectKey>().Id, plan.Host, plan.FirstWait,
+            () => AgentRunProfile.WorkerId,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("ResourceLeases"),
+            sp.GetRequiredService<GpuSignalPublisher>());
+    });
+}
 builder.Services.AddSingleton<IQuotaGate, QuotaGateService>();
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
@@ -665,6 +701,23 @@ if (workerRegistration is not null)
     shutdownCoordinator.ShutdownRequested += () => _ = workerRegistration.MarkStoppingAsync();
     // Every container this process starts carries its worker id (the sweep leaves containers of workers this database does not know).
     AgentRunProfile.WorkerId = workerRegistration.WorkerId;
+    // P4-4: write this worker's resources (an explicit Resources:*:Capacity overwrites; a default only creates the row) and drop
+    // leases that ran out long ago. A capacity that changes an existing row is announced with both numbers (A4).
+    {
+        var resourceStore = host.Services.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>();
+        var resourcePlan = host.Services.GetRequiredService<ResourcePlan>();
+        foreach (var r in await resourceStore.UpsertAsync(resourcePlan.Defs, agentIdentity.DisplayName, CancellationToken.None))
+        {
+            if (r.CapacityChanged)
+                logger.LogWarning(
+                    "Resource '{Resource}' capacity changed from {Previous} to {Now} (previous writer: {Writer}). Another worker with a different Resources:* setting will change it back when it starts.",
+                    r.Name, r.PreviousCapacity, resourcePlan.Defs.First(d => d.Name == r.Name).Capacity, r.PreviousWriter ?? "unknown");
+        }
+        logger.LogInformation("Resources on host {Host}: {Resources}", resourcePlan.Host,
+            string.Join(", ", resourcePlan.Defs.Select(d => $"{d.Name}={d.Capacity}")));
+        try { await resourceStore.CleanupAsync(CancellationToken.None); }
+        catch (Exception ex) { logger.LogWarning(ex, "Could not remove old resource leases"); }
+    }
     // Remove containers of dead workers whose card has no live claim (W5, B2). Best effort; Docker may not be there at all.
     await host.Services.GetRequiredService<IContainerReaper>().SweepAsync(CancellationToken.None);
     if (dockerMode) await WarnAboutOrphanedContainersAsync(logger);

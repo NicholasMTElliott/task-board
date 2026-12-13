@@ -44,7 +44,6 @@ public sealed class CandidateExecutor(
     IRunStore runStore,
     ITaskBoardClient boardClient,
     ILogger<CandidateExecutor> logger,
-    IResourcePool? resourcePool = null,
     AgentIdentity? agentIdentity = null,
     // Run-log events: per-candidate audit entries (kind candidate). Null drops them.
     ICardEvents? cardEvents = null,
@@ -141,10 +140,10 @@ public sealed class CandidateExecutor(
         // Wall-clock time is bounded by the SLOWEST single candidate, not by
         // the sum or any provider-group total.
         //
-        // Concurrency caps that genuinely matter (e.g. a single shared local
-        // llama.cpp server handling docker-claude-qwen) are
-        // expressed via the ResourcePool — declare a named pool with a slot
-        // count and tag the providers that need it. Account-level rate limits
+        // Concurrency caps that genuinely matter (the Claude and Codex logins, a single shared local
+        // llama.cpp server handling docker-claude-qwen) are database leases taken inside the
+        // executor the resolver returns (ResourceLeasingExecutor, Resources:* config): a candidate
+        // above the cap waits for a sibling to finish. Account-level rate limits
         // (Anthropic, OpenAI) are best handled via the per-candidate retry
         // loop in ExecuteCandidateWithRetriesAsync, which converts a 429 to an
         // ERROR-with-rate-limit-flag for slot/chain-level fallback rather than
@@ -584,19 +583,9 @@ public sealed class CandidateExecutor(
                 // different providers don't pile up on the same backend.
                 // Success or failure, a Claude token the candidate left in its worktree stops the card
                 // (SecretLeakException) before any retry, fallback slot, commit or evaluator prompt sees it.
-                AgentResult result;
-                if (resourcePool is not null)
-                {
-                    await using var lease = await resourcePool.AcquireAsync(
-                        candidate.Provider, cancellationToken);
-                    result = await SecretTripwire.GuardAgentCallAsync(context.WorkspacePath, logger,
-                        () => executor.ExecuteAsync(context, cancellationToken), cancellationToken);
-                }
-                else
-                {
-                    result = await SecretTripwire.GuardAgentCallAsync(context.WorkspacePath, logger,
-                        () => executor.ExecuteAsync(context, cancellationToken), cancellationToken);
-                }
+                // Resource leases are taken inside the executor the resolver returns (ResourceLeasingExecutor, P4-4).
+                var result = await SecretTripwire.GuardAgentCallAsync(context.WorkspacePath, logger,
+                    () => executor.ExecuteAsync(context, cancellationToken), cancellationToken);
                 // Winner artifacts are copied and read from this worktree; drop any links first.
                 WorktreeLinks.ScrubAiboard(context.WorkspacePath, logger);
                 return (result, RateLimited: false);
@@ -1166,18 +1155,8 @@ public sealed class CandidateExecutor(
 
             try
             {
-                if (resourcePool is not null)
-                {
-                    await using var lease = await resourcePool.AcquireAsync(
-                        attempt.Provider, cancellationToken);
-                    evaluatorResult = await SecretTripwire.GuardAgentCallAsync(request.WorktreePath, logger,
-                        () => executor.ExecuteAsync(attemptContext, cancellationToken), cancellationToken);
-                }
-                else
-                {
-                    evaluatorResult = await SecretTripwire.GuardAgentCallAsync(request.WorktreePath, logger,
-                        () => executor.ExecuteAsync(attemptContext, cancellationToken), cancellationToken);
-                }
+                evaluatorResult = await SecretTripwire.GuardAgentCallAsync(request.WorktreePath, logger,
+                    () => executor.ExecuteAsync(attemptContext, cancellationToken), cancellationToken);
                 actualProvider = attempt.Provider;
                 actualModel = attempt.Model;
 
