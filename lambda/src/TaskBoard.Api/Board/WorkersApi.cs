@@ -26,7 +26,13 @@ public sealed record WorkerDto(string Id, string Name, string Host, string Os, s
 /// <summary>What a worker can run (P4-2). <c>Known</c> false = an older worker that has not reported it. Tag and GPU names are owner/host data: plain text.</summary>
 public sealed record WorkerCanDto(bool Known, string? Os, int RamGb, int Cpu, string? GpuName, int VramGb, IReadOnlyList<string> Flags, DateTimeOffset? At);
 
-public sealed record WorkersDto(int LostAfterSeconds, IReadOnlyList<WorkerDto> Workers);
+/// <summary>One shared resource (P4-4) as the Workers screen shows it: a global one once, a per-host one once per machine. <c>Id</c> is its canonical lease key (unique). Names and titles are data: plain text.</summary>
+public sealed record ResourceHolderRowDto(string? Worker, string? CardId, string? CardTitle);
+public sealed record ResourceExternalDto(string Reason, string? Detail);
+public sealed record ResourceRowDto(string Id, string Name, string Scope, string? Host, int Capacity, int Held,
+    IReadOnlyList<ResourceHolderRowDto> Holders, ResourceExternalDto? External);
+
+public sealed record WorkersDto(int LostAfterSeconds, IReadOnlyList<WorkerDto> Workers, IReadOnlyList<ResourceRowDto>? Resources = null);
 
 /// <summary><c>GET /api/projects/{project}/workers</c>: this project's worker registry rows. Names and titles are data: plain text only.</summary>
 public static class WorkersApi
@@ -35,7 +41,8 @@ public static class WorkersApi
 
     public static void Map(IEndpointRouteBuilder api) => api.MapGet("/projects/{project}/workers", GetAsync);
 
-    private static async Task<IResult> GetAsync(string project, NpgsqlDataSource db, IOptions<WorkersOptions> options, CancellationToken ct)
+    private static async Task<IResult> GetAsync(string project, NpgsqlDataSource db, IOptions<WorkersOptions> options,
+        TaskBoard.Board.Resources.PgResourceReader resources, TaskBoard.Board.Quota.QuotaAccounts accounts, CancellationToken ct)
     {
         if (!ProjectSlug.IsValid(project)) return Results.NotFound();
         await using (var exists = db.CreateCommand("SELECT 1 FROM board_project WHERE project_id = $1"))
@@ -77,7 +84,45 @@ public static class WorkersApi
                 r.GetString(4), Cut(r.GetString(5), 64), r.GetString(6), r.GetString(7), r.GetFieldValue<DateTimeOffset>(9),
                 Math.Max(0, r.GetDouble(8)), card, Can(r.GetString(15), r.IsDBNull(16) ? null : r.GetFieldValue<DateTimeOffset>(16))));
         }
-        return Results.Ok(new WorkersDto(lostAfter, list));
+        return Results.Ok(new WorkersDto(lostAfter, list, await ResourceRowsAsync(resources, accounts, project, list, ct)));
+    }
+
+    /// <summary>The shared resources: one row per global resource, one per machine for a per-host one (machines of running workers and machines that hold a lease or an outside-use mark).</summary>
+    internal static async Task<IReadOnlyList<ResourceRowDto>> ResourceRowsAsync(
+        TaskBoard.Board.Resources.PgResourceReader reader, TaskBoard.Board.Quota.QuotaAccounts accounts, string project, IReadOnlyList<WorkerDto> workers, CancellationToken ct)
+    {
+        var snapshot = await reader.LoadAsync(project, ct);
+        return RowsFrom(snapshot, accounts, workers.Where(w => w.Status is "running" or "stopping").Select(w => w.Host).Distinct(StringComparer.Ordinal).ToList());
+    }
+
+    internal static IReadOnlyList<ResourceRowDto> RowsFrom(TaskBoard.Board.Resources.ResourceSnapshot snapshot, TaskBoard.Board.Quota.QuotaAccounts accounts, IReadOnlyList<string> workerHosts)
+    {
+        var rows = new List<ResourceRowDto>();
+        foreach (var r in snapshot.Rows)
+        {
+            var hosts = new List<string?>();
+            if (r.Scope == TaskBoard.Board.Resources.ResourceKeys.ScopeGlobal) hosts.Add(null);
+            else
+            {
+                var seen = new SortedSet<string>(workerHosts, StringComparer.Ordinal);
+                foreach (var l in snapshot.Leases.Where(l => l.ResourceName == r.Name)) seen.Add(l.Host);
+                foreach (var e in snapshot.Externals) if (TaskBoard.Board.Resources.ResourceKeys.TryParseHost(e.ResourceKey) is { } parsed && parsed.Name == r.Name) seen.Add(parsed.Host);
+                hosts.AddRange(seen);
+            }
+            foreach (var host in hosts)
+            {
+                var key = TaskBoard.Board.Resources.ResourceKeys.For(r.Name, r.Scope, host ?? "");
+                var holders = snapshot.Leases.Where(l => l.ResourceKey == key).Take(20)
+                    .Select(l => new ResourceHolderRowDto(l.WorkerName is null ? null : Cut(l.WorkerName, 100),
+                        l.CardTitle is null ? null : l.CardId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        l.CardTitle is null ? null : Cut(l.CardTitle, 200))).ToList();
+                var ext = snapshot.Externals.FirstOrDefault(e => e.ResourceKey == key);
+                rows.Add(new ResourceRowDto(key, Cut(TaskBoard.Board.Resources.ResourceMapping.Title(r.Name, accounts), 100), r.Scope, host is null ? null : Cut(host, 100),
+                    r.Capacity, snapshot.Leases.Count(l => l.ResourceKey == key), holders,
+                    ext is null ? null : new ResourceExternalDto(Cut(ext.Reason, 40), ext.Detail is null ? null : Cut(ext.Detail, 100))));
+            }
+        }
+        return rows;
     }
 
     private static WorkerCanDto Can(string json, DateTimeOffset? at)

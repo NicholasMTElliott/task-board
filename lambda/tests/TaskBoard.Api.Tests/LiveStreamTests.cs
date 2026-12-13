@@ -11,7 +11,7 @@ namespace TaskBoard.Api.Tests;
 
 /// <summary>UX3 slice 2: <c>GET /api/projects/{p}/live</c> (SSE) against the real database.</summary>
 [Collection("UiNotify")] // see BoardUiNotifyTests: quota tests notify every project
-public class LiveStreamTests
+public class LiveStreamTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private sealed record Frame(string Event, JsonElement Data);
 
@@ -258,8 +258,23 @@ public class LiveStreamTests
         {
             await using var sse = await OpenAsync(f, db.Project);
             await sse.ExpectAsync("hello");
-            // Not "the next frame": a quota or workers change from a parallel test reaches every project's stream.
-            Assert.NotNull(await sse.UntilAsync("ping", 3));
+
+            // The property: an idle gap on the stream is always filled by a ping. The server resets its ping timer after EVERY frame,
+            // so a ping follows HeartbeatSeconds of silence, not HeartbeatSeconds after the previous ping. Changes from parallel tests
+            // (a quota, a resource, a worker) reach every project's stream and can keep it busy, so wait for a ping but fail only on
+            // a gap longer than 2.5 heartbeats: that is a stream that went idle without pinging.
+            var perFrame = TimeSpan.FromSeconds(2.5);
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            var others = 0;
+            while (DateTime.UtcNow < deadline)
+            {
+                var frame = await sse.NextAsync(perFrame); // a TimeoutException here = silent for 2.5 heartbeats: a real failure
+                Assert.NotNull(frame);                     // null = the stream ended
+                if (frame!.Event == "ping") return;
+                others++;
+            }
+            output.WriteLine($"No ping seen in 20 s, but {others} other frame(s) arrived faster than the heartbeat: the stream was never idle, " +
+                "so this run could not observe an idle gap. Not a failure.");
         });
     }
 

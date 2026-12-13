@@ -314,32 +314,25 @@ V22 also adds `agent_run.rate_limit_events INT NOT NULL DEFAULT 0` (incremented 
 
 ---
 
-## Named-resource concurrency pool
+## Resource leases (concurrency caps)
 
-Multiple providers can share the same external resource and shouldn't all hammer it concurrently. The canonical case is several `docker-claude-qwen` candidates targeting the local llama.cpp server on `llm-net` — `local-llm`'s `llama-server` runs `--parallel 1`, so two concurrent Qwen-target candidates fight over the single slot, the second blocks for minutes waiting on the first, and the inactivity timer fires before any tokens stream back.
+Several providers can share one bottleneck and shouldn't all hit it at once: the Claude login, the Codex login, the local llama.cpp server on `llm-net` (`local-llm`'s `llama-server` runs `--parallel 1`, so two concurrent Qwen-target candidates fight over the single slot, the second blocks for minutes, and the inactivity timer fires before any tokens stream back), the GPU. Candidates run fully in parallel (see Concurrency model above), so these caps are what keeps the parallelism honest.
 
-**This is required, not optional, when more than one Qwen-target candidate is present in the same candidate slot.** Earlier versions of aiboard happened to mask the contention by serialising same-provider candidates, but candidates now run fully in parallel (see Concurrency model above), so explicit declaration is mandatory.
+A cap is a **lease in the database** (`resource_lease`, V46), so it holds across worker processes. Every executor call takes the leases its provider needs and gives them back when the call ends: a regular step, a gate, an optional reviewer, each candidate, the evaluator, the merge resolver and a step-loop attempt all go through the same wrapper (`ResourceLeasingExecutor`), so no call site takes leases itself. The lease wraps only the call, not the retry backoff or the git work around it, so a waiting candidate makes progress as soon as a sibling releases its slot.
 
-Declare resources with caps in the worker's `appsettings.json` (or `./.aiboard/appsettings.user.json`; the tracked `.aiboard/appsettings.json` refuses this key):
+Defaults: Claude 2, Codex 1 per login, `local-llm` 1, `gpu` 1 (the last two per host). Change them in the worker's own `appsettings.json` (or `./.aiboard/appsettings.user.json`; the tracked `.aiboard/appsettings.json` refuses the key):
 
 ```json
-"ResourcePool": {
-  "Pools": {
-    "local-llm": { "MaxConcurrent": 1 }
-  },
-  "ProviderResources": {
-    "docker-claude-qwen": ["local-llm"]
-  }
+"Resources": {
+  "Claude":   { "Capacity": 2 },
+  "Codex":    { "Capacity": 1 },
+  "LocalLlm": { "Capacity": 1 }
 }
 ```
 
-The pool acquires a slot on every declared resource for the calling provider before invoking the executor and releases on dispose. Resources are sorted alphabetically before acquisition so multiple providers with overlapping resource sets can't deadlock. Unknown resource names in a provider's list are filtered out with a warning at startup so config typos degrade gracefully.
+**Three candidates on one Claude login with a cap of 2.** Two run, the third waits for a sibling and then runs; the step finishes with all three results. Only a run's first call has a time limit (`Resources:WaitSeconds`, default 30): once any call of the run holds a slot, a waiting sibling waits until the run is cancelled, so a fan-out above the cap is slower, never aborted. The workflow audit warns when a slot has more same-login candidates than the cap.
 
-The pool is opt-in: an empty `ResourcePool` config (the default) registers a singleton with no pools, so every `AcquireAsync` returns a no-op lease — zero overhead for users who don't need it.
-
-**Wired at three call sites**: regular step / gate / optional reviewer (via `AgentRunner.ExecuteWithSessionAsync`), per-candidate retry attempts, and the evaluator. The lease wraps only the `executor.ExecuteAsync` call itself — not the retry backoff or post-step git operations — so a waiting candidate makes progress as soon as the previous one releases the resource.
-
-**Use it for**: shared local-LLM servers; per-provider rate-limit budgets you want to enforce conservatively (declare a `claude-cli-budget` resource with cap 2 if you want at most two concurrent Claude CLI calls regardless of which providers spawned them); host CPU caps on memory-heavy Docker workloads (declare `host-cpu` with cap N where N is sized for your machine).
+**The old `ResourcePool` section** still works as a deprecated alias (each pool becomes a resource of that name, bindings still apply) and logs a warning at startup. Move it to `Resources:*`. For the full description (waiting, the GPU's outside-use signal, the alias rules) see [Agent.md §10.3](../Agent.md).
 
 ---
 

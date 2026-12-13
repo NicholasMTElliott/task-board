@@ -5,6 +5,7 @@ using NSubstitute;
 using Npgsql;
 using TaskBoard.Board.Artifacts;
 using TaskBoard.Board.Events;
+using TaskBoard.Board.Resources;
 using TaskBoard.Board.Steps;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Configuration;
@@ -219,6 +220,97 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var note = Assert.Single((await ctx.Events.ListAsync(cardId, CancellationToken.None)).Where(e => e.Outcome == "substituted"));
         Assert.Equal("owner", note.Data["reason"]);
         Assert.Equal("docker-codex", note.Data["to"]);
+    }
+
+    private sealed class LeaseCounter(IAgentExecutor inner, NpgsqlDataSource ds, string resource, List<long> seen) : IAgentExecutor
+    {
+        public async Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            await using var cmd = ds.CreateCommand("SELECT count(*) FROM resource_lease WHERE resource_name = $1 AND expires_at_utc > now()");
+            cmd.Parameters.AddWithValue(resource);
+            seen.Add(Convert.ToInt64(await cmd.ExecuteScalarAsync(cancellationToken)));
+            return await inner.ExecuteAsync(context, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_AnAttempt_NowTakesTheClaudeLease_ItDidNotBefore()
+    {
+        // P4-4: the step loop called the executor directly and so sat outside the old in-process pool. The lease is taken inside
+        // the executor the resolver returns, so the main flow of workflow.steps.json is under the Claude cap.
+        var name = "t44-steploop-" + Guid.NewGuid().ToString("N")[..10];
+        var seen = new List<long>();
+        PgResourceStore? store = null;
+        var ctx = await TryCreateAsync(inner =>
+        {
+            store = new PgResourceStore(_ds!);
+            var timing = new ResourceLeaseTiming(TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(5));
+            var leases = new ResourceLeaseContext(store, new ResourceLeaseKeeper(store, timing, NullLogger<ResourceLeaseKeeper>.Instance), timing,
+                "steploop-test", "host-a", TimeSpan.FromSeconds(10), () => null, NullLogger.Instance, null, TimeSpan.FromMilliseconds(50));
+            return new ResourceLeasingExecutor(new LeaseCounter(inner, _ds!, name, seen), "docker-claude-cli", [name], leases);
+        });
+        if (ctx is null) return;
+        try
+        {
+            await store!.UpsertAsync([new ResourceDef(name, "custom", "global", 2, [], true)], "test", default);
+            var (cardId, _) = await ReadyCardAsync(ctx);
+
+            await GuardedRunAsync(ctx, cardId);
+
+            Assert.Equal([1L], seen); // one lease held while the attempt's agent ran
+            await using var cmd = _ds!.CreateCommand("SELECT count(*) FROM resource_lease WHERE resource_name = $1");
+            cmd.Parameters.AddWithValue(name);
+            Assert.Equal(0L, Convert.ToInt64(await cmd.ExecuteScalarAsync())); // and none left
+        }
+        finally
+        {
+            await using var del = _ds!.CreateCommand("DELETE FROM resource WHERE name = $1");
+            del.Parameters.AddWithValue(name);
+            await del.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_AFullCap_RequeuesTheAttempt_AndLeavesTheCardInSteps()
+    {
+        // The first lease cannot be had in the wait: the attempt is put back and the card stays where it is (no Error).
+        var name = "t44-steploop-" + Guid.NewGuid().ToString("N")[..10];
+        PgResourceStore? store = null;
+        var ctx = await TryCreateAsync(inner =>
+        {
+            store = new PgResourceStore(_ds!);
+            var timing = new ResourceLeaseTiming(TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(5));
+            var leases = new ResourceLeaseContext(store, new ResourceLeaseKeeper(store, timing, NullLogger<ResourceLeaseKeeper>.Instance), timing,
+                "steploop-test", "host-a", TimeSpan.FromMilliseconds(200), () => null, NullLogger.Instance, null, TimeSpan.FromMilliseconds(50));
+            return new ResourceLeasingExecutor(inner, "docker-claude-cli", [name], leases);
+        });
+        if (ctx is null) return;
+        try
+        {
+            await store!.UpsertAsync([new ResourceDef(name, "custom", "global", 1, [], true)], "test", default);
+            var (cardId, id) = await ReadyCardAsync(ctx);
+            // Someone else holds the only slot (their own live card claim).
+            var (otherId, _) = await ReadyCardAsync(ctx);
+            await using (var claim = _ds!.CreateCommand("UPDATE board_card SET claim_token = 'other', claim_expires_utc = now() + interval '5 minutes' WHERE card_id = $1"))
+            {
+                claim.Parameters.AddWithValue(long.Parse(otherId));
+                await claim.ExecuteNonQueryAsync();
+            }
+            Assert.True((await store.TryAcquireAsync([name], new LeaseOwner("steploop-test", long.Parse(otherId), "other", null, "host-a"),
+                TimeSpan.FromMinutes(5), default)).Acquired);
+
+            await Assert.ThrowsAsync<ResourceBusyException>(() => GuardedRunAsync(ctx, cardId));
+
+            var card = await ctx.Board.GetCardAsync(cardId, CancellationToken.None);
+            Assert.Equal("Steps", card.ColumnId);
+            Assert.Null(card.ClaimedUntil); // the claim was given back
+        }
+        finally
+        {
+            await using var del = _ds!.CreateCommand("DELETE FROM resource WHERE name = $1");
+            del.Parameters.AddWithValue(name);
+            await del.ExecuteNonQueryAsync();
+        }
     }
 
     private sealed class HeldGate : IQuotaGate

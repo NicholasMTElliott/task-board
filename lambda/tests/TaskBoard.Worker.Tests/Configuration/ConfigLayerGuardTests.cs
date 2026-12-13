@@ -39,6 +39,12 @@ public class ConfigLayerGuardTests : IDisposable
     [InlineData("""{"WorkflowConfigPath":"x.json"}""", "WorkflowConfigPath")]
     [InlineData("""{"ModelGateway":{"Url":"http://x"}}""", "ModelGateway:Url")]
     [InlineData("""{"DbBoard":{"Project":"p","Other":"x"}}""", "DbBoard:Other")]
+    // P4-4 (M4): a repository's agents must not be able to change the Claude cap, the GPU cap or the wait.
+    [InlineData("""{"Resources":{"Claude":{"Capacity":64}}}""", "Resources:Claude:Capacity")]
+    [InlineData("""{"Resources":{"Gpu":{"BusyUtilizationPercent":100}}}""", "Resources:Gpu:BusyUtilizationPercent")]
+    [InlineData("""{"Resources":{"WaitSeconds":1}}""", "Resources:WaitSeconds")]
+    [InlineData("""{"ResourcePool":{"Pools":{"local-llm":{"MaxConcurrent":64}}}}""", "ResourcePool:Pools:local-llm:MaxConcurrent")]
+    [InlineData("""{"Worker":{"Host":"other"}}""", "Worker:Host")]
     public void OtherKeys_AreRefused_NamingFileAndKey(string json, string key)
     {
         File.WriteAllText(Tracked, json);

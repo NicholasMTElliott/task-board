@@ -7,6 +7,9 @@ namespace TaskBoard.Board.Claims;
 /// <summary>What one worker process tells the registry about itself (display only; the claim lease decides who runs a card).</summary>
 public sealed record WorkerInfo(Guid WorkerId, string Project, string DisplayName, string Host, string Os, string Mode, string Version);
 
+/// <summary>A running worker as the API judges placement: where it runs and what it can run.</summary>
+public sealed record LiveWorker(string Host, TaskBoard.Board.Capabilities.WorkerCapabilities Caps);
+
 public static class WorkerStates
 {
     public const string Running = "running", Stopping = "stopping", Stopped = "stopped";
@@ -100,6 +103,23 @@ public class PgWorkers(NpgsqlDataSource db)
         while (await r.ReadAsync(ct)) list.Add(WorkerCapabilities.FromJson(r.GetString(0)));
         return list;
     }
+
+    /// <summary>The running workers of this project with their host and capabilities, in one read (P4-4): a card's first resource lease can only be taken on the host of a worker that can run it.</summary>
+    public virtual async Task<IReadOnlyList<LiveWorker>> LiveWorkersAsync(string project, int lostAfterSeconds, CancellationToken ct)
+    {
+        await using var cmd = db.CreateCommand(
+            """
+            SELECT host, capabilities::text FROM worker
+            WHERE project_id = $1 AND state = 'running' AND last_seen_utc >= now() - make_interval(secs => $2)
+            """);
+        cmd.Parameters.AddWithValue(project);
+        cmd.Parameters.AddWithValue((double)Math.Max(1, lostAfterSeconds));
+        var list = new List<LiveWorker>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add(new LiveWorker(r.GetString(0), WorkerCapabilities.FromJson(r.GetString(1))));
+        return list;
+    }
+
 
     public virtual async Task SetStateAsync(Guid workerId, string state, CancellationToken ct)
     {

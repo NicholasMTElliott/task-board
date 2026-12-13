@@ -23,6 +23,8 @@
     <ProjectReference Include="..\..\src\TaskBoard.Worker\TaskBoard.Worker.csproj" />
     <!-- AgentIsolationTests compares what the real CLI sends with the gateway's own allowlist (RequestPolicy). -->
     <ProjectReference Include="..\..\src\TaskBoard.ModelGateway\TaskBoard.ModelGateway.csproj" />
+    <!-- The P4-4 kill proof starts this as a second process. -->
+    <ProjectReference Include="..\TaskBoard.ResourceHolder\TaskBoard.ResourceHolder.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <!-- Versioned CLI stdout fixtures used by *ParserCorpusTests to pin parser

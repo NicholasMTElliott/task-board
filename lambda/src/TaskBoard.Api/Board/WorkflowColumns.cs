@@ -23,7 +23,10 @@ public sealed record WorkflowStateInfo(string Key, string Name, string Column, s
     // without the fallbacks a given worker set cannot run (H3).
     IReadOnlyList<TaskBoard.Board.Capabilities.Requirement>? Needs = null,
     TaskBoard.Board.Capabilities.CapabilityStateSpec? NeedSpec = null,
-    Func<Func<string?, IReadOnlyList<string>, bool>, TaskBoard.Board.Quota.QuotaStateSpec>? QuotaFor = null);
+    Func<Func<string?, IReadOnlyList<string>, bool>, TaskBoard.Board.Quota.QuotaStateSpec>? QuotaFor = null,
+    // P4-4: the providers the first executor call of the state may run on (the worker's ResourceSpecs.FirstCall, from the JSON), and
+    // the role of that call when it is one plain role (the one quota may move to a fallback), else null.
+    IReadOnlyList<string?>? FirstCall = null, string? FirstRole = null);
 
 /// <summary>The worker's <c>dependencyPolicy</c> (the parts the board shows). See <c>DependencyGuard</c>.</summary>
 public sealed record DependencyPolicyInfo(bool Enabled, IReadOnlyList<string> EnforcedStates, IReadOnlyList<string> SatisfiedColumns);
@@ -163,7 +166,7 @@ public sealed class WorkflowColumns
             var detached = s.Clone();
             states.Add(new WorkflowStateInfo(state.Name, stateName, name, gate, stepInfos, transitions,
                 QuotaSpec(stateName, gate, s, roles, mergeRole), NeedSpec(gate, s, roles).Compose(), NeedSpec(gate, s, roles),
-                canRun => QuotaSpec(stateName, gate, detached, roles, mergeRole, canRun)));
+                canRun => QuotaSpec(stateName, gate, detached, roles, mergeRole, canRun), FirstCall(gate, s, roles), FirstRole(gate, s)));
             if (columns.Any(x => x.Name == name)) continue;
             var order = s.TryGetProperty("pipelineOrder", out var o) && o.TryGetInt32(out var oi) ? oi : 0;
             columns.Add(new WorkflowColumn(name, gate, order));
@@ -311,6 +314,38 @@ public sealed class WorkflowColumns
         foreach (var opt in Items(state, "optionalSteps")) Role(Str(opt, "role"), withProvider: true, swappable: true);
         return new TaskBoard.Board.Capabilities.CapabilityStateSpec(capRoles, providers, StringList(state, "requires"),
             string.Equals(gate, "step_loop", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// The providers the first executor call of a state may run on (P4-4, M2): the candidates of its first slot, else the first step's
+    /// role. Empty for a state that calls no executor. A parity test keeps it equal to the worker's <c>ResourceSpecs.FirstCall</c>.
+    /// </summary>
+    /// <summary>The role of the first call when it is one plain role (no slots or candidates on the first step): the one quota can swap.</summary>
+    private static string? FirstRole(string gate, JsonElement state)
+    {
+        if (!string.Equals(gate, "agent_run", StringComparison.OrdinalIgnoreCase) && !string.Equals(gate, "step_loop", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!state.TryGetProperty("steps", out var steps) || steps.ValueKind != JsonValueKind.Array || steps.GetArrayLength() == 0) return null;
+        var step = steps[0];
+        if (step.TryGetProperty("slots", out var sl) && sl.ValueKind == JsonValueKind.Array && sl.GetArrayLength() > 0) return null;
+        if (step.TryGetProperty("candidates", out var cs) && cs.ValueKind == JsonValueKind.Array && cs.GetArrayLength() > 0) return null;
+        return step.TryGetProperty("role", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+    }
+
+    private static IReadOnlyList<string?> FirstCall(string gate, JsonElement state, Dictionary<string, QuotaRole> roles)
+    {
+        if (!string.Equals(gate, "agent_run", StringComparison.OrdinalIgnoreCase) && !string.Equals(gate, "step_loop", StringComparison.OrdinalIgnoreCase))
+            return [];
+        if (!state.TryGetProperty("steps", out var steps) || steps.ValueKind != JsonValueKind.Array || steps.GetArrayLength() == 0) return [];
+        var step = steps[0];
+        static string? Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static List<JsonElement> Items(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().ToList() : [];
+
+        var slots = Items(step, "slots");
+        var first = slots.Count > 0 ? Items(slots[0], "candidates") : Items(step, "candidates");
+        if (first.Count > 0) return first.Select(c => Str(c, "provider")).ToList();
+        return Str(step, "role") is { } role && roles.TryGetValue(role, out var r) ? [r.Provider] : [];
     }
 
     /// <summary>The column a transition moves to: the string itself, or the first <c>moveToColumn</c> of an action array.</summary>

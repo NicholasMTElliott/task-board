@@ -5,7 +5,7 @@ import { earlierNote, useNoteDraft, useQuestionDrafts } from "./drafts";
 import { GenericDecision } from "./GenericDecision";
 import { QuestionsDecision } from "./Questions";
 import { QuotaDecision } from "./Quota";
-import { WaitNote } from "./WaitNote";
+import { ResourceWaitNote, WaitNote } from "./WaitNote";
 import { dataOf, useResource, type Res } from "./resource";
 import { DirtyEditNotice, Sections, useDirtySections } from "./Sections";
 import { WebSources } from "./WebSources";
@@ -403,6 +403,10 @@ export function Ticket({ project, cardId, columns, user, queue, cards, focusHead
     if (!decision && card.wait?.reason === "capability" && lane === "queued") {
       // No running worker can run this card (P4-2): say which worker it needs. Nothing for the owner to decide.
       decision = <WaitNote wait={card.wait} project={project} />;
+    }
+    if (!decision && card.wait?.reason === "resource" && lane === "queued") {
+      // A full slot or a GPU in use outside the board (P4-4). Nothing for the owner to decide.
+      decision = <ResourceWaitNote wait={card.wait} project={project} />;
     }
     if (!decision && card.wait?.reason === "quota" && lane === "queued") {
       decision = (

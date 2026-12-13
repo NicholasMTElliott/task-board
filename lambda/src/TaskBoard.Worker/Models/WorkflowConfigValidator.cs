@@ -1010,14 +1010,43 @@ public static class WorkflowConfigValidator
     /// valid but might not be what the operator intended. Callers log these as
     /// warnings; they do not block startup.
     /// </summary>
-    public static List<string> Audit(WorkflowConfig config)
+    public static List<string> Audit(WorkflowConfig config, IReadOnlyDictionary<string, int>? resourceCapacityByProvider = null)
     {
         var warnings = new List<string>();
         AuditCrossProviderCandidateModels(config, warnings);
         AuditFinalSlotRetries(config, warnings);
         AuditExplicitReads(config, warnings);
         AuditQuota(config, warnings);
+        if (resourceCapacityByProvider is not null) AuditResourceFanOut(config, resourceCapacityByProvider, warnings);
         return warnings;
+    }
+
+    /// <summary>
+    /// P4-4 (H1): a slot with more candidates on one login (or the one local model) than its configured capacity still runs, but the
+    /// extra candidates wait for a sibling to finish. A note, so the cost in wall time is a choice and not a surprise.
+    /// </summary>
+    private static void AuditResourceFanOut(WorkflowConfig config, IReadOnlyDictionary<string, int> capacityByProvider, List<string> warnings)
+    {
+        foreach (var (stateId, state) in config.States)
+            foreach (var step in state.Steps ?? [])
+            {
+                var slots = step.GetEffectiveSlots();
+                for (var i = 0; i < slots.Count; i++)
+                {
+                    if (slots[i].Candidates is not { Count: > 1 } candidates) continue;
+                    // Providers that share one resource count together: both Claude keys are the same login.
+                    foreach (var group in candidates
+                                 .Where(c => capacityByProvider.ContainsKey(c.Provider))
+                                 .GroupBy(c => c.Provider.Contains("qwen", StringComparison.OrdinalIgnoreCase) ? "local model"
+                                     : c.Provider.Contains("codex", StringComparison.OrdinalIgnoreCase) ? "Codex" : "Claude"))
+                    {
+                        var capacity = capacityByProvider[group.First().Provider];
+                        if (group.Count() > capacity)
+                            warnings.Add($"State '{stateId}' step '{step.Name}' slot {i}: {group.Count()} {group.Key} candidates, capacity {capacity}: " +
+                                         $"the extra {(group.Count() - capacity == 1 ? "one waits" : "ones wait")} for a sibling to finish.");
+                    }
+                }
+            }
     }
 
     /// <summary>

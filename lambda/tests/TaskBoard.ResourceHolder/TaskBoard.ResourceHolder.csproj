@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Test tool for the P4-4 kill proof: a separate process that takes resource leases through the real store and keeps renewing
+       them, so a test can kill it (Kill(entireProcessTree)) and watch the leases run out. Not shipped; nothing references it but the
+       worker tests. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TaskBoard.Board\TaskBoard.Board.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -16,7 +16,7 @@ Phase 4 splits into stages that each ship alone. Four can be built and proven on
 | P4-1 | **Worker registry + heartbeats + Workers screen.** Workers register, heartbeat every 15 s, and show on a Workers page (host, capabilities, current card, last seen). A dead worker's claim is taken over within one lease; its leftover containers are reaped. | no | "kill a worker mid-step and the job resumes" |
 | P4-2 | **Capability matching.** Workflow roles and states declare `requires` (e.g. `gpu`, `docker`, `harness:codex`, `os:linux`, `ram>=16`); workers advertise capabilities from config plus probes; selection skips cards a worker can't run; the card says "waiting for a worker with …". | no | — |
 | P4-3 | **Quota out → Wait card + substitution policy.** A rate-limited harness marks a `harness_quota` row (reset time when the CLI gives one). Cards wait visibly ("Claude quota out, resets 14:00") with **Wait** / **Use <alternative>** (needs your OK, D-roadmap §4). Policy per role: `wait` (default), `ask`, `substitute`. | no | "quota out → Wait" card |
-| P4-4 | **Exclusive resources in the DB.** `ResourcePool` (in-process) becomes `resource_lease` rows claimed with the job (GPU, local-LLM slot). Coordinates across processes and machines. The GPU is shared with the owner's other sessions (ComfyUI, llama), so the GPU lease also honours an external "GPU busy" signal. | no (one GPU here) | — |
+| P4-4 | **Exclusive resources in the DB** (built, D27: slices 1, 2 and 4 of its plan; the selection gate and the web part wait for P4-2). `ResourcePool` (in-process) becomes `resource_lease` rows claimed with the job (GPU, local-LLM slot). Coordinates across processes and machines. The GPU is shared with the owner's other sessions (ComfyUI, llama), so the GPU lease also honours an external "GPU busy" signal. | no (one GPU here) | — |
 | P4-5 | **Laptop worker.** Install and config for a second machine: no logins, no coding agents; capabilities `gpu`, `godot`; reaches the board API through the tunnel with its own Access service token (not a browser login). | yes | — |
 | P4-6 | **GPU broker capabilities.** Typed actions (`godot.capture`, `godot.framerate`) run pinned scripts on a clean export of the commit; artifacts go back as step evidence. | yes | "a whitehole frame-rate run on the laptop" |
 
@@ -110,8 +110,8 @@ Tiers, standing rules, notifications and review-queue backpressure come after P4
 
 ## Owner decisions (please answer in the morning)
 
-1. **Order:** P4-1a → P4-3 → P4-1b → P4-2 → P4-4 → laptop stages (recommended), or quota first?
-2. **Lease length** (P4-1b):
+1. **Order:** P4-1a → P4-3 → P4-1b (dropped, D27) → P4-2 → P4-4 → laptop stages (recommended), or quota first?
+2. **Lease length** (P4-1b). **Decided 2026-12-13 (D27): keep 2 minutes; P4-1b is dropped.** The options as asked:
    - 60 s lease (recommended): a dead worker's card resumes within about 60 s; a run survives a 45 s DB outage.
    - Keep 2 min: about 2 min to resume; a run survives about 105 s of DB outage.
    - `board.ps1 up` restarts are the usual outage.

@@ -24,7 +24,20 @@ export type QuotaWait = {
  * "gpu", "harness:codex", "ram>=16" or an owner tag); `workers`: how many are running. Never asks the owner anything.
  */
 export type CapabilityWait = { reason: "capability"; missing: string[]; workers: number; needsOwner: false };
-export type Wait = QuotaWait | CapabilityWait;
+/**
+ * A Claude, Codex or local-model slot is full, or the GPU is in use outside the board (P4-4). `held` of `capacity` slots are
+ * taken; `heldBy` names up to three cards of this project, `otherHolders` counts the rest (other projects' are never named).
+ * Names and reasons are plain text. Never asks the owner anything.
+ */
+export type ResourceWait = {
+  reason: "resource"; needsOwner: false;
+  resource: {
+    resource: string; display: string; held: number; capacity: number; external: boolean;
+    externalReason: string | null; externalDetail: string | null;
+    heldBy: { cardId: string; title: string }[]; otherHolders: number;
+  };
+};
+export type Wait = QuotaWait | CapabilityWait | ResourceWait;
 export type QuotaChoice = "wait" | "substitute" | "try_now";
 export type CardSummary = {
   id: string;
@@ -169,7 +182,17 @@ export type WorkerCan = {
   /** When the set last changed. */
   at: string | null;
 };
-export type WorkersInfo = { lostAfterSeconds: number; workers: Worker[] };
+/**
+ * A shared resource (P4-4): the Claude or Codex login (counted across every project and worker), or the local model or the GPU
+ * (counted per machine, one row per machine, `host` set). `holders` name a worker and a card of this project when known; a slot
+ * held by another project shows no card. `external`: something outside the board is using it. All text is plain.
+ */
+export type ResourceRow = {
+  id: string; name: string; scope: "global" | "host"; host: string | null; capacity: number; held: number;
+  holders: { worker: string | null; cardId: string | null; cardTitle: string | null }[];
+  external: { reason: string; detail: string | null } | null;
+};
+export type WorkersInfo = { lostAfterSeconds: number; workers: Worker[]; resources?: ResourceRow[] | null };
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {

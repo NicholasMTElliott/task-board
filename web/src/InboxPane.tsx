@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import "./split.css";
 import type { CardSummary, Column } from "./api";
-import { askFor, capabilityPhrase, elapsed, laneOf, questionLine, rankReason, stageName, waited } from "./board";
+import { askFor, capabilityPhrase, elapsed, laneOf, questionLine, rankReason, resourcePhrase, stageName, waited } from "./board";
 import { useMinuteClock } from "./useMinuteClock";
 
 // The inbox beside an open decision on a wide screen (UX3 slice 5): "Needs you" in the order Home ranks it, then the
@@ -115,7 +115,9 @@ export function InboxPane({ project, columns, cards, queue, openId }: InboxPaneP
                     <span className="pane-meta">
                       {c.wait?.reason === "capability"
                         ? `${stageName(c.column)} · ${capabilityPhrase(c.wait)}`
-                        : `${stageName(c.column)} ${c.wait ? `waiting for ${c.wait.provider} quota` : "queued"}`}
+                        : c.wait?.reason === "resource"
+                          ? `${stageName(c.column)} · ${resourcePhrase(c.wait)}`
+                          : `${stageName(c.column)} ${c.wait?.reason === "quota" ? `waiting for ${c.wait.provider} quota` : "queued"}`}
                     </span>
                   </a>
                 </li>

@@ -158,6 +158,13 @@ public sealed partial class StepLoopRunner(
             if (attemptId is { } a) await steps.RequeueAsync(a, "Rate limited. Will retry when quota returns.", CancellationToken.None);
             throw;
         }
+        catch (ResourceBusyException busy)
+        {
+            // P4-4: every slot of the Claude login (or the local model) is in use. The attempt is requeued; the poller defers the card.
+            logger.LogInformation("Card {CardId}: step {Label} waits for a free resource. {Message}", cardId, current.Label, busy.Message);
+            if (attemptId is { } a) await steps.RequeueAsync(a, "Waiting for a free agent slot. Will retry.", CancellationToken.None);
+            throw;
+        }
         catch (AgentEnvironmentUnavailableException ex)
         {
             // Like a rate limit: the card stays, the attempt is requeued, the poller backs off.

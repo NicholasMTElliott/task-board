@@ -277,6 +277,20 @@ public class CapabilityTests
     }
 
     [Fact]
+    public async Task OnlyARealDockerWorker_AdvertisesThatItTakesResourceLeases()
+    {
+        // P4-4: the board judges a card's resource wait by this flag, so a stub worker (which takes no lease) never makes a card wait.
+        var real = await Probe(Docker(up: true, missingImages: [], networks: "{\"aiboard-agents\":{}}")).ProbeAsync(default);
+        Assert.Contains("resource-leases", real.FlagList);
+        var down = await Probe(Docker(up: false, missingImages: [], networks: "{}")).ProbeAsync(default);
+        Assert.Contains("resource-leases", down.FlagList); // it takes leases whenever it runs real agents, even while Docker is briefly down
+
+        var stub = await new CapabilityProbe(dockerMode: false, new HashSet<string> { "docker-claude-cli" }, new HarnessImages("c", "x", "q"),
+            new WorkerCapabilityOptions(), new FakeGpu(null), NullLogger<CapabilityProbe>.Instance).ProbeAsync(default);
+        Assert.DoesNotContain("resource-leases", stub.FlagList);
+    }
+
+    [Fact]
     public async Task DeclaredQwen_StillNeedsTheProxyOnTheLocalModelNetwork()
     {
         var options = new WorkerCapabilityOptions { Harnesses = ["qwen", "claude"] };

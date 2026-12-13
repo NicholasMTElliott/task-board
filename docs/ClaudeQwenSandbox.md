@@ -162,16 +162,15 @@ The evaluator picks a winner per run; per-(role, provider) win rate, average qua
 
 See [docs/CandidateEvaluation.md](CandidateEvaluation.md) for the full mechanics.
 
-**A note on shared local LLM capacity**: candidate execution is fully parallel for all providers via one `Task.WhenAll`. Because several `docker-claude-qwen` candidates can target the same `llama-server`, protect that backend with the named-resource pool instead of relying on provider ordering:
+**A note on shared local LLM capacity**: candidate execution is fully parallel for all providers via one `Task.WhenAll`. Because several `docker-claude-qwen` candidates can target the same `llama-server`, protect that backend with the `local-llm` resource instead of relying on provider ordering. A workflow that uses `docker-claude-qwen` gets it with capacity 1 per host and no config; the cap is a database lease, so it also holds across worker processes. Set another capacity only if your server runs more slots:
 
 ```json
-"ResourcePool": {
-  "Pools": { "local-llm": { "MaxConcurrent": 1 } },
-  "ProviderResources": {
-    "docker-claude-qwen": ["local-llm"]
-  }
+"Resources": {
+  "LocalLlm": { "Capacity": 1 }
 }
 ```
+
+(The old `ResourcePool` section with a `local-llm` pool still works, with a deprecation warning. Move it to `Resources:LocalLlm:Capacity`; having both is a startup error.) When the GPU is busy with something outside the board (an owner hold file, or the read-only `nvidia-smi` sample), a new `local-llm` lease waits too. See [Agent.md §10.3](../Agent.md).
 
 ---
 
@@ -186,7 +185,7 @@ See [docs/CandidateEvaluation.md](CandidateEvaluation.md) for the full mechanics
 
 ## 6. Known limitations
 
-- **Single-slot server.** `local-llm`'s `llama-server` runs with `--parallel 1`. Candidate execution still starts all candidates in parallel; configure `ResourcePool` with `local-llm` / `MaxConcurrent: 1` to serialize only the shared backend calls. Orchestrator polling runs one card at a time.
+- **Single-slot server.** `local-llm`'s `llama-server` runs with `--parallel 1`. Candidate execution still starts all candidates in parallel; the `local-llm` resource (capacity 1 per host, `Resources:LocalLlm:Capacity`) serializes only the shared backend calls. Orchestrator polling runs one card at a time.
 - **128K context ceiling.** llama.cpp is configured for 128K. Oversized prompts fail at the server boundary (stderr hint category `Model`).
 - **Claude CLI version drift.** The CLI evolves; flag changes between versions are caught by stderr-signature category `VersionDrift`. If you see this, the CLI image needs rebuilding against the same Claude CLI version your real-Anthropic `docker-claude-cli` runs on, so the two stay aligned.
 - **No session reuse (yet).** The real-Anthropic `docker-claude-cli` supports `IAgentExecutorSession` for multi-step container reuse; this Qwen-target variant does not. Each step spawns a new container. Reasonable for the candidate-evaluation use case (each candidate uses a different worktree mount anyway), but if you route this executor to non-candidate workflow roles you'll pay a fresh container startup per step. Add it if the latency matters.

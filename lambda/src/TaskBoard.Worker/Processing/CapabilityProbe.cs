@@ -113,6 +113,10 @@ public sealed class CapabilityProbe(
             else logger.LogWarning("Ignoring Worker:Capabilities:Tags entry '{Tag}': {Problem}", tag, problem ?? "numbers are probed, not declared");
         }
 
+        // A real Docker worker takes resource leases (P4-4), so a full slot can hold a card from it. The stub above does not advertise this:
+        // it takes no leases, and a card it can run is never held by a full cap.
+        flags.Add(TaskBoard.Board.Resources.ResourceMapping.LeasesFlag);
+
         if (await DockerUpAsync(ct))
         {
             flags.Add("docker");

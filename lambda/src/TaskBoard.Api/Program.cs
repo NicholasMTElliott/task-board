@@ -39,6 +39,7 @@ builder.Services.AddSingleton<TaskBoard.Board.Steps.PgStepStore>();
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgWorkers>(); // P4-2: the live workers' capabilities, for "waiting for a worker with ..."
+builder.Services.AddSingleton<TaskBoard.Board.Resources.PgResourceReader>(); // P4-4: the resource leases, for "waiting for a free Claude slot" and the Workers screen
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
 builder.Services.AddSingleton<TaskBoard.Board.Questions.PgQuestionStore>();
 builder.Services.AddSingleton(new TaskBoard.Board.Artifacts.FileArtifactStore(

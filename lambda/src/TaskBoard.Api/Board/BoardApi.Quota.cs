@@ -14,7 +14,16 @@ namespace TaskBoard.Api.Board;
 public sealed record WaitDto(string Reason, string Family, string Provider, DateTimeOffset? ResetsAt, DateTimeOffset? NextTryAt,
     string? LimitType, string Policy, bool NeedsOwner, bool CanSubstitute, string? SubstituteProvider, string? Decided, string Episode,
     // P4-2 (reason "capability"): what the closest live worker still lacks, as the requirement texts, and how many workers run.
-    IReadOnlyList<string>? Missing = null, int Workers = 0);
+    IReadOnlyList<string>? Missing = null, int Workers = 0,
+    // P4-4 (reason "resource"): which slot is full, who holds it, whether something outside the board is using it.
+    ResourceWaitDto? Resource = null);
+
+/// <summary>A full Claude/Codex/local-model slot, or a GPU in use outside the board. <c>HeldBy</c>: up to three cards of THIS project;
+/// <c>OtherHolders</c> counts the rest (other projects' holders are never named). Text is plain; the page never links it anywhere but the card.</summary>
+public sealed record ResourceWaitDto(string Resource, string Display, int Held, int Capacity, bool External, string? ExternalReason,
+    string? ExternalDetail, IReadOnlyList<ResourceHolderDto> HeldBy, int OtherHolders);
+
+public sealed record ResourceHolderDto(string CardId, string Title);
 
 /// <summary><c>Choice</c>: wait | substitute | try_now. <c>Episode</c>: the <c>wait.episode</c> the owner was looking at.</summary>
 public sealed record QuotaDecisionBody(string Choice, string Episode);
@@ -49,12 +58,13 @@ public static partial class BoardApi
     /// live worker with unknown capabilities (an older build) counts as able.
     /// </summary>
     internal static async Task<IReadOnlyDictionary<string, WaitDto>> WaitsAsync(
-        TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions,
+        TaskBoard.Board.Claims.PgWorkers workers, IOptions<WorkersOptions> workerOptions, TaskBoard.Board.Resources.PgResourceReader? resources,
         PgHarnessQuota store, PgQuotaDecisions decisions, QuotaAccounts accounts, WorkflowColumns wf, string project,
         IEnumerable<BoardCard> cards, CancellationToken ct, bool capability = true)
     {
         var result = new Dictionary<string, WaitDto>(StringComparer.Ordinal);
-        var live = await workers.LiveCapabilitiesAsync(project, workerOptions.Value.LostAfterSeconds, ct);
+        var liveWorkers = await workers.LiveWorkersAsync(project, workerOptions.Value.LostAfterSeconds, ct);
+        var live = liveWorkers.Select(w => w.Caps).ToList();
 
         // Primaries decide the hold; fallback families are loaded too so a fallback whose account is out is never offered or used.
         var families = wf.States.Where(s => s.Quota is not null).SelectMany(s => s.Quota!.Roles)
@@ -62,6 +72,15 @@ public static partial class BoardApi
             .Distinct(StringComparer.Ordinal).ToList();
         var snapshot = families.Count == 0 ? QuotaSnapshot.Empty : await store.LoadAsync(families, accounts, ct);
         var latest = snapshot.IsEmpty ? new Dictionary<string, QuotaDecisionView>() : await decisions.LoadLatestAsync(project, null, ct);
+
+        // The slots, read once (P4-4); only when a worker is running and some state calls an executor.
+        ResourceContext? resourceCtx = null;
+        if (resources is not null && live.Count > 0 && wf.States.Any(s => s.FirstCall is { Count: > 0 }))
+        {
+            var rsnap = await resources.LoadAsync(project, ct);
+            if (!rsnap.IsEmpty)
+                resourceCtx = new ResourceContext(rsnap);
+        }
 
         foreach (var card in cards)
         {
@@ -81,8 +100,8 @@ public static partial class BoardApi
             }
 
             // Judge every live worker alone.
-            var judged = new List<(WorkerCapabilities Caps, IReadOnlyList<Requirement> Missing, WaitDto? Quota, bool CanSubstitute)>();
-            foreach (var w in live)
+            var judged = new List<(string Host, WorkerCapabilities Caps, IReadOnlyList<Requirement> Missing, WaitDto? Quota, bool CanSubstitute)>();
+            foreach (var (host, w) in liveWorkers)
             {
                 IReadOnlyList<Requirement> needs = state.Needs ?? [];
                 QuotaStateSpec? spec = state.Quota;
@@ -98,11 +117,17 @@ public static partial class BoardApi
                 // needs)? Never a mix of one worker's primary with another's fallback.
                 var canSubstitute = quota is { CanSubstitute: true }
                     && (w.IsUnknown || SubstituteNeeds(state, w, snapshot, entered) is { } sub && CapabilityMatch.Missing(sub, w).Count == 0);
-                judged.Add((w, missing, quota, canSubstitute));
+                judged.Add((host, w, missing, quota, canSubstitute));
             }
 
-            // Some worker can run it now: no wait (a chosen substitution still shows, as before).
-            if (judged.Any(j => j.Missing.Count == 0 && j.Quota is null)) continue;
+            // Some worker can run it now: no capability or quota wait (a chosen substitution still shows, as before). Last in order
+            // comes a resource wait (P4-4): the slot its first call needs, on the provider quota would swap in, is full.
+            if (judged.Any(j => j.Missing.Count == 0 && j.Quota is null))
+            {
+                if (resourceCtx is not null && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0 && j.Quota is null).Select(j => (j.Host, TakesLeases(j.Caps))).ToList()) is { } byResource)
+                    result[card.Id] = byResource;
+                continue;
+            }
 
             // Held by quota: the workers that could run it (or run it substituted). Prefer the view that offers the alternative, and
             // offer it only when some single worker can carry it out.
@@ -125,8 +150,54 @@ public static partial class BoardApi
                         Missing: smallest.Select(m => m.ToString()).ToList(), Workers: live.Count);
                 }
             }
+
+            if (!result.ContainsKey(card.Id) && resourceCtx is not null
+                && ResourceWaitFor(resourceCtx, state, card, snapshot, decision, entered, accounts, judged.Where(j => j.Missing.Count == 0).Select(j => (j.Host, TakesLeases(j.Caps))).ToList()) is { } byResource2)
+                result[card.Id] = byResource2;
         }
         return result;
+    }
+
+    private sealed record ResourceContext(TaskBoard.Board.Resources.ResourceSnapshot Snapshot);
+
+    /// <summary>Whether a worker advertises that it takes resource leases (P4-4). Unknown capabilities (an older build) do not.</summary>
+    private static bool TakesLeases(WorkerCapabilities caps) => caps.FlagList.Contains(TaskBoard.Board.Resources.ResourceMapping.LeasesFlag);
+
+    /// <summary>
+    /// The resource wait of one card (P4-4), by the rule the worker's gate uses: only the first executor call of the card's state
+    /// counts, on the provider quota would put there (the fallback of a role that is swapped this pickup), and the card waits only
+    /// when it could not start on ANY host of a worker that can run it (it passed the capability and quota checks for this card), and only when every such worker takes leases. Holders are named only within this project.
+    /// </summary>
+    private static WaitDto? ResourceWaitFor(ResourceContext ctx, WorkflowStateInfo state, BoardCard card, QuotaSnapshot quota,
+        QuotaDecisionView? decision, DateTime entered, QuotaAccounts accounts, IReadOnlyList<(string Host, bool Leases)> candidates)
+    {
+        if (state.GateType is not ("agent_run" or "step_loop") || state.FirstCall is not { Count: > 0 } first) return null;
+        if (state.FirstRole is { } role && state.Quota is not null && !quota.IsEmpty
+            && QuotaGate.Swaps(state.Quota, quota, decision, entered).TryGetValue(role, out var swap))
+            first = [swap.FallbackProvider]; // the role runs on its fallback this pickup: that provider's slot is the one that matters
+
+        TaskBoard.Board.Resources.ResourceBlock? shown = null;
+        string? shownHost = null;
+        // A worker that takes no leases (the stub, an older build) starts the card whatever the slots hold: then nothing is waiting.
+        if (candidates.Any(c => !c.Leases)) return null;
+        foreach (var host in candidates.Count == 0 ? [""] : candidates.Select(c => c.Host).Distinct().ToList())
+        {
+            var block = TaskBoard.Board.Resources.ResourceWait.Evaluate(first, p => TaskBoard.Board.Resources.ResourceMapping.For(p, accounts), ctx.Snapshot.UsageFor(host));
+            if (block is null) return null; // some worker could start it
+            shown ??= block;
+            shownHost ??= host;
+        }
+        if (shown is null) return null;
+
+        var holders = ctx.Snapshot.Holders(shown.Resource, shownHost ?? "");
+        var named = holders.Where(h => h.CardTitle is not null).Take(3)
+            .Select(h => new ResourceHolderDto(h.CardId.ToString(System.Globalization.CultureInfo.InvariantCulture), Plain(h.CardTitle!, keepLines: false)))
+            .ToList();
+        var info = new ResourceWaitDto(shown.Resource, TaskBoard.Board.Resources.ResourceMapping.Display(shown.Resource, accounts), shown.Held, shown.Capacity,
+            shown.External, shown.ExternalReason is null ? null : Plain(shown.ExternalReason, keepLines: false),
+            shown.ExternalDetail is null ? null : Plain(shown.ExternalDetail, keepLines: false), named, Math.Max(0, holders.Count - named.Count));
+        return new WaitDto("resource", "", "", null, null, null, QuotaPolicy.Wait, NeedsOwner: false, CanSubstitute: false,
+            SubstituteProvider: null, Decided: null, Episode: "", Resource: info);
     }
 
     /// <summary>
@@ -192,7 +263,7 @@ public static partial class BoardApi
             if (working) return Results.Conflict(new { error = WorkingMessage });
 
             var card = new BoardCard(id, "", "", column, ColumnEnteredAt: new DateTimeOffset(entered));
-            var waits = await WaitsAsync(workers, workerOptions, store, decisions, accounts, wf, project, [card], ct, capability: false);
+            var waits = await WaitsAsync(workers, workerOptions, null, store, decisions, accounts, wf, project, [card], ct, capability: false);
             if (!waits.TryGetValue(id, out var wait) || wait.Reason != "quota"
                 || !DateTime.TryParse(req.Episode, null, System.Globalization.DateTimeStyles.RoundtripKind, out var episode)
                 || Math.Abs((episode.ToUniversalTime() - EpisodeOf(wait)).Ticks) >= 10)
