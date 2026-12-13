@@ -113,8 +113,8 @@ test.describe("Workers screen: shared slots", () => {
     await seed.resource(CLAUDE, 2);
     await seed.resource("gpu", 1, "host");
     const card = await seed.card("Design the greeter", "Ready for Design");
-    await seed.lease(CLAUDE, card, { worker });
-    await seed.lease(CLAUDE, "999999", { project: "another-project", worker: other });
+    await seed.lease(CLAUDE, card, { worker: other }); // the long worker name is shown (same project)
+    await seed.lease(CLAUDE, "999999", { project: "another-project", worker }); // another project's holder: counted, never named
     await seed.lease("gpu", card, { worker, host: "BUILD-PC" });
     await seed.outside("gpu", "BUILD-PC", "hold-file", "rendering the trailer");
 
@@ -126,6 +126,7 @@ test.describe("Workers screen: shared slots", () => {
     await expect(claude.getByRole("link")).toHaveText(`#${card} Design the greeter`);
     await expect(claude).toContainText("a card of another project");
     await expect(claude).not.toContainText("999999"); // another project's card is never named
+    await expect(claude).not.toContainText("Build PC"); // nor the worker that holds it
     await expect(claude).toContainText("w".repeat(100)); // the long worker name is cut, not overflowing
     await expect(claude).not.toContainText("w".repeat(101));
 

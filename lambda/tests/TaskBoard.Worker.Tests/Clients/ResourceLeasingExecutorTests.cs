@@ -309,7 +309,7 @@ public class ResourceLeasingExecutorTests
         var run = rig.Wrap(probe, "r").ExecuteAsync(Call(card), CancellationToken.None);
         await Task.Delay(150);
         Assert.Equal(0, probe.Calls);
-        await rig.Store.ReleaseAsync(holder.LeaseIds, default);
+        await rig.Store.ReleaseAsync(holder.Leases, default);
 
         await run.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, probe.Calls);

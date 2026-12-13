@@ -61,31 +61,31 @@ internal sealed class FakeResourceStore : IResourceStore
                 if (held >= cap)
                     return Task.FromResult(AcquireResult.Full(new ResourceBlock(name, held, cap, false, null, null)));
             }
-            var ids = new List<Guid>();
+            var ids = new List<LeaseHandle>();
             foreach (var name in names)
             {
                 var id = Guid.NewGuid();
                 _leases[id] = name;
-                ids.Add(id);
+                ids.Add(new LeaseHandle(id, "fake"));
                 Events.Enqueue("acquire:" + name);
             }
             return Task.FromResult(AcquireResult.Taken(ids));
         }
     }
 
-    public Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<Guid> leaseIds, TimeSpan ttl, CancellationToken ct)
+    public Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<LeaseHandle> leases, TimeSpan ttl, CancellationToken ct)
     {
         Interlocked.Increment(ref RenewCalls);
         if (RenewThrows) throw new InvalidOperationException("renew failed");
         if (RenewReturnsNothing) return Task.FromResult<IReadOnlyList<Guid>>([]);
-        lock (_gate) return Task.FromResult<IReadOnlyList<Guid>>(leaseIds.Where(_leases.ContainsKey).ToList());
+        lock (_gate) return Task.FromResult<IReadOnlyList<Guid>>(leases.Select(l => l.Id).Where(_leases.ContainsKey).ToList());
     }
 
-    public Task ReleaseAsync(IReadOnlyList<Guid> leaseIds, CancellationToken ct)
+    public Task ReleaseAsync(IReadOnlyList<LeaseHandle> leases, CancellationToken ct)
     {
         if (ReleaseThrows) throw new InvalidOperationException("release failed");
         lock (_gate)
-            foreach (var id in leaseIds)
+            foreach (var id in leases.Select(l => l.Id))
                 if (_leases.Remove(id, out var name)) Events.Enqueue("release:" + name);
         return Task.CompletedTask;
     }
@@ -104,7 +104,7 @@ internal sealed class FakeResourceStore : IResourceStore
     public ConcurrentQueue<string> ExternalLog { get; } = new();
 
     // The fake counts every resource name once, whatever the host: a key "name@host" blocks "name".
-    private static string NameOfKey(string key) => key.Contains('@') ? key[..key.IndexOf('@')] : key;
+    private static string NameOfKey(string key) => ResourceKeys.TryParseHost(key) is { } h ? h.Name : key.StartsWith("g|", StringComparison.Ordinal) ? key[2..] : key;
 
     public Task SetExternalAsync(string resourceKey, TimeSpan duration, string reason, string? detail, string updatedBy, CancellationToken ct)
     {

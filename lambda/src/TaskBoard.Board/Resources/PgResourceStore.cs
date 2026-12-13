@@ -144,14 +144,15 @@ public sealed class PgResourceStore(NpgsqlDataSource db) : IResourceStore
         }
 
         // 4. All free: one lease per resource.
-        var ids = new List<Guid>(wanted.Count);
+        var holder = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)); // this acquisition's credential
+        var leases = new List<LeaseHandle>(wanted.Count);
         foreach (var name in wanted)
         {
             var id = Guid.NewGuid();
             await using var ins = new NpgsqlCommand(
                 """
-                INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, worker_id, host, expires_at_utc)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + $9)
+                INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, holder, worker_id, host, expires_at_utc)
+                VALUES ($1, $2, $3, $4, $5, $6, $10, $7, $8, clock_timestamp() + $9)
                 """, conn, tx);
             ins.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = id });
             ins.Parameters.AddWithValue(keys[name]);
@@ -162,11 +163,12 @@ public sealed class PgResourceStore(NpgsqlDataSource db) : IResourceStore
             ins.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = owner.WorkerId is { } w ? w : DBNull.Value });
             ins.Parameters.AddWithValue(owner.Host);
             ins.Parameters.AddWithValue(ttl);
+            ins.Parameters.AddWithValue(holder);
             await ins.ExecuteNonQueryAsync(ct);
-            ids.Add(id);
+            leases.Add(new LeaseHandle(id, holder));
         }
         await tx.CommitAsync(ct);
-        return AcquireResult.Taken(ids);
+        return AcquireResult.Taken(leases);
     }
 
     private static async Task<int> CountAsync(NpgsqlConnection conn, NpgsqlTransaction tx, string key, CancellationToken ct)
@@ -177,16 +179,22 @@ public sealed class PgResourceStore(NpgsqlDataSource db) : IResourceStore
         return (int)(long)(await cmd.ExecuteScalarAsync(ct))!;
     }
 
-    public async Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<Guid> leaseIds, TimeSpan ttl, CancellationToken ct)
+    public async Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<LeaseHandle> leases, TimeSpan ttl, CancellationToken ct)
     {
-        if (leaseIds.Count == 0) return [];
+        if (leases.Count == 0) return [];
+        // The holder must match, the lease must still be live, and the card must still hold the claim the lease was taken under
+        // (a plain read of board_card: no row lock, so renewing never waits behind a decision and never takes the card's lock).
         await using var cmd = db.CreateCommand(
             """
-            UPDATE resource_lease SET expires_at_utc = clock_timestamp() + $2
-            WHERE lease_id = ANY($1) AND expires_at_utc > clock_timestamp()
-            RETURNING lease_id
+            UPDATE resource_lease l SET expires_at_utc = clock_timestamp() + $3
+            FROM unnest($1::uuid[], $2::text[]) AS h(lease_id, holder)
+            WHERE l.lease_id = h.lease_id AND l.holder = h.holder AND l.expires_at_utc > clock_timestamp()
+              AND EXISTS (SELECT 1 FROM board_card c WHERE c.card_id = l.card_id AND c.claim_token = l.claim_token
+                          AND c.claim_expires_utc > clock_timestamp())
+            RETURNING l.lease_id
             """);
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, Value = leaseIds.ToArray() });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, Value = leases.Select(l => l.Id).ToArray() });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = leases.Select(l => l.Holder).ToArray() });
         cmd.Parameters.AddWithValue(ttl);
         var renewed = new List<Guid>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
@@ -194,11 +202,17 @@ public sealed class PgResourceStore(NpgsqlDataSource db) : IResourceStore
         return renewed;
     }
 
-    public async Task ReleaseAsync(IReadOnlyList<Guid> leaseIds, CancellationToken ct)
+    public async Task ReleaseAsync(IReadOnlyList<LeaseHandle> leases, CancellationToken ct)
     {
-        if (leaseIds.Count == 0) return;
-        await using var cmd = db.CreateCommand("DELETE FROM resource_lease WHERE lease_id = ANY($1)");
-        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, Value = leaseIds.ToArray() });
+        if (leases.Count == 0) return;
+        // Needs only the holder: freeing a slot must still work after the card's claim has run out.
+        await using var cmd = db.CreateCommand(
+            """
+            DELETE FROM resource_lease l USING unnest($1::uuid[], $2::text[]) AS h(lease_id, holder)
+            WHERE l.lease_id = h.lease_id AND l.holder = h.holder
+            """);
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, Value = leases.Select(l => l.Id).ToArray() });
+        cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, Value = leases.Select(l => l.Holder).ToArray() });
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -209,12 +223,12 @@ public sealed class PgResourceStore(NpgsqlDataSource db) : IResourceStore
             """
             SELECT r.name, r.kind, r.scope, r.capacity,
                    (SELECT count(*) FROM resource_lease l
-                     WHERE l.resource_key = CASE WHEN r.scope = 'host' THEN r.name || '@' || $2 ELSE r.name END
+                     WHERE l.resource_key = CASE WHEN r.scope = 'host' THEN 'h|' || octet_length(r.name) || '|' || r.name || '|' || $2 ELSE 'g|' || r.name END
                        AND l.expires_at_utc > clock_timestamp()) AS held,
                    e.reason, e.detail
             FROM resource r
             LEFT JOIN resource_external e
-              ON e.resource_key = CASE WHEN r.scope = 'host' THEN r.name || '@' || $2 ELSE r.name END
+              ON e.resource_key = CASE WHEN r.scope = 'host' THEN 'h|' || octet_length(r.name) || '|' || r.name || '|' || $2 ELSE 'g|' || r.name END
              AND e.until_utc > clock_timestamp()
             WHERE r.name = ANY($1)
             ORDER BY r.name

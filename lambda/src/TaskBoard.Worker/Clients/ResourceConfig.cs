@@ -40,7 +40,14 @@ public static class ResourceConfig
     /// <summary>The provider that needs the local model.</summary>
     public const string QwenProvider = "docker-claude-qwen";
 
-    /// <summary>The host name used in <c>name@host</c> lease keys: <c>Worker:Host</c>, else the machine name.</summary>
+    /// <summary>
+    /// Whether this process takes resource leases at all (M5): only an agent or polling process running a REAL Docker executor. The
+    /// stub executor takes none and is never held by them, so a development worker cannot use up or wait on the real slots.
+    /// </summary>
+    public static bool TakesLeases(string? mode, bool dockerMode) =>
+        dockerMode && mode?.ToLowerInvariant() is "agent" or "polling";
+
+    /// <summary>The host name used in per-host lease keys: <c>Worker:Host</c>, else the machine name.</summary>
     public static string Host(IConfiguration config) =>
         config["Worker:Host"] is { } h && !string.IsNullOrWhiteSpace(h) ? h.Trim() : Environment.MachineName;
 
@@ -104,7 +111,7 @@ public static class ResourceConfig
             if (defs.TryGetValue(pool.Key, out var builtIn))
             {
                 if (!builtIn.CapacityIsExplicit)
-                    defs[pool.Key] = builtIn with { Capacity = max.Value, CapacityIsExplicit = true };
+                    defs[pool.Key] = builtIn with { Capacity = max.Value, CapacityIsExplicit = false };
                 continue;
             }
             var (kind, scope) = pool.Key switch
@@ -113,7 +120,7 @@ public static class ResourceConfig
                 Gpu => (Gpu, ResourceKeys.ScopeHost),
                 _ => ("custom", ResourceKeys.ScopeGlobal),
             };
-            defs[pool.Key] = new ResourceDef(pool.Key, kind, scope, max.Value, [], true);
+            defs[pool.Key] = new ResourceDef(pool.Key, kind, scope, max.Value, [], false); // a legacy value never overwrites an existing row (M4)
         }
 
         var byProvider = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);

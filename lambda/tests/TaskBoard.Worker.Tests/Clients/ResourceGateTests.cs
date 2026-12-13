@@ -154,8 +154,8 @@ public class ResourceGateTests
     {
         public Task<IReadOnlyList<ResourceUpsertResult>> UpsertAsync(IReadOnlyList<ResourceDef> d, string u, CancellationToken ct) => throw new NotSupportedException();
         public Task<AcquireResult> TryAcquireAsync(IReadOnlyList<string> n, LeaseOwner o, TimeSpan t, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<Guid> i, TimeSpan t, CancellationToken ct) => throw new NotSupportedException();
-        public Task ReleaseAsync(IReadOnlyList<Guid> i, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<LeaseHandle> i, TimeSpan t, CancellationToken ct) => throw new NotSupportedException();
+        public Task ReleaseAsync(IReadOnlyList<LeaseHandle> i, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<ResourceUsage>> PeekAsync(IReadOnlyList<string> n, string h, CancellationToken ct) => throw new InvalidOperationException("db down");
         public Task<int> CleanupAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task SetExternalAsync(string k, TimeSpan d, string r, string? de, string u, CancellationToken ct) => throw new NotSupportedException();
@@ -381,6 +381,61 @@ public class ResourceGateTests
             Assert.Single(log.All, l => l.Contains("Card 1 is held (Resource)") && l.Contains("Claude slots are full"));
             Assert.Contains(log.All, l => l.Contains("Card 1 is no longer held"));
         }
+    }
+
+    private sealed class BusyGuard : ICardClaimGuard
+    {
+        public List<string> Dispatched { get; } = [];
+        public Task<AgentRunResult> RunAsync(BoardCard card, WorkflowState? state,
+            Func<CancellationToken, Task<AgentRunResult>> run, CancellationToken ct)
+        {
+            lock (Dispatched) Dispatched.Add(card.Id);
+            if (card.Id == "1") throw new ResourceBusyException("Claude slots are full", "claude");
+            return Task.FromResult(new AgentRunResult(AgentOutcome.COMPLETE, "ok"));
+        }
+    }
+
+    [Fact]
+    public async Task Polling_AResourceBusyRun_DefersThatCardOnly_NoBackoff_NoErrorCount()
+    {
+        var store = Store();
+        var guard = new BusyGuard();
+        var log = new Lines();
+        var board = Substitute.For<ITaskBoardClient>();
+        IReadOnlyList<BoardCard> list = [new BoardCard("1", "Busy", "b", "Ready for Design"), new BoardCard("2", "Other", "b", "Ready for Review")];
+        board.GetBoardCardsAsync(BoardId, Arg.Any<CancellationToken>(), Arg.Any<IReadOnlyList<string>?>()).Returns(Task.FromResult(list));
+        board.GetCardAsync(Arg.Any<string>(), Arg.Any<CancellationToken>()).Returns(ci => Task.FromResult(list.First(c => c.Id == ci.Arg<string>())));
+        var runner = new PollingRunner(board, null!, null!, null!, Config,
+            AgentExecutorResolver.ForSingleExecutor(new StubAgentExecutor(NullLogger<StubAgentExecutor>.Instance)),
+            log, claimGuard: guard, gates: new SelectionGates([]));
+        using var cts = new CancellationTokenSource(1200);
+
+        await runner.RunAsync(BoardId, "C:/fake", TimeSpan.FromMilliseconds(20), cts.Token);
+
+        lock (guard.Dispatched)
+        {
+            Assert.Single(guard.Dispatched, id => id == "1"); // deferred for 10 s after the first refusal, so not retried at once
+            Assert.Contains("2", guard.Dispatched);           // the other card ran in the same cycle
+        }
+        lock (log.All)
+        {
+            Assert.Contains(log.All, l => l.Contains("Card 1 is waiting for a free resource (claude)"));
+            Assert.DoesNotContain(log.All, l => l.Contains("environment is unusable") || l.Contains("consecutive errors"));
+        }
+    }
+
+    [Fact]
+    public void DeferralWake_CutsTheIdleWaitToTheEarliestDeferredExpiry_WithAOneSecondFloor()
+    {
+        var now = new DateTime(2026, 12, 13, 12, 0, 0, DateTimeKind.Utc);
+        var safety = PollingRunner.SafetyPollInterval;
+
+        Assert.Equal(safety, PollingRunner.DeferralWake([], safety, now)); // nothing deferred: unchanged
+        Assert.Equal(safety, PollingRunner.DeferralWake([now.AddMinutes(5)], safety, now)); // later than the wait: unchanged
+        Assert.Equal(TimeSpan.FromSeconds(10), PollingRunner.DeferralWake([now.AddSeconds(10), now.AddSeconds(40)], safety, now));
+        Assert.Equal(TimeSpan.FromSeconds(1), PollingRunner.DeferralWake([now.AddMilliseconds(100)], safety, now)); // floor
+        Assert.Equal(TimeSpan.FromSeconds(1), PollingRunner.DeferralWake([now.AddSeconds(-5)], safety, now)); // already due
+        Assert.Equal(TimeSpan.FromSeconds(3), PollingRunner.DeferralWake([now.AddSeconds(10)], TimeSpan.FromSeconds(3), now)); // a shorter wait stays
     }
 
     [Fact]

@@ -14,6 +14,9 @@ export const DEV_USER_NAME = DEV_USER;
 /** The Claude account label the e2e API uses for quota (`Quota__ClaudeAccount` in playwright.config.ts). */
 export const QUOTA_ACCOUNT = "e2e-quota";
 
+/** The key a per-machine resource is counted and marked under (V46): the name's UTF-8 length keeps names and hosts apart. */
+export const hostKey = (name: string, host: string) => `h|${Buffer.byteLength(name)}|${name}|${host}`;
+
 // Seeds a throwaway project straight into Postgres (the same tables the worker writes), so UX
 // tests can stage any board state without running agents. Deleted after each test.
 
@@ -139,8 +142,8 @@ export class Seed {
   async lease(name: string, cardId: string, o: { host?: string; worker?: string; project?: string; secondsLeft?: number } = {}): Promise<string> {
     const host = o.host ?? "BUILD-PC";
     const r = await this.db.query(
-      `INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, worker_id, host, expires_at_utc)
-       SELECT gen_random_uuid(), CASE WHEN scope = 'host' THEN name || '@' || $5 ELSE name END, name, $2, $3, 'e2e', $4, $5,
+      `INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, holder, worker_id, host, expires_at_utc)
+       SELECT gen_random_uuid(), CASE WHEN scope = 'host' THEN 'h|' || octet_length(name) || '|' || name || '|' || $5 ELSE 'g|' || name END, name, $2, $3, 'e2e', 'e2e', $4, $5,
               NOW() + make_interval(secs => $6)
        FROM resource WHERE name = $1 RETURNING lease_id`,
       [name, o.project ?? this.project, cardId, o.worker ?? null, host, o.secondsLeft ?? 120]);
@@ -156,17 +159,17 @@ export class Seed {
     await this.db.query(
       `INSERT INTO resource_external (resource_key, until_utc, reason, detail) VALUES ($1, NOW() + interval '10 minutes', $2, $3)
        ON CONFLICT (resource_key) DO UPDATE SET until_utc = EXCLUDED.until_utc, reason = EXCLUDED.reason, detail = EXCLUDED.detail`,
-      [`${name}@${host}`, reason, detail]);
+      [hostKey(name, host), reason, detail]);
   }
 
   async clearOutside(name: string, host: string) {
-    await this.db.query("DELETE FROM resource_external WHERE resource_key = $1", [`${name}@${host}`]);
+    await this.db.query("DELETE FROM resource_external WHERE resource_key = $1", [hostKey(name, host)]);
   }
 
   async close() {
     for (const n of this.resources) {
       await this.db.query("DELETE FROM resource WHERE name = $1", [n]);
-      await this.db.query("DELETE FROM resource_external WHERE resource_key LIKE $1", [n + "@%"]);
+      await this.db.query("DELETE FROM resource_external WHERE resource_key = 'g|' || $1 OR resource_key LIKE 'h|%|' || $1 || '|%'", [n]);
     }
     await this.db.query("DELETE FROM resource_lease WHERE project_id = $1", [this.project]);
     await this.db.query("DELETE FROM harness_quota WHERE account_key = $1", [QUOTA_ACCOUNT]);

@@ -36,6 +36,6 @@ Console.Out.Flush();
 
 while (true)
 {
-    if (renew > 0) await store.RenewAsync(taken.LeaseIds, ttl, CancellationToken.None);
+    if (renew > 0) await store.RenewAsync(taken.Leases, ttl, CancellationToken.None);
     await Task.Delay(renew > 0 ? renew : 1000);
 }

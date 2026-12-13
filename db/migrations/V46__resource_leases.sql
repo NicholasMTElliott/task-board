@@ -3,7 +3,8 @@
 -- that its holder renews; the database clock judges it, so a dead holder frees its slot by itself. Number V46 follows V45 (P4-2);
 -- renumber at merge if that changes.
 --
--- resource:          one row per resource name; capacity is the cap. scope 'host' keeps one count per host (resource_key = name@host).
+-- resource:          one row per resource name; capacity is the cap. scope 'host' keeps one count per host (see resource_key).
+-- resource_key:      unambiguous: g|{name} for a global resource, h|{utf-8 byte length of name}|{name}|{host} for a per-host one (no label or host name can collide).
 -- resource_lease:    live while expires_at_utc > now(). Plain columns for project and card, NO foreign keys (M1): acquire must never
 --                    block behind a card or project lock, and expiry plus the cleanup remove rows. No worker foreign key either:
 --                    deleting a worker row must never free a slot.
@@ -26,6 +27,7 @@ CREATE TABLE resource_lease (
     project_id      TEXT NOT NULL,
     card_id         BIGINT NOT NULL,
     claim_token     TEXT NOT NULL,
+    holder          TEXT NOT NULL,           -- credential of one acquisition: renew and release must present it (a lease id alone is not enough)
     worker_id       UUID NULL,
     host            TEXT NOT NULL,
     acquired_at_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -89,7 +91,7 @@ CREATE TRIGGER resource_update
     WHEN (OLD.capacity IS DISTINCT FROM NEW.capacity)
     EXECUTE FUNCTION resource_wake_notify();
 
--- An outside-use mark appearing, disappearing or changing its reason wakes everyone. Extending a live mark (the publisher does
+-- An outside-use mark appearing, disappearing or changing its reason or detail wakes everyone. Extending a live mark (the publisher does
 -- it every ~20 s while the GPU stays busy) is silent; re-marking one that had already run out counts as appearing.
 CREATE TRIGGER resource_external_insert
     AFTER INSERT ON resource_external
@@ -102,5 +104,5 @@ CREATE TRIGGER resource_external_delete
 CREATE TRIGGER resource_external_update
     AFTER UPDATE ON resource_external
     FOR EACH ROW
-    WHEN (OLD.reason IS DISTINCT FROM NEW.reason OR OLD.until_utc <= clock_timestamp())
+    WHEN (OLD.reason IS DISTINCT FROM NEW.reason OR OLD.detail IS DISTINCT FROM NEW.detail OR OLD.until_utc <= clock_timestamp())
     EXECUTE FUNCTION resource_wake_notify();

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using TaskBoard.Board.Claims;
 using TaskBoard.Board.Resources;
@@ -82,7 +83,7 @@ public class ResourceStoreTests
                 foreach (var n in _names)
                 {
                     await Exec("DELETE FROM resource WHERE name = $1", n); // cascades its leases
-                    await Exec("DELETE FROM resource_external WHERE resource_key = $1 OR resource_key LIKE $2", n, n + "@%");
+                    await Exec("DELETE FROM resource_external WHERE resource_key = 'g|' || $1 OR resource_key LIKE 'h|%|' || $1 || '|%'", n);
                 }
                 await Exec("DELETE FROM worker WHERE project_id = $1", Project);
                 await TestDb.DeleteProjectAsync(Ds, Project);
@@ -112,7 +113,7 @@ public class ResourceStoreTests
         Assert.Equal((name, 3, 3, false), (blocked.Resource, blocked.Held, blocked.Capacity, blocked.External));
 
         // Freed slots are taken again, never more than the cap.
-        await f.Store.ReleaseAsync(results.Where(r => r.Acquired).SelectMany(r => r.LeaseIds).ToList(), default);
+        await f.Store.ReleaseAsync(results.Where(r => r.Acquired).SelectMany(r => r.Leases).ToList(), default);
         var again = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => Task.Run(() => f.Store.TryAcquireAsync([name], f.Owner(card), Ttl, default))));
         Assert.Equal(3, again.Count(r => r.Acquired));
     }
@@ -175,7 +176,7 @@ public class ResourceStoreTests
         await f.Exec("UPDATE resource_lease SET expires_at_utc = now() - interval '1 second' WHERE lease_id = $1", first.LeaseIds[0]);
 
         Assert.Equal(0, (await f.Store.PeekAsync([name], "host-a", default)).Single().Held);
-        Assert.Empty(await f.Store.RenewAsync(first.LeaseIds, Ttl, default)); // gone for good
+        Assert.Empty(await f.Store.RenewAsync(first.Leases, Ttl, default)); // gone for good
         Assert.Equal(0, (await f.Store.PeekAsync([name], "host-a", default)).Single().Held);
         Assert.True((await f.Store.TryAcquireAsync([name], f.Owner(card), Ttl, default)).Acquired);
     }
@@ -187,11 +188,12 @@ public class ResourceStoreTests
         if (f is null) return;
         var name = await f.ResourceAsync("global", 3);
         var card = await f.CardAsync();
-        var a = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).LeaseIds[0];
-        var b = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).LeaseIds[0];
+        var ha = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+        var hb = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+        var (a, b) = (ha.Id, hb.Id);
         await f.Exec("UPDATE resource_lease SET expires_at_utc = now() - interval '1 second' WHERE lease_id = $1", b);
 
-        var renewed = await f.Store.RenewAsync([a, b, Guid.NewGuid()], TimeSpan.FromMinutes(10), default);
+        var renewed = await f.Store.RenewAsync([ha, hb, new LeaseHandle(Guid.NewGuid(), "x")], TimeSpan.FromMinutes(10), default);
 
         Assert.Equal([a], renewed);
         Assert.Equal(1, await f.Count("SELECT count(*) FROM resource_lease WHERE lease_id = $1 AND expires_at_utc > now() + interval '9 minutes'", a));
@@ -207,9 +209,9 @@ public class ResourceStoreTests
         var card = await f.CardAsync();
         var lease = await f.Store.TryAcquireAsync([name], f.Owner(card), Ttl, default);
 
-        await f.Store.ReleaseAsync(lease.LeaseIds, default);
-        await f.Store.ReleaseAsync(lease.LeaseIds, default);
-        await f.Store.ReleaseAsync([Guid.NewGuid()], default);
+        await f.Store.ReleaseAsync(lease.Leases, default);
+        await f.Store.ReleaseAsync(lease.Leases, default);
+        await f.Store.ReleaseAsync([new LeaseHandle(Guid.NewGuid(), "x")], default);
         await f.Store.ReleaseAsync([], default);
 
         Assert.True((await f.Store.TryAcquireAsync([name], f.Owner(card), Ttl, default)).Acquired);
@@ -367,7 +369,7 @@ public class ResourceStoreTests
         }
 
         await f.Exec("UPDATE board_card SET column_name = 'Designed' WHERE card_id = $1", card.Id).WaitAsync(TimeSpan.FromSeconds(5));
-        await f.Store.RenewAsync([Guid.NewGuid()], Ttl, default).WaitAsync(TimeSpan.FromSeconds(5)); // nor are renewals
+        await f.Store.RenewAsync([new LeaseHandle(Guid.NewGuid(), "x")], Ttl, default).WaitAsync(TimeSpan.FromSeconds(5)); // nor are renewals
         await tx.RollbackAsync();
     }
 
@@ -379,7 +381,7 @@ public class ResourceStoreTests
         var gpu = await f.ResourceAsync("host", 2);
         var card = await f.CardAsync();
 
-        await f.Store.SetExternalAsync(gpu + "@host-a", TimeSpan.FromMinutes(1), "hold-file", "rendering", "w1", default);
+        await f.Store.SetExternalAsync(ResourceKeys.For(gpu, "host", "host-a"), TimeSpan.FromMinutes(1), "hold-file", "rendering", "w1", default);
 
         var blocked = await f.Store.TryAcquireAsync([gpu], f.Owner(card, "host-a"), Ttl, default);
         Assert.False(blocked.Acquired);
@@ -391,10 +393,10 @@ public class ResourceStoreTests
         var peek = (await f.Store.PeekAsync([gpu], "host-a", default)).Single();
         Assert.True(peek.External);
 
-        await f.Store.ClearExternalAsync(gpu + "@host-a", default);
+        await f.Store.ClearExternalAsync(ResourceKeys.For(gpu, "host", "host-a"), default);
         Assert.True((await f.Store.TryAcquireAsync([gpu], f.Owner(card, "host-a"), Ttl, default)).Acquired);
 
-        await f.Store.SetExternalAsync(gpu + "@host-c", TimeSpan.FromMilliseconds(400), "gpu-utilization", null, "w1", default);
+        await f.Store.SetExternalAsync(ResourceKeys.For(gpu, "host", "host-c"), TimeSpan.FromMilliseconds(400), "gpu-utilization", null, "w1", default);
         Assert.False((await f.Store.TryAcquireAsync([gpu], f.Owner(card, "host-c"), Ttl, default)).Acquired);
         await Task.Delay(700);
         Assert.True((await f.Store.TryAcquireAsync([gpu], f.Owner(card, "host-c"), Ttl, default)).Acquired); // ran out by itself
@@ -460,6 +462,136 @@ public class ResourceStoreTests
         Assert.Equal(1, await f.Count("SELECT count(*) FROM resource_lease WHERE lease_id = $1", recent));
     }
 
+    // ── Holders: a lease is renewed and freed only by the acquisition that took it ──────────────────────
+
+    [Fact]
+    public async Task Renewal_NeedsTheHolder_AndAnotherHoldersCredentialRenewsAndFreesNothing()
+    {
+        await using var f = await Fixture.TryCreateAsync();
+        if (f is null) return;
+        var name = await f.ResourceAsync("global", 2);
+        var card = await f.CardAsync();
+        var a = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+        var b = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+        Assert.NotEqual(a.Holder, b.Holder);
+
+        // A holds a's id with B's credential: nothing is renewed, nothing is freed.
+        var wrong = new LeaseHandle(a.Id, b.Holder);
+        Assert.Empty(await f.Store.RenewAsync([wrong], TimeSpan.FromMinutes(10), default));
+        await f.Store.ReleaseAsync([wrong], default);
+        Assert.Equal(2, (await f.Store.PeekAsync([name], "host-a", default)).Single().Held);
+        Assert.Equal(0, await f.Count("SELECT count(*) FROM resource_lease WHERE lease_id = $1 AND expires_at_utc > now() + interval '5 minutes'", a.Id));
+
+        Assert.Equal([a.Id], await f.Store.RenewAsync([a, new LeaseHandle(b.Id, "nope")], TimeSpan.FromMinutes(10), default));
+        await f.Store.ReleaseAsync([a], default);
+        Assert.Equal(1, (await f.Store.PeekAsync([name], "host-a", default)).Single().Held);
+    }
+
+    [Fact]
+    public async Task ALostCardClaim_StopsRenewal_ButReleaseStillWorks()
+    {
+        await using var f = await Fixture.TryCreateAsync();
+        if (f is null) return;
+        var name = await f.ResourceAsync("global", 1);
+        var card = await f.CardAsync();
+        var lease = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+        Assert.Equal([lease.Id], await f.Store.RenewAsync([lease], TimeSpan.FromSeconds(30), default));
+
+        // Another worker took the card over (a new token) ...
+        await f.Exec("UPDATE board_card SET claim_token = 'someone-else' WHERE card_id = $1", card.Id);
+        Assert.Empty(await f.Store.RenewAsync([lease], TimeSpan.FromMinutes(10), default));
+        // ... or the claim ran out.
+        await f.Exec("UPDATE board_card SET claim_token = $2, claim_expires_utc = now() - interval '1 second' WHERE card_id = $1", card.Id, card.Token);
+        Assert.Empty(await f.Store.RenewAsync([lease], TimeSpan.FromMinutes(10), default));
+        // The lease was never extended past its first TTL.
+        Assert.Equal(0, await f.Count("SELECT count(*) FROM resource_lease WHERE lease_id = $1 AND expires_at_utc > now() + interval '5 minutes'", lease.Id));
+
+        await f.Store.ReleaseAsync([lease], default); // cleanup needs no live claim
+        Assert.Equal(0, (await f.Store.PeekAsync([name], "host-a", default)).Single().Held);
+    }
+
+    [Fact]
+    public async Task RenewingNeverLocksTheCardRow()
+    {
+        await using var f = await Fixture.TryCreateAsync();
+        if (f is null) return;
+        var name = await f.ResourceAsync("global", 1);
+        var card = await f.CardAsync();
+        var lease = (await f.Store.TryAcquireAsync([name], f.Owner(card), TimeSpan.FromSeconds(30), default)).Leases[0];
+
+        await using var conn = await f.Ds.OpenConnectionAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+        await using (var lk = new NpgsqlCommand("SELECT 1 FROM board_card WHERE card_id = $1 FOR UPDATE", conn, tx))
+        {
+            lk.Parameters.AddWithValue(card.Id);
+            await lk.ExecuteScalarAsync(); // a decision holds the card row
+        }
+
+        Assert.Equal([lease.Id], await f.Store.RenewAsync([lease], TimeSpan.FromMinutes(1), default).WaitAsync(TimeSpan.FromSeconds(5)));
+        await tx.RollbackAsync();
+    }
+
+    // ── Keys: no label or host name can make two resources share a key ──────────────────────────────
+
+    [Fact]
+    public void ResourceKeys_AreUnambiguous_AndParseBack()
+    {
+        Assert.NotEqual(ResourceKeys.For("gpu@HOST-A", "global", "x"), ResourceKeys.For("gpu", "host", "HOST-A"));
+        Assert.NotEqual(ResourceKeys.For("a", "host", "b|c"), ResourceKeys.For("a|1|b", "host", "c"));
+        Assert.NotEqual(ResourceKeys.For("a", "global", ""), ResourceKeys.For("a", "host", ""));
+        foreach (var (name, host) in new[] { ("gpu", "HOST-A"), ("we|ird@name", "h|o@st"), ("ünï", "höst"), ("a", "") })
+            Assert.Equal((name, host), ResourceKeys.TryParseHost(ResourceKeys.For(name, "host", host)));
+        Assert.Null(ResourceKeys.TryParseHost(ResourceKeys.For("gpu", "global", "")));
+        Assert.Null(ResourceKeys.TryParseHost("h|99|short|x"));
+    }
+
+    [Fact]
+    public async Task ALoginLabelWithAnAt_NeverSharesCountsOrMarksWithAPerHostResource()
+    {
+        await using var f = await Fixture.TryCreateAsync();
+        if (f is null) return;
+        var card = await f.CardAsync();
+        var host = await f.ResourceAsync("host", 1); // per host
+        var tricky = host + "@HOST-A"; // a global resource whose NAME looks like the per-host key of the first
+        await f.Store.UpsertAsync([new ResourceDef(tricky, "custom", "global", 1, [], true)], "test", default);
+        try
+        {
+            await f.Store.SetExternalAsync(ResourceKeys.For(host, "host", "HOST-A"), TimeSpan.FromMinutes(1), "hold-file", null, "w", default);
+
+            // The tricky global label is not blocked by the per-host mark, and does not count the per-host leases.
+            Assert.True((await f.Store.TryAcquireAsync([tricky], f.Owner(card, "HOST-A"), Ttl, default)).Acquired);
+            Assert.False((await f.Store.TryAcquireAsync([host], f.Owner(card, "HOST-A"), Ttl, default)).Acquired); // the mark does block its own
+        }
+        finally
+        {
+            await f.Exec("DELETE FROM resource WHERE name = $1", tricky);
+        }
+    }
+
+    // ── Legacy aliases never change an existing row ─────────────────────────────────────────────────
+
+    [Fact]
+    public async Task ALegacyWorker_CannotChangeACapacityTheOwnerSet()
+    {
+        await using var f = await Fixture.TryCreateAsync();
+        if (f is null) return;
+        var name = f.Name("legacy");
+        await f.Store.UpsertAsync([new ResourceDef(name, "custom", "global", 5, [], true)], "owner-config", default);
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"ResourcePool:Pools:{name}:MaxConcurrent"] = "1",
+        }).Build();
+        var plan = TaskBoard.Worker.Clients.ResourceConfig.Resolve(config, new TaskBoard.Board.Quota.QuotaAccounts(), []);
+        var legacy = plan.Defs.Single(d => d.Name == name);
+        Assert.False(legacy.CapacityIsExplicit);
+
+        var result = (await f.Store.UpsertAsync([legacy], "old-worker", default)).Single();
+
+        Assert.False(result.CapacityChanged);
+        Assert.Equal(5, await f.Count("SELECT capacity FROM resource WHERE name = $1", name));
+    }
+
     // ── Live updates: inserts and deletes notify, renewals never do (M6) ───────────────────────────────
 
     private sealed class Listener : IAsyncDisposable
@@ -516,12 +648,12 @@ public class ResourceStoreTests
         Assert.Equal(1, await l.CountAsync("aiboard_ui", ui));
         Assert.Equal(0, await l.CountAsync("aiboard_board", f.Project, 0)); // an insert wakes no worker
 
-        await f.Store.RenewAsync(lease.LeaseIds, Ttl, default);
-        await f.Store.RenewAsync(lease.LeaseIds, Ttl, default);
+        await f.Store.RenewAsync(lease.Leases, Ttl, default);
+        await f.Store.RenewAsync(lease.Leases, Ttl, default);
         Assert.Equal(1, await l.CountAsync("aiboard_ui", ui)); // renewals are silent
         Assert.Equal(0, await l.CountAsync("aiboard_board", f.Project, 0));
 
-        await f.Store.ReleaseAsync(lease.LeaseIds, default);
+        await f.Store.ReleaseAsync(lease.Leases, default);
         Assert.Equal(2, await l.CountAsync("aiboard_ui", ui));
         Assert.Equal(1, await l.CountAsync("aiboard_board", f.Project, 0)); // a freed slot wakes the workers
     }
@@ -534,7 +666,7 @@ public class ResourceStoreTests
         var name = await f.ResourceAsync("host", 1);
         await using var l = await Listener.StartAsync();
         var ui = $"{f.Project} 0 Q";
-        var key = name + "@host-a";
+        var key = ResourceKeys.For(name, "host", "host-a");
 
         await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "hold-file", null, "w", default);
         Assert.Equal(1, await l.CountAsync("aiboard_ui", ui));
@@ -542,8 +674,16 @@ public class ResourceStoreTests
         Assert.Equal(1, await l.CountAsync("aiboard_ui", ui));
         await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "gpu-utilization", null, "w", default); // a new reason
         Assert.Equal(2, await l.CountAsync("aiboard_ui", ui));
-        await f.Store.ClearExternalAsync(key, default);
+        await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "gpu-utilization", null, "w", default); // extended again: silent
+        Assert.Equal(2, await l.CountAsync("aiboard_ui", ui));
+        await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "hold-file", "rendering", "w", default); // the reason changed back and a detail appeared
         Assert.Equal(3, await l.CountAsync("aiboard_ui", ui));
-        Assert.Equal(3, await l.CountAsync("aiboard_board", f.Project, 0)); // external marks wake the workers too
+        await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "hold-file", "game night", "w", default); // only the detail changed
+        Assert.Equal(4, await l.CountAsync("aiboard_ui", ui));
+        await f.Store.SetExternalAsync(key, TimeSpan.FromMinutes(1), "hold-file", "game night", "w", default); // same detail, extended: silent
+        Assert.Equal(4, await l.CountAsync("aiboard_ui", ui));
+        await f.Store.ClearExternalAsync(key, default);
+        Assert.Equal(5, await l.CountAsync("aiboard_ui", ui));
+        Assert.Equal(5, await l.CountAsync("aiboard_board", f.Project, 0)); // external marks wake the workers too
     }
 }

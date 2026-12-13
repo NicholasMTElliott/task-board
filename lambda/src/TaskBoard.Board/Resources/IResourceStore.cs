@@ -15,11 +15,15 @@ public interface IResourceStore
     /// </summary>
     Task<AcquireResult> TryAcquireAsync(IReadOnlyList<string> names, LeaseOwner owner, TimeSpan ttl, CancellationToken ct);
 
-    /// <summary>Extends the live leases among <paramref name="leaseIds"/> and returns the ids it renewed. Never revives an expired lease.</summary>
-    Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<Guid> leaseIds, TimeSpan ttl, CancellationToken ct);
+    /// <summary>
+    /// Extends the leases among <paramref name="leases"/> that are still live, belong to the presented holder AND whose card still holds
+    /// its claim (a plain read, no lock), and returns the ids it renewed. Never revives an expired lease, and a worker that lost its
+    /// card claim cannot keep a slot by renewing.
+    /// </summary>
+    Task<IReadOnlyList<Guid>> RenewAsync(IReadOnlyList<LeaseHandle> leases, TimeSpan ttl, CancellationToken ct);
 
-    /// <summary>Deletes the leases. Idempotent.</summary>
-    Task ReleaseAsync(IReadOnlyList<Guid> leaseIds, CancellationToken ct);
+    /// <summary>Deletes the leases that match the presented holder (also after the card claim ran out, so cleanup always works). Idempotent.</summary>
+    Task ReleaseAsync(IReadOnlyList<LeaseHandle> leases, CancellationToken ct);
 
     /// <summary>Counts per name for <paramref name="host"/>, without locks. Names with no row are left out.</summary>
     Task<IReadOnlyList<ResourceUsage>> PeekAsync(IReadOnlyList<string> names, string host, CancellationToken ct);
@@ -40,7 +44,25 @@ public static class ResourceKeys
     public const string ScopeGlobal = "global";
     public const string ScopeHost = "host";
 
-    /// <summary>The key leases of a resource count under: the name, or <c>name@host</c> for host scope.</summary>
+    /// <summary>
+    /// The key leases of a resource count under, unambiguous whatever characters a label or a host name holds:
+    /// <c>g|{name}</c> for a global resource, <c>h|{UTF-8 byte length of name}|{name}|{host}</c> for a per-host one. Built the same in
+    /// SQL (<c>octet_length</c>) where a query has to.
+    /// </summary>
     public static string For(string name, string scope, string host) =>
-        scope == ScopeHost ? name + "@" + host : name;
+        scope == ScopeHost
+            ? $"h|{System.Text.Encoding.UTF8.GetByteCount(name).ToString(System.Globalization.CultureInfo.InvariantCulture)}|{name}|{host}"
+            : "g|" + name;
+
+    /// <summary>The name and host of a per-host key, or null for any other key.</summary>
+    public static (string Name, string Host)? TryParseHost(string key)
+    {
+        if (!key.StartsWith("h|", StringComparison.Ordinal)) return null;
+        var second = key.IndexOf('|', 2);
+        if (second < 0 || !int.TryParse(key.AsSpan(2, second - 2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
+            return null;
+        var bytes = System.Text.Encoding.UTF8.GetBytes(key[(second + 1)..]);
+        if (length < 0 || bytes.Length < length + 1 || bytes[length] != (byte)'|') return null;
+        return (System.Text.Encoding.UTF8.GetString(bytes, 0, length), System.Text.Encoding.UTF8.GetString(bytes, length + 1, bytes.Length - length - 1));
+    }
 }

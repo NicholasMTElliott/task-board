@@ -11,11 +11,18 @@ public sealed record ResourceUpsertResult(string Name, int? PreviousCapacity, st
 public sealed record ResourceBlock(
     string Resource, int Held, int Capacity, bool External, string? ExternalReason, string? ExternalDetail);
 
-/// <summary>Either every lease was taken (<see cref="LeaseIds"/>, in the order of the names asked for) or nothing was, with the blocker.</summary>
-public sealed record AcquireResult(IReadOnlyList<Guid> LeaseIds, ResourceBlock? Blocked)
+/// <summary>
+/// One lease and the credential of the acquisition that took it. Renew and release need both: knowing a lease id is not enough to
+/// keep or free someone else's slot.
+/// </summary>
+public sealed record LeaseHandle(Guid Id, string Holder);
+
+/// <summary>Either every lease was taken (<see cref="Leases"/>, in the order of the names asked for) or nothing was, with the blocker.</summary>
+public sealed record AcquireResult(IReadOnlyList<LeaseHandle> Leases, ResourceBlock? Blocked)
 {
     public bool Acquired => Blocked is null;
-    public static AcquireResult Taken(IReadOnlyList<Guid> ids) => new(ids, null);
+    public IReadOnlyList<Guid> LeaseIds => Leases.Select(l => l.Id).ToList();
+    public static AcquireResult Taken(IReadOnlyList<LeaseHandle> leases) => new(leases, null);
     public static AcquireResult Full(ResourceBlock block) => new([], block);
 }
 

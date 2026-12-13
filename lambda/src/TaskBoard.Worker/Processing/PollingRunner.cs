@@ -187,11 +187,11 @@ public sealed class PollingRunner(
                         // Our own board tells us when something moves; no backoff needed.
                         if (consecutiveIdleCycles == 1)
                             logger.LogInformation("No eligible cards (cycle {Cycle}); waiting for a board change", totalCycles);
-                        await boardChanges.WaitAsync(WithQuotaWake(IdleWait(cards)), idleToken);
+                        await boardChanges.WaitAsync(WithDeferralWake(WithQuotaWake(IdleWait(cards))), idleToken);
                     }
                     else
                     {
-                        var idleDelay = ComputeIdleDelay(pollInterval, consecutiveIdleCycles);
+                        var idleDelay = WithDeferralWake(ComputeIdleDelay(pollInterval, consecutiveIdleCycles));
                         logger.LogInformation(
                             "No eligible cards found (cycle {Cycle}, idle streak {IdleStreak}), waiting {DelaySec}s",
                             totalCycles, consecutiveIdleCycles, idleDelay.TotalSeconds);
@@ -263,7 +263,7 @@ public sealed class PollingRunner(
                     // notifications the run's own card move has already signalled, so this returns at once;
                     // if nothing moved (e.g. another worker holds the card) it waits instead of spinning.
                     if (boardChanges is not null)
-                        await boardChanges.WaitAsync(Min(pollInterval, IdleWait(cards), SafetyPollInterval), idleToken);
+                        await boardChanges.WaitAsync(WithDeferralWake(Min(pollInterval, IdleWait(cards), SafetyPollInterval)), idleToken);
                     else await Task.Delay(pollInterval, idleToken);
                 }
             }
@@ -460,6 +460,20 @@ public sealed class PollingRunner(
     }
 
     /// <summary>The idle wait, cut short when a gate expects its answer to change (an out account becomes probe-open).</summary>
+    /// <summary>
+    /// The idle wait, cut short when a deferred card becomes eligible again (a first resource lease that was refused, a probe that
+    /// was lost, a run that threw): without it a slot released during the deferral would be noticed only at the safety poll.
+    /// One-second floor, like the other wakes.
+    /// </summary>
+    private TimeSpan WithDeferralWake(TimeSpan wait) => DeferralWake(_deferred.Values, wait, DateTime.UtcNow);
+
+    internal static TimeSpan DeferralWake(IEnumerable<DateTime> expiries, TimeSpan wait, DateTime now)
+    {
+        var soonest = expiries.Select(e => e - now).DefaultIfEmpty(TimeSpan.MaxValue).Min();
+        if (soonest >= wait) return wait;
+        return soonest < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : soonest;
+    }
+
     private TimeSpan WithQuotaWake(TimeSpan wait) =>
         _gates.NextWake is { } w && w < wait ? (w < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : w) : wait;
 }

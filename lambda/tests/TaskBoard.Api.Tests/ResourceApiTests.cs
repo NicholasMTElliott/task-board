@@ -5,6 +5,7 @@ using Npgsql;
 using NpgsqlTypes;
 using TaskBoard.Api.Board;
 using TaskBoard.Board.Quota;
+using TaskBoard.Board.Resources;
 
 namespace TaskBoard.Api.Tests;
 
@@ -57,7 +58,6 @@ public class ResourceApiTests
         public required string Project { get; init; }
         public required string Claude { get; init; }
         public required string Codex { get; init; }
-        public string Local { get; } = "local-llm";
         private readonly List<string> _resources = [];
 
         public async Task<long> CardAsync(string column, string title = "t")
@@ -66,11 +66,11 @@ public class ResourceApiTests
             return long.Parse((await r.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!);
         }
 
-        public async Task WorkerAsync(string host = "HOST", string name = "W", string state = "running")
+        public async Task WorkerAsync(string host = "HOST", string name = "W", string state = "running", string caps = "{}", string? project = null)
         {
             await ExecAsync(
                 "INSERT INTO worker (worker_id, project_id, display_name, host, os, mode, version, state, last_seen_utc, capabilities) " +
-                "VALUES (gen_random_uuid(), $1, $2, $3, 'TestOS', 'polling', '1', $4, now(), '{}'::jsonb)", Project, name, host, state);
+                "VALUES (gen_random_uuid(), $1, $2, $3, 'TestOS', 'polling', '1', $4, now(), $5::jsonb)", project ?? Project, name, host, state, caps);
         }
 
         public async Task ResourceAsync(string name, int capacity, string scope = "global")
@@ -85,8 +85,8 @@ public class ResourceApiTests
         {
             var id = Guid.NewGuid();
             await using var cmd = Db.CreateCommand(
-                "INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, worker_id, host, expires_at_utc) " +
-                "SELECT $1, CASE WHEN scope = 'host' THEN name || '@' || $5 ELSE name END, name, $2, $3, 'x', " +
+                "INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, holder, worker_id, host, expires_at_utc) " +
+                "SELECT $1, CASE WHEN scope = 'host' THEN 'h|' || octet_length(name) || '|' || name || '|' || $5 ELSE 'g|' || name END, name, $2, $3, 'x', 'x', " +
                 "(SELECT worker_id FROM worker WHERE display_name = $6 AND project_id = $7 LIMIT 1), $5, now() + interval '5 minutes' FROM resource WHERE name = $4");
             cmd.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Uuid, Value = id });
             cmd.Parameters.AddWithValue(project ?? Project);
@@ -129,7 +129,7 @@ public class ResourceApiTests
             foreach (var n in _resources)
             {
                 await ExecAsync("DELETE FROM resource WHERE name = $1", n);
-                await ExecAsync("DELETE FROM resource_external WHERE resource_key = $1 OR resource_key LIKE $2", n, n + "@%");
+                await ExecAsync("DELETE FROM resource_external WHERE resource_key = 'g|' || $1 OR resource_key LIKE 'h|%|' || $1 || '|%'", n);
             }
             await ExecAsync("DELETE FROM resource_lease WHERE project_id = $1 OR project_id = $2", Project, "other-" + Project);
             await ExecAsync("DELETE FROM harness_quota WHERE account_key LIKE $1", Claude + "%");
@@ -223,13 +223,13 @@ public class ResourceApiTests
         await using var _ = f;
         await f.WorkerAsync();
         await f.ResourceAsync(f.Claude, 1);
-        await f.ResourceAsync(f.Local, 1, "host");
+        await f.ResourceAsync(f.Codex, 1);
         var holder = await f.CardAsync("Steps");
-        var mixed = await f.CardAsync("Ready for Mixed"); // claude + qwen candidates
+        var mixed = await f.CardAsync("Ready for Build"); // claude + codex candidates
         await f.LeaseAsync(f.Claude, holder);
-        Assert.Null(await f.WaitAsync(mixed)); // the local model is free
+        Assert.Null(await f.WaitAsync(mixed)); // Codex is free
 
-        await f.LeaseAsync(f.Local, holder);
+        await f.LeaseAsync(f.Codex, holder);
         var w = (await f.WaitAsync(mixed))!.Value;
         Assert.Equal("resource", w.GetProperty("reason").GetString());
         Assert.Equal("Claude", w.GetProperty("resource").GetProperty("display").GetString()); // the first alternative's block is shown
@@ -242,15 +242,15 @@ public class ResourceApiTests
         await using var _ = f;
         await f.WorkerAsync("HOST-A", "A");
         await f.WorkerAsync("HOST-B", "B");
-        await f.ResourceAsync(f.Local, 1, "host");
+        await f.ResourceAsync(f.Claude, 1, "host");
         var holder = await f.CardAsync("Steps");
-        var local = await f.CardAsync("Ready for Local");
-        await f.LeaseAsync(f.Local, holder, host: "HOST-A");
+        var local = await f.CardAsync("Ready for Design");
+        await f.LeaseAsync(f.Claude, holder, host: "HOST-A");
         Assert.Null(await f.WaitAsync(local)); // HOST-B can start it
 
-        await f.LeaseAsync(f.Local, holder, host: "HOST-B");
+        await f.LeaseAsync(f.Claude, holder, host: "HOST-B");
         var r = (await f.WaitAsync(local))!.Value.GetProperty("resource");
-        Assert.Equal("the local model", r.GetProperty("display").GetString());
+        Assert.Equal("Claude", r.GetProperty("display").GetString());
     }
 
     [Fact]
@@ -259,11 +259,11 @@ public class ResourceApiTests
         if (await StartAsync() is not { } f) return;
         await using var _ = f;
         await f.WorkerAsync("HOST-A");
-        await f.ResourceAsync(f.Local, 2, "host");
-        var local = await f.CardAsync("Ready for Local");
+        await f.ResourceAsync(f.Claude, 2, "host");
+        var local = await f.CardAsync("Ready for Design");
         Assert.Null(await f.WaitAsync(local));
 
-        await f.OutsideAsync(f.Local + "@HOST-A", "hold-file", "<b>rendering</b>\u0007");
+        await f.OutsideAsync(ResourceKeys.For(f.Claude, "host", "HOST-A"), "hold-file", "<b>rendering</b>\u0007");
         var r = (await f.WaitAsync(local))!.Value.GetProperty("resource");
         Assert.True(r.GetProperty("external").GetBoolean());
         Assert.Equal("hold-file", r.GetProperty("externalReason").GetString());
@@ -301,12 +301,12 @@ public class ResourceApiTests
         await using var _ = f;
         await f.WorkerAsync("HOST-A", "Alpha");
         await f.ResourceAsync(f.Claude, 2);
-        await f.ResourceAsync(f.Local, 1, "host");
+        await f.ResourceAsync(f.Codex, 1, "host");
         var card = await f.CardAsync("Steps", "Holder one");
         await f.LeaseAsync(f.Claude, card, host: "HOST-A", workerName: "Alpha");
         await f.LeaseAsync(f.Claude, 424_242, project: "other-" + f.Project);
-        await f.LeaseAsync(f.Local, card, host: "HOST-A");
-        await f.OutsideAsync(f.Local + "@HOST-A", "gpu-utilization");
+        await f.LeaseAsync(f.Codex, card, host: "HOST-A");
+        await f.OutsideAsync(ResourceKeys.For(f.Codex, "host", "HOST-A"), "gpu-utilization");
 
         var info = await f.Http.GetFromJsonAsync<JsonElement>($"/api/projects/{f.Project}/workers");
         var rows = info.GetProperty("resources").EnumerateArray().ToList();
@@ -320,9 +320,64 @@ public class ResourceApiTests
         Assert.Contains(holders, h => h.GetProperty("cardId").ValueKind == JsonValueKind.Null); // the other project's lease names no card
         Assert.DoesNotContain("424242", claude.GetRawText());
 
-        var local = rows.Single(r => r.GetProperty("id").GetString() == f.Local + "@HOST-A");
+        var local = rows.Single(r => r.GetProperty("id").GetString() == f.Codex + "@HOST-A");
         Assert.Equal("HOST-A", local.GetProperty("host").GetString());
         Assert.Equal("gpu-utilization", local.GetProperty("external").GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task Workers_AnotherProjectsWorker_IsNeverNamed_NorItsCard()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var other = "other-" + f.Project;
+        await f.ExecAsync("INSERT INTO board_project (project_id, name) VALUES ($1, $1)", other);
+        await f.WorkerAsync("HOST-X", "Alice the secret worker", project: other);
+        await f.WorkerAsync("HOST-A", "Mine");
+        await f.ResourceAsync(f.Claude, 2);
+        var mine = await f.CardAsync("Steps", "Holder one");
+        await f.LeaseAsync(f.Claude, mine, host: "HOST-A", workerName: "Mine");
+        // The other project's lease, held by its real worker row (the lookup is by worker name within the OTHER project).
+        await f.ExecAsync(
+            "INSERT INTO resource_lease (lease_id, resource_key, resource_name, project_id, card_id, claim_token, holder, worker_id, host, expires_at_utc) " +
+            "SELECT gen_random_uuid(), 'g|' || $1, $1, $2, 777777, 'x', 'h', (SELECT worker_id FROM worker WHERE project_id = $2 LIMIT 1), 'HOST-X', now() + interval '5 minutes'",
+            f.Claude, other);
+
+        var raw = await f.Http.GetStringAsync($"/api/projects/{f.Project}/workers");
+        var wait = f.CardAsync("Ready for Design");
+
+        Assert.DoesNotContain("Alice", raw);
+        Assert.DoesNotContain("secret", raw);
+        Assert.DoesNotContain("777777", raw);
+        var row = JsonDocument.Parse(raw).RootElement.GetProperty("resources").EnumerateArray().Single(r => r.GetProperty("id").GetString() == f.Claude);
+        Assert.Equal(2, row.GetProperty("held").GetInt32());
+        Assert.Contains(row.GetProperty("holders").EnumerateArray(), h => h.GetProperty("worker").GetString() == "Mine");
+        Assert.Contains(row.GetProperty("holders").EnumerateArray(), h => h.GetProperty("worker").ValueKind == JsonValueKind.Null);
+        await wait;
+        await f.ExecAsync("DELETE FROM worker WHERE project_id = $1", other);
+        await f.ExecAsync("DELETE FROM resource_lease WHERE project_id = $1", other);
+        await f.ExecAsync("DELETE FROM board_project WHERE project_id = $1", other);
+    }
+
+    [Fact]
+    public async Task APerHostWait_ConsidersOnlyTheHostsOfWorkersThatCanRunTheCard()
+    {
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        // Worker A can run "Ready for Build" (Claude and Codex candidates, cpu>=4); worker B has no Codex harness and too few CPUs.
+        await f.WorkerAsync("HOST-A", "A", caps: """{"os":"linux","ramGb":32,"cpu":8,"flags":["docker","harness:claude","harness:codex"]}""");
+        await f.WorkerAsync("HOST-B", "B", caps: """{"os":"linux","ramGb":32,"cpu":2,"flags":["docker","harness:claude"]}""");
+        await f.ResourceAsync(f.Claude, 1, "host");
+        await f.ResourceAsync(f.Codex, 1, "host");
+        var holder = await f.CardAsync("Steps");
+        var build = await f.CardAsync("Ready for Build");
+        await f.LeaseAsync(f.Claude, holder, host: "HOST-A");
+        await f.LeaseAsync(f.Codex, holder, host: "HOST-A");
+
+        // Both slots are taken on A, free on B. B cannot run the card, and A's gate holds it: the card waits (parity with the workers).
+        var w = (await f.WaitAsync(build))!.Value;
+
+        Assert.Equal("resource", w.GetProperty("reason").GetString());
     }
 
     [Fact]

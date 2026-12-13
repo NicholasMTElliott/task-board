@@ -106,7 +106,7 @@ public static class WorkersApi
             {
                 var seen = new SortedSet<string>(workerHosts, StringComparer.Ordinal);
                 foreach (var l in snapshot.Leases.Where(l => l.ResourceName == r.Name)) seen.Add(l.Host);
-                foreach (var e in snapshot.Externals.Where(e => e.ResourceKey.StartsWith(r.Name + "@", StringComparison.Ordinal))) seen.Add(e.ResourceKey[(r.Name.Length + 1)..]);
+                foreach (var e in snapshot.Externals) if (TaskBoard.Board.Resources.ResourceKeys.TryParseHost(e.ResourceKey) is { } parsed && parsed.Name == r.Name) seen.Add(parsed.Host);
                 hosts.AddRange(seen);
             }
             foreach (var host in hosts)

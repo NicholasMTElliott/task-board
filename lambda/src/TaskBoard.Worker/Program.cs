@@ -476,8 +476,9 @@ builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfigurat
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
 // P4-4 resource leases (V46): the Claude and Codex caps, the local-model slot and the GPU, counted in the database across processes.
-// Only a process that runs agents takes leases; the ResourceLeasingExecutor wraps each executor in the resolver below.
-if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
+// Only a process that runs real agents takes leases (Docker executor mode): the stub executor takes none and is never gated by them (M5),
+// so a development worker with the stub cannot use up or wait on the real Claude slots. The ResourceLeasingExecutor wraps each executor in the resolver below.
+if (ResourceConfig.TakesLeases(builder.Configuration["Mode"], dockerMode))
 {
     builder.Services.AddSingleton<TaskBoard.Board.Resources.IResourceStore, TaskBoard.Board.Resources.PgResourceStore>();
     builder.Services.AddSingleton(sp => ResourceConfig.Resolve(
@@ -736,8 +737,9 @@ if (workerRegistration is not null)
     shutdownCoordinator.ShutdownRequested += () => _ = workerRegistration.MarkStoppingAsync();
     // Every container this process starts carries its worker id (the sweep leaves containers of workers this database does not know).
     AgentRunProfile.WorkerId = workerRegistration.WorkerId;
-    // P4-4: write this worker's resources (an explicit Resources:*:Capacity overwrites; a default only creates the row) and drop
+    // P4-4 (Docker mode only): write this worker's resources (an explicit Resources:*:Capacity overwrites; a default or a legacy alias only creates the row) and drop
     // leases that ran out long ago. A capacity that changes an existing row is announced with both numbers (A4).
+    if (dockerMode)
     {
         var resourceStore = host.Services.GetRequiredService<TaskBoard.Board.Resources.IResourceStore>();
         var resourcePlan = host.Services.GetRequiredService<ResourcePlan>();

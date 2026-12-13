@@ -65,7 +65,7 @@ public class PgResourceReader(NpgsqlDataSource db)
         var leases = new List<LeaseInfo>();
         await using (var cmd = new NpgsqlCommand(
             """
-            SELECT l.resource_name, l.resource_key, l.host, l.project_id, l.card_id, l.worker_id, w.display_name,
+            SELECT l.resource_name, l.resource_key, l.host, l.project_id, l.card_id, l.worker_id, CASE WHEN l.project_id = $1 THEN w.display_name END,
                    CASE WHEN l.project_id = $1 THEN c.title END
             FROM resource_lease l
             LEFT JOIN worker w ON w.worker_id = l.worker_id

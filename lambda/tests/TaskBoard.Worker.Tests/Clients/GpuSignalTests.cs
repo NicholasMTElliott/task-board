@@ -161,9 +161,9 @@ public class GpuSignalTests : IDisposable
 
         await p.RefreshAsync(default);
 
-        Assert.Equal("gpu-utilization", store.Published["gpu@host-a"].Reason);
-        Assert.Equal("gpu-utilization", store.Published["local-llm@host-a"].Reason);
-        Assert.Equal(TimeSpan.FromSeconds(30), store.Published["gpu@host-a"].For);
+        Assert.Equal("gpu-utilization", store.Published[ResourceKeys.For("gpu", "host", "host-a")].Reason);
+        Assert.Equal("gpu-utilization", store.Published[ResourceKeys.For("local-llm", "host", "host-a")].Reason);
+        Assert.Equal(TimeSpan.FromSeconds(30), store.Published[ResourceKeys.For("gpu", "host", "host-a")].For);
     }
 
     [Fact]
@@ -223,8 +223,8 @@ public class GpuSignalTests : IDisposable
 
         await Publisher(store, reader).RefreshAsync(default);
 
-        Assert.Equal("hold-file", store.Published["gpu@host-a"].Reason);
-        Assert.Equal("playing a game", store.Published["gpu@host-a"].Detail);
+        Assert.Equal("hold-file", store.Published[ResourceKeys.For("gpu", "host", "host-a")].Reason);
+        Assert.Equal("playing a game", store.Published[ResourceKeys.For("gpu", "host", "host-a")].Detail);
         Assert.Equal(0, reader.Reads);
     }
 
@@ -370,7 +370,7 @@ public class GpuSignalTests : IDisposable
         var result = await exec.ExecuteAsync(Call(card), CancellationToken.None);
 
         Assert.Equal(AgentOutcome.COMPLETE, result.Outcome); // the new outside use gates new leases only
-        Assert.Equal("hold-file", rig.Store.Published["gpu@host-a"].Reason);
+        Assert.Equal("hold-file", rig.Store.Published[ResourceKeys.For("gpu", "host", "host-a")].Reason);
         Assert.Equal(0, rig.Store.Live("gpu"));
     }
 

@@ -61,6 +61,28 @@ public class ResourceConfigTests
         Assert.Equal(4, Def(plan, "gpu").Capacity);
     }
 
+    [Theory]
+    [InlineData("polling", true, true)]
+    [InlineData("agent", true, true)]
+    [InlineData("POLLING", true, true)]
+    [InlineData("polling", false, false)] // the stub executor: no leases, and never gated by them (M5)
+    [InlineData("agent", false, false)]
+    [InlineData("metrics", true, false)]
+    [InlineData("validation", true, false)]
+    [InlineData(null, true, false)]
+    public void OnlyARealDockerAgentProcess_TakesLeases(string? mode, bool dockerMode, bool expected) =>
+        Assert.Equal(expected, ResourceConfig.TakesLeases(mode, dockerMode));
+
+    [Fact]
+    public void EveryLegacyValue_IsADefault_NeverAnOverwrite()
+    {
+        var plan = Resolve(Valid(
+            ("ResourcePool:Pools:local-llm:MaxConcurrent", "3"), ("ResourcePool:Pools:db-slot:MaxConcurrent", "4")), "docker-claude-qwen");
+        Assert.All(plan.Defs.Where(d => d.Name is "local-llm" or "db-slot"), d => Assert.False(d.CapacityIsExplicit));
+        Assert.Equal(3, Def(plan, "local-llm").Capacity);
+        Assert.Equal(4, Def(plan, "db-slot").Capacity);
+    }
+
     [Fact]
     public void TheQuotaAccountLabel_IsTheResourceName()
     {
@@ -158,7 +180,7 @@ public class ResourceConfigTests
         var plan = Resolve(config, "docker-claude-qwen", "docker-codex");
 
         var local = Def(plan, "local-llm");
-        Assert.Equal((1, true, "host"), (local.Capacity, local.CapacityIsExplicit, local.Scope));
+        Assert.Equal((1, false, "host"), (local.Capacity, local.CapacityIsExplicit, local.Scope)); // a legacy value never overwrites an existing row (M4)
         Assert.Equal(["codex:default", "local-llm"], plan.For("docker-codex").ToArray()); // its own login, plus the legacy binding
         Assert.Equal(["local-llm"], plan.For("docker-claude-qwen").ToArray());
 

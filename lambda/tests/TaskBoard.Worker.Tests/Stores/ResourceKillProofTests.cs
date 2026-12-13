@@ -138,7 +138,7 @@ public class ResourceKillProofTests(ITestOutputHelper output)
         try
         {
             await WaitForLineAsync(waiter, "WAITING", TimeSpan.FromSeconds(60));
-            await f.Store.ReleaseAsync(held.LeaseIds, default);
+            await f.Store.ReleaseAsync(held.Leases, default);
 
             await WaitForLineAsync(waiter, "ACQUIRED", TimeSpan.FromSeconds(15));
             Assert.Equal(1, await f.Count("SELECT count(*) FROM resource_lease WHERE claim_token = $1", waiterCard.Token));

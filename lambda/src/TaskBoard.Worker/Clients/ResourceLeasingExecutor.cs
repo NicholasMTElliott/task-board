@@ -102,7 +102,7 @@ public sealed class ResourceLeasingExecutor(
         var waitStart = context.Clock.GetTimestamp();
         long sentAt;
         ResourceBlock? waitedOn = null;
-        IReadOnlyList<Guid> ids;
+        IReadOnlyList<LeaseHandle> ids;
 
         while (true)
         {
@@ -113,7 +113,7 @@ public sealed class ResourceLeasingExecutor(
             var result = await context.Store.TryAcquireAsync(resources, owner, context.Timing.Ttl, cancellationToken);
             if (result.Acquired)
             {
-                ids = result.LeaseIds;
+                ids = result.Leases;
                 sentAt = sent;
                 break;
             }
@@ -169,7 +169,7 @@ public sealed class ResourceLeasingExecutor(
         }
     }
 
-    private async Task ReleaseAsync(IReadOnlyList<Guid> ids)
+    private async Task ReleaseAsync(IReadOnlyList<LeaseHandle> ids)
     {
         try
         {
@@ -203,15 +203,15 @@ public sealed class ResourceLeaseKeeper(
     private readonly List<Entry> _entries = [];
     private Task? _loop;
 
-    private sealed class Entry(IReadOnlyList<Guid> ids, long confirmedAt, Action onLost)
+    private sealed class Entry(IReadOnlyList<LeaseHandle> ids, long confirmedAt, Action onLost)
     {
-        public IReadOnlyList<Guid> Ids { get; } = ids;
+        public IReadOnlyList<LeaseHandle> Ids { get; } = ids;
         public long ConfirmedAt { get; set; } = confirmedAt;
         public Action OnLost { get; } = onLost;
     }
 
     /// <summary>Starts keeping <paramref name="ids"/>; <paramref name="startedAt"/> is the timestamp taken just BEFORE the acquire was sent.</summary>
-    public IDisposable Track(IReadOnlyList<Guid> ids, long startedAt, Action onLost)
+    public IDisposable Track(IReadOnlyList<LeaseHandle> ids, long startedAt, Action onLost)
     {
         var entry = new Entry(ids, startedAt, onLost);
         lock (_gate)
@@ -270,8 +270,8 @@ public sealed class ResourceLeaseKeeper(
                 bool lost;
                 if (renewed is not null)
                 {
-                    if (entry.Ids.All(renewed.Contains)) { entry.ConfirmedAt = sent; continue; }
-                    lost = true; // the database no longer has this lease alive: it ran out, or it is gone
+                    if (entry.Ids.All(l => renewed.Contains(l.Id))) { entry.ConfirmedAt = sent; continue; }
+                    lost = true; // the database no longer has this lease alive for this holder: it ran out, the card's claim is gone, or it was taken away
                 }
                 else
                 {
