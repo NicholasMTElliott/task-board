@@ -466,7 +466,7 @@ builder.Services.AddSingleton<ICapabilityProbe>(sp => new CapabilityProbe(
     sp.GetRequiredService<IOptions<WorkerCapabilityOptions>>().Value,
     sp.GetRequiredService<IGpuReader>(),
     sp.GetRequiredService<ILogger<CapabilityProbe>>()));
-builder.Services.AddSingleton<CapabilityGate>(sp => new CapabilityGate(sp.GetRequiredService<WorkflowConfig>(), sp.GetRequiredService<IWorkerCapabilitySource>()));
+builder.Services.AddSingleton<CapabilityGate>(sp => new CapabilityGate(sp.GetRequiredService<WorkflowConfig>(), sp.GetRequiredService<IWorkerCapabilitySource>(), sp.GetRequiredService<IQuotaGate>()));
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 // P4-3 quota: account labels from config, the quota rows, the owner's decisions, and the hold rule the poller asks.
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
@@ -762,8 +762,10 @@ if (mode == "agent")
         return;
     }
     // P4-2 (A3): a worker that lacks what the card needs refuses, and says what is missing. Quota and resources are not checked here.
+    // The quota view is read once so a card whose provider is out is judged against the fallback it would run on.
+    if (cardState is not null) await scope.ServiceProvider.GetRequiredService<IQuotaGate>().RefreshAsync(CancellationToken.None);
     if (cardState is not null
-        && scope.ServiceProvider.GetRequiredService<CapabilityGate>().Refusal(cardId, cardState) is { } refusal)
+        && scope.ServiceProvider.GetRequiredService<CapabilityGate>().Refusal(cardId, cardState, targetCard) is { } refusal)
     {
         logger.LogError("{Refusal}", refusal);
         Environment.ExitCode = 1;

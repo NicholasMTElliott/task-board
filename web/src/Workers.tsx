@@ -86,7 +86,7 @@ function CanRun({ can, now }: { can: Worker["can"]; now: number }) {
   if (!can || !can.known) {
     return <p className="worker-can quiet" data-testid="worker-can">Can run: capabilities unknown (this worker has not reported them).</p>;
   }
-  const machine = [
+  const machine = can.os === "stub" ? "Stub executor (runs no real work, so it meets no explicit requirement)" : [
     can.os, `${can.ramGb} GB memory`, `${can.cpu} CPU cores`,
     can.gpuName ? `GPU ${can.gpuName}${can.vramGb ? ` (${can.vramGb} GB)` : ""}` : "no GPU",
   ].filter(Boolean).join(" · ");

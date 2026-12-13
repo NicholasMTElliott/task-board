@@ -54,6 +54,13 @@
       "steps": [ { "name": "swap", "role": "swapper", "taskPrompt": "x" } ],
       "transitions": { "COMPLETE": "Designed" }
     },
+    "Ready for Sub": {
+      "name": "Ready for Sub",
+      "gateType": "agent_run",
+      "requires": [ "godot" ],
+      "steps": [ { "name": "sub", "role": "subber", "taskPrompt": "x" } ],
+      "transitions": { "COMPLETE": "Designed" }
+    },
     "Steps": {
       "name": "Steps",
       "gateType": "step_loop",
@@ -78,6 +85,10 @@
     "local": { "model": "qwen", "systemPrompt": "x", "provider": "docker-claude-qwen" },
     "swapper": {
       "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli", "onQuotaOut": "ask",
+      "fallbacks": [ { "provider": "docker-codex", "model": "gpt-5.5" } ]
+    },
+    "subber": {
+      "model": "claude-sonnet-4-6", "systemPrompt": "x", "provider": "docker-claude-cli", "onQuotaOut": "substitute",
       "fallbacks": [ { "provider": "docker-codex", "model": "gpt-5.5" } ]
     },
     "stubby": { "model": "m", "systemPrompt": "x", "provider": "stub" },

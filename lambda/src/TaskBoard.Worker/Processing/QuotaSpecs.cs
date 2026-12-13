@@ -18,8 +18,10 @@ public static class QuotaSpecs
         {
             if (!config.Roles.TryGetValue(roleKey, out var role)) return;
             var family = QuotaFamily.Of(role.Provider);
+            var usable = (role.Fallbacks ?? []).Where(f => canRunFallback?.Invoke(role, f) ?? true).ToList();
             roles.Add(new QuotaRoleSpec(roleKey, family is null ? [] : [family], role.EffectiveOnQuotaOut,
-                (role.Fallbacks ?? []).Where(f => canRunFallback?.Invoke(role, f) ?? true).Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use));
+                usable.Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use,
+                FallbackProviders: usable.Select(f => (string?)f.Provider).ToList()));
         }
 
         foreach (var step in state.Steps ?? [])

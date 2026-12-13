@@ -163,6 +163,12 @@ public sealed partial class AgentRunner(
         var quotaPlan = quotaGate is null
             ? QuotaRunPlan.None
             : await quotaGate.PlanRunAsync(targetCard, state, runId, cancellationToken);
+        // P4-2 (H3): quota changed after selection and this worker can run none of the fallbacks: run nothing, release the claim.
+        if (quotaPlan.IsHeld)
+        {
+            logger.LogInformation("Card {CardId} is held: its provider's quota is out and this worker cannot run a fallback. Not run.", cardId);
+            return new AgentRunResult(AgentOutcome.COMPLETE, "Held: no usable provider on this worker while its quota is out.");
+        }
         using var quotaScope = QuotaRunPlan.Enter(quotaPlan);
         foreach (var swap in quotaPlan.Swaps.Values)
         {

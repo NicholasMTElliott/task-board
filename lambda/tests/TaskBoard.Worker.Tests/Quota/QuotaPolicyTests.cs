@@ -155,7 +155,12 @@ public class QuotaPolicyTests
             await blocked.RefreshAsync(default);
             Assert.NotNull(blocked.Evaluate(f.Card, state).Hold); // no usable fallback here: held, not run on Claude
             using (ClaimFence.Enter(f.CardId, f.Token))
-                Assert.True((await blocked.PlanRunAsync(f.Card, state, "r1", default)).IsEmpty);
+            {
+                // Not "no swap needed": HELD, so the caller releases the claim instead of running Claude on an account that is out.
+                var plan = await blocked.PlanRunAsync(f.Card, state, "r1", default);
+                Assert.True(plan.IsHeld);
+                Assert.True(plan.IsEmpty);
+            }
 
             var withCodex = new TaskBoard.Board.Capabilities.WorkerCapabilities("linux", 32, 8, null, ["docker", "harness:claude", "harness:codex"]);
             var able = Gate(f, config, withCodex);

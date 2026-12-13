@@ -68,38 +68,50 @@ public sealed class SessionCapabilities(TaskBoard.Board.Claims.WorkerSession ses
 
 /// <summary>
 /// This worker's own capabilities against what the card's state needs (<see cref="CapabilitySpecs"/>). In memory, no I/O. A worker
-/// that has not reported its capabilities (no probe yet, or a failed one) holds nothing: unknown is allowed.
+/// that has not reported its capabilities (no probe yet, or a failed one) holds nothing: unknown is allowed. When quota moves a
+/// role to its fallback this pickup, the card is judged against the fallback's needs instead of the primary's (H3), so a worker
+/// that has Codex but not Claude can take a card whose Claude quota is out; a fallback this worker cannot run does not count.
 /// </summary>
-public sealed class CapabilityGate(WorkflowConfig config, IWorkerCapabilitySource source) : ISelectionGate
+public sealed class CapabilityGate(WorkflowConfig config, IWorkerCapabilitySource source, IQuotaGate? quota = null) : ISelectionGate
 {
-    private readonly Dictionary<string, IReadOnlyList<Requirement>> _required = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CapabilityStateSpec> _specs = new(StringComparer.Ordinal);
 
     public TimeSpan? NextWake => null; // nothing this worker can see changes it; another worker takes the card
 
     public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
 
-    public IReadOnlyList<Requirement> RequiredFor(WorkflowState state)
+    private CapabilityStateSpec SpecFor(WorkflowState state)
     {
-        if (!_required.TryGetValue(state.Name, out var list))
-            _required[state.Name] = list = CapabilitySpecs.For(config, state);
-        return list;
+        if (!_specs.TryGetValue(state.Name, out var spec))
+            _specs[state.Name] = spec = CapabilitySpecs.SpecFor(config, state);
+        return spec;
+    }
+
+    /// <summary>What this worker must meet for this card now: the primary needs, or the fallback's where quota moves a role.</summary>
+    public IReadOnlyList<Requirement> NeedsFor(BoardCard? card, WorkflowState state, WorkerCapabilities caps)
+    {
+        var spec = SpecFor(state);
+        if (quota is null || card is null) return spec.Compose();
+        return EffectiveNeeds.For(spec, caps,
+            canRun => QuotaSpecs.For(config, state, (role, fb) => canRun(fb.Provider, role.Requires ?? [])),
+            quota.Snapshot, quota.DecisionFor(card), (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime).Needs;
     }
 
     public SelectionHold? Evaluate(BoardCard card, WorkflowState state)
     {
         var caps = source.Current;
         if (caps.IsUnknown) return null;
-        var missing = CapabilityMatch.Missing(RequiredFor(state), caps);
+        var missing = CapabilityMatch.Missing(NeedsFor(card, state, caps), caps);
         return missing.Count == 0 ? null
             : new SelectionHold(SelectionHoldKind.Capability, $"this worker lacks {string.Join(", ", missing)}");
     }
 
     /// <summary>The refusal a direct <c>--mode agent</c> run prints (A3), or null when this worker can run the card.</summary>
-    public string? Refusal(string cardId, WorkflowState state)
+    public string? Refusal(string cardId, WorkflowState state, BoardCard? card = null)
     {
         var caps = source.Current;
         if (caps.IsUnknown) return null;
-        var missing = CapabilityMatch.Missing(RequiredFor(state), caps);
+        var missing = CapabilityMatch.Missing(NeedsFor(card, state, caps), caps);
         if (missing.Count == 0) return null;
         return $"This worker cannot run card #{cardId}: it needs {string.Join(", ", missing.Select(m => $"`{m}`"))}. " +
                $"Capabilities of this worker: {Describe(caps)}.";

@@ -34,6 +34,7 @@ public class CapabilityApiTests
         "Ready for Mixed:docker,harness:claude,harness:codex,harness:qwen",
         "Ready for Local:docker,harness:qwen",
         "Ready for Swap:docker,harness:claude",
+        "Ready for Sub:docker,godot,harness:claude",
         "Steps:docker",
         "Approved:broker",
         "Designed:",
@@ -318,6 +319,50 @@ public class CapabilityApiTests
         await f.SetCapsAsync(worker, Caps(flags: "docker"));
         await f.WorkerAsync("{}");                                  // an old worker may be able
         Assert.True((await f.WaitAsync(swap))!.Value.GetProperty("canSubstitute").GetBoolean());
+    }
+
+    [Fact]
+    public async Task AWorkerThatCanOnlyRunTheFallback_IsEnough_WhileClaudeQuotaIsOut()
+    {
+        // H3: "Ready for Sub" needs docker, godot and harness:claude, or harness:codex instead when Claude's quota is out
+        // (policy substitute, fallback Codex). The only live worker has docker, godot and Codex but no Claude.
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var sub = await f.CardAsync("Ready for Sub");
+        await f.WorkerAsync(Caps(flags: ["docker", "godot", "harness:codex"]));
+        Assert.Equal(["harness:claude"], Missing((await f.WaitAsync(sub))!.Value)); // Claude is free: it needs Claude
+
+        await f.MarkClaudeOutAsync();
+        Assert.Null(await f.WaitAsync(sub));       // Claude is out: it runs on Codex there, so nothing waits
+        Assert.Null(await f.DetailWaitAsync(sub));
+    }
+
+    [Fact]
+    public async Task SubstitutionIsJudgedPerWorker_NeverByMixingTwoWorkers()
+    {
+        // A can run everything but Codex; B has Codex but not godot. Neither can run the substituted card, so the owner must not be
+        // offered a substitution that no single worker can carry out.
+        if (await StartAsync() is not { } f) return;
+        await using var _ = f;
+        var swap = await f.CardAsync("Ready for Swap"); // ask policy, fallback Codex; no state requirement
+        var sub = await f.CardAsync("Ready for Sub");    // substitute policy; the state needs godot
+        await f.MarkClaudeOutAsync();
+        var a = await f.WorkerAsync(Caps(flags: ["docker", "godot", "harness:claude"]), name: "A");
+        await f.WorkerAsync(Caps(flags: ["docker", "harness:codex"]), name: "B");
+
+        // Sub: A is held by quota (it has no Codex); B lacks godot. No worker can run it: a wait, and it says quota, not "run it on Codex".
+        var w = (await f.WaitAsync(sub))!.Value;
+        Assert.Equal("quota", w.GetProperty("reason").GetString());
+        Assert.False(w.GetProperty("canSubstitute").GetBoolean());
+
+        // Swap has no state requirement: B can run it on Codex, so the owner may be asked.
+        var s = (await f.WaitAsync(swap))!.Value;
+        Assert.Equal("quota", s.GetProperty("reason").GetString());
+        Assert.True(s.GetProperty("canSubstitute").GetBoolean());
+
+        // A gets Codex too: now A alone can carry the substitution, and Sub runs.
+        await f.SetCapsAsync(a, Caps(flags: ["docker", "godot", "harness:claude", "harness:codex"]));
+        Assert.Null(await f.WaitAsync(sub));
     }
 
     // ── the Workers screen ───────────────────────────────────────────────────

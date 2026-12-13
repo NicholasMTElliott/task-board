@@ -92,6 +92,20 @@ public sealed class CapabilityProbe(
 
     public async Task<WorkerCapabilities> ProbeAsync(CancellationToken ct)
     {
+        if (!dockerMode)
+        {
+            // A2: the stub runs every card, so it offers what the IMPLICIT requirements ask for and nothing else. Its machine facts,
+            // a GPU on the host and any declared tag are not advertised: the stub must never satisfy something asked for explicitly
+            // (`gpu`, `os:linux`, `ram>=16`, `godot`), or it would "complete" a card that needs the real thing. The OS is the word
+            // "stub", so it is a known worker (it is not the unknown of an older build) that meets no explicit requirement.
+            if (options.Tags.Count > 0)
+                logger.LogWarning("Worker:Capabilities:Tags is ignored under the stub executor: it satisfies no explicit requirement");
+            return new WorkerCapabilities(
+                Os: "stub", RamGb: 0, Cpu: 0, Gpu: null,
+                Flags: ["docker", "executor:stub", "harness:claude", "harness:codex", "harness:qwen"],
+                ProbedAt: DateTimeOffset.UtcNow);
+        }
+
         var flags = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tag in options.Tags)
         {
@@ -99,12 +113,7 @@ public sealed class CapabilityProbe(
             else logger.LogWarning("Ignoring Worker:Capabilities:Tags entry '{Tag}': {Problem}", tag, problem ?? "numbers are probed, not declared");
         }
 
-        if (!dockerMode)
-        {
-            // A2: the stub runs every card, so it offers everything the implicit requirements ask for.
-            flags.UnionWith(["executor:stub", "docker", "harness:claude", "harness:codex", "harness:qwen"]);
-        }
-        else if (await DockerUpAsync(ct))
+        if (await DockerUpAsync(ct))
         {
             flags.Add("docker");
             foreach (var harness in await HarnessesAsync(ct)) flags.Add($"harness:{harness}");
@@ -136,9 +145,17 @@ public sealed class CapabilityProbe(
 
     private async Task<IReadOnlyList<string>> HarnessesAsync(CancellationToken ct)
     {
-        // Declared in config: trusted, and not tied to the workflow or the images.
+        // Declared in config: trusted, and not tied to the workflow or the images. Qwen still needs the one network fact (M4).
         if (options.Harnesses is { } declared)
-            return declared.Select(h => h.Trim().ToLowerInvariant()).Where(h => h is "claude" or "codex" or "qwen").Distinct().ToList();
+        {
+            var list = declared.Select(h => h.Trim().ToLowerInvariant()).Where(h => h is "claude" or "codex" or "qwen").Distinct().ToList();
+            if (list.Contains("qwen") && !await ProxyOnLocalModelNetworkAsync(ct))
+            {
+                logger.LogInformation("The egress proxy is not on {Network}: this worker does not offer harness:qwen", AgentRunProfile.LlmNetwork);
+                list.Remove("qwen");
+            }
+            return list;
+        }
 
         // Derived (H1): every Docker executor the workflow references, whatever docker-* mode this worker runs in.
         var providers = referencedProviders.Select(p => p.Trim().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);

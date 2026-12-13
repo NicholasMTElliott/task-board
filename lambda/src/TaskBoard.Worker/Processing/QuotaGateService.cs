@@ -41,6 +41,9 @@ public interface IQuotaGate
 
     /// <summary>The snapshot of the last refresh.</summary>
     QuotaSnapshot Snapshot { get; }
+
+    /// <summary>The owner's latest decision for the card as of the last refresh (P4-2: what a substituted card needs from a machine).</summary>
+    QuotaDecisionView? DecisionFor(BoardCard card) => null;
 }
 
 /// <summary>One role that runs on its fallback this pickup. <see cref="Role"/> is the effective role (provider, model, later fallbacks).</summary>
@@ -59,6 +62,14 @@ public sealed class QuotaRunPlan(IReadOnlyDictionary<string, QuotaSwap> swaps)
     public IReadOnlyDictionary<string, QuotaSwap> Swaps { get; } = swaps;
 
     public bool IsEmpty => Swaps.Count == 0;
+
+    /// <summary>
+    /// P4-2 (H3): quota changed between selection and this plan, and what is left here (the fallbacks THIS worker can run) gives the
+    /// card no way to run. The caller releases the claim without executing anything; the card is selected again when something changes.
+    /// </summary>
+    public bool IsHeld { get; private init; }
+
+    public static QuotaRunPlan Held() => new(new Dictionary<string, QuotaSwap>()) { IsHeld = true };
 
     /// <summary>The plan of the run this flow belongs to; <see cref="None"/> outside a run.</summary>
     public static QuotaRunPlan Current => Slot.Value ?? None;
@@ -148,6 +159,8 @@ public sealed class QuotaGateService(
         }
     }
 
+    public QuotaDecisionView? DecisionFor(BoardCard card) => _decisions.GetValueOrDefault(card.Id);
+
     public QuotaVerdict Evaluate(BoardCard card, WorkflowState state)
     {
         if (Snapshot.IsEmpty) return QuotaVerdict.Free;
@@ -198,7 +211,14 @@ public sealed class QuotaGateService(
         // (no swap, no decision consumed). Otherwise a `substitute` role would never probe and the account would never come back.
         var snap = Snapshot.WithProbeHeld(f => QuotaProbeScope.Episode(f) is not null);
         _decisions.TryGetValue(card.Id, out var latest);
-        var verdict = QuotaGate.Evaluate(spec, snap, latest, (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime);
+        var entered = (card.ColumnEnteredAt ?? DateTimeOffset.MinValue).UtcDateTime;
+        var verdict = QuotaGate.Evaluate(spec, snap, latest, entered);
+
+        // P4-2 (H3): held only because THIS worker cannot run any fallback (the unfiltered spec would let the card through by
+        // substitution): quota changed after selection. Run nothing; the caller releases the claim.
+        if (capabilities is not null && verdict.Hold is not null
+            && QuotaGate.Evaluate(QuotaSpecs.For(config, state), snap, latest, entered).Hold is null)
+            return QuotaRunPlan.Held();
 
         // The owner's "use the alternative" is consumed here, under the claim: a worker that lost the card consumes nothing.
         var owner = verdict.OwnerSubstitute;

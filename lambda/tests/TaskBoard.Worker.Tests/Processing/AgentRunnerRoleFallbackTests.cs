@@ -195,6 +195,27 @@ public class AgentRunnerRoleFallbackTests : IDisposable
     }
 
     [Fact]
+    public async Task HeldPlan_RunsNothing_AndLeavesTheCardWhereItIs()
+    {
+        // P4-2 (H3): quota changed after selection and this worker can run no fallback: no executor starts, the card is not moved,
+        // and the run returns at once so the claim guard releases the claim.
+        var primary = Substitute.For<IAgentExecutor>();
+        var fallback = Substitute.For<IAgentExecutor>();
+        var config = BuildConfig(fallbacks: [new("docker-codex", Model: "gpt-5.5")], onQuotaOut: "substitute");
+        var events = new Helpers.FakeCardEvents();
+
+        var result = await CreateRunner(primary, fallback, config, gate: new PlanGate(_ => QuotaRunPlan.Held(), config), events: events)
+            .ExecuteAsync(CardId, BoardId, _tempDir, CancellationToken.None);
+
+        Assert.Equal(AgentOutcome.COMPLETE, result.Outcome);
+        Assert.StartsWith("Held:", result.ErrorDetail);
+        await primary.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+        await fallback.DidNotReceiveWithAnyArgs().ExecuteAsync(default!, default);
+        await _boardClient.DidNotReceiveWithAnyArgs().MoveCardToColumnAsync(default!, default!, default);
+        Assert.DoesNotContain(events.Added, e => e.Outcome == "substituted");
+    }
+
+    [Fact]
     public async Task FallbackOnFailure_IsNeverSilent_TheHistoryNamesIt()
     {
         var primary = Substitute.For<IAgentExecutor>();
