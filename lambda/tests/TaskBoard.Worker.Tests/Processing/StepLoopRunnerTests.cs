@@ -220,6 +220,44 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.Equal("docker-codex", note.Data["to"]);
     }
 
+    private sealed class HeldGate : IQuotaGate
+    {
+        public TaskBoard.Board.Quota.QuotaSnapshot Snapshot => TaskBoard.Board.Quota.QuotaSnapshot.Empty;
+        public TimeSpan? NextWake => null;
+        public Task RefreshAsync(CancellationToken ct) => Task.CompletedTask;
+        public TaskBoard.Board.Quota.QuotaVerdict Evaluate(BoardCard card, WorkflowState state) => TaskBoard.Board.Quota.QuotaVerdict.Free;
+        public Task<QuotaProbes> TryTakeProbesAsync(BoardCard card, WorkflowState state, TaskBoard.Board.Quota.QuotaVerdict v, CancellationToken ct) => Task.FromResult(QuotaProbes.None);
+        public Task ReleaseProbesAsync(QuotaProbes probes, CancellationToken ct) => Task.CompletedTask;
+        public Task<QuotaRunPlan> PlanRunAsync(BoardCard card, WorkflowState state, string runId, CancellationToken ct) => Task.FromResult(QuotaRunPlan.Held());
+    }
+
+    [Fact]
+    public async Task StepLoop_HeldPlan_StartsNoAttempt_RunsNoAgent_AndReleasesTheClaim()
+    {
+        // P4-2 (H3): quota changed after selection and this worker can run no fallback. The step loop must not start an attempt,
+        // call an agent, or write a run: the result says Held and the card stays in Steps with its claim released.
+        var models = new List<string?>();
+        var ctx = await TryCreateAsync(inner => new ModelRecorder(inner, models), quotaGate: new HeldGate());
+        if (ctx is null) return;
+        var (cardId, _) = await ReadyCardAsync(ctx);
+
+        var result = await GuardedRunAsync(ctx, cardId);
+
+        Assert.True(result.Held);
+        Assert.Empty(models);
+        async Task<object?> Scalar(string sql)
+        {
+            await using var c = _ds!.CreateCommand(sql);
+            c.Parameters.AddWithValue(long.Parse(cardId));
+            var v = await c.ExecuteScalarAsync();
+            return v is DBNull ? null : v;
+        }
+        Assert.Equal(0L, await Scalar("SELECT count(*) FROM step_attempt a JOIN task_step s ON s.step_id = a.step_id WHERE s.card_id = $1"));
+        Assert.Equal(0L, await Scalar("SELECT count(*) FROM agent_run WHERE card_id = $1::bigint::text"));
+        Assert.Equal("Steps", await Scalar("SELECT column_name FROM board_card WHERE card_id = $1"));
+        Assert.Null(await Scalar("SELECT claim_token FROM board_card WHERE card_id = $1"));
+    }
+
     [Fact]
     public async Task StepLoop_AgentCall_CarriesTheRolesBuiltInTools()
     {

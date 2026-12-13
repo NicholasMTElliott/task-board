@@ -125,7 +125,8 @@ export function App() {
   }, [refreshSoon]);
   const { subscribe } = live;
   useEffect(
-    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0 || e.quota) refreshSoon(); }),
+    // `workers`: a worker appeared, stopped or changed what it can run (P4-2): cards may start or stop waiting for one.
+    () => subscribe((e) => { if (e.type === "reset" || e.list.length > 0 || e.quota || e.workers) refreshSoon(); }),
     [subscribe, refreshSoon],
   );
 
@@ -162,7 +163,7 @@ export function App() {
   const earliestTry = useMemo(() => {
     let min: string | null = null;
     for (const c of cardsFor === project ? cards : []) {
-      const at = c.wait?.nextTryAt;
+      const at = c.wait?.reason === "quota" ? c.wait.nextTryAt : null;
       if (at && (min === null || Date.parse(at) < Date.parse(min))) min = at;
     }
     return min;

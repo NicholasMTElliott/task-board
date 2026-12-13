@@ -70,7 +70,13 @@ public sealed record QuotaRoleSpec(
     IReadOnlyList<string?> FallbackFamilies,
     bool Chain = false,
     bool QuotaFree = false,
-    string Use = "main");
+    string Use = "main",
+    // P4-2: the provider of each fallback, aligned with FallbackFamilies (null list = not given). Lets a worker work out what a
+    // substituted role needs from the machine.
+    IReadOnlyList<string?>? FallbackProviders = null);
+
+/// <summary>A role that runs on its fallback this pickup, by policy or by the owner's choice (the pure form of a run plan).</summary>
+public sealed record PlannedSwap(string Role, string? FallbackProvider, string Reason);
 
 /// <summary>What a state needs: its main steps, gate check, optional steps, evaluator and merge roles.</summary>
 public sealed record QuotaStateSpec(string StateName, IReadOnlyList<QuotaRoleSpec> Roles);

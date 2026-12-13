@@ -77,6 +77,38 @@ export function Workers({ project, res, focusHeading }: { project: string; res: 
   );
 }
 
+/**
+ * What a worker can run (P4-2): OS, memory, GPU, then the harnesses and tags it advertises. All plain text; a tag is the owner's
+ * word. Folded to two lines with a disclosure when it is long, so a phone row stays short. An older build that has not reported it
+ * says so, and never causes a "waiting for a worker" on a card.
+ */
+function CanRun({ can, now }: { can: Worker["can"]; now: number }) {
+  if (!can || !can.known) {
+    return <p className="worker-can quiet" data-testid="worker-can">Can run: capabilities unknown (this worker has not reported them).</p>;
+  }
+  const machine = can.os === "stub" ? "Stub executor (runs no real work, so it meets no explicit requirement)" : [
+    can.os, `${can.ramGb} GB memory`, `${can.cpu} CPU cores`,
+    can.gpuName ? `GPU ${can.gpuName}${can.vramGb ? ` (${can.vramGb} GB)` : ""}` : "no GPU",
+  ].filter(Boolean).join(" · ");
+  const flags = can.flags.length > 0 ? can.flags.join(", ") : "nothing advertised";
+  const long = machine.length + flags.length > 90;
+  const at = can.at ? Date.parse(can.at) : NaN;
+  const flagsLine = <span className="worker-can-flags" data-testid="worker-can-flags">{flags}</span>;
+  return (
+    <div className="worker-can" data-testid="worker-can">
+      <p className="worker-can-label">Can run{!Number.isNaN(at) && <span className="quiet"> · changed {elapsed(at, now)} ago</span>}</p>
+      {long
+        ? (
+          <details className="worker-can-fold" data-testid="worker-can-fold">
+            <summary><span className="worker-can-clamp" data-testid="worker-can-machine">{machine}</span></summary>
+            <p className="worker-can-body">{flagsLine}</p>
+          </details>
+        )
+        : <p className="worker-can-body"><span data-testid="worker-can-machine">{machine}</span> · {flagsLine}</p>}
+    </div>
+  );
+}
+
 function WorkerRow({ project, w, status, now, fetchedAt }: { project: string; w: Worker; status: WorkerStatus; now: number; fetchedAt: number }) {
   const seenAt = fetchedAt - w.secondsSinceSeen * 1000;
   const card = w.card;
@@ -97,6 +129,7 @@ function WorkerRow({ project, w, status, now, fetchedAt }: { project: string; w:
           {status === "lost" && <span className="worker-retry" data-testid="worker-retry"> Card #{card.id} {retryText(secondsLeft)}.</span>}
         </p>
       )}
+      <CanRun can={w.can} now={now} />
       <dl className="worker-facts">
         <div><dt>Last seen</dt><dd>{status === "stopped" ? "Stopped" : `${elapsed(seenAt, now)} ago`}</dd></div>
         <div><dt>Host</dt><dd>{w.host} · {w.os}</dd></div>

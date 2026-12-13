@@ -163,6 +163,12 @@ public sealed partial class AgentRunner(
         var quotaPlan = quotaGate is null
             ? QuotaRunPlan.None
             : await quotaGate.PlanRunAsync(targetCard, state, runId, cancellationToken);
+        // P4-2 (H3): quota changed after selection and this worker can run none of the fallbacks: run nothing, release the claim.
+        if (quotaPlan.IsHeld)
+        {
+            logger.LogInformation("Card {CardId} is held: its provider's quota is out and this worker cannot run a fallback. Not run.", cardId);
+            return new AgentRunResult(AgentOutcome.COMPLETE, QuotaRunPlan.HeldMessage, Held: true);
+        }
         using var quotaScope = QuotaRunPlan.Enter(quotaPlan);
         foreach (var swap in quotaPlan.Swaps.Values)
         {
@@ -4043,4 +4049,5 @@ public sealed record AgentRunResult(
     AgentOutcome Outcome,
     string? ErrorDetail,
     IReadOnlyList<AgentQuestion>? Questions = null,
-    bool RunAgain = false); // the card stays where it is on purpose and should run again now
+    bool RunAgain = false, // the card stays where it is on purpose and should run again now
+    bool Held = false); // P4-2: quota changed after selection and this worker can't run the card: nothing ran, the claim is released

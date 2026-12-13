@@ -135,6 +135,65 @@ public class QuotaPolicyTests
         new QuotaAccounts(new Dictionary<string, string> { ["claude"] = f.Account }), new ProjectKey(f.Project),
         NullLogger<QuotaGateService>.Instance);
 
+    private static QuotaGateService Gate(Fixture f, WorkflowConfig config, TaskBoard.Board.Capabilities.WorkerCapabilities caps) => new(config, f.Store, f.Decisions,
+        new QuotaAccounts(new Dictionary<string, string> { ["claude"] = f.Account }), new ProjectKey(f.Project),
+        NullLogger<QuotaGateService>.Instance, new FixedCapabilities(caps));
+
+    [Fact]
+    public async Task P42_AWorkerThatCannotRunTheOnlyFallback_HoldsTheCard_AndOneThatCanSwaps()
+    {
+        if (await SetUpAsync() is not { } f) return;
+        try
+        {
+            // Policy substitute, the only fallback is Codex. Claude's quota is out.
+            var config = Config(Role("substitute", fallbacks: Codex));
+            var state = config.States["Ready for Design"];
+            await f.Store.MarkOutAsync("claude", f.Account, null, null, null, default);
+
+            var withoutCodex = new TaskBoard.Board.Capabilities.WorkerCapabilities("linux", 32, 8, null, ["docker", "harness:claude"]);
+            var blocked = Gate(f, config, withoutCodex);
+            await blocked.RefreshAsync(default);
+            Assert.NotNull(blocked.Evaluate(f.Card, state).Hold); // no usable fallback here: held, not run on Claude
+            using (ClaimFence.Enter(f.CardId, f.Token))
+            {
+                // Not "no swap needed": HELD, so the caller releases the claim instead of running Claude on an account that is out.
+                var plan = await blocked.PlanRunAsync(f.Card, state, "r1", default);
+                Assert.True(plan.IsHeld);
+                Assert.True(plan.IsEmpty);
+            }
+
+            var withCodex = new TaskBoard.Board.Capabilities.WorkerCapabilities("linux", 32, 8, null, ["docker", "harness:claude", "harness:codex"]);
+            var able = Gate(f, config, withCodex);
+            await able.RefreshAsync(default);
+            Assert.Null(able.Evaluate(f.Card, state).Hold);
+            using (ClaimFence.Enter(f.CardId, f.Token))
+                Assert.Equal("docker-codex", Assert.Single((await able.PlanRunAsync(f.Card, state, "r2", default)).Swaps.Values).Role.Provider);
+
+            // A worker that has not reported its capabilities can use any fallback.
+            var unknown = Gate(f, config, TaskBoard.Board.Capabilities.WorkerCapabilities.Unknown);
+            await unknown.RefreshAsync(default);
+            Assert.Null(unknown.Evaluate(f.Card, state).Hold);
+        }
+        finally { await TearDown(f); }
+    }
+
+    [Fact]
+    public async Task P42_TheRolesOwnRequires_AlsoApplyToItsFallback()
+    {
+        if (await SetUpAsync() is not { } f) return;
+        try
+        {
+            var role = Role("substitute", fallbacks: Codex) with { Requires = ["gpu"] };
+            var config = Config(role);
+            var state = config.States["Ready for Design"];
+            await f.Store.MarkOutAsync("claude", f.Account, null, null, null, default);
+            var noGpu = Gate(f, config, new TaskBoard.Board.Capabilities.WorkerCapabilities("linux", 32, 8, null, ["docker", "harness:codex"]));
+            await noGpu.RefreshAsync(default);
+            Assert.NotNull(noGpu.Evaluate(f.Card, state).Hold);
+        }
+        finally { await TearDown(f); }
+    }
+
     [Fact]
     public async Task PolicySubstitute_WhenBlocked_SwapsToTheFallback_WithItsModelAndParams()
     {

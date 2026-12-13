@@ -43,3 +43,19 @@
   .workers-page .worker-facts { grid-template-columns: 1fr 1fr; }
   .account-panel .workers-link { display: inline-flex; align-items: center; min-height: var(--tap-min); }
 }
+
+/* ── What a worker can run (P4-2) ──────────────────────── */
+.worker-can { margin: 0 0 0.6rem; font-size: var(--step--1); min-width: 0; }
+.worker-can-label { margin: 0; font-weight: 700; }
+.worker-can-label .quiet { font-weight: 400; }
+.worker-can-body { margin: 0; overflow-wrap: anywhere; }
+.worker-can-flags { overflow-wrap: anywhere; }
+.worker-can-fold > summary { cursor: pointer; display: flex; align-items: center; min-height: var(--tap-min); }
+.worker-can-clamp { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.worker.stopped .worker-can { color: var(--muted); }
+
+/* A card no running worker can run (P4-2): the note under the header. */
+.wait-note { border-left: 6px solid var(--control); }
+.wait-note p { margin: 0 0 0.4rem; overflow-wrap: anywhere; }
+.wait-note-head { font-weight: 700; }
+.wait-note-link a { display: inline-flex; align-items: center; min-height: var(--tap-min); }

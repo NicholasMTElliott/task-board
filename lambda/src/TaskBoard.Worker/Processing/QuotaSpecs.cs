@@ -9,7 +9,8 @@ namespace TaskBoard.Worker.Processing;
 /// </summary>
 public static class QuotaSpecs
 {
-    public static QuotaStateSpec For(WorkflowConfig config, WorkflowState state)
+    /// <param name="canRunFallback">P4-2 (H3): a fallback this worker cannot run is left out, so a card whose only fallback is one of those is held.</param>
+    public static QuotaStateSpec For(WorkflowConfig config, WorkflowState state, Func<WorkflowRole, RoleFallback, bool>? canRunFallback = null)
     {
         var roles = new List<QuotaRoleSpec>();
 
@@ -17,8 +18,10 @@ public static class QuotaSpecs
         {
             if (!config.Roles.TryGetValue(roleKey, out var role)) return;
             var family = QuotaFamily.Of(role.Provider);
+            var usable = (role.Fallbacks ?? []).Where(f => canRunFallback?.Invoke(role, f) ?? true).ToList();
             roles.Add(new QuotaRoleSpec(roleKey, family is null ? [] : [family], role.EffectiveOnQuotaOut,
-                (role.Fallbacks ?? []).Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use));
+                usable.Select(f => QuotaFamily.Of(f.Provider)).ToList(), Use: use,
+                FallbackProviders: usable.Select(f => (string?)f.Provider).ToList()));
         }
 
         foreach (var step in state.Steps ?? [])
@@ -47,8 +50,12 @@ public static class QuotaSpecs
         return new QuotaStateSpec(state.Name, roles);
     }
 
-    /// <summary>The families a state's primary roles draw on, for deciding which quota rows to load.</summary>
+    /// <summary>
+    /// The families a state's roles draw on, for deciding which quota rows to load: primaries (they decide the hold) AND fallbacks
+    /// (a fallback whose account is out is not a usable way out, so a swap must never land on it).
+    /// </summary>
     public static IReadOnlyList<string> Families(WorkflowConfig config) =>
-        config.States.Values.SelectMany(s => For(config, s).Roles).SelectMany(r => r.Families)
+        config.States.Values.SelectMany(s => For(config, s).Roles)
+            .SelectMany(r => r.Families.Concat(r.FallbackFamilies.Where(f => f is not null).Select(f => f!)))
             .Distinct(StringComparer.Ordinal).ToList();
 }

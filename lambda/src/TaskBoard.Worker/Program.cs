@@ -445,14 +445,37 @@ if (builder.Configuration["Mode"]?.ToLowerInvariant() is "agent" or "polling")
             (System.Reflection.Assembly.GetEntryAssembly()?.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "unknown")),
         sp.GetRequiredService<TaskBoard.Board.Claims.PgWorkers>(),
-        sp.GetRequiredService<ILogger<TaskBoard.Board.Claims.WorkerSession>>()));
+        sp.GetRequiredService<ILogger<TaskBoard.Board.Claims.WorkerSession>>(),
+        capabilityProbe: sp.GetRequiredService<ICapabilityProbe>().ProbeAsync));
+    builder.Services.AddSingleton<IWorkerCapabilitySource>(sp => new SessionCapabilities(sp.GetRequiredService<TaskBoard.Board.Claims.WorkerSession>()));
 }
+else
+{
+    builder.Services.AddSingleton<IWorkerCapabilitySource>(new FixedCapabilities(TaskBoard.Board.Capabilities.WorkerCapabilities.Unknown));
+}
+// P4-2 capabilities: what this worker can run (config tags + cheap probes), and the selection gates that use it.
+builder.Services.Configure<WorkerCapabilityOptions>(builder.Configuration.GetSection(WorkerCapabilityOptions.SectionName));
+builder.Services.AddSingleton<IGpuReader, NvidiaSmiGpuReader>(_ => new NvidiaSmiGpuReader());
+builder.Services.AddSingleton<ICapabilityProbe>(sp => new CapabilityProbe(
+    dockerMode,
+    sp.GetRequiredService<WorkflowConfig>().GetAllReferencedProviders(),
+    new HarnessImages(
+        sp.GetRequiredService<IOptions<DockerClaudeAgentOptions>>().Value.ImageName,
+        sp.GetRequiredService<IOptions<DockerCodexAgentOptions>>().Value.ImageName,
+        sp.GetRequiredService<IOptions<DockerClaudeQwenAgentOptions>>().Value.ImageName),
+    sp.GetRequiredService<IOptions<WorkerCapabilityOptions>>().Value,
+    sp.GetRequiredService<IGpuReader>(),
+    sp.GetRequiredService<ILogger<CapabilityProbe>>()));
+builder.Services.AddSingleton<CapabilityGate>(sp => new CapabilityGate(sp.GetRequiredService<WorkflowConfig>(), sp.GetRequiredService<IWorkerCapabilitySource>(), sp.GetRequiredService<IQuotaGate>()));
 builder.Services.AddSingleton<TaskBoard.Board.Claims.PgCardClaims>();
 // P4-3 quota: account labels from config, the quota rows, the owner's decisions, and the hold rule the poller asks.
 builder.Services.AddSingleton(TaskBoard.Board.Quota.QuotaAccounts.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgHarnessQuota>();
 builder.Services.AddSingleton<TaskBoard.Board.Quota.PgQuotaDecisions>();
 builder.Services.AddSingleton<IQuotaGate, QuotaGateService>();
+// The ordered gate chain the poller asks (P4-2): capability, then quota. P4-4 adds the resource gate here.
+builder.Services.AddSingleton(sp => new SelectionGates(
+    [sp.GetRequiredService<CapabilityGate>(), new QuotaSelectionGate(sp.GetRequiredService<IQuotaGate>())]));
 // Agent output about a card (design, reviews) lives in card sections; the description is the owner's brief.
 builder.Services.AddSingleton<TaskBoard.Board.Sections.ICardSections, TaskBoard.Board.Sections.PgCardSections>();
 // After a takeover (and at startup), remove the dead worker's containers. Registered in every mode, stub included: step checks
@@ -738,6 +761,16 @@ if (mode == "agent")
         Environment.ExitCode = 1;
         return;
     }
+    // P4-2 (A3): a worker that lacks what the card needs refuses, and says what is missing. Quota and resources are not checked here.
+    // The quota view is read once so a card whose provider is out is judged against the fallback it would run on.
+    if (cardState is not null) await scope.ServiceProvider.GetRequiredService<IQuotaGate>().RefreshAsync(CancellationToken.None);
+    if (cardState is not null
+        && scope.ServiceProvider.GetRequiredService<CapabilityGate>().Refusal(cardId, cardState, targetCard) is { } refusal)
+    {
+        logger.LogError("{Refusal}", refusal);
+        Environment.ExitCode = 1;
+        return;
+    }
     try
     {
         result = await claimGuard.RunAsync(targetCard, cardState, RunDirectAsync, CancellationToken.None);
@@ -756,6 +789,14 @@ if (mode == "agent")
             "The agent environment is unusable for card {CardId} (Claude token file or egress proxy). The card stays in its column. " +
             "Fix it as the message says and run again.",
             cardId);
+        return;
+    }
+
+    // P4-2: quota changed and nothing here can run the card. Nothing ran; say so and fail the command (polling just defers the card).
+    if (DirectRunOutcome.NotRun(result, out var notRunReason))
+    {
+        logger.LogError("Card {CardId} was not run: {Reason}", cardId, notRunReason);
+        Environment.ExitCode = DirectRunOutcome.ExitCode(result) ?? 1;
         return;
     }
 
@@ -859,7 +900,10 @@ if (mode == "validation")
     var runnerLogger = scope.ServiceProvider.GetRequiredService<ILogger<ValidationRunner>>();
     // A real check here (the registered one is a no-op outside agent and polling modes).
     var validationRunner = new ValidationRunner(workflowCfg, dockerImageProbe, runnerLogger,
-        new EgressCheck(enabled: true, slotNames: NetworkSlots.DefaultSlotNames()), builder.Configuration["AgentExecutor"]);
+        new EgressCheck(enabled: true, slotNames: NetworkSlots.DefaultSlotNames()), builder.Configuration["AgentExecutor"],
+        scope.ServiceProvider.GetRequiredService<ICapabilityProbe>(),
+        new TaskBoard.Board.Claims.PgWorkers(scope.ServiceProvider.GetRequiredService<NpgsqlDataSource>()),
+        scope.ServiceProvider.GetRequiredService<ProjectKey>().Id);
 
     var exitCode = await validationRunner.RunAsync(CancellationToken.None);
     Environment.ExitCode = exitCode;

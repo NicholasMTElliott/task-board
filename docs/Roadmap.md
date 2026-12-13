@@ -360,12 +360,14 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - Tiers, standing rules, notifications, review-queue backpressure.
 - **Quota out, the Wait card and the substitution policy: built in P4-3** ([plan](plans/P4-3-quota.md), [WebBoard](WebBoard.md#when-a-providers-quota-runs-out)). Per-role `onQuotaOut` (`wait`/`ask`/`substitute`), quota recorded per account (V44), per-provider selection instead of a whole-worker sleep, probe-based clearing, a one-run owner decision. Open: model-scoped limits hold the whole account, the first real rejected event is captured as a fixture when it happens, a live card on a real limit.
 
+- **Capability matching: built in P4-2** ([plan](plans/P4-2-capabilities.md), [WebBoard](WebBoard.md#which-worker-can-run-a-card-capabilities)). `requires` on roles and states, worker capabilities (config tags plus cheap probes, V45), one `ISelectionGate` chain (capability, quota; P4-4 adds resources), "waiting for a worker with ..." on the card, a "Can run" line on the Workers screen. Open: a typo in an open tag parks a card until a worker advertises it (the wait names it and `--mode validation` warns).
+
 **Exit**:
 - Kill a worker mid-step and the job resumes.
 - A whitehole frame-rate run on the laptop through the broker.
 - A "quota out → Wait" card.
 
-**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). Open: lease length (1b), quota, capability matching, the laptop.
+**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). P4-3 (quota) and P4-2 (capability matching) built. Open: lease length (1b), exclusive resources (P4-4), the laptop.
 
 ### Phase 5: Close the loops
 
