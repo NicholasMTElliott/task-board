@@ -125,7 +125,7 @@ public sealed partial class StepLoopRunner(
             catch (SecretLeakException ex)
             {
                 logger.LogError(ex, "Step {Label} on card {CardId}: the Claude token was found in the worktree of a stopped attempt", current.Label, cardId);
-                await steps.FailAttemptAsync(lastAttempt.Id, "The worker hit an error: " + ex.Message, CancellationToken.None);
+                await steps.FailAttemptAfterLeakAsync(lastAttempt.Id, "The worker hit an error: " + ex.Message, CancellationToken.None);
                 return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
                     $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
             }
@@ -147,7 +147,9 @@ public sealed partial class StepLoopRunner(
         {
             // A confirmed leak outranks everything below, cancellation included: it is never a requeue.
             logger.LogError(ex, "Step {Label} on card {CardId} stopped: the Claude token was found", current.Label, cardId);
-            if (attemptId is { } a) await steps.FailAttemptAsync(a, "The worker hit an error: " + ex.Message, CancellationToken.None);
+            // Fail-only and outside the claim fence: if the claim was just taken over, the successor still finds a
+            // failed attempt (owner review), never a running one it would requeue and run the agent on again.
+            if (attemptId is { } a) await steps.FailAttemptAfterLeakAsync(a, "The worker hit an error: " + ex.Message, CancellationToken.None);
             return await HaltAsync(cardId, state, TransitionKeys.Error, AgentOutcome.ERROR,
                 $"Step {current.Label} failed: {ex.Message}", CancellationToken.None);
         }

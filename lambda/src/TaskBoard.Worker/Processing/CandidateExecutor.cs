@@ -869,6 +869,10 @@ public sealed class CandidateExecutor(
         {
             await runStore.SaveStepResultAsync(stepRecord, cancellationToken);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             logger.LogWarning(ex,
@@ -1299,6 +1303,10 @@ public sealed class CandidateExecutor(
         try
         {
             await runStore.SaveStepResultAsync(evaluatorRecord, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1826,6 +1834,10 @@ public sealed class CandidateExecutor(
                     qualityScore: score?.Score,
                     evaluatorReasoning: score?.Reasoning,
                     cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {

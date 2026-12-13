@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Npgsql;
 using TaskBoard.Board.Artifacts;
 using TaskBoard.Board.Events;
@@ -57,7 +58,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
     private sealed class CheckHook { public Func<Task>? OnCheck; }
 
     private async Task<Ctx?> TryCreateAsync(Func<IAgentExecutor, IAgentExecutor>? wrapAgent = null, bool withSections = false,
-        IQuotaGate? quotaGate = null)
+        IQuotaGate? quotaGate = null, IRunStore? runStore = null)
     {
         try
         {
@@ -128,7 +129,7 @@ public class StepLoopRunnerTests : IAsyncLifetime
         var agents = new AgentRunner(board, resolver, new TaskFileManager(NullLogger<TaskFileManager>.Instance), git, config,
             new StubCrossReferenceResolver(), identity,
             new UpdateFileProcessor(board, config, identity, NullLogger<UpdateFileProcessor>.Instance),
-            NullRunStore.Instance,
+            runStore ?? NullRunStore.Instance,
             new ImageDownloader(NSubstitute.Substitute.For<IHttpClientFactory>(), NullLogger<ImageDownloader>.Instance),
             TaskBoard.Worker.Tests.Helpers.TestProject.Key, NullLogger<AgentRunner>.Instance,
             stepStore: steps, questionRecorder: recorder, cardEvents: events);
@@ -556,6 +557,92 @@ public class StepLoopRunnerTests : IAsyncLifetime
         Assert.NotEqual(StepStatus.Failed, attempt.Status); // left for the next pickup to requeue
         Assert.Empty((await ctx.Events.ListAsync(cardId, ct)).Where(e => e.Outcome == "ERROR"));
         Assert.Equal("successor", (await ClaimAsync(id)).Token); // the successor's claim is untouched
+    }
+
+    /// <summary>Leaks the token in the step result, and (first call only) has the claim taken over just before the leak is seen.</summary>
+    private sealed class LeakAndLoseClaimExecutor(IAgentExecutor inner, string token, Func<Task> steal) : IAgentExecutor
+    {
+        public int Calls;
+        public async Task<AgentResult> ExecuteAsync(AgentExecutionContext context, CancellationToken cancellationToken)
+        {
+            Calls++;
+            var result = await inner.ExecuteAsync(context, cancellationToken);
+            if (Calls == 1)
+            {
+                await File.WriteAllTextAsync(Path.Combine(context.WorkspacePath, ".aiboard", "step-result.json"),
+                    "{\"verdict\":\"done " + token + "\",\"callouts\":[]}", cancellationToken);
+                await steal();
+            }
+            return result;
+        }
+    }
+
+    [Fact]
+    public async Task StepLoop_LeakThenClaimStolen_SuccessorHandsTheCardToTheOwner_AndTheAgentIsNotRunAgain()
+    {
+        var token = "sk-test-" + Guid.NewGuid().ToString("N");
+        SecretRedactor.Register(token);
+        LeakAndLoseClaimExecutor? probe = null;
+        long cardNo = 0;
+        var ctx = await TryCreateAsync(inner => probe = new LeakAndLoseClaimExecutor(inner, token, async () =>
+        {
+            await using var steal = _ds!.CreateCommand(
+                "UPDATE board_card SET claim_token = 'successor', claim_expires_utc = NOW() + interval '5 minutes', claimed_by = 'Succ on HOST', claimed_at_utc = NOW(), claimed_column = column_name WHERE card_id = $1");
+            steal.Parameters.AddWithValue(cardNo);
+            await steal.ExecuteNonQueryAsync();
+        }));
+        if (ctx is null) return;
+        var ct = CancellationToken.None;
+        var (cardId, id) = await ReadyCardAsync(ctx);
+        cardNo = id;
+
+        var first = await GuardedRunAsync(ctx, cardId);
+
+        Assert.Equal(CardClaimGuard.ClaimedElsewhere, first.ErrorDetail);
+        Assert.Equal(1, probe!.Calls);
+        var attempt = (await ctx.Steps.GetCurrentStepAsync(id, ct))!.Attempts.Single();
+        Assert.Equal(StepStatus.Failed, attempt.Status); // closed despite the lost claim
+        Assert.DoesNotContain(token, attempt.Verdict ?? "");
+
+        // The successor (its lease ends; a clean pickup, no worktree of the first run involved) must not run the agent again.
+        await using (var expire = _ds!.CreateCommand("UPDATE board_card SET claim_expires_utc = NOW() - interval '1 minute' WHERE card_id = $1"))
+        {
+            expire.Parameters.AddWithValue(id);
+            await expire.ExecuteNonQueryAsync();
+        }
+        await GuardedRunAsync(ctx, cardId);
+
+        Assert.Equal(1, probe.Calls);
+        Assert.Equal("Step Review", (await ctx.Board.GetCardAsync(cardId, ct)).ColumnId);
+        Assert.Single((await ctx.Steps.GetCurrentStepAsync(id, ct))!.Attempts);
+    }
+
+    private static IRunStore ThrowingRunStore(Action<IRunStore> arrange)
+    {
+        var store = NSubstitute.Substitute.For<IRunStore>();
+        arrange(store);
+        return store;
+    }
+
+    [Fact]
+    public async Task AgentRunner_ALostClaimInTheRunStore_StopsTheRun_NotLoggedAndIgnored()
+    {
+        var lost = new TaskBoard.Board.Claims.ClaimLostException(1);
+        foreach (var arrange in new Action<IRunStore>[]
+        {
+            s => s.CreateRunAsync(NSubstitute.Arg.Any<RunRecord>(), NSubstitute.Arg.Any<CancellationToken>()).Returns(Task.FromException(lost)),
+            s => s.SaveStepResultAsync(NSubstitute.Arg.Any<StepResultRecord>(), NSubstitute.Arg.Any<CancellationToken>()).Returns(Task.FromException(lost)),
+            s => s.SetStateEntryShaAsync(NSubstitute.Arg.Any<string>(), NSubstitute.Arg.Any<string>(), NSubstitute.Arg.Any<CancellationToken>()).Returns(Task.FromException(lost)),
+        })
+        {
+            var ctx = await TryCreateAsync(runStore: ThrowingRunStore(arrange));
+            if (ctx is null) return;
+            var ct = CancellationToken.None;
+            var cardId = await ctx.Board.CreateCardAsync(new CreateCardRequest("Review", ""), ct);
+            await ctx.Board.MoveCardToColumnAsync(cardId, "Ready for Code Review", ct);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ctx.Agents.ExecuteAsync(cardId, "x", ctx.Repo, ct));
+        }
     }
 
     [Fact]

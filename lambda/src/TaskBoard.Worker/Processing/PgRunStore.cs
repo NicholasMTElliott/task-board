@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
+using TaskBoard.Board.Claims;
 using TaskBoard.Worker.Clients;
 using TaskBoard.Worker.Models;
 
@@ -20,10 +21,46 @@ public sealed class PgRunStore(
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
+    /// <summary>
+    /// One transaction per write. Under a claim fence the fenced card is locked first and the run (or card id) must be
+    /// that card's, else <see cref="ClaimLostException"/> / <see cref="InvalidOperationException"/> and nothing is
+    /// written. A run id that does not exist in this project is refused too (a lookup that passed an absent id could
+    /// meet another card's run created a moment later). No fence
+    /// (owner paths, tests of the store itself) = no lock and no check.
+    /// </summary>
+    private async Task<FencedScope> OpenScopeAsync(string? runId, string? cardId, CancellationToken ct)
+    {
+        var scope = await FencedScope.OpenAsync(dataSource, ct);
+        try
+        {
+            if (scope.Fence is not null)
+            {
+                if (cardId is not null) scope.RequireCard(long.TryParse(cardId, out var c) ? c : null, $"Card '{cardId}'");
+                if (runId is not null)
+                {
+                    // The run must exist and be the fenced card's. KEY SHARE keeps the row (and its card_id) in place until
+                    // commit, so another card cannot create or delete it between this check and the write.
+                    await using var cmd = scope.Command("SELECT card_id FROM agent_run WHERE project_id = $1 AND run_id = $2 FOR KEY SHARE");
+                    cmd.Parameters.AddWithValue(project.Id);
+                    cmd.Parameters.AddWithValue(runId);
+                    if (await cmd.ExecuteScalarAsync(ct) is not string owner)
+                        throw new InvalidOperationException($"Run '{runId}' does not exist; nothing was written.");
+                    scope.RequireCard(long.TryParse(owner, out var o) ? o : null, $"Run '{runId}'");
+                }
+            }
+            return scope;
+        }
+        catch
+        {
+            await scope.DisposeAsync();
+            throw;
+        }
+    }
+
     public async Task CreateRunAsync(RunRecord run, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(null, run.CardId, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             INSERT INTO agent_run (project_id, run_id, card_id, state_name, agent_identity, git_branch, total_steps, started_at_utc)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -37,25 +74,27 @@ public sealed class PgRunStore(
         cmd.Parameters.AddWithValue(run.TotalSteps);
         cmd.Parameters.AddWithValue(run.StartedAtUtc ?? (object)DateTimeOffset.UtcNow);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug("Created agent_run {RunId} for card {CardId}", run.RunId, run.CardId);
     }
 
     public async Task UpdateRunProgressAsync(string runId, int completedSteps, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = "UPDATE agent_run SET completed_steps = $3 WHERE project_id = $1 AND run_id = $2";
         cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(completedSteps);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task CompleteRunAsync(string runId, AgentOutcome outcome, string? errorDetail, FailureReason? failureReason, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             UPDATE agent_run SET outcome = $3, error_detail = $4, failure_reason = $5, completed_at_utc = NOW()
             WHERE project_id = $1 AND run_id = $2
@@ -66,6 +105,7 @@ public sealed class PgRunStore(
         cmd.Parameters.AddWithValue(errorDetail is null ? DBNull.Value : (object)errorDetail);
         cmd.Parameters.AddWithValue(failureReason is null ? DBNull.Value : (object)failureReason.Value.ToString());
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug("Completed agent_run {RunId} with outcome {Outcome}", runId, outcome);
     }
@@ -79,8 +119,8 @@ public sealed class PgRunStore(
             ? JsonSerializer.Serialize(result.RequestedSteps, JsonOptions)
             : null;
 
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(result.RunId, result.CardId, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             INSERT INTO step_result
                 (project_id, run_id, card_id, state_name, step_name, step_index, role, model,
@@ -170,6 +210,7 @@ public sealed class PgRunStore(
         cmd.Parameters.Add(new NpgsqlParameter { Value = result.Untrusted, NpgsqlDbType = NpgsqlDbType.Boolean });
 
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug("Saved step_result for run {RunId} step '{StepName}'", result.RunId, result.StepName);
     }
@@ -183,8 +224,8 @@ public sealed class PgRunStore(
         string? evaluatorReasoning,
         CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             UPDATE step_result
             SET selected = $4,
@@ -203,6 +244,7 @@ public sealed class PgRunStore(
         cmd.Parameters.AddWithValue(evaluatorReasoning is null ? DBNull.Value : (object)evaluatorReasoning);
         cmd.Parameters.AddWithValue(candidateIndex);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug(
             "Updated candidate evaluation for run {RunId} group {Group} index {Index}: selected={Selected}, score={Score}",
@@ -366,26 +408,28 @@ public sealed class PgRunStore(
 
     public async Task UpdateRunEstimateAsync(string runId, double estimate, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = "UPDATE agent_run SET estimate = $3 WHERE project_id = $1 AND run_id = $2";
         cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(estimate);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug("Updated estimate for run {RunId}: {Estimate}", runId, estimate);
     }
 
     public async Task UpdateRunSessionStartupMsAsync(string runId, int startupMs, CancellationToken ct)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = "UPDATE agent_run SET session_startup_ms = $3 WHERE project_id = $1 AND run_id = $2";
         cmd.Parameters.AddWithValue(project.Id);
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(startupMs);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
 
         logger.LogDebug("Updated session_startup_ms for run {RunId}: {StartupMs}ms", runId, startupMs);
     }
@@ -394,8 +438,8 @@ public sealed class PgRunStore(
     {
         try
         {
-            await using var conn = await dataSource.OpenConnectionAsync(ct);
-            await using var cmd = conn.CreateCommand();
+            await using var scope = await OpenScopeAsync(runId, null, ct);
+            await using var cmd = scope.Command("");
             cmd.CommandText = """
                 UPDATE agent_run SET rate_limit_events = rate_limit_events + 1
                 WHERE project_id = $1 AND run_id = $2
@@ -403,8 +447,9 @@ public sealed class PgRunStore(
             cmd.Parameters.AddWithValue(project.Id);
             cmd.Parameters.AddWithValue(runId);
             await cmd.ExecuteNonQueryAsync(ct);
+            await scope.CommitAsync(ct);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Counter is observability, not behaviour-critical. Don't break the
             // rate-limit recovery path on a DB hiccup.
@@ -417,8 +462,8 @@ public sealed class PgRunStore(
     {
         try
         {
-            await using var conn = await dataSource.OpenConnectionAsync(ct);
-            await using var cmd = conn.CreateCommand();
+            await using var scope = await OpenScopeAsync(runId, null, ct);
+            await using var cmd = scope.Command("");
             cmd.CommandText = """
                 UPDATE step_result
                 SET winner_regressed = true
@@ -430,11 +475,12 @@ public sealed class PgRunStore(
             cmd.Parameters.AddWithValue(project.Id);
             cmd.Parameters.AddWithValue(runId);
             var updated = await cmd.ExecuteNonQueryAsync(ct);
+            await scope.CommitAsync(ct);
             logger.LogInformation(
                 "Flagged {Count} candidate winner(s) as winner_regressed for run {RunId}",
                 updated, runId);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogWarning(ex,
                 "Failed to flag winners as regressed for run {RunId}; continuing.", runId);
@@ -588,8 +634,8 @@ public sealed class PgRunStore(
         // Idempotent: only sets the column when it's currently null. A
         // re-entry into the same state during a single run shouldn't
         // overwrite the captured SHA.
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(runId, null, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             UPDATE agent_run
             SET state_entry_canonical_sha = $3
@@ -601,6 +647,7 @@ public sealed class PgRunStore(
         cmd.Parameters.AddWithValue(runId);
         cmd.Parameters.AddWithValue(sha);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
     }
 
     public async Task UpdateStateEntryShaForCardStateAsync(
@@ -613,8 +660,8 @@ public sealed class PgRunStore(
         // merge-base, not the stale pre-merge SHA the first run captured.
         // Unconditional overwrite (unlike SetStateEntryShaAsync): the merged
         // mainline SHA strictly supersedes any earlier value.
-        await using var conn = await dataSource.OpenConnectionAsync(ct);
-        await using var cmd = conn.CreateCommand();
+        await using var scope = await OpenScopeAsync(null, cardId, ct);
+        await using var cmd = scope.Command("");
         cmd.CommandText = """
             UPDATE agent_run
             SET state_entry_canonical_sha = $4
@@ -627,5 +674,6 @@ public sealed class PgRunStore(
         cmd.Parameters.AddWithValue(stateName);
         cmd.Parameters.AddWithValue(sha);
         await cmd.ExecuteNonQueryAsync(ct);
+        await scope.CommitAsync(ct);
     }
 }
