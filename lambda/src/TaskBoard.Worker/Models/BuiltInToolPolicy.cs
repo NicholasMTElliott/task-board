@@ -5,14 +5,17 @@ namespace TaskBoard.Worker.Models;
 /// Never <c>*</c>; web, fetch and other hosted tools are refused by the workflow validator.
 /// Names are Claude CLI's, case-sensitive. Only names both the pinned and current CLIs keep are listed
 /// (newer CLIs silently drop LS, MultiEdit and TodoWrite).
+/// <c>Skill</c> loads skill instructions from the repo's <c>.claude/skills/</c> and the CLI's bundled skills: text the
+/// agent could already read, with no tools beyond this list and no MCP servers (<c>--strict-mcp-config</c>). Both pinned
+/// CLIs (2.1.126, 2.1.336) keep it and list repo skills in the init line.
 /// </summary>
 public static class BuiltInToolPolicy
 {
     public static readonly IReadOnlyList<string> Allowed =
-        ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "NotebookEdit"];
+        ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "NotebookEdit", "Skill"];
 
     public static readonly IReadOnlyList<string> Default =
-        ["Bash", "Read", "Write", "Edit", "Glob", "Grep"];
+        ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"];
 
     /// <summary>Tools that reach a hosted service. Named in the validator message.</summary>
     public static readonly IReadOnlySet<string> Hosted = new HashSet<string>(StringComparer.Ordinal)

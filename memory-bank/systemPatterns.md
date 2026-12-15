@@ -540,7 +540,9 @@ EgressCheck and config guards:
   (an exclude pathspec makes `git add` exit 1 when `.aiboard/` is ignored); unmerged `.aiboard/` paths staged explicitly.
 
 #### Built-in tools, subscription, untrusted sections (D18/D19/D23; plan docs/plans/P3-2-tools-subscription-untrusted.md)
-- `builtInTools` (`WorkflowRole.BuiltInTools`): null = Bash,Read,Write,Edit,Glob,Grep (`BuiltInToolPolicy.Default`); `[]` = none; NotebookEdit allowed; hosted/web/unknown/duplicate refused.
+- `builtInTools` (`WorkflowRole.BuiltInTools`): null = Bash,Read,Write,Edit,Glob,Grep,Skill (`BuiltInToolPolicy.Default`); `[]` = none; NotebookEdit allowed; hosted/web/unknown/duplicate refused.
+  - `Skill` (D29): loads workspace `.claude/skills/` + CLI bundled skills; no tools beyond `--tools`, no MCP; owner skills never reach the tmpfs home.
+    Proof `AgentIsolationTests.ToolsProof_DefaultToolsLoadTheRepoSkills_StillNoMcp` (2.1.126 checked by hand).
   Set on `AgentExecutionContext` at all 8 sites (main, gate, optional, merge x2, candidates, evaluator, step loop). Hashed by `RerunCacheGate` only when set.
   - `ClaudeToolFlags.Add` (Claude + Qwen): `--tools L`; unless `permissionMode=none`, `--permission-mode bypassPermissions --allowedTools L`; always
     `--disallowedTools WebFetch WebSearch --strict-mcp-config`; never `*`.

@@ -82,8 +82,8 @@ public class DockerClaudeAgentExecutorTests
         Assert.Contains("bypassPermissions", args);
         Assert.Contains("--allowedTools", args);
         Assert.DoesNotContain("*", args);
-        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--tools") + 1]);
-        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--allowedTools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep,Skill", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep,Skill", args[Array.IndexOf(args, "--allowedTools") + 1]);
         var disallowed = Array.IndexOf(args, "--disallowedTools");
         Assert.Equal(["WebFetch", "WebSearch", "--strict-mcp-config"], args[(disallowed + 1)..(disallowed + 4)]);
         Assert.DoesNotContain("--mcp-config", args);
@@ -164,7 +164,7 @@ public class DockerClaudeAgentExecutorTests
         Assert.DoesNotContain("bypassPermissions", args);
         Assert.DoesNotContain("--allowedTools", args);
         // Gates still get the tool list, the web denial and strict MCP; only the permission mode and auto-approve are dropped.
-        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep,Skill", args[Array.IndexOf(args, "--tools") + 1]);
         Assert.Contains("--disallowedTools", args);
         Assert.Contains("--strict-mcp-config", args);
         // Required flags still present

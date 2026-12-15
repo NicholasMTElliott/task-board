@@ -7,7 +7,7 @@ Status: plan, 2026-12-15, reviewed (Codex, 2026-12-15, "keep the two-check desig
 - **No second worker, no broker, no worker API.** The board gets two new kinds of step check:
   1. **Capture check.** A container check with its own image and limits whose output files (stills) become evidence. Whitehole renders correctly in a container with no GPU and no network (spike).
   2. **CI check.** The worker starts a GitHub Actions workflow from the trusted branch for the attempt's commit, waits for that run, and records pass/fail with a link. Frame-rate gates stay on the laptop's self-hosted runner, where whitehole already runs them.
-- Both are defined by the owner in **worker config** (never in a file the target repository controls). A contract step names the checks it needs. The definitions' descriptions are also how the agent learns what will run after it finishes and what it cannot do. **No new MCP server, tool or skill.**
+- Both are defined by the owner in **worker config** (never in a file the target repository controls). A contract step names the checks it needs. The definitions' descriptions are also how the agent learns what will run after it finishes and what it cannot do. **No new MCP server or tool.** Agents may load the repo's skills (`Skill` is now allowed, D29), but checks are never described only in a skill.
 - **First, close a gap that exists today:** the board pushes agent commits to GitHub before review, and a commit that adds a workflow file runs on GitHub when it is pushed. Slice 1 refuses to push agent changes to workflow and git-config paths.
 - Four slices, all on this PC. The final live proof needs a small workflow on whitehole's `mainline` and a capture image (owner).
 
@@ -38,7 +38,7 @@ So: stills are cheap enough for a step check; short clips are possible later; a 
 
 ## How the agent learns what it can do
 
-Through text the board already controls. Four channels; this plan adds two and fills one.
+Through text the board already controls. Five channels; this plan adds two, fills one and enables one.
 
 | Channel | What it carries | Who controls it | Change |
 |---|---|---|---|
@@ -46,6 +46,7 @@ Through text the board already controls. Four channels; this plan adds two and f
 | Check catalog (worker config) | What each named check proves, where it runs, how long it takes, which paths the board refuses to push | Owner | New |
 | Environment block (generated per run) | No GPU, which network exits exist, CPU, memory and time limits, that the agent cannot push or start CI | Worker, from the run's real profile, so it cannot drift | New `{Environment}` placeholder |
 | Repo instructions (`CLAUDE.md`, `AGENTS.md`) | How to build, test and capture in that repo | Owner, through merges | The step loop starts mirroring them per harness (`AgentInitFileResolver`), as other states already do |
+| Repo skills (`.claude/skills/`) | Longer how-tos the agent loads only when it needs them (for example "how to render stills in this sandbox") | Owner, through merges | Enabled with this plan: `Skill` joins the allowed and default tool lists (D29). Claude and Qwen only |
 
 The prompts must say which commands the agent may run itself (the free-form `check`, the project's build and tests) and which run only on the board (catalog checks). What a whitehole agent would read for a step naming `capture` and `fps`:
 
@@ -66,7 +67,11 @@ changes them fails.
 
 **Why not an MCP tool** ("capture now", "run the frame-rate test now")? A call would block the agent for up to 30 minutes. CI needs a pushed commit, and agents cannot push. A tool would also add a credentialed surface. An MCP tool is the right shape only for a mid-run action that needs a credential or host resource the container must not hold (Tripo is the example). It would then be a tool on the existing `tool-gw` (per-run token, budget, call log), not a new server.
 
-**Why not skills?** Claude agents cannot load them: `Skill` is refused by `BuiltInToolPolicy` (`BuiltInToolPolicy.cs:11-35`). Codex ignores that list, but the prompt is the one channel every harness (Claude, Codex, Qwen) reads. And the skills a project already has are written for the owner's desktop. Whitehole's `tutorial-reel` skill checks `nvidia-smi`, asks peer sessions for the GPU, opens a game window and sends the file to the owner, all wrong inside a sandbox.
+**Skills: allowed, but not the channel for checks.** Until this plan, `Skill` was refused only because the P3-2 tool allowlist named seven tools and nothing else; it was never judged risky. It is now on the allowed and default lists (D29):
+- A skill is markdown from the repo, which the agent could already `Read`. It cannot add tools beyond `--tools`, nor MCP servers (`--strict-mcp-config`). The container home is an empty tmpfs, so the owner's own skills never reach it; the CLI's bundled skills do, and the ones that need banned tools (subagents, schedules) simply fail.
+- Both pinned CLIs keep it: 2.1.126 and 2.1.336 list `Skill` and a repo skill in the init line (`AgentIsolationTests.ToolsProof_DefaultToolsLoadTheRepoSkills_StillNoMcp`).
+- Checks stay in the prompt anyway: it is the one channel every harness (Claude, Codex, Qwen) reads, and a check must be described the same way to all of them. Codex's skill loading is unverified.
+- Skills written for the owner's desktop mislead a sandboxed agent. Whitehole's `tutorial-reel` checks `nvidia-smi`, asks peer sessions for the GPU, opens a game window and sends the file to the owner. The environment block says what the run lacks; a project that wants sandbox how-tos should add separate skills for them (for example `render-stills-in-sandbox`).
 
 **The agent may still render for itself.** A project overlay image with Godot and lavapipe ([ProjectOverlays.md](../ProjectOverlays.md) has a Godot example) lets the agent look at its own stills while it iterates. That evidence is labelled the agent's.
 
@@ -181,6 +186,6 @@ Replaces "a whitehole frame-rate run on the laptop through the broker": **a whit
 
 - Clips and the full reel (the capture script can add clips later; the board already accepts mp4).
 - Real frame rates in a container (needs a GPU; the laptop's CI has one).
-- Agents starting captures or CI during their run (an MCP tool); the `Skill` tool.
+- Agents starting captures or CI during their run (an MCP tool).
 - Tripo (D23).
 - A second worker machine; a worker in a container.
