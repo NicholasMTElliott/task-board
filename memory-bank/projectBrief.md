@@ -12,7 +12,8 @@ Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + arti
 - Tiers S/M/L by config rules. Concurrency caps owner-set: Claude 2, everything else 1 (D27).
 - Harnesses: Claude, Codex, Qwen required; Google medium. Per-harness `subscription|apiKey|off`.
   Subscription = single-user setups only (owner testing, D19); multi-user = API keys. Quota out → wait + announced substitution.
-- Agents: Docker only, egress allowlist, no host shell; host work via pinned broker scripts; GPU game captures only on a dedicated secret-free worker.
+- Agents: Docker only, egress allowlist, no host shell, no broker (D28); game captures = CPU-rendered check containers (no GPU/network/secrets);
+  frame-rate gates = CI checks on a dedicated secret-free runner.
 - Remote access: Cloudflare Tunnel + Access + API JWT check. Board server components run only in Docker (D20); the worker runs on the host.
 
 ## Status (per-row detail: docs/Roadmap.md)
@@ -22,14 +23,14 @@ Target: self-hosted web board (React+TS UI, C# ASP.NET Core API, Postgres + arti
 | UX1-UX3 | Built: decision trust; phone Focus + section conflict compare; live push, elapsed time, desktop split inbox |
 | Board in Docker | Built (D20) |
 | 3 | Built (see below) |
-| 4 | Built so far (see below); planned: remote worker (docs/plans/P4-5-remote-worker.md) |
+| 4 | Built so far (see below); planned: P4-5 capture + CI checks (docs/plans/P4-5-capture-and-ci-checks.md, D28; no remote worker, no broker) |
 
 - Phase 3: agent isolation + egress proxy (D21), host executors removed, DB password file (D22), tool allowlist + untrusted sections (D23),
   model gateway (D24), tool gateway/web reader/SearXNG (D25), research role + `RedTeamTests` (D26), slot networks, scratch test DB, Grafana password file.
 - Phase 4: worker registry (`KillWorkerProofTests`, ~120 s resume), quota out (V44), capability matching (V45), resource leases + caps (V46, D27),
   stale-worker fence on step/run stores. The claim lease stays 2 min.
 
-Open: Codex gateway; real Codex/Qwen cards; registries and OpenAI reachable from every agent (D24); host broker; Phase 0 spike rows.
+Open: Codex gateway; real Codex/Qwen cards; registries and OpenAI reachable from every agent (D24); Phase 0 spike rows.
 Owner TODO: apply the Grafana password (`scripts/grafana-password.ps1 ensure`, then `up`).
 
 ## v1 Success Target

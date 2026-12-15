@@ -1,5 +1,7 @@
 # P4-5: the remote worker and its worker-to-API protocol
 
+**Superseded 2026-12-15 (D28) by [P4-5-capture-and-ci-checks.md](P4-5-capture-and-ci-checks.md): not built.** Kept for its threat model, in case a remote worker is ever needed.
+
 Status: plan, 2026-12-12. Stage 5 of [P4-worker-pool.md](P4-worker-pool.md), written to its Review amendments S3 (the laptop needs a worker-to-API protocol), W5 (reaping on other hosts), S4 (migration numbers at merge) and to P4-1a's B2 deferral (cross-host removal keyed on the Docker daemon id). Composes with the open plans [P4-1a](P4-1a-worker-registry.md) (registry, `claimed_worker_id`), [P4-2](P4-2-capabilities.md) (capabilities, `Requirements`, "signing needs the P4-5 identity"), [P4-3](P4-3-quota.md) (quota rows, `card.wait`) and [P4-4](P4-4-resource-leases.md) (`resource_lease`; slot identity deferred here). The GPU broker (P4-6) is not in this stage. Owner decision 4 (which machine, OS, GPU) is unanswered: the design is machine-agnostic and "What the laptop answer changes" lists what it decides.
 
 ## Decisions assumed (owner: flip any of these)

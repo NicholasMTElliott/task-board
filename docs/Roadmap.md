@@ -143,9 +143,10 @@ CAUTION: Reorders auth middleware.
 ```
 React UI ──HTTPS──▶ C# API + scheduler ── Postgres + artifact store
                           ▲  (leases)
-          ┌───────────────┼────────────────┐
-     Worker: PC       Worker: laptop     Worker: …
-     Docker agents    GPU host broker
+                          │
+                     Worker: PC ──────▶ GitHub Actions (CI checks;
+                     Docker agents      the laptop's frame-rate runner)
+                     check containers
 ```
 
 - **Server**: owns all state transitions, approvals, and the audit trail. LLMs only propose; code decides. Git writes happen outside the container, on the server's instruction.
@@ -156,10 +157,9 @@ React UI ──HTTPS──▶ C# API + scheduler ── Postgres + artifact stor
   - Non-root, all capabilities dropped, read-only root filesystem.
   - Internal network behind an egress allowlist proxy.
   - Only the worktree is writable. Never the host network, the Docker socket, or GPUs for coding agents.
-- **Host broker**:
-  - Agents ask for typed actions such as `godot.capture`. The server validates each request.
-  - A pinned script runs on a clean export of the commit and returns artifacts.
-  - Game captures and frame-rate runs happen only on a **dedicated, secret-free machine**.
+- **Checks after the agent** (D28, replaces the host broker):
+  - Container checks render game captures on the CPU (no GPU, no network, no secrets); their files become server evidence.
+  - CI checks start a workflow from the trusted branch for the attempt's commit and record the result. Frame-rate runs happen there, on a **dedicated, secret-free machine** (the laptop's runner).
 - **Remote access**:
   - Cloudflare Tunnel plus Access, the same pattern as the whitehole tools.
   - The API also checks the `Cf-Access-Jwt-Assertion` header on every request.
@@ -349,15 +349,15 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 - OpenAI and the registries are reachable from every agent (D24).
 - Domain fronting.
 - ~~Agent-to-agent traffic on `aiboard-agents`~~ **Closed in P3-6** (D21 update): one slot network per agent container ([plan](plans/P3-6-slot-networks.md)). **Owner step after pulling P3-6:** stop the workers, run `pwsh scripts/egress-proxy.ps1 up` (creates the slots, recreates the proxy and gateways, policy version 3), restart the workers.
-- The host broker.
+- ~~The host broker~~: dropped (D28); captures and frame-rate runs become step checks in P4-5.
 - Items in §7: Grafana password, scratch DB as the test default, git in step checks, security keys in tracked repo config (P3-5).
 
 ### Phase 4: Worker pool
 
-- Leases and heartbeats, capability matching, a second worker (the min-spec laptop).
+- Leases and heartbeats, capability matching. A second worker machine is dropped (D28): the laptop is reached through its CI runner.
 - GPU as an exclusive resource. **Built in P4-4** ([plan](plans/P4-4-resource-leases.md), D27): resource leases in the database (V46), the Claude cap (default 2), Codex serialised per login (default 1), the local-model slot and the GPU (1 each, per host), every cap configurable under `Resources:*`. The GPU honours an outside-use signal (a read-only `nvidia-smi` sample and an owner hold file). A full cap holds a card before it is claimed (the third gate, after capability and quota), the card says "Waiting for a free Claude slot", and the Workers screen lists the shared slots.
 - Lease length (P4-1b) stays at 2 minutes: dropped (D27).
-- GPU broker capabilities (`godot.capture`, frame-rate run) on the laptop. The laptop holds no logins and runs no coding agents.
+- **Capture checks and CI checks** (P4-5, D28; [plan](plans/P4-5-capture-and-ci-checks.md)), replacing the remote worker and the GPU broker. A check catalog in the workflow tells the agent what runs after it; container checks render stills and short clips on the CPU as server evidence (proven by a whitehole spike, 2026-12-15); CI checks dispatch a trusted workflow for the attempt's commit, so the laptop's runner gives the frame-rate result. The laptop holds no logins and runs no coding agents. **First slice, a gap open today:** the board pushes agent commits before review, and a pushed commit that adds a GitHub workflow runs it; a push guard will refuse agent changes to `.github/`, `.gitmodules`, `.lfsconfig` and `.gitattributes`.
 - Tiers, standing rules, notifications, review-queue backpressure.
 - **Quota out, the Wait card and the substitution policy: built in P4-3** ([plan](plans/P4-3-quota.md), [WebBoard](WebBoard.md#when-a-providers-quota-runs-out)). Per-role `onQuotaOut` (`wait`/`ask`/`substitute`), quota recorded per account (V44), per-provider selection instead of a whole-worker sleep, probe-based clearing, a one-run owner decision. Open: model-scoped limits hold the whole account, the first real rejected event is captured as a fixture when it happens, a live card on a real limit.
 
@@ -365,10 +365,10 @@ From [the 2026-12-08 UX review](reviews/2026-12-08-ux-review.md) (§4 "One inbox
 
 **Exit**:
 - Kill a worker mid-step and the job resumes.
-- A whitehole frame-rate run on the laptop through the broker.
+- A whitehole step card shows stills from a capture check and the laptop's frame-rate result from CI; a failing frame-rate run stops the step for the owner.
 - A "quota out → Wait" card.
 
-**Status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). P4-3 (quota) and P4-2 (capability matching) built. Open: the laptop (the lease stays at 2 minutes: P4-1b dropped, D27). P4-4 (resource leases) built.
+**Status (2026-12-15):** P4-5 replanned as capture and CI checks (D28). **Earlier status (2026-12-12):** stage plan in [plans/P4-worker-pool.md](plans/P4-worker-pool.md). P4-1a built ([plans/P4-1a-worker-registry.md](plans/P4-1a-worker-registry.md)): the worker registry and Workers screen, and the kill proof. "Kill a worker mid-step and the job resumes" holds on today's 2-minute lease (about 120 s from kill to takeover; `spikes/p4-1a/results.md`). P4-3 (quota) and P4-2 (capability matching) built. The lease stays at 2 minutes (P4-1b dropped, D27). P4-4 (resource leases) built. Open: P4-5.
 
 ### Phase 5: Close the loops
 

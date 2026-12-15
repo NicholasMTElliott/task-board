@@ -444,7 +444,8 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
     /// <c>--strict-mcp-config</c>) on <c>--network none</c>, with no credential, no env file and no mount, and returns the first
     /// <c>system/init</c> line the CLI prints. The CLI prints it before it needs a login, so no model call happens.
     /// </summary>
-    public async Task<JsonElement> InitLineAsync(AgentKind kind, IReadOnlyList<string>? tools)
+    /// <param name="workspace">Host folder mounted read-only at <c>/workspace</c> (the working directory), or none.</param>
+    public async Task<JsonElement> InitLineAsync(AgentKind kind, IReadOnlyList<string>? tools, string? workspace = null)
     {
         var context = new AgentExecutionContext("1", "t", "/workspace", "x", "/mnt/p/system.md", "claude-sonnet-4-6", BuiltInTools: tools);
         var cli = kind == AgentKind.Claude
@@ -463,8 +464,11 @@ public sealed class AgentIsolationFixture : IAsyncLifetime
         {
             "run", "-i", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp", // uid/gid as AgentRunProfile: the pinned CLI (2.1.126) exits silently when it can't write its home.
             "--tmpfs", "/home/agent:exec,uid=1000,gid=1000",
-            "--cap-drop", "ALL", ClaudeImage, "claude",
+            "--cap-drop", "ALL",
         };
+        if (workspace is not null)
+            run.AddRange(["-v", Path.GetFullPath(workspace).Replace('\\', '/') + ":/workspace:ro", "-w", "/workspace"]);
+        run.AddRange([ClaudeImage, "claude"]);
         run.AddRange(flags);
         var (_, stdout, stderr) = await ProcessRunner.RunProcessAsync(
             "docker", run.ToArray(), Directory.GetCurrentDirectory(), 120, CancellationToken.None, stdinData: "hi", agentName: "tools probe");
@@ -519,6 +523,39 @@ public class AgentIsolationTests(AgentIsolationFixture fx) : IClassFixture<Agent
         foreach (var banned in new[] { "WebFetch", "WebSearch", "Task", "Agent" })
             Assert.DoesNotContain(banned, actual);
         Assert.Equal(0, init.GetProperty("mcp_servers").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.ClaudeQwen)]
+    public async Task ToolsProof_DefaultToolsLoadTheRepoSkills_StillNoMcp(AgentKind kind)
+    {
+        if (!fx.Available) return;
+        var ws = Directory.CreateTempSubdirectory("aiboard-skill-probe-");
+        try
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(ws.FullName, ".claude", "skills", "repo-probe-skill"));
+            await File.WriteAllTextAsync(Path.Combine(dir.FullName, "SKILL.md"),
+                "---\nname: repo-probe-skill\ndescription: Probe skill for the sandbox test.\n---\nSay hello.\n");
+            if (!OperatingSystem.IsWindows())
+            {
+                // CreateTempSubdirectory is 0700; the container's agent user (uid 1000) must be able to read it.
+                const UnixFileMode ReadDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+                foreach (var d in Directory.GetDirectories(ws.FullName, "*", SearchOption.AllDirectories).Append(ws.FullName))
+                    File.SetUnixFileMode(d, ReadDir);
+            }
+
+            var init = await fx.InitLineAsync(kind, null, ws.FullName);
+
+            Assert.Contains("Skill", init.GetProperty("tools").EnumerateArray().Select(t => t.GetString()));
+            Assert.Contains("repo-probe-skill", init.GetProperty("skills").EnumerateArray().Select(t => t.GetString()));
+            Assert.Equal(0, init.GetProperty("mcp_servers").GetArrayLength());
+        }
+        finally
+        {
+            ws.Delete(recursive: true);
+        }
     }
 
     // ── row 1 ───────────────────────────────────────────────────────────────

@@ -32,7 +32,7 @@ public class BuiltInToolPolicyTests
     public void NoList_MeansTheDefault_NeverStar()
     {
         var role = Role(null);
-        Assert.Equal(["Bash", "Read", "Write", "Edit", "Glob", "Grep"], role.EffectiveBuiltInTools);
+        Assert.Equal(["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Skill"], role.EffectiveBuiltInTools);
         Assert.DoesNotContain("*", role.EffectiveBuiltInTools);
         Assert.Empty(WorkflowConfigValidator.Validate(ConfigWith(role)));
     }
@@ -48,6 +48,13 @@ public class BuiltInToolPolicyTests
     [Fact]
     public void NarrowedList_AndNotebookEdit_AreAllowed()
         => Assert.Empty(WorkflowConfigValidator.Validate(ConfigWith(Role(["Read", "Grep", "NotebookEdit"]))));
+
+    [Fact]
+    public void Skill_IsAllowed_AndCanBeLeftOut()
+    {
+        Assert.Empty(WorkflowConfigValidator.Validate(ConfigWith(Role(["Read", "Skill"]))));
+        Assert.DoesNotContain("Skill", Role(["Read", "Grep"]).EffectiveBuiltInTools);
+    }
 
     [Theory]
     [InlineData("WebSearch")]
@@ -118,8 +125,8 @@ public class BuiltInToolPolicyTests
     {
         var args = Qwen().BuildClaudeArgumentList(Context(null), "qwen", "/mnt/p/system.md");
         Assert.DoesNotContain("*", args);
-        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--tools") + 1]);
-        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep", args[Array.IndexOf(args, "--allowedTools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep,Skill", args[Array.IndexOf(args, "--tools") + 1]);
+        Assert.Equal("Bash,Read,Write,Edit,Glob,Grep,Skill", args[Array.IndexOf(args, "--allowedTools") + 1]);
         Assert.Contains("--permission-mode", args);
         var d = Array.IndexOf(args, "--disallowedTools");
         Assert.Equal(["WebFetch", "WebSearch", "--strict-mcp-config"], args[(d + 1)..(d + 4)]);

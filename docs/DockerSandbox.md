@@ -174,7 +174,8 @@ Network isolation limits where an agent can send data; the tool list limits what
 
 - `--tools <list>` fixes which built-in tools exist. `--allowedTools <same list>` keeps headless auto-approval. `--disallowedTools WebFetch WebSearch` is a second lock on the two web tools.
 - `--strict-mcp-config` with no `--mcp-config` means no MCP server at all, whether it comes from a copied `~/.claude`, the repo's `.mcp.json` or a connector.
-- The list comes from the role's `builtInTools` in the workflow file. A role without one gets the default: `Bash, Read, Write, Edit, Glob, Grep`. `[]` means no tools. Allowed names: those six and `NotebookEdit`. The validator refuses anything else, and names the hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, `Monitor`, `Workflow`, the cron tools, and so on) explicitly.
+- The list comes from the role's `builtInTools` in the workflow file. A role without one gets the default: `Bash, Read, Write, Edit, Glob, Grep, Skill`. `[]` means no tools. Allowed names: those seven and `NotebookEdit`. The validator refuses anything else, and names the hosted tools (`WebFetch`, `WebSearch`, `Task`, `Agent`, `Monitor`, `Workflow`, the cron tools, and so on) explicitly.
+- `Skill` lets the agent load the repo's skills (`.claude/skills/`) and the CLI's bundled ones when it needs them (D29). A skill is instructions only: it cannot add a tool the list leaves out or an MCP server, and your own skills from your profile never reach the container. Skills written for your desktop (a GPU, a game window, messages to you) will mislead an agent here; write sandbox versions next to them, or leave `Skill` out of the role's list.
 - Gate checks keep the list too (they read files to judge work); they just don't get the permission mode or auto-approval flags.
 
 To narrow a role, name only what it needs:

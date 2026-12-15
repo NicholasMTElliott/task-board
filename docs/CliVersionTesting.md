@@ -80,8 +80,8 @@ mkdir -p lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/claude/{NEW_VERSION}
 echo "Respond with outcome=COMPLETE and detail='captured-fixture'." | \
   claude --print --verbose --output-format stream-json --no-session-persistence \
     --append-system-prompt-file system.md --json-schema "$(cat schema-minified.json)" \
-    --permission-mode bypassPermissions --tools Bash,Read,Write,Edit,Glob,Grep \
-    --allowedTools Bash,Read,Write,Edit,Glob,Grep \
+    --permission-mode bypassPermissions --tools Bash,Read,Write,Edit,Glob,Grep,Skill \
+    --allowedTools Bash,Read,Write,Edit,Glob,Grep,Skill \
     --disallowedTools WebFetch WebSearch --strict-mcp-config \
   > lambda/tests/TaskBoard.Worker.Tests/Fixtures/Cli/claude/{NEW_VERSION}/stream-json-complete.ndjson
 ```
